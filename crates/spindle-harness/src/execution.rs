@@ -889,6 +889,17 @@ async fn verify_scene(
     ))
 }
 
+fn should_preserve_revised_prose_artifact(
+    existing: &SceneGenerationArtifact,
+    directives: &str,
+) -> bool {
+    existing.draft_mode.as_deref() == Some("decoupled_prose")
+        && existing.plain_text_prose.is_some()
+        && existing.package.is_none()
+        && existing.save_draft_output.is_none()
+        && existing.prompt.contains(directives)
+}
+
 /// In-run revision step (evolution §3.2), agent mode. Re-dispatches the scene
 /// through the SAME draft route it originally used, appending a bounded
 /// `## Revision directives` block rendered from the current actionable findings.
@@ -926,22 +937,29 @@ async fn revise_scene(
     let directives = render_revision_directives(&findings, state.uses_decoupled_prose());
 
     // Reset the scene artifact so the draft path rebuilds the prompt with the
-    // appended revision directives, then re-run the same draft route. Removing
-    // the artifact + resetting the phase makes the re-dispatch idempotent and
-    // reuses the existing draft plumbing wholesale (evolution §3.2: "same draft
-    // path").
+    // appended revision directives, EXCEPT when a previous decoupled-prose
+    // attempt already produced complete revised Pass-1 prose for these exact
+    // directives and only Pass-2 extraction failed before saving a draft.
     if let Some(artifact_rel) = state.chapters[chapter_index].scenes[scene_index]
         .scene_artifact_path
         .clone()
     {
-        let full = artifact_store.root().join(&artifact_rel);
-        let _ = std::fs::remove_file(&full);
+        let preserve_revised = artifact_store
+            .load_json::<SceneGenerationArtifact>(&artifact_rel)
+            .ok()
+            .is_some_and(|existing| should_preserve_revised_prose_artifact(&existing, &directives));
+        if !preserve_revised {
+            let full = artifact_store.root().join(&artifact_rel);
+            let _ = std::fs::remove_file(&full);
+        }
     }
+    // Keep phase/directives updates in memory until `draft_scene` succeeds so a
+    // failed Pass-2 extraction leaves persisted state at `DraftSaved` +
+    // `verify_status = "findings"` rather than stranding the scene at `Pending`.
     {
         let live_scene = &mut state.chapters[chapter_index].scenes[scene_index];
         live_scene.phase = ScenePhase::Pending;
         live_scene.revision_directives = Some(directives);
-        state.save(state_path)?;
     }
 
     // Re-dispatch through the same draft route/rating (chokepoint inherited).
@@ -1501,7 +1519,7 @@ async fn load_or_create_scene_artifact(
         .collect::<Vec<_>>();
     let query_pack_input_str = serde_json::to_string(&research_input).ok();
 
-    let mut prompt = build_scene_prompt(
+    let built = build_scene_prompt(
         client,
         state,
         chapter,
@@ -1511,6 +1529,7 @@ async fn load_or_create_scene_artifact(
         draft_route,
     )
     .await?;
+    let mut prompt = built.prompt;
     // In-run revision (evolution §3.2): when this scene is being re-dispatched
     // by the revise step, append the bounded revision-directives block so the
     // same draft route reworks the flagged findings. Ids-not-prose; cleared on
@@ -1530,6 +1549,8 @@ async fn load_or_create_scene_artifact(
     if state.uses_decoupled_prose() && !draft_route.caller_should_send_brief {
         artifact.draft_mode = Some("decoupled_prose".to_string());
     }
+    artifact.extraction_cast_roster = built.extraction_cast_roster;
+    artifact.extraction_location_label = built.extraction_location_label;
     artifact.research_source_ids = source_ids;
     artifact.research_note_ids = note_ids;
     artifact.research_claim_ids = claim_ids;
@@ -1720,11 +1741,30 @@ fn build_decoupled_extraction_prompt(
     chapter_number: i32,
     scene: &crate::state::SceneState,
     prose: &str,
+    cast_roster: &[String],
+    location_label: Option<&str>,
 ) -> String {
-    let allowed_characters = if scene.character_ids.is_empty() {
-        "(none)".to_string()
+    let allowed_location = location_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(scene.location_id.as_str());
+    let allowed_characters_block = if !cast_roster.is_empty() {
+        let mut block = String::from(
+            "- Allowed characters (match each character_id STRICTLY to its named character below — NEVER swap two character IDs):\n",
+        );
+        for entry in cast_roster {
+            block.push_str("  - ");
+            block.push_str(entry);
+            block.push('\n');
+        }
+        block
+    } else if scene.character_ids.is_empty() {
+        "- Allowed character_ids: [(none)]\n".to_string()
     } else {
-        scene.character_ids.join(", ")
+        format!(
+            "- Allowed character_ids: [{}]\n",
+            scene.character_ids.join(", ")
+        )
     };
     format!(
         concat!(
@@ -1733,8 +1773,8 @@ fn build_decoupled_extraction_prompt(
             "Scene placement:\n",
             "- Book {}, Chapter {}, Scene {}\n",
             "- Content rating: {}\n",
-            "- Allowed location_id: {}\n",
-            "- Allowed character_ids: [{}]\n\n",
+            "- Allowed location: {}\n",
+            "{}\n",
             "Output JSON schema:\n",
             "{{\n",
             "  \"summary\": \"string (1-3 non-explicit factual sentences describing plot events and state changes)\",\n",
@@ -1748,6 +1788,7 @@ fn build_decoupled_extraction_prompt(
             "- Rules:\n",
             "- Return a single valid JSON object only, with no markdown fences and no surrounding commentary.\n",
             "- Use only the allowed character_ids above; never invent character IDs.\n",
+            "- Attribute every character_states entry and relationship_updates pair to the exact character_id matching that character's name in the roster above; never swap character IDs.\n",
             "- Use empty arrays [] instead of null when a list has no updates.\n",
             "- Keep `summary` factual and non-explicit so downstream non-explicit chapter overviews stay safe.\n",
             "- Keep each entry concise so the full JSON fits comfortably in one response, and always include 1-4 concrete structural beats for the scene.\n\n",
@@ -1757,9 +1798,20 @@ fn build_decoupled_extraction_prompt(
         chapter_number,
         scene.scene_order,
         scene.content_rating.as_str(),
-        scene.location_id,
-        allowed_characters,
+        allowed_location,
+        allowed_characters_block,
         prose
+    )
+}
+
+fn build_decoupled_extraction_repair_prompt(base_prompt: &str, previous_error: &str) -> String {
+    format!(
+        "{base_prompt}\n\n\
+         IMPORTANT RETRY CORRECTION:\n\
+         Your previous JSON response failed validation with: {previous_error}\n\
+         Return ONLY one strictly valid JSON object matching the schema above. \
+         Double-check all commas, braces, brackets, and escaped quotes inside strings, \
+         and use ONLY the allowed character_ids from the roster above."
     )
 }
 
@@ -2011,103 +2063,123 @@ async fn ensure_decoupled_scene_package_ready(
     artifact.extraction_agent_id = Some(extract_route.agent_id.clone());
     artifact_store.save_json(artifact_path, artifact)?;
 
-    let extract_prompt = build_decoupled_extraction_prompt(
+    const MAX_EXTRACTION_PARSE_ATTEMPTS: usize = 2;
+
+    let base_extract_prompt = build_decoupled_extraction_prompt(
         state.book_number,
         artifact.chapter_number,
         scene,
         &prose,
+        &artifact.extraction_cast_roster,
+        artifact.extraction_location_label.as_deref(),
     );
-    let extract_hash = compute_prompt_packet_hash(&extract_prompt);
     let extract_rating = extract_route
         .rating
         .clone()
         .or_else(|| artifact.rating.clone());
 
-    let mut extract_fragments: Vec<String> = Vec::new();
-    let mut extract_truncated = true;
-    let mut empty_extract_rounds = 0usize;
-    for _ in 0..MAX_GENERATION_ROUNDS {
-        let prior_output = extract_fragments.concat();
-        let (output, truncated) = dispatch_decoupled_extract_round(
-            client,
-            &extract_route,
-            extract_rating.clone(),
-            &state.project_id,
-            scene.scene_id.clone(),
-            run_id.clone(),
-            &extract_prompt,
-            &extract_hash,
-            &prior_output,
-        )
-        .await?;
-        extract_truncated = truncated;
-        match handle_empty_or_push_fragment(
-            &mut extract_fragments,
-            output,
-            truncated,
-            &mut empty_extract_rounds,
-            "continuity extraction",
-            artifact.chapter_number,
-            artifact.scene_order,
-        ) {
-            Ok(true) => continue,
-            Ok(false) => {
-                if !extract_truncated {
-                    break;
+    let mut last_validation_error: Option<anyhow::Error> = None;
+    for _attempt_idx in 0..MAX_EXTRACTION_PARSE_ATTEMPTS {
+        let extract_prompt = match last_validation_error.as_ref() {
+            Some(prev_err) => build_decoupled_extraction_repair_prompt(
+                &base_extract_prompt,
+                &prev_err.to_string(),
+            ),
+            None => base_extract_prompt.clone(),
+        };
+        let extract_hash = compute_prompt_packet_hash(&extract_prompt);
+
+        let mut extract_fragments: Vec<String> = Vec::new();
+        let mut extract_truncated = true;
+        let mut empty_extract_rounds = 0usize;
+        for _ in 0..MAX_GENERATION_ROUNDS {
+            let prior_output = extract_fragments.concat();
+            let (output, truncated) = dispatch_decoupled_extract_round(
+                client,
+                &extract_route,
+                extract_rating.clone(),
+                &state.project_id,
+                scene.scene_id.clone(),
+                run_id.clone(),
+                &extract_prompt,
+                &extract_hash,
+                &prior_output,
+            )
+            .await?;
+            extract_truncated = truncated;
+            match handle_empty_or_push_fragment(
+                &mut extract_fragments,
+                output,
+                truncated,
+                &mut empty_extract_rounds,
+                "continuity extraction",
+                artifact.chapter_number,
+                artifact.scene_order,
+            ) {
+                Ok(true) => continue,
+                Ok(false) => {
+                    if !extract_truncated {
+                        break;
+                    }
                 }
+                Err(error) => {
+                    artifact.extraction_last_error = Some(error.to_string());
+                    artifact_store.save_json(artifact_path, artifact)?;
+                    return Err(error);
+                }
+            }
+        }
+        if extract_truncated {
+            let msg = format!(
+                "continuity extraction for chapter {} scene {} remained truncated after {} rounds \
+                 (draft prose preserved)",
+                artifact.chapter_number, artifact.scene_order, MAX_GENERATION_ROUNDS
+            );
+            artifact.extraction_last_error = Some(msg.clone());
+            artifact_store.save_json(artifact_path, artifact)?;
+            anyhow::bail!("{msg}");
+        }
+        let raw_extraction = extract_fragments.concat();
+
+        // Note: intentionally preserve Pass-1 generation_id/agent/sha256 receipt
+        // on `artifact` so saving the scene binds to the prose draft pass.
+        match parse_model_json::<DecoupledSceneExtraction>(&raw_extraction).and_then(|extracted| {
+            let package = GeneratedScenePackage {
+                full_text: prose.clone(),
+                summary: extracted.summary,
+                tone: extracted.tone,
+                character_states: extracted.character_states,
+                canonical_facts: extracted.canonical_facts,
+                relationship_updates: extracted.relationship_updates,
+                beats: extracted.beats,
+                continuity_notes: extracted.continuity_notes,
+            };
+            validate_scene_package(&package, scene)
+        }) {
+            Ok(package) => {
+                artifact.package = Some(package);
+                artifact.extraction_last_error = None;
+                artifact.last_parse_error = None;
+                artifact_store.save_json(artifact_path, artifact)?;
+                return Ok(());
             }
             Err(error) => {
                 artifact.extraction_last_error = Some(error.to_string());
                 artifact_store.save_json(artifact_path, artifact)?;
-                return Err(error);
+                last_validation_error = Some(error);
             }
         }
     }
-    if extract_truncated {
-        let msg = format!(
-            "continuity extraction for chapter {} scene {} remained truncated after {} rounds \
-             (draft prose preserved)",
-            artifact.chapter_number, artifact.scene_order, MAX_GENERATION_ROUNDS
-        );
-        artifact.extraction_last_error = Some(msg.clone());
-        artifact_store.save_json(artifact_path, artifact)?;
-        anyhow::bail!("{msg}");
-    }
-    let raw_extraction = extract_fragments.concat();
 
-    // Note: intentionally preserve Pass-1 generation_id/agent/sha256 receipt
-    // on `artifact` so saving the scene binds to the prose draft pass.
-    match parse_model_json::<DecoupledSceneExtraction>(&raw_extraction).and_then(|extracted| {
-        let package = GeneratedScenePackage {
-            full_text: prose.clone(),
-            summary: extracted.summary,
-            tone: extracted.tone,
-            character_states: extracted.character_states,
-            canonical_facts: extracted.canonical_facts,
-            relationship_updates: extracted.relationship_updates,
-            beats: extracted.beats,
-            continuity_notes: extracted.continuity_notes,
-        };
-        validate_scene_package(&package, scene)
-    }) {
-        Ok(package) => {
-            artifact.package = Some(package);
-            artifact.extraction_last_error = None;
-            artifact.last_parse_error = None;
-            artifact_store.save_json(artifact_path, artifact)?;
-            Ok(())
-        }
-        Err(error) => {
-            artifact.extraction_last_error = Some(error.to_string());
-            artifact_store.save_json(artifact_path, artifact)?;
-            Err(error).with_context(|| {
-                format!(
-                    "continuity extraction for chapter {} scene {} was invalid (draft prose preserved)",
-                    artifact.chapter_number, artifact.scene_order
-                )
-            })
-        }
-    }
+    let error = last_validation_error.unwrap_or_else(|| {
+        anyhow::anyhow!("continuity extraction failed without validation output")
+    });
+    Err(error).with_context(|| {
+        format!(
+            "continuity extraction for chapter {} scene {} was invalid after retry (draft prose preserved)",
+            artifact.chapter_number, artifact.scene_order
+        )
+    })
 }
 
 async fn load_or_create_summary_artifact(
@@ -2256,6 +2328,53 @@ async fn ensure_summary_package_ready(
     );
 }
 
+struct BuiltScenePrompt {
+    prompt: String,
+    extraction_cast_roster: Vec<String>,
+    extraction_location_label: Option<String>,
+}
+
+fn format_extraction_cast_roster(
+    scene: &crate::state::SceneState,
+    scene_context: &crate::mcp::SceneContextEnvelope,
+) -> Vec<String> {
+    scene
+        .character_ids
+        .iter()
+        .map(|id| {
+            match scene_context
+                .scene
+                .characters
+                .iter()
+                .find(|c| c.character_id == *id)
+                .filter(|c| !c.name.trim().is_empty())
+            {
+                Some(ch) => {
+                    let role = ch.role.trim();
+                    if role.is_empty() {
+                        format!("{} (id: {id})", ch.name.trim())
+                    } else {
+                        format!("{} (id: {id}, role: {role})", ch.name.trim())
+                    }
+                }
+                None => format!("(unnamed) (id: {id})"),
+            }
+        })
+        .collect()
+}
+
+fn format_extraction_location_label(
+    scene: &crate::state::SceneState,
+    scene_context: &crate::mcp::SceneContextEnvelope,
+) -> Option<String> {
+    let name = scene_context.scene.location.name.trim();
+    if name.is_empty() || scene.location_id.trim().is_empty() {
+        None
+    } else {
+        Some(format!("{name} (id: {})", scene.location_id))
+    }
+}
+
 async fn build_scene_prompt(
     client: &McpHarnessClient,
     state: &HarnessState,
@@ -2264,7 +2383,7 @@ async fn build_scene_prompt(
     briefing: &spindle_core::models::GetChapterBriefingOutput,
     research_pack: Option<&spindle_core::models::ResearchPackForSceneOutput>,
     draft_route: &DraftRouteBinding,
-) -> Result<String> {
+) -> Result<BuiltScenePrompt> {
     if draft_route.caller_should_send_brief {
         // Pull path: the drafting agent fetches its own full canon via MCP, so
         // the host does NOT embed scene context here. It does, however, run a
@@ -2291,14 +2410,19 @@ async fn build_scene_prompt(
             })
             .await;
         let (active_threads, promises_due) = pull_path_threads_from_result(scene_context);
-        return build_scene_mcp_pull_prompt(
+        let prompt = build_scene_mcp_pull_prompt(
             state,
             chapter,
             scene,
             research_pack,
             &active_threads,
             &promises_due,
-        );
+        )?;
+        return Ok(BuiltScenePrompt {
+            prompt,
+            extraction_cast_roster: Vec::new(),
+            extraction_location_label: None,
+        });
     }
 
     let scene_context = client
@@ -2367,15 +2491,23 @@ async fn build_scene_prompt(
         research_section.push('\n');
     }
 
+    let extraction_cast_roster = format_extraction_cast_roster(scene, &scene_context);
+    let extraction_location_label = format_extraction_location_label(scene, &scene_context);
+
     if state.uses_decoupled_prose() {
-        return assemble_decoupled_prose_prompt(
+        let prompt = assemble_decoupled_prose_prompt(
             state,
             chapter,
             scene,
             &scene_context,
             briefing.chapter_plan.as_ref(),
             &research_section,
-        );
+        )?;
+        return Ok(BuiltScenePrompt {
+            prompt,
+            extraction_cast_roster,
+            extraction_location_label,
+        });
     }
 
     let scene_writer_skill = client
@@ -2383,7 +2515,7 @@ async fn build_scene_prompt(
         .await
         .context("failed to load scene-writer skill resource")?;
 
-    assemble_host_scene_prompt(
+    let prompt = assemble_host_scene_prompt(
         state,
         chapter,
         scene,
@@ -2391,7 +2523,12 @@ async fn build_scene_prompt(
         &scene_context,
         &scene_writer_skill,
         research_section,
-    )
+    )?;
+    Ok(BuiltScenePrompt {
+        prompt,
+        extraction_cast_roster,
+        extraction_location_label,
+    })
 }
 
 fn assemble_decoupled_prose_prompt(
@@ -2496,9 +2633,14 @@ fn assemble_decoupled_prose_prompt(
         scene_context.scene.location.summary.trim()
     );
     if !scene_context.scene.world_state.sensory_details.is_empty() {
+        let vary_cue = if chapter.chapter_number > 1 || scene.scene_order > 1 {
+            " (treat as ambient background — vary your opening image and sensory lead rather than reusing the room's headline detail)"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "- Sensory atmosphere: {}",
+            "- Sensory atmosphere: {}{vary_cue}",
             scene_context.scene.world_state.sensory_details.join("; ")
         );
     }
@@ -2583,7 +2725,7 @@ fn assemble_decoupled_prose_prompt(
         for dir in &scene_context.novel.pacing_directives {
             pbits.push(format!(
                 "{} [{}] (next: {})",
-                dir.character_id,
+                char_display_name(&dir.character_id),
                 dir.status,
                 dir.next_milestone.as_deref().unwrap_or("advance")
             ));
@@ -4656,8 +4798,14 @@ mod tests {
     #[test]
     fn decoupled_extraction_prompt_excludes_full_text_from_schema_and_lists_allowed_ids() {
         let scene = sample_scene();
-        let prompt =
-            build_decoupled_extraction_prompt(1, 2, &scene, "Dave slammed the briefcase shut.");
+        let prompt = build_decoupled_extraction_prompt(
+            1,
+            2,
+            &scene,
+            "Dave slammed the briefcase shut.",
+            &[],
+            None,
+        );
 
         assert!(prompt.contains("Do NOT return or rewrite `full_text`"));
         assert!(prompt.contains("character:dave, character:ricky"));
@@ -4666,6 +4814,205 @@ mod tests {
         assert!(prompt.contains("1-4 concrete structural beats"));
         assert!(prompt.contains("Dave slammed the briefcase shut."));
         assert!(!prompt.contains("\"full_text\":"));
+    }
+
+    #[test]
+    fn decoupled_extraction_prompt_renders_named_cast_roster_and_location_label() {
+        use spindle_core::models::CharacterStateSummary;
+        use std::collections::BTreeMap;
+
+        let scene = sample_scene();
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        envelope.scene.characters.push(CharacterStateSummary {
+            character_id: "character:dave".to_string(),
+            name: "Dave".to_string(),
+            role: "protagonist".to_string(),
+            summary: String::new(),
+            emotional_state: BTreeMap::new(),
+            goals: Vec::new(),
+            status: Vec::new(),
+            notes: Vec::new(),
+        });
+        envelope.scene.characters.push(CharacterStateSummary {
+            character_id: "character:ricky".to_string(),
+            name: "Ricky".to_string(),
+            role: "rival".to_string(),
+            summary: String::new(),
+            emotional_state: BTreeMap::new(),
+            goals: Vec::new(),
+            status: Vec::new(),
+            notes: Vec::new(),
+        });
+
+        let cast_roster = format_extraction_cast_roster(&scene, &envelope);
+        let location_label = format_extraction_location_label(&scene, &envelope);
+        let prompt = build_decoupled_extraction_prompt(
+            1,
+            2,
+            &scene,
+            "Dave tossed the ledger onto Ricky's bunk.",
+            &cast_roster,
+            location_label.as_deref(),
+        );
+
+        assert!(prompt.contains("Allowed location: The Strip (id: location:vegas-strip)"));
+        assert!(prompt.contains("Dave (id: character:dave, role: protagonist)"));
+        assert!(prompt.contains("Ricky (id: character:ricky, role: rival)"));
+        assert!(prompt.contains("NEVER swap two character IDs"));
+        assert!(!prompt.contains("- Allowed character_ids:"));
+    }
+
+    #[test]
+    fn decoupled_extraction_repair_prompt_includes_previous_error_and_schema() {
+        let scene = sample_scene();
+        let base = build_decoupled_extraction_prompt(
+            1,
+            2,
+            &scene,
+            "Dave shut the valve.",
+            &["Dave (id: character:dave, role: protagonist)".to_string()],
+            Some("The Strip (id: location:vegas-strip)"),
+        );
+        let repair = build_decoupled_extraction_repair_prompt(
+            &base,
+            "expected `,` or `}` at line 1 column 1571",
+        );
+
+        assert!(repair.contains("IMPORTANT RETRY CORRECTION"));
+        assert!(repair.contains("expected `,` or `}` at line 1 column 1571"));
+        assert!(repair.contains("Dave (id: character:dave, role: protagonist)"));
+        assert!(repair.contains("\"canonical_facts\""));
+    }
+
+    #[test]
+    fn should_preserve_revised_prose_artifact_only_when_matching_incomplete_decoupled_revision() {
+        let directives = "## Revision directives\n- [temporal_coherence] Fix morning transition";
+        let mut artifact = SceneGenerationArtifact::new(
+            1,
+            2,
+            "draft".to_string(),
+            "agent:venice-deepseek".to_string(),
+            Some("explicit".to_string()),
+            format!("Draft prompt\n\n{directives}"),
+        );
+        artifact.draft_mode = Some("decoupled_prose".to_string());
+        artifact.plain_text_prose = Some("Revised explicit prose.".to_string());
+
+        assert!(should_preserve_revised_prose_artifact(
+            &artifact, directives
+        ));
+
+        // Wrong directives -> must regenerate
+        assert!(!should_preserve_revised_prose_artifact(
+            &artifact,
+            "## Revision directives\n- [other] Different finding"
+        ));
+
+        // Legacy mode -> must regenerate
+        let mut legacy = artifact.clone();
+        legacy.draft_mode = None;
+        assert!(!should_preserve_revised_prose_artifact(&legacy, directives));
+
+        // Missing Pass-1 prose -> must regenerate
+        let mut no_prose = artifact.clone();
+        no_prose.plain_text_prose = None;
+        assert!(!should_preserve_revised_prose_artifact(
+            &no_prose, directives
+        ));
+
+        // Already packaged -> must regenerate on next revise attempt
+        let mut packaged = artifact.clone();
+        packaged.package = Some(GeneratedScenePackage {
+            full_text: "Revised".to_string(),
+            summary: "Summary".to_string(),
+            tone: None,
+            character_states: Vec::new(),
+            canonical_facts: Vec::new(),
+            relationship_updates: Vec::new(),
+            beats: Vec::new(),
+            continuity_notes: Vec::new(),
+        });
+        assert!(!should_preserve_revised_prose_artifact(
+            &packaged, directives
+        ));
+
+        // Already saved draft -> must regenerate on next revise attempt
+        let mut saved = artifact.clone();
+        saved.save_draft_output = Some(spindle_core::models::SaveSceneDraftOutput {
+            scene_id: "scene:2".to_string(),
+            status: "saved".to_string(),
+            draft_origin: "agent:venice-deepseek".to_string(),
+            pacing_warnings: Vec::new(),
+            agency_warning: None,
+            tone_deviation: false,
+            style_warnings: Vec::new(),
+            content_rating_valid: true,
+            content_rating_warnings: Vec::new(),
+            diff: Vec::new(),
+            byte_offsets_changed: Vec::new(),
+            chars_added: 100,
+            chars_deleted: 0,
+            world_rule_hits: Vec::new(),
+            voice_drift: Vec::new(),
+            retcon_findings: Vec::new(),
+            temporal_findings: Vec::new(),
+            anti_slop: None,
+        });
+        assert!(!should_preserve_revised_prose_artifact(&saved, directives));
+    }
+
+    #[test]
+    fn decoupled_prose_prompt_varies_sensory_atmosphere_after_opening_scene() {
+        use spindle_core::models::{CharacterStateSummary, PacingDirectiveSummary};
+        use std::collections::BTreeMap;
+
+        let state = sample_state();
+        let mut chapter1 = sample_chapter();
+        chapter1.chapter_number = 1;
+        let mut scene1 = sample_scene();
+        scene1.scene_order = 1;
+
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        envelope.scene.world_state.sensory_details =
+            vec!["green soap ground into bench stitching".to_string()];
+        envelope.scene.characters.push(CharacterStateSummary {
+            character_id: "character:dave".to_string(),
+            name: "Dave".to_string(),
+            role: "protagonist".to_string(),
+            summary: String::new(),
+            emotional_state: BTreeMap::new(),
+            goals: Vec::new(),
+            status: Vec::new(),
+            notes: Vec::new(),
+        });
+        envelope
+            .novel
+            .pacing_directives
+            .push(PacingDirectiveSummary {
+                character_arc_id: "arc:dave".to_string(),
+                tracker_id: "tracker:1".to_string(),
+                character_id: "character:dave".to_string(),
+                status: "overdue".to_string(),
+                current_progress: 0.25,
+                budget_remaining: 0.5,
+                velocity: "stalled".to_string(),
+                next_milestone: Some("Break lock".to_string()),
+                warnings: Vec::new(),
+            });
+
+        let ch1_s1 =
+            assemble_decoupled_prose_prompt(&state, &chapter1, &scene1, &envelope, None, "")
+                .expect("1.1 prompt builds");
+        assert!(ch1_s1.contains("green soap ground into bench stitching"));
+        assert!(!ch1_s1.contains("vary your opening image"));
+        assert!(ch1_s1.contains("- Pacing: Dave [overdue] (next: Break lock)"));
+
+        let mut chapter2 = sample_chapter();
+        chapter2.chapter_number = 2;
+        let ch2_s1 =
+            assemble_decoupled_prose_prompt(&state, &chapter2, &scene1, &envelope, None, "")
+                .expect("2.1 prompt builds");
+        assert!(ch2_s1.contains("vary your opening image and sensory lead"));
     }
 
     #[test]
