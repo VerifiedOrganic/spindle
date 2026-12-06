@@ -714,3 +714,52 @@ async fn review_job_cleanup_is_identity_safe() {
     assert!(svc.clear_review_job("shared-key", "review-job-b").unwrap());
     assert!(svc.lookup_review_job("shared-key").unwrap().is_none());
 }
+
+#[test]
+fn target_reader_prompt_suppresses_comedy_bias_unless_requested() {
+    use spindle_core::style::StyleDirective;
+
+    let dark_scifi = StyleDirective::assemble(
+        "Dark Sci-Fi LitRPG",
+        "webseries",
+        "Tight resource survival with dark sardonic humor and zero fade-to-black.",
+        vec!["dark sardonic humor".to_string()],
+        vec!["never fade to black".to_string()],
+        Vec::new(),
+        None,
+    );
+    let brief = dark_scifi.render_markdown().unwrap_or_default();
+    let dark_prompt = crate::sqlite::service::reviews::build_target_reader_prompt(
+        1,
+        &brief,
+        &dark_scifi,
+        Some("tense, explicit"),
+        "Fen trades two fuel cores.",
+        "Prose body",
+    );
+    assert!(!dark_prompt.contains("comedy: did I laugh?"));
+    assert!(!dark_prompt.contains("sarcastic and funny"));
+    assert!(!dark_prompt.contains("hook/cliffhanger/laugh"));
+    assert!(dark_prompt.contains("comedy joke quota"));
+
+    let comedy = StyleDirective::assemble(
+        "Comedy",
+        "webseries",
+        "Laugh-out-loud satire.",
+        vec!["laugh-out-loud slapstick".to_string()],
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
+    let comedy_brief = comedy.render_markdown().unwrap_or_default();
+    let comedy_prompt = crate::sqlite::service::reviews::build_target_reader_prompt(
+        1,
+        &comedy_brief,
+        &comedy,
+        Some("comedic"),
+        "Punchline scene",
+        "Prose body",
+    );
+    assert!(comedy_prompt.contains("comedy: did I laugh?"));
+    assert!(comedy_prompt.contains("sarcastic and funny"));
+}

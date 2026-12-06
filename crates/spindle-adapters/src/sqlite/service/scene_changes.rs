@@ -116,8 +116,34 @@ impl SqliteSpindleService {
                 .repository
                 .list_active_canonical_facts_by_project_and_branch(&project_id, &scene.branch_id)
                 .await?;
+            let auto_superseded_keys: std::collections::BTreeSet<String> = input
+                .canonical_facts
+                .iter()
+                .filter(|entry| is_auto_superseding_evolving_fact(entry))
+                .filter_map(|entry| {
+                    let predicate = entry.predicate.as_deref().or(entry.key.as_deref())?;
+                    Some(crate::format::contradiction_subject_key(
+                        entry.subject_table.as_deref().unwrap_or("project"),
+                        entry.subject_id.as_deref().filter(|s| !s.trim().is_empty()),
+                        predicate,
+                    ))
+                })
+                .collect();
             let mut candidates: Vec<crate::format::ContradictionCandidate> = active_facts
                 .iter()
+                .filter(|fact| {
+                    let is_auto_superseded_evolving = fact.scope == "evolving"
+                        && fact.valid_from.is_none()
+                        && fact.valid_until.is_none()
+                        && auto_superseded_keys.contains(
+                            &crate::format::contradiction_subject_key(
+                                &fact.subject_table,
+                                fact.subject_id.as_deref().filter(|s| !s.trim().is_empty()),
+                                &fact.predicate,
+                            ),
+                        );
+                    !is_auto_superseded_evolving
+                })
                 .map(crate::format::candidate_from_canonical_fact)
                 .collect();
             for (idx, entry) in input.canonical_facts.iter().enumerate() {
@@ -419,12 +445,24 @@ impl SqliteSpindleService {
                         .subject_table
                         .clone()
                         .unwrap_or_else(|| "project".to_string());
+                    let auto_supersede = is_auto_superseding_evolving_fact(&entry);
                     let scope = match entry.scope {
                         Some(CanonicalFactScope::Invariant) | None => "invariant",
                         Some(CanonicalFactScope::Evolving) => "evolving",
                         Some(CanonicalFactScope::Conditional) => "conditional",
                     }
                     .to_string();
+                    let prior_evolving = if auto_supersede {
+                        tx.list_active_evolving_canonical_facts_for_key(
+                            &tx_project_id,
+                            &target_branch_id,
+                            &subject_table,
+                            entry.subject_id.as_deref(),
+                            &predicate,
+                        )?
+                    } else {
+                        Vec::new()
+                    };
                     let mirror_subject_id = entry
                         .subject_id
                         .clone()
@@ -478,13 +516,18 @@ impl SqliteSpindleService {
                             concealment_note: None,
                         },
                     )?;
-                    let superseded_fact_id = match entry.supersedes_fact_id {
-                        Some(old) => {
-                            tx.supersede_canonical_fact(&fact.branch_id, &old, &fact.id)?;
-                            Some(old)
+                    let mut superseded_fact_ids = Vec::new();
+                    if let Some(old) = entry.supersedes_fact_id {
+                        tx.supersede_canonical_fact(&fact.branch_id, &old, &fact.id)?;
+                        superseded_fact_ids.push(old);
+                    } else if auto_supersede {
+                        for old in prior_evolving {
+                            if old.id != fact.id {
+                                tx.supersede_canonical_fact(&fact.branch_id, &old.id, &fact.id)?;
+                                superseded_fact_ids.push(old.id);
+                            }
                         }
-                        None => None,
-                    };
+                    }
                     let snapshot_index = mirror_claims.len();
                     mirror_claims.push(legacy_snapshot_claim(
                         &tx_project_id,
@@ -498,7 +541,7 @@ impl SqliteSpindleService {
                         Some(0),
                         snapshot_index,
                     )?);
-                    if let Some(old) = &superseded_fact_id {
+                    for old in &superseded_fact_ids {
                         let old_fact = tx.get_canonical_fact(old)?;
                         let old_index = mirror_claims.len();
                         mirror_claims.push(legacy_snapshot_claim(
@@ -517,6 +560,7 @@ impl SqliteSpindleService {
                             old_index,
                         )?);
                     }
+                    let superseded_fact_id = superseded_fact_ids.last().cloned();
                     let mirror_fact_added = true;
                     if let Some(value) = mirror_scalar {
                         let index = mirror_claims.len();
@@ -784,4 +828,11 @@ impl SqliteSpindleService {
             .await;
         error
     }
+}
+
+fn is_auto_superseding_evolving_fact(entry: &spindle_core::models::CanonicalFactEntry) -> bool {
+    entry.scope == Some(spindle_core::models::CanonicalFactScope::Evolving)
+        && entry.supersedes_fact_id.is_none()
+        && entry.valid_from.is_none()
+        && entry.valid_until.is_none()
 }

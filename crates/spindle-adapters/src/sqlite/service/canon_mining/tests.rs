@@ -269,7 +269,12 @@ fn mine_digest_withholds_secret_fact_keys() {
     // The pure digest builder must never surface a secret fact key when the
     // secret gate has stripped it. Non-secret keys remain.
     let digest = MineDigest {
-        cast: vec![("character:sara".to_string(), "Sara".to_string())],
+        cast: vec![MineDigestCastEntry {
+            id: "character:sara".to_string(),
+            name: "Sara".to_string(),
+            role: "protagonist".to_string(),
+            is_pov: true,
+        }],
         open_promises: Vec::new(),
         active_conflicts: Vec::new(),
         arcs: Vec::new(),
@@ -279,6 +284,7 @@ fn mine_digest_withholds_secret_fact_keys() {
         )],
     };
     let rendered = build_mine_digest(&digest);
+    assert!(rendered.contains("Sara [character:sara] (role: protagonist, chapter POV)"));
     assert!(rendered.contains("hair_color"));
     assert!(rendered.contains("hometown"));
     // A key that was gated out never appears (the service excludes it before
@@ -513,4 +519,119 @@ async fn mine_prompt_lists_all_declared_quantity_schemes_and_nested_state_contra
     assert!(prompt.contains(&nell));
     assert!(prompt.contains("state: {\"amount\""));
     assert!(prompt.contains("Never emit null for character_id or subject_id"));
+}
+
+#[tokio::test]
+async fn build_mine_prompt_for_scene_includes_cast_roles_and_chapter_pov() {
+    use spindle_core::models::{
+        CharacterEmotionalProfileData, CharacterVoiceProfileData, ContentRating, PlanChapterInput,
+        PlanChapterSceneInput, SaveSceneDraftInput,
+    };
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = svc
+        .create_project(CreateProjectInput {
+            name: "CastRoleMine".into(),
+            project_type: "serial".into(),
+            genre: "litrpg".into(),
+            reader_contract: ReaderContract {
+                promise: "Tight resource tracking.".into(),
+                style_notes: vec![],
+                boundaries: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+    let mk_char = |name: &str, role: &str| CreateCharacterInput {
+        aliases: Vec::new(),
+        project_id: project.project_id.clone(),
+        name: name.to_string(),
+        summary: format!("{name} summary"),
+        role: role.to_string(),
+        realm: None,
+        voice_profile: CharacterVoiceProfileData {
+            tone: None,
+            vocabulary: Vec::new(),
+            sentence_structure: Vec::new(),
+            tics: Vec::new(),
+            forbidden_words: Vec::new(),
+            example_lines: Vec::new(),
+            established_in_scene_id: None,
+            updated_at: None,
+        },
+        emotional_profile: CharacterEmotionalProfileData {
+            base_emotions: std::collections::BTreeMap::new(),
+            suppressed: Vec::new(),
+            triggers: Vec::new(),
+            defense_mechanisms: Vec::new(),
+            flex_range: None,
+        },
+        initial_state: None,
+    };
+    let fen = svc
+        .create_character(mk_char("Fen", "protagonist"))
+        .await
+        .unwrap();
+    let quill = svc
+        .create_character(mk_char("Quill", "broker"))
+        .await
+        .unwrap();
+
+    svc.plan_chapter(PlanChapterInput {
+        project_id: project.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        pov_character_id: Some(fen.character_id.clone()),
+        synopsis: "Dock negotiation".into(),
+        target_theme_ids: Vec::new(),
+        target_conflict_ids: Vec::new(),
+        target_plot_line_ids: Vec::new(),
+        scenes: vec![PlanChapterSceneInput {
+            scene_order: 1,
+            summary: "Fen pays Quill two cores.".into(),
+            beat_structure: Vec::new(),
+            character_ids: vec![fen.character_id.clone(), quill.character_id.clone()],
+            location_id: None,
+            content_rating: Some(ContentRating::General),
+            purpose: "Establish debt".into(),
+            research_required: None,
+            research_tags: Vec::new(),
+            explicit_query: None,
+        }],
+    })
+    .await
+    .unwrap();
+
+    let saved = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            chapter_id: None,
+            scene_order: 1,
+            full_text: "Fen handed Quill a stamped docket and kept one cell.".into(),
+            summary: "Fen dealt with Quill.".into(),
+            content_rating: ContentRating::General,
+            tone: None,
+            location_id: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let prompt = svc
+        .build_mine_prompt_for_scene(&project.project_id, &saved.scene_id)
+        .await
+        .unwrap();
+    assert!(prompt.contains(&format!(
+        "Fen [{}] (role: protagonist, chapter POV)",
+        fen.character_id
+    )));
+    assert!(prompt.contains(&format!("Quill [{}] (role: broker)", quill.character_id)));
+    assert!(!prompt.contains(&format!(
+        "Quill [{}] (role: broker, chapter POV)",
+        quill.character_id
+    )));
+    assert!(prompt.contains("HOLDS/OWNS"));
 }

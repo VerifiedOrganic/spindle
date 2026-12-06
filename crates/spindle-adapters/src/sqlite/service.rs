@@ -3888,6 +3888,14 @@ fn reader_sim_skip_outcome(
     }
 }
 
+#[derive(Debug, Clone)]
+struct MineDigestCastEntry {
+    id: String,
+    name: String,
+    role: String,
+    is_pov: bool,
+}
+
 /// The compact current-state digest fed to the miner so it proposes UPDATES
 /// against real ids instead of duplicating canon. Populated by the service AFTER
 /// secret-gating (so a withheld fact key never reaches [`build_mine_digest`]),
@@ -3895,8 +3903,8 @@ fn reader_sim_skip_outcome(
 /// unit-testable in isolation.
 #[derive(Debug, Clone, Default)]
 struct MineDigest {
-    /// Scene cast: (character id, name).
-    cast: Vec<(String, String)>,
+    /// Scene cast with id, name, role, and chapter-POV indicator.
+    cast: Vec<MineDigestCastEntry>,
     /// Open promises: (id, description ≤cap, status).
     open_promises: Vec<(String, String, String)>,
     /// Active conflicts: (id, name, undelivered consequence indexes,
@@ -3918,8 +3926,25 @@ fn build_mine_digest(digest: &MineDigest) -> String {
 
     if !digest.cast.is_empty() {
         out.push_str("Cast:\n");
-        for (id, name) in &digest.cast {
-            out.push_str(&format!("  - {name} [{id}]\n"));
+        for member in &digest.cast {
+            let mut tags = Vec::new();
+            let role = member.role.trim();
+            if !role.is_empty() {
+                tags.push(format!("role: {role}"));
+            }
+            if member.is_pov {
+                tags.push("chapter POV".to_string());
+            }
+            if tags.is_empty() {
+                out.push_str(&format!("  - {} [{}]\n", member.name, member.id));
+            } else {
+                out.push_str(&format!(
+                    "  - {} [{}] ({})\n",
+                    member.name,
+                    member.id,
+                    tags.join(", ")
+                ));
+            }
         }
     }
     if !digest.open_promises.is_empty() {
@@ -3990,7 +4015,7 @@ fn canon_mine_output_contract() -> &'static str {
      - consequence_delivered: conflict_id, consequence_index, delivered=true\n\
      - escalation_demonstrated: conflict_id, stage_index, demonstrated_at\n\
      - arc_milestone_reached: character_arc_id, milestone_label, reached_at\n\
-     - quantity_change: subject_table (\"character\"), subject_id (exact bracketed id from Cast, never null), measure (exact declared measure), state: {\"amount\"?: number, \"unit\"?: string, \"band\"?: string, \"change_reason\"?: string}\n\
+     - quantity_change: subject_table (\"character\"), subject_id (exact bracketed id from Cast of the character who HOLDS/OWNS the balance or rank, never null), measure (exact declared measure), state: {\"amount\"?: number, \"unit\"?: string, \"band\"?: string, \"change_reason\"?: string}\n\
      - entity_candidate: kind (character|location|term) + the create tool's input\n\
      Never emit null for character_id or subject_id when referring to a Cast member; always copy their exact bracketed id."
 }
@@ -4031,7 +4056,8 @@ fn build_mine_prompt(scene_text: &str, digest: &str, quantity_schemes: &[String]
         }
         prompt.push_str(
             "Use ONLY these exact declared measure names and declared units/bands for quantity_change deltas; \
-             do not invent measures or log unrelated currency bids under the wrong measure.\n\n",
+             do not invent measures or log unrelated currency bids under the wrong measure. \
+             For quantity_change, assign subject_id strictly to the character who actually HOLDS/OWNS that balance or rank (not a bystander, witness, claims handler, broker, or payer unless their own balance changed).\n\n",
         );
     }
     prompt.push_str(canon_mine_output_contract());
