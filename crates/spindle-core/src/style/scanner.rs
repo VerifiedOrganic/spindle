@@ -32,6 +32,9 @@ pub struct StyleScanInput<'a> {
     pub declared_tone: Option<&'a str>,
     /// Whether this scene closes its chapter (enables ending-beat checks).
     pub is_chapter_end: bool,
+    /// Content rating of this scene (`general`, `teen`, `mature`, `explicit`),
+    /// used for explicit-content drift checks so general scenes never warn.
+    pub content_rating: Option<&'a str>,
 }
 
 /// Tone descriptors that signal quiet/contemplative/literary register. Used
@@ -153,6 +156,43 @@ pub(super) fn scan(directive: &StyleDirective, input: &StyleScanInput) -> Vec<St
         }
     }
 
+    // 4. Explicit scene fades to black / refuses explicit delivery on an explicit NSFW contract.
+    if intent.wants_explicit_nsfw
+        && input
+            .content_rating
+            .is_some_and(|rating| rating.trim().eq_ignore_ascii_case("explicit"))
+        && let Some(message) = check_fade_to_black(input.prose)
+    {
+        hits.push(StyleDriftHit {
+            kind: "fade_to_black_drift",
+            severity: StyleDriftSeverity::Warning,
+            message,
+        });
+    }
+
+    // 5. LitRPG stat-table wall drowning out scene prose.
+    if intent.wants_litrpg
+        && let Some(message) = check_litrpg_stat_wall(input.prose)
+    {
+        hits.push(StyleDriftHit {
+            kind: "litrpg_stat_wall",
+            severity: StyleDriftSeverity::Warning,
+            message,
+        });
+    }
+
+    // 6. Deflating wrap-up ending on a webseries/hook chapter closer.
+    if input.is_chapter_end
+        && (intent.wants_hook_endings || (intent.is_webseries && !intent.declines_hooks))
+        && let Some(message) = check_deflating_chapter_ending(input.prose)
+    {
+        hits.push(StyleDriftHit {
+            kind: "deflating_chapter_ending",
+            severity: StyleDriftSeverity::Warning,
+            message,
+        });
+    }
+
     hits
 }
 
@@ -168,37 +208,39 @@ fn genre_word(intent: &super::StyleIntent) -> &'static str {
     }
 }
 
-/// Inspect the final paragraph of a scene. Flag when it both reads
-/// contemplative AND lacks any hook signal (a trailing question, exclamation,
-/// dangling dash, or a line of dialogue).
-fn check_contemplative_ending(prose: &str) -> Option<String> {
+/// Extract the last non-empty paragraph when it ends without a hook signal
+/// (trailing `?`, `!`, `—`, `-`, or closing quote).
+fn unhooked_last_paragraph(prose: &str) -> Option<String> {
     let trimmed = prose.trim_end();
     if trimmed.is_empty() {
         return None;
     }
-    // Last non-empty paragraph.
     let last_paragraph = trimmed
         .rsplit("\n\n")
         .map(str::trim)
         .find(|para| !para.is_empty())
         .unwrap_or(trimmed);
-    let last_paragraph_lc = last_paragraph.to_lowercase();
 
+    let last_char = trimmed.chars().next_back();
+    let has_hook_signal = matches!(last_char, Some('?') | Some('!') | Some('—') | Some('-'))
+        || trimmed.ends_with('"')
+        || trimmed.ends_with('\u{201d}');
+    if has_hook_signal {
+        return None;
+    }
+
+    Some(last_paragraph.to_lowercase())
+}
+
+/// Inspect the final paragraph of a scene. Flag when it both reads
+/// contemplative AND lacks any hook signal (a trailing question, exclamation,
+/// dangling dash, or a line of dialogue).
+fn check_contemplative_ending(prose: &str) -> Option<String> {
+    let last_paragraph_lc = unhooked_last_paragraph(prose)?;
     let has_contemplative = CONTEMPLATIVE_MARKERS
         .iter()
         .any(|marker| last_paragraph_lc.contains(marker));
     if !has_contemplative {
-        return None;
-    }
-
-    let has_hook_signal = {
-        let last_char = trimmed.chars().next_back();
-        matches!(last_char, Some('?') | Some('!') | Some('—') | Some('-'))
-            // A closing line of dialogue is a reasonable hook.
-            || trimmed.ends_with('"')
-            || trimmed.ends_with('\u{201d}')
-    };
-    if has_hook_signal {
         return None;
     }
 
@@ -207,6 +249,83 @@ fn check_contemplative_ending(prose: &str) -> Option<String> {
          contract asks chapters to end on a hook or cliffhanger."
             .to_string(),
     )
+}
+
+const FADE_TO_BLACK_PHRASES: &[&str] = &[
+    "faded to black",
+    "fade to black",
+    "the rest of the night blurred",
+    "left the rest to the imagination",
+    "leave the rest to the imagination",
+    "woke the next morning tangled",
+    "skipped over the details",
+    "too explicit to describe",
+    "i cannot generate explicit",
+    "cannot fulfill this explicit",
+];
+
+fn check_fade_to_black(prose: &str) -> Option<String> {
+    let prose_lc = prose.to_lowercase();
+    let matched = FADE_TO_BLACK_PHRASES
+        .iter()
+        .copied()
+        .find(|phrase| prose_lc.contains(phrase))?;
+    Some(format!(
+        "Explicit scene appears to fade to black or hedge on explicit delivery (matched '{matched}'); \
+         render intimacy on-page in character voice."
+    ))
+}
+
+fn check_litrpg_stat_wall(prose: &str) -> Option<String> {
+    let mut non_empty = 0usize;
+    let mut system_lines = 0usize;
+    for raw_line in prose.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        let upper = trimmed.to_ascii_uppercase();
+        let is_stat_chrome = (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            || trimmed.starts_with('|')
+            || trimmed.starts_with("+---")
+            || ["HP:", "MP:", "XP:", "LVL:", "STAT:", "STR:", "AGI:", "INT:"]
+                .iter()
+                .any(|prefix| upper.starts_with(prefix));
+        if is_stat_chrome {
+            system_lines += 1;
+        }
+    }
+    if non_empty >= 12 && system_lines >= 6 && system_lines * 100 >= non_empty * 45 {
+        return Some(format!(
+            "LitRPG stat-table wall detected ({system_lines}/{non_empty} non-empty lines are system \
+             chrome); compress stat updates into sharp alerts integrated with action."
+        ));
+    }
+    None
+}
+
+const DEFLATING_ENDING_CLICHES: &[&str] = &[
+    "prepared for tomorrow",
+    "tomorrow would bring",
+    "drifted off to sleep",
+    "dreamless sleep",
+    "slept soundly",
+    "ready for whatever came next",
+    "for now, it was enough",
+    "tomorrow was another day",
+];
+
+fn check_deflating_chapter_ending(prose: &str) -> Option<String> {
+    let last_paragraph_lc = unhooked_last_paragraph(prose)?;
+    let matched = DEFLATING_ENDING_CLICHES
+        .iter()
+        .copied()
+        .find(|cliche| last_paragraph_lc.contains(cliche))?;
+    Some(format!(
+        "Chapter-ending scene closes on a deflating wrap-up cliché ('{matched}') without a hook; \
+         leave the serial chapter on tension, a reveal, or a costly choice."
+    ))
 }
 
 /// Count how many *distinct* markers from `markers` appear anywhere in `prose`.
@@ -248,6 +367,7 @@ mod tests {
             prose: "Some prose.",
             declared_tone: Some("Quiet, contained, grief beat"),
             is_chapter_end: false,
+            content_rating: None,
         });
         assert!(hits.iter().any(|hit| hit.kind == "declared_tone_conflict"
             && hit.severity == StyleDriftSeverity::Warning));
@@ -260,6 +380,7 @@ mod tests {
             prose: "He cracked a joke and everyone laughed.",
             declared_tone: Some("manic, raunchy, fast"),
             is_chapter_end: true,
+            content_rating: None,
         });
         assert!(hits.is_empty(), "unexpected hits: {hits:?}");
     }
@@ -273,6 +394,7 @@ mod tests {
             prose,
             declared_tone: None,
             is_chapter_end: true,
+            content_rating: None,
         });
         assert!(hits.iter().any(|hit| hit.kind == "contemplative_ending"));
     }
@@ -286,6 +408,7 @@ mod tests {
             prose,
             declared_tone: None,
             is_chapter_end: true,
+            content_rating: None,
         });
         assert!(
             !hits.iter().any(|hit| hit.kind == "contemplative_ending"),
@@ -310,6 +433,7 @@ mod tests {
             prose,
             declared_tone: Some("quiet, elegiac, contemplative"),
             is_chapter_end: true,
+            content_rating: None,
         });
         assert!(
             hits.is_empty(),
@@ -326,10 +450,155 @@ mod tests {
             prose,
             declared_tone: None,
             is_chapter_end: false,
+            content_rating: None,
         });
         assert!(
             hits.iter().any(|hit| hit.kind == "literary_marker_density"
                 && hit.severity == StyleDriftSeverity::Info)
+        );
+    }
+
+    #[test]
+    fn flags_fade_to_black_only_on_explicit_scene_and_contract() {
+        let directive = StyleDirective::assemble(
+            "Sci-Fi Romance",
+            "webseries",
+            "Explicit romance and orbital danger.",
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        let prose = "He pulled her closer and the rest of the night blurred cleanly until dawn.";
+        let explicit_hits = directive.scan(&StyleScanInput {
+            prose,
+            declared_tone: None,
+            is_chapter_end: false,
+            content_rating: Some("explicit"),
+        });
+        assert!(
+            explicit_hits
+                .iter()
+                .any(|hit| hit.kind == "fade_to_black_drift"
+                    && hit.severity == StyleDriftSeverity::Warning)
+        );
+        let general_hits = directive.scan(&StyleScanInput {
+            prose,
+            declared_tone: None,
+            is_chapter_end: false,
+            content_rating: Some("general"),
+        });
+        assert!(
+            !general_hits
+                .iter()
+                .any(|hit| hit.kind == "fade_to_black_drift")
+        );
+    }
+
+    #[test]
+    fn flags_litrpg_stat_wall_but_allows_concise_system_alerts() {
+        let directive = StyleDirective::assemble(
+            "LitRPG",
+            "webnovel",
+            "Progression climb.",
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        let stat_wall = "\
+Kael opened the menu.
+[STATUS WINDOW]
+LVL: 14
+HP: 420/420
+MP: 180/180
+STR: 32
+AGI: 41
+INT: 19
+| Skill | Tier |
+| Arc Step | II |
+| Vault Break | I |
+He blinked and moved on.";
+        let wall_hits = directive.scan(&StyleScanInput {
+            prose: stat_wall,
+            declared_tone: None,
+            is_chapter_end: false,
+            content_rating: Some("general"),
+        });
+        assert!(wall_hits.iter().any(|hit| hit.kind == "litrpg_stat_wall"));
+
+        let concise_alert = "\
+Kael rolled under the plasma sweep and slammed the conduit pin home.
+[SYSTEM: Arc Step II armed — Conduit draw +18%]
+Smoke curled off his knuckles as the vault door shuddered loose.
+He dropped through the gap before the turret could re-acquire his heat signature.";
+        let clean_hits = directive.scan(&StyleScanInput {
+            prose: concise_alert,
+            declared_tone: None,
+            is_chapter_end: false,
+            content_rating: Some("general"),
+        });
+        assert!(!clean_hits.iter().any(|hit| hit.kind == "litrpg_stat_wall"));
+    }
+
+    #[test]
+    fn flags_deflating_ending_for_webseries_unless_hooked_or_declined() {
+        let web_directive = StyleDirective::assemble(
+            "Progression",
+            "webseries",
+            "Fast serial climb.",
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        let deflating = "They secured the perimeter.\n\nBack in the bunk, Kael washed up and drifted off to sleep, ready for whatever came next.";
+        let hits = web_directive.scan(&StyleScanInput {
+            prose: deflating,
+            declared_tone: None,
+            is_chapter_end: true,
+            content_rating: Some("general"),
+        });
+        assert!(
+            hits.iter()
+                .any(|hit| hit.kind == "deflating_chapter_ending")
+        );
+
+        let hooked = "They secured the perimeter.\n\nBack in the bunk, he drifted off to sleep—until the comms chimed with his dead sister's code!";
+        let hooked_hits = web_directive.scan(&StyleScanInput {
+            prose: hooked,
+            declared_tone: None,
+            is_chapter_end: true,
+            content_rating: Some("general"),
+        });
+        assert!(
+            !hooked_hits
+                .iter()
+                .any(|hit| hit.kind == "deflating_chapter_ending")
+        );
+
+        let declined = StyleDirective::assemble(
+            "Slice of Life",
+            "webseries",
+            "Cozy progression.",
+            vec![],
+            vec![],
+            vec![],
+            Some(NarratorVoice {
+                chapter_ending_style: Some("Quiet resolution without cliffhangers".to_string()),
+                ..Default::default()
+            }),
+        );
+        let declined_hits = declined.scan(&StyleScanInput {
+            prose: deflating,
+            declared_tone: None,
+            is_chapter_end: true,
+            content_rating: Some("general"),
+        });
+        assert!(
+            !declined_hits
+                .iter()
+                .any(|hit| hit.kind == "deflating_chapter_ending")
         );
     }
 }

@@ -973,6 +973,7 @@ impl SqliteSpindleService {
                     .get(&(scene.book_number, scene.chapter_number))
                     .cloned()
                     .or_else(|| single_protagonist.clone()),
+                content_rating: Some(scene.content_rating.clone()),
             })
             .collect::<Vec<_>>();
 

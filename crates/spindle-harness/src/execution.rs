@@ -2269,6 +2269,17 @@ fn assemble_decoupled_prose_prompt(
         })
         .or_else(|| scene_context.scene.characters.first());
 
+    let char_display_name = |id: &str| -> String {
+        scene_context
+            .scene
+            .characters
+            .iter()
+            .find(|c| c.character_id == id)
+            .map(|c| c.name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.to_string())
+    };
+
     out.push_str("## DIRECTOR'S CARD\n");
     let _ = writeln!(
         out,
@@ -2281,6 +2292,31 @@ fn assemble_decoupled_prose_prompt(
     );
     if let Some(pov) = pov_char {
         let _ = writeln!(out, "- POV: {} ({})", pov.name.trim(), pov.role.trim());
+        let goals: Vec<&str> = pov
+            .goals
+            .iter()
+            .map(|g| g.trim())
+            .filter(|g| !g.is_empty())
+            .collect();
+        if !goals.is_empty() {
+            let _ = writeln!(out, "- POV drive: {}", goals.join("; "));
+        }
+        let emo_parts: Vec<String> = pov
+            .emotional_state
+            .iter()
+            .filter_map(|(k, v)| {
+                let val = match v {
+                    serde_json::Value::String(s) => s.trim().to_string(),
+                    serde_json::Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                let k = k.trim();
+                (!k.is_empty() && !val.is_empty()).then(|| format!("{k}={val}"))
+            })
+            .collect();
+        if !emo_parts.is_empty() {
+            let _ = writeln!(out, "- POV entry emotion: {}", emo_parts.join(", "));
+        }
     } else if let Some(pov_id) = chapter.pov_character_id.as_deref() {
         let _ = writeln!(out, "- POV: {pov_id}");
     }
@@ -2326,7 +2362,9 @@ fn assemble_decoupled_prose_prompt(
             };
             friction.push(format!(
                 "{} vs {} ({dyn_text}, tension {})",
-                rel.source_character_id, rel.target_character_id, rel.tension
+                char_display_name(&rel.source_character_id),
+                char_display_name(&rel.target_character_id),
+                rel.tension
             ));
         }
     }
@@ -2404,6 +2442,51 @@ fn assemble_decoupled_prose_prompt(
             .collect::<Vec<_>>()
             .join(" | ");
         let _ = writeln!(out, "- System / progression rules: {overlays}");
+    }
+    if scene.content_rating == spindle_core::models::ContentRating::Explicit {
+        let live_pairs: Vec<String> = scene_context
+            .scene
+            .relationships
+            .iter()
+            .take(3)
+            .map(|rel| {
+                format!(
+                    "{}<->{} ({}, trust {}, tension {})",
+                    char_display_name(&rel.source_character_id),
+                    char_display_name(&rel.target_character_id),
+                    rel.relationship_type.trim(),
+                    rel.trust,
+                    rel.tension
+                )
+            })
+            .collect();
+        if live_pairs.is_empty() {
+            let _ = writeln!(
+                out,
+                "- Explicit chemistry anchor: Ground every explicit beat in character voice, physical specificity, and live relationship tension/power stakes; never fade to black or detach intimacy from the scene's objective."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "- Explicit chemistry anchor [{}]: Ground every explicit beat in character voice, physical specificity, and live relationship tension/power stakes; never fade to black or detach intimacy from the scene's objective.",
+                live_pairs.join("; ")
+            );
+        }
+    }
+    if is_closer
+        && scene_context
+            .novel
+            .style_directive
+            .as_ref()
+            .is_some_and(|d| {
+                let i = d.intent();
+                i.wants_hook_endings || (i.is_webseries && !i.declines_hooks)
+            })
+    {
+        let _ = writeln!(
+            out,
+            "- Chapter closer hook: End on active tension, a reveal, a reversal, or a consequential choice — never a deflating sleep or tomorrow wrap-up."
+        );
     }
     let _ = writeln!(
         out,
@@ -4327,5 +4410,94 @@ mod tests {
         assert!(prompt.contains("\"summary\":"));
         assert!(prompt.contains("Dave slammed the briefcase shut."));
         assert!(!prompt.contains("\"full_text\":"));
+    }
+
+    #[test]
+    fn decoupled_directors_card_includes_display_names_pov_drive_explicit_anchor_and_closer_hook() {
+        use spindle_core::models::{CharacterStateSummary, RelationshipSummary};
+        use spindle_core::style::{NarratorVoice, StyleDirective};
+        use std::collections::BTreeMap;
+
+        let state = sample_state();
+        let mut chapter = sample_chapter();
+        let mut scene = sample_scene();
+        scene.content_rating = ContentRating::Explicit;
+        chapter.scenes = vec![scene.clone()];
+
+        let mut emo = BTreeMap::new();
+        emo.insert(
+            "focus".to_string(),
+            serde_json::Value::String("razor-sharp".to_string()),
+        );
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        envelope.novel.style_directive = Some(StyleDirective::assemble(
+            "Sci-Fi Progression",
+            "webseries",
+            "Explicit chemistry and tactical stakes.",
+            vec![],
+            vec![],
+            vec![],
+            None,
+        ));
+        envelope.scene.characters.push(CharacterStateSummary {
+            character_id: "character:dave".to_string(),
+            name: "Dave".to_string(),
+            role: "protagonist".to_string(),
+            summary: "Fixer under pressure.".to_string(),
+            emotional_state: emo,
+            goals: vec!["Secure the cipher key before lockdown".to_string()],
+            status: Vec::new(),
+            notes: Vec::new(),
+        });
+        envelope.scene.characters.push(CharacterStateSummary {
+            character_id: "character:ricky".to_string(),
+            name: "Ricky".to_string(),
+            role: "rival".to_string(),
+            summary: "Syndicate courier.".to_string(),
+            emotional_state: BTreeMap::new(),
+            goals: Vec::new(),
+            status: Vec::new(),
+            notes: Vec::new(),
+        });
+        envelope.scene.relationships.push(RelationshipSummary {
+            relationship_id: "rel:1".to_string(),
+            source_character_id: "character:dave".to_string(),
+            target_character_id: "character:ricky".to_string(),
+            relationship_type: "rivalry".to_string(),
+            trust: 2,
+            tension: 9,
+            dynamics: vec!["owed blood debt".to_string()],
+        });
+
+        let prompt = assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, "")
+            .expect("decoupled prompt builds");
+        assert!(prompt.contains("- POV drive: Secure the cipher key before lockdown"));
+        assert!(prompt.contains("- POV entry emotion: focus=razor-sharp"));
+        assert!(prompt.contains("Dave vs Ricky (owed blood debt, tension 9)"));
+        assert!(
+            prompt
+                .contains("Explicit chemistry anchor [Dave<->Ricky (rivalry, trust 2, tension 9)]")
+        );
+        assert!(prompt.contains("Chapter closer hook:"));
+
+        // General rating and declined hook endings omit both directives.
+        scene.content_rating = ContentRating::General;
+        envelope.novel.style_directive = Some(StyleDirective::assemble(
+            "Slice of Life",
+            "webseries",
+            "Steady recovery.",
+            vec![],
+            vec![],
+            vec![],
+            Some(NarratorVoice {
+                chapter_ending_style: Some("Quiet resolution without cliffhangers".to_string()),
+                ..Default::default()
+            }),
+        ));
+        let quiet_prompt =
+            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, "")
+                .expect("quiet prompt builds");
+        assert!(!quiet_prompt.contains("Explicit chemistry anchor"));
+        assert!(!quiet_prompt.contains("Chapter closer hook:"));
     }
 }

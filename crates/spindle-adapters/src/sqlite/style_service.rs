@@ -1907,6 +1907,7 @@ impl SqliteSpindleService {
             prose: draft_prose,
             declared_tone: None,
             is_chapter_end: false,
+            content_rating: None,
         };
         let scanner_hits = directive.scan(&scan_input);
         for hit in scanner_hits {

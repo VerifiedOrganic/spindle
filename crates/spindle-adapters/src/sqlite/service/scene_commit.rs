@@ -801,6 +801,7 @@ impl SqliteSpindleService {
             prose: &input.full_text,
             declared_tone: input.tone.as_deref(),
             is_chapter_end: input.chapter_summary.is_some(),
+            content_rating: Some(input.content_rating.as_str()),
         });
         warnings.extend(style_hits.into_iter().map(|hit| hit.message));
 

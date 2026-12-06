@@ -138,6 +138,18 @@ pub struct StyleIntent {
     pub wants_fast_pacing: bool,
     /// Chapters should end on hooks/cliffhangers rather than resolution beats.
     pub wants_hook_endings: bool,
+    /// Explicit contract language declines cliffhangers / hook endings.
+    pub declines_hooks: bool,
+    /// Progression / cultivation / power-climb payoff expected.
+    pub wants_progression: bool,
+    /// LitRPG / GameLit system integration expected.
+    pub wants_litrpg: bool,
+    /// Sci-fi operational constraint and tech grounding expected.
+    pub wants_scifi: bool,
+    /// Explicit NSFW chemistry expected (unless explicitly declined).
+    pub wants_explicit_nsfw: bool,
+    /// Episodic webseries / serial delivery cadence.
+    pub is_webseries: bool,
     /// The project explicitly embraces literary/contemplative prose — when set,
     /// literary-marker heuristics are suppressed (they would be false positives).
     pub is_literary: bool,
@@ -269,11 +281,80 @@ impl StyleDirective {
                 .iter()
                 .any(|phrase| ending_text.contains(phrase));
 
+        let wants_progression = has_any(&[
+            "progression",
+            "cultivation",
+            "leveling",
+            "power fantasy",
+            "power-fantasy",
+            "ascension",
+            "rank up",
+            "rank-up",
+            "advancement",
+            "breakthrough",
+            "zero to hero",
+        ]);
+        let wants_litrpg = has_any(&[
+            "litrpg",
+            "lit-rpg",
+            "gamelit",
+            "game-lit",
+            "stat sheet",
+            "status window",
+            "skill tree",
+            "gacha",
+            "system apocalypse",
+            "dungeon core",
+            "level-up",
+            "level up",
+        ]);
+        let wants_scifi = has_any(&[
+            "sci-fi",
+            "scifi",
+            "science fiction",
+            "cyberpunk",
+            "space opera",
+            "hard sf",
+            "mecha",
+            "starship",
+            "orbital",
+            "cybernetic",
+            "post-human",
+        ]);
+        let declines_explicit = has_any(&[
+            "fade to black",
+            "fade-to-black",
+            "closed door",
+            "closed-door",
+            "clean romance",
+            "no explicit",
+            "no nsfw",
+        ]);
+        let wants_explicit_nsfw = !declines_explicit
+            && has_any(&[
+                "nsfw", "erotica", "erotic", "explicit", "smut", "porn", "spice", "spicy", "harem",
+                "steamy",
+            ]);
+        let is_webseries = has_any(&[
+            "webnovel",
+            "web novel",
+            "webseries",
+            "web series",
+            "webserial",
+            "serial",
+            "episodic",
+            "royal road",
+            "patreon",
+        ]);
+
         // Only treat the project as deliberately literary when it says so AND
-        // it is not also asking for comedy/fast pacing (a literary comedy still
-        // wants the comedy heuristics to run).
+        // it is not also asking for comedy/fast pacing/genre-pulp payoff (a
+        // literary comedy still wants the comedy heuristics to run).
         let is_literary = !wants_comedy
             && !wants_fast_pacing
+            && !wants_progression
+            && !wants_litrpg
+            && !wants_explicit_nsfw
             && has_any(&[
                 "literary fiction",
                 "literary",
@@ -289,8 +370,56 @@ impl StyleDirective {
             wants_comedy,
             wants_fast_pacing,
             wants_hook_endings,
+            declines_hooks,
+            wants_progression,
+            wants_litrpg,
+            wants_scifi,
+            wants_explicit_nsfw,
+            is_webseries,
             is_literary,
         }
+    }
+
+    /// Derive crisp, one-line Target Reader questions from this contract's intent.
+    pub fn target_reader_questions(&self) -> Vec<&'static str> {
+        let intent = self.intent();
+        let mut questions = Vec::new();
+        if intent.wants_progression {
+            questions.push(
+                "Progression payoff: did the character's climb feel earned through tactical pressure or cost rather than stagnant filler or unearned stat inflation?",
+            );
+        }
+        if intent.wants_litrpg {
+            questions.push(
+                "LitRPG integration: did system mechanics and stats drive clever choices cleanly without drowning the prose in repetitive status-sheet walls?",
+            );
+        }
+        if intent.wants_scifi {
+            questions.push(
+                "Sci-fi grounding: did technology, ship/implant limits, and physical constraints create concrete stakes rather than handwaved magic?",
+            );
+        }
+        if intent.wants_explicit_nsfw {
+            questions.push(
+                "Explicit chemistry: in explicit scenes, did the prose stay grounded in character voice, power dynamics, and relationship consequences without fading to black or turning clinical?",
+            );
+        }
+        if intent.is_webseries && !intent.declines_hooks {
+            questions.push(
+                "Serial pull: does the chapter ending make me click Next Chapter immediately instead of fizzling into a wrap-up summary?",
+            );
+        }
+        if intent.wants_comedy {
+            questions.push(
+                "Comedy delivery: did the scene actually land genuine laughs rather than settling for one wry aside?",
+            );
+        }
+        if intent.wants_hook_endings {
+            questions.push(
+                "Hook ending: does the chapter close on sharp forward momentum instead of a quiet/reflective beat?",
+            );
+        }
+        questions
     }
 
     /// Render the forceful "Project Style Requirements" block injected at the
@@ -386,6 +515,44 @@ impl StyleDirective {
                 "Keep the pacing punchy and serialized; do not drift into slow literary rhythm."
                     .to_string(),
             );
+        }
+        if intent.wants_progression
+            || intent.wants_litrpg
+            || intent.wants_scifi
+            || intent.wants_explicit_nsfw
+            || (intent.is_webseries && !intent.declines_hooks)
+        {
+            lines.push("\n**Genre Craft Mandates:**".to_string());
+            if intent.wants_progression {
+                lines.push(
+                    "- Earn every progression gain through tactical choice, pressure, or real cost, and make the before/after capability delta concrete on page."
+                        .to_string(),
+                );
+            }
+            if intent.wants_litrpg {
+                lines.push(
+                    "- Keep LitRPG system alerts crisp and causally tied to active choices; never drown the scene in stacked stat-sheet dumps."
+                        .to_string(),
+                );
+            }
+            if intent.wants_scifi {
+                lines.push(
+                    "- Ground sci-fi tech, implants, and ship systems in sensory feedback and hard operational limits (heat, power, latency, vacuum, biology) as dramatic fuel."
+                        .to_string(),
+                );
+            }
+            if intent.wants_explicit_nsfw {
+                lines.push(
+                    "- Never fade to black or retreat into clinical summaries inside explicit-rated scenes; keep intimacy anchored in character voice, physical specificity, power dynamics, and story consequences."
+                        .to_string(),
+                );
+            }
+            if intent.is_webseries && !intent.declines_hooks {
+                lines.push(
+                    "- Sustain chapter-to-chapter forward pull; avoid deflating sleep-it-off or tomorrow wrap-up endings."
+                        .to_string(),
+                );
+            }
         }
         lines.push(
             "\"Beautifully written\" is never a defense against \"wrong for this book.\""
@@ -523,5 +690,75 @@ mod tests {
         assert!(rendered.contains("[STYLE DIRECTIVE]"));
         assert!(rendered.contains("not funny, it has failed"));
         assert!(rendered.contains("Narrator voice"));
+    }
+
+    #[test]
+    fn genre_engines_detect_intents_render_mandates_and_build_reader_lenses() {
+        let directive = StyleDirective::assemble(
+            "Sci-Fi LitRPG",
+            "webseries",
+            "Orbital cyberpunk progression fantasy with explicit chemistry and power dynamics.",
+            vec!["Crisp status window alerts".to_string()],
+            vec![],
+            vec![],
+            None,
+        );
+        let intent = directive.intent();
+        assert!(intent.wants_progression);
+        assert!(intent.wants_litrpg);
+        assert!(intent.wants_scifi);
+        assert!(intent.wants_explicit_nsfw);
+        assert!(intent.is_webseries);
+        assert!(!intent.declines_hooks);
+        assert!(!intent.is_literary);
+
+        let rendered = directive.render_markdown().expect("rendered");
+        assert!(rendered.contains("Genre Craft Mandates"));
+        assert!(rendered.contains("Earn every progression gain"));
+        assert!(rendered.contains("Keep LitRPG system alerts crisp"));
+        assert!(rendered.contains("Ground sci-fi tech, implants, and ship systems"));
+        assert!(rendered.contains("Never fade to black"));
+        assert!(rendered.contains("Sustain chapter-to-chapter forward pull"));
+
+        let questions = directive.target_reader_questions();
+        assert!(
+            questions
+                .iter()
+                .any(|q| q.starts_with("Progression payoff:"))
+        );
+        assert!(
+            questions
+                .iter()
+                .any(|q| q.starts_with("LitRPG integration:"))
+        );
+        assert!(questions.iter().any(|q| q.starts_with("Sci-fi grounding:")));
+        assert!(
+            questions
+                .iter()
+                .any(|q| q.starts_with("Explicit chemistry:"))
+        );
+        assert!(questions.iter().any(|q| q.starts_with("Serial pull:")));
+    }
+
+    #[test]
+    fn fade_to_black_boundary_suppresses_explicit_nsfw_intent() {
+        let directive = StyleDirective::assemble(
+            "Romance",
+            "webnovel",
+            "Spicy romance between rival pilots.",
+            vec![],
+            vec!["Fade-to-black intimacy only".to_string()],
+            vec![],
+            None,
+        );
+        let intent = directive.intent();
+        assert!(intent.is_webseries);
+        assert!(!intent.wants_explicit_nsfw);
+        assert!(
+            !directive
+                .target_reader_questions()
+                .iter()
+                .any(|q| q.starts_with("Explicit chemistry:"))
+        );
     }
 }

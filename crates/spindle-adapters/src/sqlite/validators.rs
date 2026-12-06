@@ -401,6 +401,7 @@ impl SceneValidator for StyleComplianceValidator {
             prose: &scene.full_text,
             declared_tone: None,
             is_chapter_end,
+            content_rating: scene.content_rating.as_deref(),
         });
 
         Ok(hits

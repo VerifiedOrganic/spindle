@@ -521,6 +521,15 @@ impl SqliteSpindleService {
             };
             // Target Reader persona: only invoked when there is a style
             // contract to judge against.
+            let genre_lenses = style_directive.target_reader_questions();
+            let genre_lens_block = if genre_lenses.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\nGenre-specific checks for this book:\n- {}",
+                    genre_lenses.join("\n- ")
+                )
+            };
             let genre_request = ModelRequest {
                 route: "review".to_string(),
                 prompt: format!(
@@ -544,7 +553,7 @@ impl SqliteSpindleService {
                              - Does the ending make me want the next chapter the way this genre \
                              demands (hook/cliffhanger/laugh), or close on a beat that's wrong for \
                              the genre?\n\
-                             - Is the pacing what this genre's reader expects?\n\n\
+                             - Is the pacing what this genre's reader expects?{genre_lens_block}\n\n\
                              Format your response as:\n\
                              STRENGTHS:\n- one strength per line\n\n\
                              CONCERNS:\n- one concern per line\n\n\

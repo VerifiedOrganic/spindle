@@ -76,8 +76,19 @@ impl SqliteSpindleService {
         }
 
         let contract = project.reader_contract.clone().into_core();
-        let prompt =
-            build_reader_sim_prompt(&contract, &input.prior_notes, &prose_blocks.join("\n\n"));
+        let style_directive = match resolved_scenes.first() {
+            Some(first) => self
+                .style_directive_for(&input.project_id, &first.branch_id)
+                .await
+                .unwrap_or_default(),
+            None => spindle_core::style::StyleDirective::default(),
+        };
+        let prompt = build_reader_sim_prompt(
+            &contract,
+            &style_directive,
+            &input.prior_notes,
+            &prose_blocks.join("\n\n"),
+        );
 
         // Fallback ladder (§2.3): reader_sim → review (on NoRoute) → skip. The
         // chokepoint inside complete() gates the rating for the uncleared case,
