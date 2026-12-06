@@ -749,12 +749,17 @@ fn finding_fingerprint(findings: &[(String, String)]) -> String {
 /// Ids-not-prose: each line is the finding's `check_type` plus its own message
 /// (which itself names scene ids / drifted values, not scene prose), capped at
 /// `MAX_REVISION_DIRECTIVE_LINES` with an explicit truncation tail.
-fn render_revision_directives(findings: &[(String, String)]) -> String {
-    let mut block = String::from(
+fn render_revision_directives(findings: &[(String, String)], decoupled_prose: bool) -> String {
+    let mut block = String::from(if decoupled_prose {
         "## Revision directives\n\
          The previous draft tripped these scene-scoped checks. Revise the scene to \
-         resolve each finding, then return the same strict JSON package:\n",
-    );
+         resolve each finding, then return ONLY raw UTF-8 scene prose (no JSON, no \
+         markdown fences, no commentary):\n"
+    } else {
+        "## Revision directives\n\
+         The previous draft tripped these scene-scoped checks. Revise the scene to \
+         resolve each finding, then return the same strict JSON package:\n"
+    });
     if findings
         .iter()
         .any(|(check_type, _)| check_type == spindle_core::style::antislop::ANTI_SLOP_CHECK)
@@ -918,7 +923,7 @@ async fn revise_scene(
     )
     .await
     .unwrap_or_default();
-    let directives = render_revision_directives(&findings);
+    let directives = render_revision_directives(&findings, state.uses_decoupled_prose());
 
     // Reset the scene artifact so the draft path rebuilds the prompt with the
     // appended revision directives, then re-run the same draft route. Removing
@@ -2627,6 +2632,77 @@ fn assemble_decoupled_prose_prompt(
         out.push_str("\n\n");
     }
 
+    let memory_scenes: Vec<spindle_core::drafting::AcceptedSceneMemoryInputV1> = scene_context
+        .novel
+        .recent_chapter_prose
+        .iter()
+        .filter(|excerpt| excerpt.elided_reason.is_none() && !excerpt.prose.trim().is_empty())
+        .map(|excerpt| {
+            let mut hasher = Sha256::new();
+            hasher.update(excerpt.prose.as_bytes());
+            spindle_core::drafting::AcceptedSceneMemoryInputV1 {
+                scene_id: excerpt.scene_id.clone(),
+                chapter_number: excerpt.chapter_number.max(1) as u32,
+                scene_order: excerpt.scene_order.max(1) as u32,
+                text: excerpt.prose.clone(),
+                text_sha256: format!("{:x}", hasher.finalize()),
+                accepted: true,
+            }
+        })
+        .collect();
+    if !memory_scenes.is_empty() {
+        let ed_mem = spindle_core::drafting::build_editorial_memory(
+            &spindle_core::drafting::EditorialMemoryBuildInputV1 {
+                branch_id: "harness".to_string(),
+                current_chapter: chapter.chapter_number.max(1) as u32,
+                current_scene_order: scene.scene_order.max(1) as u32,
+                scenes: memory_scenes,
+                rejected_text_hashes: Vec::new(),
+                recent_scene_limit: spindle_core::drafting::DEFAULT_RECENT_MEMORY_SCENES,
+            },
+        );
+        if !ed_mem.recent_openings.is_empty()
+            || !ed_mem.recent_endings.is_empty()
+            || !ed_mem.recurring_images.is_empty()
+            || !ed_mem.repeated_phrases.is_empty()
+        {
+            out.push_str("## AVOID REPEATING (RECENT PROSE MEMORY)\n");
+            for item in ed_mem.recent_openings.iter().take(3) {
+                let _ = writeln!(out, "- Recent opening (vary entry): {}", item.text);
+            }
+            for item in ed_mem.recent_endings.iter().take(3) {
+                let _ = writeln!(out, "- Recent ending (vary exit): {}", item.text);
+            }
+            if !ed_mem.recurring_images.is_empty() {
+                let images: Vec<&str> = ed_mem
+                    .recurring_images
+                    .iter()
+                    .take(5)
+                    .map(|item| item.text.as_str())
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "- Overused words/images across recent scenes (rotate fresh imagery): {}",
+                    images.join(", ")
+                );
+            }
+            if !ed_mem.repeated_phrases.is_empty() {
+                let phrases: Vec<&str> = ed_mem
+                    .repeated_phrases
+                    .iter()
+                    .take(5)
+                    .map(|item| item.text.as_str())
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "- Repeated 3-word phrases (do not reuse): {}",
+                    phrases.join("; ")
+                );
+            }
+            out.push('\n');
+        }
+    }
+
     if !scene_context.novel.recent_chapter_prose.is_empty() {
         out.push_str("## CHAPTER PROSE SO FAR\n");
         for excerpt in &scene_context.novel.recent_chapter_prose {
@@ -3711,7 +3787,7 @@ mod tests {
             ),
             ("tone_consistency".to_string(), "tone drifted".to_string()),
         ];
-        let block = render_revision_directives(&findings);
+        let block = render_revision_directives(&findings, false);
         assert!(block.contains("## Revision directives"));
         assert!(block.contains("[anti_slop]"));
         assert!(block.contains("emotion_cocktail"));
@@ -3741,6 +3817,22 @@ mod tests {
         )]);
         assert!(detail.contains("fishing_ending"));
         assert!(detail.contains("anti_slop residuals"));
+    }
+
+    #[test]
+    fn revision_directives_emit_raw_prose_contract_when_decoupled() {
+        let findings = vec![(
+            "style_compliance".to_string(),
+            "fade to black detected".to_string(),
+        )];
+        let legacy = render_revision_directives(&findings, false);
+        assert!(legacy.contains("strict JSON package"));
+        assert!(!legacy.contains("ONLY raw UTF-8 scene prose"));
+
+        let decoupled = render_revision_directives(&findings, true);
+        assert!(decoupled.contains("ONLY raw UTF-8 scene prose"));
+        assert!(!decoupled.contains("strict JSON package"));
+        assert!(decoupled.contains("[style_compliance] fade to black detected"));
     }
 
     #[test]
@@ -4499,5 +4591,69 @@ mod tests {
                 .expect("quiet prompt builds");
         assert!(!quiet_prompt.contains("Explicit chemistry anchor"));
         assert!(!quiet_prompt.contains("Chapter closer hook:"));
+    }
+
+    #[test]
+    fn decoupled_directors_card_surfaces_non_elided_anti_repetition_and_hides_elided() {
+        use spindle_core::models::ChapterProseExcerpt;
+
+        let state = sample_state();
+        let chapter = sample_chapter();
+        let mut scene = sample_scene();
+        scene.scene_order = 3;
+
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        envelope
+            .novel
+            .recent_chapter_prose
+            .push(ChapterProseExcerpt {
+                scene_id: "scene:1".to_string(),
+                chapter_number: 1,
+                scene_order: 1,
+                prose: "Cold steel corridor hummed loudly before midnight.\n\nHe locked the vault gate shut.".to_string(),
+                elided_reason: None,
+                truncated: false,
+            });
+        envelope
+            .novel
+            .recent_chapter_prose
+            .push(ChapterProseExcerpt {
+            scene_id: "scene:2".to_string(),
+            chapter_number: 1,
+            scene_order: 2,
+            prose:
+                "Cold steel corridor hummed loudly through dawn.\n\nalarms blared down the shaft."
+                    .to_string(),
+            elided_reason: None,
+            truncated: false,
+        });
+
+        let prompt = assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, "")
+            .expect("anti-repetition prompt builds");
+        assert!(prompt.contains("## AVOID REPEATING (RECENT PROSE MEMORY)"));
+        assert!(prompt.contains("- Recent opening (vary entry):"));
+        assert!(prompt.contains("- Recent ending (vary exit):"));
+        assert!(prompt.contains("- Repeated 3-word phrases (do not reuse): cold steel corridor"));
+
+        // Elided explicit prose is strictly excluded from anti-repetition memory too.
+        let mut elided_env = sample_envelope(Vec::new(), Vec::new());
+        elided_env
+            .novel
+            .recent_chapter_prose
+            .push(ChapterProseExcerpt {
+                scene_id: "scene:explicit".to_string(),
+                chapter_number: 1,
+                scene_order: 1,
+                prose: "EXPLICIT_SUMMARY_ONLY should not populate memory.".to_string(),
+                elided_reason: Some("previous scene is explicit".to_string()),
+                truncated: false,
+            });
+        let elided_prompt =
+            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &elided_env, None, "")
+                .expect("elided prompt builds");
+        assert!(!elided_prompt.contains("## AVOID REPEATING"));
+        assert!(
+            elided_prompt.contains("Summary: EXPLICIT_SUMMARY_ONLY should not populate memory.")
+        );
     }
 }

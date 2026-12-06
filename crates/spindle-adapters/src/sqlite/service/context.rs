@@ -2216,6 +2216,18 @@ impl SqliteSpindleService {
         let target_rating_enum = target_rating_str
             .as_deref()
             .and_then(parse_content_rating_str);
+        if input.wants_novel_section("active_threads") {
+            active_threads.extend(
+                self.reader_question_threads(
+                    &input.project_id,
+                    &active_branch.id,
+                    input.book_number,
+                    input.chapter_number,
+                    target_rating_str.as_deref(),
+                )
+                .await?,
+            );
+        }
 
         // Resolve the immediately preceding scene's closing prose and the
         // chapter-prose momentum window using the same fail-closed cross-rating
@@ -3692,6 +3704,45 @@ impl SqliteSpindleService {
             PrepareSceneIntent::Draft => None,
         };
 
+        let current_scene_order = placement.scene_order.unwrap_or(1);
+        let prior_memory_scenes: Vec<spindle_core::drafting::AcceptedSceneMemoryInputV1> = self
+            .repository
+            .list_scenes_resolved_for_branch(&project.id, &branch.id)
+            .await?
+            .into_iter()
+            .filter(|scene| {
+                scene.book_number == placement.book_number
+                    && (scene.chapter_number, scene.scene_order)
+                        < (placement.chapter_number, current_scene_order)
+                    && !scene.full_text.trim().is_empty()
+                    && matches!(
+                        cross_rating_prose_disposition(
+                            scene,
+                            Some(scene_purpose.content_rating.as_str()),
+                        ),
+                        CrossRatingProse::Allowed
+                    )
+            })
+            .map(|scene| spindle_core::drafting::AcceptedSceneMemoryInputV1 {
+                scene_id: scene.id,
+                chapter_number: scene.chapter_number.max(1) as u32,
+                scene_order: scene.scene_order.max(1) as u32,
+                text_sha256: generation_sha256_hex(scene.full_text.as_bytes()),
+                text: scene.full_text,
+                accepted: true,
+            })
+            .collect();
+        let editorial_memory = spindle_core::drafting::build_editorial_memory(
+            &spindle_core::drafting::EditorialMemoryBuildInputV1 {
+                branch_id: branch.id.clone(),
+                current_chapter: placement.chapter_number.max(1) as u32,
+                current_scene_order: current_scene_order.max(1) as u32,
+                scenes: prior_memory_scenes,
+                rejected_text_hashes: Vec::new(),
+                recent_scene_limit: spindle_core::drafting::DEFAULT_RECENT_MEMORY_SCENES,
+            },
+        );
+
         let mut drafting_packet_v1 = match build_drafting_packet_v1_for_prepare_scene(
             &preparation_id,
             &project.id,
@@ -3707,6 +3758,7 @@ impl SqliteSpindleService {
             style_directive.as_ref(),
             &selected_voice_anchors,
             &research,
+            editorial_memory,
         ) {
             Ok(packet) => Some(packet),
             Err(reason) => {
@@ -4935,6 +4987,24 @@ fn format_prior_scene_tail_text(
     })
 }
 
+fn scope_editorial_memory(
+    mut mem: spindle_core::drafting::EditorialMemory,
+    source_versions: &mut Vec<spindle_core::drafting::PacketSource>,
+) -> spindle_core::drafting::EditorialMemory {
+    let mut scope_bucket = |prefix: &str, items: &mut [spindle_core::drafting::PacketItem]| {
+        for (idx, item) in items.iter_mut().enumerate() {
+            source_versions.push(item.source.clone());
+            item.proposition_id = format!("{prefix}:{idx}:{}", item.proposition_id);
+        }
+    };
+    scope_bucket("ed:open", &mut mem.recent_openings);
+    scope_bucket("ed:end", &mut mem.recent_endings);
+    scope_bucket("ed:img", &mut mem.recurring_images);
+    scope_bucket("ed:phr", &mut mem.repeated_phrases);
+    scope_bucket("ed:pace", &mut mem.pacing_history);
+    mem
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_drafting_packet_v1_for_prepare_scene(
     preparation_id: &str,
@@ -4951,12 +5021,12 @@ fn build_drafting_packet_v1_for_prepare_scene(
     style_directive: Option<&spindle_core::style::StyleDirective>,
     selected_voice_anchors: &[spindle_core::models::VoiceAnchor],
     research: &[spindle_core::models::PrepareSceneResearchItem],
+    editorial_memory: spindle_core::drafting::EditorialMemory,
 ) -> std::result::Result<spindle_core::drafting::DraftingPacketV1, String> {
     use spindle_core::drafting::{
-        ApprovedExemplar, CraftRubric, DraftingPacketV1, EditorialMemory, EmotionShift,
-        PacketChapter, PacketConstraint, PacketContinuity, PacketItem, PacketLocation,
-        PacketParticipant, PacketPov, PacketSource, PacketVoice, SceneCardV1, TargetWords,
-        ValueShift,
+        ApprovedExemplar, CraftRubric, DraftingPacketV1, EmotionShift, PacketChapter,
+        PacketConstraint, PacketContinuity, PacketItem, PacketLocation, PacketParticipant,
+        PacketPov, PacketSource, PacketVoice, SceneCardV1, TargetWords, ValueShift,
     };
 
     let pov_character = if let Some(pov_id) = purpose.pov_character_id.as_deref() {
@@ -5501,6 +5571,8 @@ fn build_drafting_packet_v1_for_prepare_scene(
         })
         .collect();
 
+    let editorial_memory = scope_editorial_memory(editorial_memory, &mut source_versions);
+
     source_versions.sort();
     source_versions.dedup();
 
@@ -5580,7 +5652,7 @@ fn build_drafting_packet_v1_for_prepare_scene(
             rules: voice_rules,
             exemplars,
         },
-        editorial_memory: EditorialMemory::default(),
+        editorial_memory,
         craft_rubric: CraftRubric {
             version: crate::drafting::RUBRIC_VERSION.to_string(),
             text: crate::drafting::CRAFT_RUBRIC.to_string(),
