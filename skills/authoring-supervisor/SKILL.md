@@ -29,6 +29,7 @@ You coordinate structured multi-chapter authoring runs safely, keeping SQLite ru
 3. **Start the run (`authoring_start_run`)**:
    - Launch with `authoring_start_run` using supported execution mode and policy values:
      - `mode`: `"hybrid"` (default; host assistant drafts non-explicit scenes) or `"agent"` (route-offloaded drafting).
+     - `draft_mode`: `"legacy_json"` (default structured JSON package) or `"decoupled_prose"` (Pass-1 raw prose via Director's Card + Pass-2 rating-cleared structured continuity extraction).
      - `checkpoint_policy`: `"manual"` (default 4-step operator flow), `"auto_advisory"` (self-clears when deep check has nothing at or above `warning`), or `"auto_strict"` (self-clears only on zero findings and `anti_slop.hard_count == 0`).
      - `mining_policy`: `"disabled"` (default) or `"propose_all"` (stages canon deltas after each committed scene).
      - `replan_policy`: `"disabled"` (default) or `"propose_all"` (runs `replan_chapter` after each chapter summary to stage future-chapter plan amendments).
@@ -42,7 +43,7 @@ Call `authoring_execute_next` (`project_id`, `run_id`, optional `mode: "hybrid" 
 
 - **Default `mode: "hybrid"` (host drafting)**:
   - For non-explicit scenes, `authoring_execute_next` stops at `draft book scene X.Y` with a host-draft instruction.
-  - Read `get_scene_context` and `get_chapter_briefing`, draft the scene in the host, and save with `authoring_save_scene_draft` (`authorship: "assistant"`, full prose, and required continuity package: `character_states`, `canonical_facts`, `relationship_updates`, `beats`, `continuity_notes`). Never use generic `save_scene_draft` inside an active authoring run (`save_scene_draft` is for standalone scenes outside a run).
+  - Call `prepare_scene` (which loads `recent_chapter_prose`, `voice_samples`, `style_directive`, and `drafting_packet_v1`), `get_scene_context`, and `get_chapter_briefing`, draft the scene in the host, and save with `authoring_save_scene_draft` (`authorship: "assistant"`, full prose, and required continuity package: `character_states`, `canonical_facts`, `relationship_updates`, `beats`, `continuity_notes`). Never use generic `save_scene_draft` inside an active authoring run (`save_scene_draft` is for standalone scenes outside a run).
   - Stamp `set_scene_clock` when a project calendar is active.
 - **Explicit offload (`mode: "agent"`)**:
   - Use `mode: "agent"` only when the user explicitly requests offloaded route generation or for explicit-rated scenes routed to a cleared backend.
@@ -118,6 +119,7 @@ When `authoring_status` reports `next_action: "await_checkpoint_review"` (or whe
 <!-- tool: mine_scene_canon -->
 <!-- tool: plan_chapter -->
 <!-- tool: prepare_episode_release -->
+<!-- tool: prepare_scene -->
 <!-- tool: read_episode -->
 <!-- tool: record_knowledge -->
 <!-- tool: refresh_style_profile -->

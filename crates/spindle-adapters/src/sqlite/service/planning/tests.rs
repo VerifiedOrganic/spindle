@@ -6596,6 +6596,7 @@ async fn phase_d_living_outline_reseeds_active_run_and_reconciles_planning_sessi
                 max_revise_attempts: None,
                 checkpoint_policy: None,
                 replan_policy: None,
+                draft_mode: None,
             },
             vec![
                 crate::sqlite::records::AuthoringRunChapter {

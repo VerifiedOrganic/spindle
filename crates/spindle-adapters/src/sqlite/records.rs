@@ -2634,7 +2634,7 @@ impl<'a> TryFrom<&Row<'a>> for ImportReviewItem {
 // Authoring Runs
 // =============================================================================
 
-pub const AUTHORING_RUN_COLUMNS: &str = "id, project_id, active_branch_id, book_number, start_chapter, end_chapter, checkpoint_interval, last_checkpoint_end_chapter, artifacts_dir, editorial_directives, status, created_at, updated_at, mining_policy, max_revise_attempts, checkpoint_policy, replan_policy";
+pub const AUTHORING_RUN_COLUMNS: &str = "id, project_id, active_branch_id, book_number, start_chapter, end_chapter, checkpoint_interval, last_checkpoint_end_chapter, artifacts_dir, editorial_directives, status, created_at, updated_at, mining_policy, max_revise_attempts, checkpoint_policy, replan_policy, draft_mode";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthoringRun {
@@ -2667,6 +2667,8 @@ pub struct AuthoringRun {
     /// a replan pass after each chapter summary, staging amendment proposals
     /// against the not-yet-drafted future chapters for operator ratification.
     pub replan_policy: Option<String>,
+    /// Scene drafting output mode (V0060). `None` = legacy_json; `Some("decoupled_prose")` drafts raw prose first then extracts continuity separately.
+    pub draft_mode: Option<String>,
 }
 
 impl<'a> TryFrom<&Row<'a>> for AuthoringRun {
@@ -2690,6 +2692,7 @@ impl<'a> TryFrom<&Row<'a>> for AuthoringRun {
             max_revise_attempts: row::opt_int(r, 14)?.map(|value| value as i32),
             checkpoint_policy: row::opt_text(r, 15)?,
             replan_policy: row::opt_text(r, 16)?,
+            draft_mode: row::opt_text(r, 17)?,
         })
     }
 }

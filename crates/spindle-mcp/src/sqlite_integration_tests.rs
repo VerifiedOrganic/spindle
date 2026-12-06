@@ -10367,3 +10367,404 @@ async fn phase_f_disposable_smoke_blank_project_to_scene_one_one_draft() {
         "{status}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decoupled_prose_explicit_run_separates_prose_and_extraction_on_cleared_agents() {
+    use crate::tools::{ToolRouter, ToolSerializationState};
+    use spindle_adapters::ai::DispatchRecord;
+    use spindle_core::models::{ConfigureAgentsInput, ContentRating};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("test_decoupled_explicit.db");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let script_path = tmp.path().join("decoupled_mock_agent.py");
+    let python_script = r###"#!/usr/bin/env python3
+import json
+import sys
+
+route = sys.argv[1] if len(sys.argv) > 1 else ""
+if len(sys.argv) >= 4 and sys.argv[2] == "--prompt-file":
+    with open(sys.argv[3], "r", encoding="utf-8") as handle:
+        prompt = handle.read()
+elif len(sys.argv) >= 3:
+    prompt = sys.argv[2]
+else:
+    sys.stderr.write("missing prompt argument\n")
+    sys.exit(2)
+
+if route == "draft":
+    if "## DIRECTOR'S CARD" not in prompt or "raw UTF-8 scene prose" not in prompt:
+        sys.stderr.write("decoupled draft prompt missing expected markers\n")
+        sys.exit(3)
+    print(
+        "Heat hummed through the Ash Vault doorway as Mara stepped close enough to taste the ozone on Soren's breath. DECOUPLED_EXPLICIT_PROSE_MARKER\n\n"
+        "His hand tightened on her hip while the conduit lattice pulsed red along his collarbone. \"If you drop the seal now, neither of us leaves unchanged,\" she whispered.\n\n"
+        "Soren pulled her flush against his chest, skin sliding warm over scarred plate before the lock clicked shut."
+    )
+elif route == "mine":
+    if "DECOUPLED_EXPLICIT_PROSE_MARKER" not in prompt or "Do NOT return or rewrite" not in prompt:
+        sys.stderr.write("extraction prompt missing Pass-1 prose or constraint\n")
+        sys.exit(4)
+    print(json.dumps({
+        "summary": "Mara and Soren strike an explicit high-stakes truce inside the Ash Vault.",
+        "tone": "charged",
+        "character_states": [],
+        "canonical_facts": [],
+        "relationship_updates": [],
+        "beats": [
+            {"beat_type": "turn", "summary": "Mara locks the Ash Vault accord with Soren."}
+        ],
+        "continuity_notes": [
+            "Pass-2 extraction succeeded cleanly on explicit mine route."
+        ]
+    }))
+else:
+    sys.stderr.write(f"unexpected route dispatch: {route}\n")
+    sys.exit(5)
+"###;
+    std::fs::write(&script_path, python_script).unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    let config_path = tmp.path().join("config.toml");
+    let config_content = format!(
+        r#"
+[[agents]]
+id = "safe-extract"
+name = "Safe Extract Only"
+provider = "cli"
+endpoint = "{script}"
+model = "default"
+ratings = ["general", "teen", "mature"]
+
+[[agents]]
+id = "venice-draft"
+name = "Venice Explicit Draft"
+provider = "cli"
+endpoint = "{script}"
+model = "default"
+ratings = ["general", "explicit"]
+
+[[agents]]
+id = "venice-mine"
+name = "Venice Explicit Mine"
+provider = "cli"
+endpoint = "{script}"
+model = "default"
+ratings = ["general", "explicit"]
+
+[[routing]]
+route = "extract"
+agent = "safe-extract"
+
+[[routing]]
+route = "draft"
+agent = "venice-draft"
+rating = "explicit"
+
+[[routing]]
+route = "mine"
+agent = "venice-mine"
+rating = "explicit"
+"#,
+        script = script_path.display()
+    );
+    std::fs::write(&config_path, config_content).unwrap();
+
+    let pool = SqlitePool::open(&db_path).await.unwrap();
+    let repo =
+        Repository::with_model_router(pool.clone(), data_dir.clone(), ModelRouter::local_only());
+    let svc = SqliteSpindleService::new(repo);
+    svc.configure_agents(ConfigureAgentsInput {
+        config_path: Some(config_path.to_string_lossy().to_string()),
+    })
+    .unwrap();
+    let dispatch_log = svc
+        .repository()
+        .model_router()
+        .install_dispatch_recorder()
+        .unwrap();
+
+    let project = svc
+        .create_project(CreateProjectInput {
+            name: "Decoupled Explicit Run".into(),
+            project_type: "serial".into(),
+            genre: "scifi".into(),
+            reader_contract: ReaderContract {
+                promise: "Raw explicit drafting decoupled from structured continuity extraction."
+                    .into(),
+                style_notes: vec!["Immediate sensory interiority.".into()],
+                boundaries: vec!["No fade-to-black during pivotal confrontations.".into()],
+            },
+        })
+        .await
+        .unwrap();
+
+    let mara = svc
+        .create_character(CreateCharacterInput {
+            aliases: Vec::new(),
+            project_id: project.project_id.clone(),
+            name: "Mara".into(),
+            summary: "Oathbound warden.".into(),
+            role: "protagonist".into(),
+            realm: None,
+            voice_profile: CharacterVoiceProfileData {
+                tone: Some("charged".into()),
+                vocabulary: Vec::new(),
+                sentence_structure: Vec::new(),
+                tics: Vec::new(),
+                forbidden_words: Vec::new(),
+                example_lines: Vec::new(),
+                established_in_scene_id: None,
+                updated_at: None,
+            },
+            emotional_profile: CharacterEmotionalProfileData {
+                base_emotions: BTreeMap::new(),
+                suppressed: Vec::new(),
+                triggers: Vec::new(),
+                defense_mechanisms: Vec::new(),
+                flex_range: None,
+            },
+            initial_state: None,
+        })
+        .await
+        .unwrap();
+
+    let soren = svc
+        .create_character(CreateCharacterInput {
+            aliases: Vec::new(),
+            project_id: project.project_id.clone(),
+            name: "Soren".into(),
+            summary: "Rival syndicate courier.".into(),
+            role: "rival".into(),
+            realm: None,
+            voice_profile: CharacterVoiceProfileData {
+                tone: Some("guarded".into()),
+                vocabulary: Vec::new(),
+                sentence_structure: Vec::new(),
+                tics: Vec::new(),
+                forbidden_words: Vec::new(),
+                example_lines: Vec::new(),
+                established_in_scene_id: None,
+                updated_at: None,
+            },
+            emotional_profile: CharacterEmotionalProfileData {
+                base_emotions: BTreeMap::new(),
+                suppressed: Vec::new(),
+                triggers: Vec::new(),
+                defense_mechanisms: Vec::new(),
+                flex_range: None,
+            },
+            initial_state: None,
+        })
+        .await
+        .unwrap();
+
+    let loc = svc
+        .create_location(CreateLocationInput {
+            project_id: project.project_id.clone(),
+            name: "Ash Vault".into(),
+            kind: "bunker".into(),
+            realm: None,
+            summary: "Sealed subterranean relay vault.".into(),
+            initial_state: WorldStateInput::default(),
+        })
+        .await
+        .unwrap();
+
+    svc.plan_chapter(PlanChapterInput {
+        project_id: project.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        pov_character_id: Some(mara.character_id.clone()),
+        synopsis: "Mara and Soren strike an uneasy accord in the Ash Vault.".into(),
+        target_theme_ids: Vec::new(),
+        target_conflict_ids: Vec::new(),
+        target_plot_line_ids: Vec::new(),
+        scenes: vec![PlanChapterSceneInput {
+            scene_order: 1,
+            summary: "Mara seals the Ash Vault accord with Soren.".into(),
+            beat_structure: vec!["Confrontation".into(), "Accord".into()],
+            character_ids: vec![mara.character_id.clone(), soren.character_id.clone()],
+            location_id: Some(loc.location_id.clone()),
+            content_rating: Some(ContentRating::Explicit),
+            purpose: "intimacy and tactical pact".into(),
+            research_required: Some(false),
+            ..Default::default()
+        }],
+    })
+    .await
+    .unwrap();
+
+    let router = ToolRouter::with_tool_profile_and_serialization(
+        svc.clone(),
+        Some("workflow-authoring".to_string()),
+        Arc::new(ToolSerializationState::default()),
+    );
+
+    let start_args = serde_json::json!({
+        "project_id": project.project_id,
+        "book_number": 1,
+        "start_chapter": 1,
+        "end_chapter": 1,
+        "checkpoint_interval": 1,
+        "mode": "agent",
+        "draft_mode": "decoupled_prose"
+    });
+    let start_val = router
+        .call_tool("authoring_start_run", Some(start_args.as_object().unwrap()))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(
+        start_val["status"].as_str(),
+        Some("active"),
+        "{start_val:?}"
+    );
+    let run_id = start_val["run_id"].as_str().unwrap().to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    crate::write_addr_file(&data_dir, addr).unwrap();
+    let svc_clone = svc.clone();
+    let ct = CancellationToken::new();
+    let ct1 = ct.clone();
+    let ct2 = ct.clone();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, crate::http::mcp_router(svc_clone, ct1))
+            .with_graceful_shutdown(async move { ct2.cancelled_owned().await })
+            .await
+            .unwrap();
+    });
+
+    let exec_args = serde_json::json!({
+        "project_id": project.project_id,
+        "run_id": run_id,
+        "mode": "agent",
+    });
+    let mut executed_actions = Vec::new();
+    for _ in 0..10 {
+        let res = router
+            .call_tool(
+                "authoring_execute_next",
+                Some(exec_args.as_object().unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(false), "execute_next error: {res:?}");
+        let val = res.structured_content.unwrap();
+        let action = val["executed_action"].as_str().unwrap_or("").to_string();
+        executed_actions.push(action.clone());
+        if action.contains("annotate beats") || val["status"].as_str() == Some("blocked") {
+            break;
+        }
+    }
+
+    let status_val = router
+        .call_tool(
+            "authoring_status",
+            Some(
+                serde_json::json!({ "project_id": project.project_id, "run_id": run_id })
+                    .as_object()
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+
+    ct.cancel();
+    server_handle.await.unwrap();
+    crate::remove_addr_file(&data_dir);
+
+    assert!(
+        executed_actions
+            .iter()
+            .any(|a| a.contains("draft book scene")),
+        "expected draft step in executed_actions: {executed_actions:?} status={status_val:?}"
+    );
+    assert!(
+        executed_actions
+            .iter()
+            .any(|a| a.contains("commit scene changes")),
+        "expected commit step in executed_actions: {executed_actions:?} status={status_val:?}"
+    );
+    assert!(
+        executed_actions
+            .iter()
+            .any(|a| a.contains("annotate beats")),
+        "expected annotate beats step in executed_actions: {executed_actions:?} status={status_val:?}"
+    );
+
+    let scene_id = status_val["chapters"][0]["scenes"][0]["scene_id"]
+        .as_str()
+        .expect("committed explicit scene_id in status")
+        .to_string();
+    let stored = svc.repository().get_scene(&scene_id).await.unwrap();
+    assert!(
+        stored.full_text.contains("DECOUPLED_EXPLICIT_PROSE_MARKER"),
+        "expected Pass-1 plain-text prose persisted verbatim, got: {:?}",
+        stored.full_text
+    );
+    assert!(
+        !stored.full_text.trim_start().starts_with('{'),
+        "Pass-1 plain-text prose must not be stored as JSON: {:?}",
+        stored.full_text
+    );
+    assert_eq!(
+        stored.summary,
+        "Mara and Soren strike an explicit high-stakes truce inside the Ash Vault."
+    );
+    assert_eq!(stored.tone.as_deref(), Some("charged"));
+    assert_eq!(stored.draft_origin.as_deref(), Some("agent:venice-draft"));
+
+    let beats = svc
+        .repository()
+        .get_scene_beat_annotation(&stored.branch_id, &stored.id)
+        .await
+        .unwrap()
+        .expect("Pass-2 beats must be persisted");
+    assert_eq!(beats.beats.len(), 1);
+    assert_eq!(
+        beats.beats[0].summary,
+        "Mara locks the Ash Vault accord with Soren."
+    );
+
+    let dispatches = dispatch_log.lock().expect("dispatch log lock").clone();
+    assert!(
+        dispatches.iter().any(|r| matches!(
+            r,
+            DispatchRecord::Dispatch { route, agent, prompt, .. }
+                if route == "draft"
+                    && agent == "venice-draft"
+                    && prompt.contains("## DIRECTOR'S CARD")
+        )),
+        "Pass 1 must dispatch Director's Card prompt to cleared venice-draft agent: {dispatches:?}"
+    );
+    assert!(
+        dispatches.iter().any(|r| matches!(
+            r,
+            DispatchRecord::Dispatch { route, agent, prompt, .. }
+                if route == "mine"
+                    && agent == "venice-mine"
+                    && prompt.contains("DECOUPLED_EXPLICIT_PROSE_MARKER")
+        )),
+        "Pass 2 must fall back past uncleared extract onto cleared venice-mine agent: {dispatches:?}"
+    );
+    assert!(
+        !dispatches.iter().any(|r| matches!(
+            r,
+            DispatchRecord::Dispatch { route, agent, .. }
+                if route == "extract" || agent == "safe-extract"
+        )),
+        "general-only extract agent must receive 0 dispatches for an Explicit scene: {dispatches:?}"
+    );
+}

@@ -63,6 +63,16 @@ pub struct SceneGenerationArtifact {
     pub research_notes: Vec<ResearchNote>,
     #[serde(default)]
     pub research_claims: Vec<ResearchClaim>,
+    #[serde(default)]
+    pub draft_mode: Option<String>,
+    #[serde(default)]
+    pub plain_text_prose: Option<String>,
+    #[serde(default)]
+    pub extraction_route_name: Option<String>,
+    #[serde(default)]
+    pub extraction_agent_id: Option<String>,
+    #[serde(default)]
+    pub extraction_last_error: Option<String>,
 }
 
 impl SceneGenerationArtifact {
@@ -102,6 +112,11 @@ impl SceneGenerationArtifact {
             research_sources: Vec::new(),
             research_notes: Vec::new(),
             research_claims: Vec::new(),
+            draft_mode: None,
+            plain_text_prose: None,
+            extraction_route_name: None,
+            extraction_agent_id: None,
+            extraction_last_error: None,
         }
     }
 
@@ -130,6 +145,11 @@ impl SceneGenerationArtifact {
         self.generation_agent_id = None;
         self.generation_output_sha256 = None;
         self.package = None;
+        self.draft_mode = None;
+        self.plain_text_prose = None;
+        self.extraction_route_name = None;
+        self.extraction_agent_id = None;
+        self.extraction_last_error = None;
     }
 }
 

@@ -34,6 +34,8 @@ pub struct HarnessSeed {
     pub checkpoint_policy: Option<String>,
     #[serde(default)]
     pub replan_policy: Option<String>,
+    #[serde(default)]
+    pub draft_mode: Option<String>,
     /// Additive opt-in editorial controller configuration. Absent (or
     /// `editorial_policy = "legacy"`) preserves exact legacy behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +117,9 @@ pub struct HarnessState {
     /// default so pre-P4 state fixtures still deserialize.
     #[serde(default)]
     pub replan_policy: Option<String>,
+    /// Scene drafting output mode (`None` = `legacy_json`, `Some("decoupled_prose")` = plain-text prose + separate extraction).
+    #[serde(default)]
+    pub draft_mode: Option<String>,
     /// Resolved, persisted editorial settings. `None` means legacy behavior and
     /// no editorial status/actions are emitted, preserving older runs' output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +165,8 @@ impl HarnessState {
         let replan_policy =
             spindle_core::models::validate_replan_policy(seed.replan_policy.as_deref())
                 .unwrap_or(seed.replan_policy);
+        let draft_mode = spindle_core::models::validate_draft_mode(seed.draft_mode.as_deref())
+            .unwrap_or(seed.draft_mode);
         let mut state = Self {
             project_id: seed.project_id,
             active_branch_id,
@@ -173,6 +180,7 @@ impl HarnessState {
             max_revise_attempts,
             checkpoint_policy,
             replan_policy,
+            draft_mode,
             resolved_editorial,
             editorial_controller_path,
             chapters: seed
@@ -223,6 +231,10 @@ impl HarnessState {
         };
         state.normalize();
         state
+    }
+
+    pub fn uses_decoupled_prose(&self) -> bool {
+        self.draft_mode.as_deref() == Some("decoupled_prose")
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -649,6 +661,7 @@ mod tests {
             max_revise_attempts: Some(2),
             checkpoint_policy: Some("auto_advisory".to_string()),
             replan_policy: Some("propose_all".to_string()),
+            draft_mode: None,
             editorial: None,
             editorial_controller_path: None,
             chapters: Vec::new(),
@@ -672,6 +685,7 @@ mod tests {
             max_revise_attempts: Some(0),
             checkpoint_policy: Some("manual".to_string()),
             replan_policy: Some("disabled".to_string()),
+            draft_mode: None,
             editorial: None,
             editorial_controller_path: None,
             chapters: Vec::new(),

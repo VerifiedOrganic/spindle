@@ -136,8 +136,8 @@ impl Repository {
                     id, project_id, active_branch_id, book_number, start_chapter, end_chapter,
                     checkpoint_interval, last_checkpoint_end_chapter, artifacts_dir,
                     editorial_directives, status, created_at, updated_at, mining_policy,
-                    max_revise_attempts, checkpoint_policy, replan_policy
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    max_revise_attempts, checkpoint_policy, replan_policy, draft_mode
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                 ON CONFLICT(id) DO UPDATE SET
                     project_id = excluded.project_id,
                     active_branch_id = excluded.active_branch_id,
@@ -153,7 +153,8 @@ impl Repository {
                     mining_policy = excluded.mining_policy,
                     max_revise_attempts = excluded.max_revise_attempts,
                     checkpoint_policy = excluded.checkpoint_policy,
-                    replan_policy = excluded.replan_policy",
+                    replan_policy = excluded.replan_policy,
+                    draft_mode = excluded.draft_mode",
                     rusqlite::params![
                         run.id,
                         run.project_id,
@@ -172,6 +173,7 @@ impl Repository {
                         run.max_revise_attempts,
                         run.checkpoint_policy,
                         run.replan_policy,
+                        run.draft_mode,
                     ],
                 )?;
 
@@ -639,8 +641,8 @@ impl Repository {
                     id, project_id, active_branch_id, book_number, start_chapter, end_chapter,
                     checkpoint_interval, last_checkpoint_end_chapter, artifacts_dir,
                     editorial_directives, status, created_at, updated_at, mining_policy,
-                    max_revise_attempts, checkpoint_policy, replan_policy
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                    max_revise_attempts, checkpoint_policy, replan_policy, draft_mode
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                 ON CONFLICT(id) DO UPDATE SET
                     project_id = excluded.project_id,
                     active_branch_id = excluded.active_branch_id,
@@ -656,7 +658,8 @@ impl Repository {
                     mining_policy = excluded.mining_policy,
                     max_revise_attempts = excluded.max_revise_attempts,
                     checkpoint_policy = excluded.checkpoint_policy,
-                    replan_policy = excluded.replan_policy",
+                    replan_policy = excluded.replan_policy,
+                    draft_mode = excluded.draft_mode",
                     rusqlite::params![
                         run.id,
                         run.project_id,
@@ -675,6 +678,7 @@ impl Repository {
                         run.max_revise_attempts,
                         run.checkpoint_policy,
                         run.replan_policy,
+                        run.draft_mode,
                     ],
                 )?;
 

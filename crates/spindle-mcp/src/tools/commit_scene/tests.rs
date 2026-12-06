@@ -330,6 +330,7 @@ async fn install_run(router: &ToolRouter, project_id: &str, phase: &str) -> Stri
         max_revise_attempts: None,
         checkpoint_policy: None,
         replan_policy: None,
+        draft_mode: None,
     };
     let (chapter, scene) = authoring_scene(&run_id, phase);
     router

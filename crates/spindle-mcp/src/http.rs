@@ -657,6 +657,7 @@ mod tests {
             max_revise_attempts: None,
             checkpoint_policy: None,
             replan_policy: None,
+            draft_mode: None,
         };
         service
             .repository()

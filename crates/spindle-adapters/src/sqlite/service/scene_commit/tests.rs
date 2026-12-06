@@ -677,6 +677,7 @@ async fn commit_scene_rejects_stale_authoring_handoff_plan_revision() {
                 max_revise_attempts: None,
                 checkpoint_policy: None,
                 replan_policy: None,
+                draft_mode: None,
             },
             vec![AuthoringRunChapter {
                 authoring_run_id: run_id.clone(),
