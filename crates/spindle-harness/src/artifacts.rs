@@ -77,6 +77,8 @@ pub struct SceneGenerationArtifact {
     pub extraction_cast_roster: Vec<String>,
     #[serde(default)]
     pub extraction_location_label: Option<String>,
+    #[serde(default)]
+    pub extraction_evolving_fact_keys: Vec<String>,
 }
 
 impl SceneGenerationArtifact {
@@ -123,6 +125,7 @@ impl SceneGenerationArtifact {
             extraction_last_error: None,
             extraction_cast_roster: Vec::new(),
             extraction_location_label: None,
+            extraction_evolving_fact_keys: Vec::new(),
         }
     }
 

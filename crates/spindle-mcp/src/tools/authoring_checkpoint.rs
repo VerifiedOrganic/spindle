@@ -357,6 +357,13 @@ pub(super) fn deep_consistency_in_progress(payload: &serde_json::Value) -> bool 
         == Some(spindle_core::models::ConsistencyStatus::InProgress.as_str())
 }
 
+/// True when `run_dual_persona_review` returned early while the detached review
+/// job is still running additional rounds. `run_auto_checkpoint` blocks cleanly
+/// to rejoin rather than recording a partial `in_progress` review as complete.
+pub(super) fn sampled_review_in_progress(status: &str) -> bool {
+    status == "in_progress"
+}
+
 pub(super) fn auto_checkpoint_severity_counts(
     output: &spindle_core::models::CheckConsistencyOutput,
 ) -> std::collections::BTreeMap<String, i64> {
@@ -1119,6 +1126,22 @@ impl ToolRouter {
                 .await
             {
                 Ok(review_output) => {
+                    if sampled_review_in_progress(&review_output.status) {
+                        tracing::warn!(
+                            run_id,
+                            step = "dual_persona_review",
+                            scene_id,
+                            rounds_completed = review_output.rounds_completed,
+                            "auto-checkpoint sampled review is still running; blocking checkpoint to rejoin"
+                        );
+                        return Ok(auto_checkpoint_block(
+                            harness_state,
+                            start_chapter,
+                            end_chapter,
+                            "sampled_review_in_progress",
+                            pending_manual,
+                        ));
+                    }
                     let review_value = match self
                         .service
                         .repository()
@@ -1456,5 +1479,12 @@ mod tests {
         // Legacy payloads without a status field predate detached jobs and are
         // treated as complete, preserving the established recording path.
         assert!(!deep_consistency_in_progress(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn sampled_review_in_progress_distinguishes_partial_from_current() {
+        assert!(sampled_review_in_progress("in_progress"));
+        assert!(!sampled_review_in_progress("current"));
+        assert!(!sampled_review_in_progress("stale"));
     }
 }

@@ -350,13 +350,19 @@ impl SqliteSpindleService {
             }
         };
 
-        // Validate each delta (ADR lifecycle M3). Survivors keep prompt order.
+        // Validate each delta (ADR lifecycle M3) and normalize unique cast
+        // name placeholders (e.g. `[Fen]`, `FEN`) into real character IDs.
+        let all_characters = self
+            .repository
+            .list_characters_by_project(&input.project_id)
+            .await?;
         use crate::sqlite::repository::StageCanonDeltaParams;
         let mut valid: Vec<StageCanonDeltaParams> = Vec::new();
         let mut discarded_count = 0usize;
         for raw in raw_deltas {
             match validate_canon_delta(&raw, &scene.full_text) {
-                Some((delta_class, target_id, confidence, evidence, payload)) => {
+                Some((delta_class, target_id, confidence, evidence, mut payload)) => {
+                    normalize_mined_cast_ids(&delta_class, &mut payload, &all_characters);
                     valid.push(StageCanonDeltaParams {
                         project_id: input.project_id.clone(),
                         branch_id: active_branch.id.clone(),
