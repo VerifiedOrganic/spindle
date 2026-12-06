@@ -323,9 +323,11 @@ fn render_packet_item_markdown(label: &str, item: &PacketItem, speaker: Option<&
                 .join("\n");
             let header = match speaker.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(sp) => {
-                    format!("Voice anchor ({sp} — cadence/tone reference only, NOT canon):")
+                    format!(
+                        "Voice anchor ({sp} — cadence/tone reference only, NOT canon; match rhythm and voice, do NOT copy props, plot beats, or dialogue):"
+                    )
                 }
-                None => "Voice anchor (cadence/tone reference only, NOT canon):".to_string(),
+                None => "Voice anchor (cadence/tone reference only, NOT canon; match rhythm and voice, do NOT copy props, plot beats, or dialogue):".to_string(),
             };
             format!("{header}\n{quoted}\n")
         }

@@ -1044,3 +1044,15 @@ autonomous drafting into two passes:
 Operators may optionally declare a dedicated explicit `route = "extract"` rule
 bound to `venice-explicit` (`rating = "explicit"`), or rely on fallback to explicit
 `mine` / `draft`.
+
+### Venice Thinking Models & Output Budgets
+
+Venice reasoning/thinking models (such as `deepseek-v4-1-flash-1017-uncensored` and
+`glm-5-3-flash-uncensored`) count hidden reasoning tokens against `max_tokens`.
+If `max_tokens` is too small, a draft call can hit the cap before emitting visible
+prose, or a structured extraction call can truncate mid-JSON:
+
+- Set `max_tokens = 8192` (or higher) on prose-generation routes (`draft`, `line_edit`).
+- On structured JSON routes (`extract`, `mine`, `review`, `reader_sim`, `plan`,
+  `style_analyze`), set `max_tokens = 4096` and disable hidden thinking in Venice:
+  `extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }`.

@@ -124,6 +124,10 @@ impl SceneGenerationArtifact {
         self.completion_fragments.concat()
     }
 
+    pub fn combined_prose(&self) -> String {
+        stitch_prose_fragments(&self.completion_fragments)
+    }
+
     pub fn is_ready(&self) -> bool {
         self.package.is_some()
     }
@@ -273,6 +277,10 @@ impl ChapterSummaryArtifact {
 
     pub fn combined_output(&self) -> String {
         self.completion_fragments.concat()
+    }
+
+    pub fn combined_prose(&self) -> String {
+        stitch_prose_fragments(&self.completion_fragments)
     }
 
     pub fn is_ready(&self) -> bool {
@@ -690,5 +698,238 @@ mod packet_package_tests {
         artifact.truncated = false;
         artifact.text = "Edited after acceptance.".into();
         assert!(GeneratedScenePackage::from_accepted_packet(&artifact).is_err());
+    }
+}
+
+/// Stitch continuation prose fragments into clean UTF-8 narrative prose.
+/// Skips empty fragments, trims exact tail-to-head overlap emitted by
+/// continuation calls, and repairs missing seam whitespace between standalone
+/// words, punctuation, or adjoining quoted dialogue lines without breaking
+/// mid-word continuations.
+pub fn stitch_prose_fragments(fragments: &[String]) -> String {
+    let mut acc = String::new();
+    for raw_frag in fragments {
+        if raw_frag.is_empty() {
+            continue;
+        }
+        if acc.is_empty() {
+            acc.push_str(raw_frag);
+            continue;
+        }
+        let next = trim_overlapping_prefix(&acc, raw_frag);
+        if next.is_empty() {
+            continue;
+        }
+        if let Some(sep) = prose_seam_separator(&acc, next) {
+            acc.push_str(sep);
+        }
+        acc.push_str(next);
+    }
+    acc
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> (usize, &str) {
+    let total = s.chars().count();
+    let skip = total.saturating_sub(max_chars);
+    let start = s.char_indices().nth(skip).map_or(0, |(idx, _)| idx);
+    (start, &s[start..])
+}
+
+fn head_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((end, _)) => &s[..end],
+        None => s,
+    }
+}
+
+fn is_overlap_start_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\u{201c}'
+                | '\''
+                | '\u{2018}'
+                | '.'
+                | '!'
+                | '?'
+                | ','
+                | ';'
+                | ':'
+                | '('
+                | '['
+                | '\u{2014}'
+                | '-'
+        )
+}
+
+fn trim_overlapping_prefix<'a>(acc: &str, frag: &'a str) -> &'a str {
+    let (tail_base, tail) = tail_chars(acc, 512);
+    let trimmed = frag.trim_start();
+    let check_trimmed = !acc.ends_with(char::is_whitespace) && trimmed.len() != frag.len();
+
+    let best_for = |cand: &'a str| -> Option<(usize, &'a str)> {
+        let cand_head = head_chars(cand, 512);
+        for (rel_idx, _) in tail.char_indices() {
+            let overlap = &tail[rel_idx..];
+            if overlap.len() > cand_head.len() {
+                continue;
+            }
+            if cand_head.starts_with(overlap) {
+                let overlap_chars = overlap.chars().count();
+                let abs_pos = tail_base + rel_idx;
+                let starts_on_boundary = abs_pos == 0
+                    || acc[..abs_pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_overlap_start_boundary);
+                let ends_on_boundary = overlap
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphanumeric())
+                    || cand[overlap.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c.is_whitespace() || !c.is_alphanumeric());
+                if overlap_chars >= 4
+                    || (overlap_chars >= 2 && starts_on_boundary && ends_on_boundary)
+                {
+                    return Some((overlap_chars, &cand[overlap.len()..]));
+                }
+            }
+        }
+        None
+    };
+
+    match (
+        best_for(frag),
+        if check_trimmed {
+            best_for(trimmed)
+        } else {
+            None
+        },
+    ) {
+        (Some((l1, r1)), Some((l2, r2))) => {
+            if l2 > l1 {
+                r2
+            } else {
+                r1
+            }
+        }
+        (Some((_, r)), None) | (None, Some((_, r))) => r,
+        (None, None) => frag,
+    }
+}
+
+const STANDALONE_SEAM_WORDS: &[&str] = &[
+    "a", "about", "across", "after", "again", "against", "all", "always", "an", "and", "any",
+    "are", "around", "as", "at", "back", "be", "because", "been", "before", "being", "between",
+    "but", "by", "can", "could", "did", "do", "does", "down", "each", "every", "for", "from",
+    "had", "has", "have", "he", "her", "here", "him", "his", "how", "i", "if", "in", "into", "is",
+    "it", "its", "just", "like", "may", "me", "might", "more", "most", "must", "my", "never", "no",
+    "nor", "not", "now", "of", "off", "on", "one", "only", "onto", "or", "our", "out", "over",
+    "said", "she", "should", "so", "some", "still", "than", "that", "the", "their", "them", "then",
+    "there", "these", "they", "this", "those", "through", "to", "too", "two", "under", "until",
+    "up", "us", "very", "was", "we", "were", "what", "when", "where", "which", "while", "who",
+    "why", "will", "with", "would", "yet", "you", "your",
+];
+
+fn prose_seam_separator(acc: &str, next: &str) -> Option<&'static str> {
+    if acc.ends_with(char::is_whitespace) || next.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let prev_ch = acc.chars().next_back()?;
+    let next_ch = next.chars().next()?;
+
+    if matches!(prev_ch, '"' | '\u{201d}') && matches!(next_ch, '"' | '\u{201c}') {
+        return Some("\n\n");
+    }
+    if matches!(
+        prev_ch,
+        '.' | '!' | '?' | ',' | ';' | ':' | '"' | '\u{201d}'
+    ) && (next_ch.is_alphanumeric() || matches!(next_ch, '"' | '\u{201c}' | '\'' | '\u{2018}'))
+    {
+        return Some(" ");
+    }
+    if prev_ch.is_alphabetic() && next_ch.is_alphabetic() {
+        if next_ch.is_uppercase() {
+            return Some(" ");
+        }
+        let trailing_word = acc
+            .rsplit(|c: char| !c.is_alphabetic())
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if STANDALONE_SEAM_WORDS
+            .binary_search(&trailing_word.as_str())
+            .is_ok()
+        {
+            return Some(" ");
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod stitch_prose_tests {
+    use super::*;
+
+    #[test]
+    fn stitches_playtest_overlap_and_spacing_seams_cleanly() {
+        // Playtest 1.1: duplicated quoted dialogue opener at fragment boundary.
+        let s1 = stitch_prose_fragments(&[
+            "Her good rag was in the pocket she'd rolled across on the way down.\n\n\"Ballpark,\" she".into(),
+            "\"Ballpark,\" she said, \"is B.\"".into(),
+        ]);
+        assert_eq!(
+            s1,
+            "Her good rag was in the pocket she'd rolled across on the way down.\n\n\"Ballpark,\" she said, \"is B.\""
+        );
+
+        // Playtest 1.2: missing space after trailing standalone word "were".
+        let s2 = stitch_prose_fragments(&[
+            "her voice had gone flat and quick the way it went when the numbers were".into(),
+            "bad.\n\n\"You're sure".into(),
+        ]);
+        assert_eq!(
+            s2,
+            "her voice had gone flat and quick the way it went when the numbers were bad.\n\n\"You're sure"
+        );
+
+        // Playtest 2.1: duplicated long clause + empty reasoning fragments before it.
+        let s3 = stitch_prose_fragments(&[
+            "".into(),
+            "".into(),
+            "so at least that was one problem retired.\n\nDace\u{2019}s intercom had gone quiet in the way of a".into(),
+            "Dace\u{2019}s intercom had gone quiet in the way of a man putting his hand over the mouthpiece".into(),
+        ]);
+        assert_eq!(
+            s3,
+            "so at least that was one problem retired.\n\nDace\u{2019}s intercom had gone quiet in the way of a man putting his hand over the mouthpiece"
+        );
+    }
+
+    #[test]
+    fn preserves_mid_word_splits_and_separates_adjacent_dialogue_or_capital_starts() {
+        assert!(STANDALONE_SEAM_WORDS.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(
+            stitch_prose_fragments(&["She inter".into(), "rupted him cleanly.".into()]),
+            "She interrupted him cleanly."
+        );
+        assert_eq!(
+            stitch_prose_fragments(&["".into(), "Hello".into(), "".into(), " world.".into()]),
+            "Hello world."
+        );
+        assert_eq!(
+            stitch_prose_fragments(&["\"First.\"".into(), "\"Second.\"".into()]),
+            "\"First.\"\n\n\"Second.\""
+        );
+        assert_eq!(
+            stitch_prose_fragments(&["Wait.".into(), "Next sentence.".into()]),
+            "Wait. Next sentence."
+        );
+        assert_eq!(
+            stitch_prose_fragments(&["She checked the".into(), "latch twice.".into()]),
+            "She checked the latch twice."
+        );
     }
 }

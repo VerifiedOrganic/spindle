@@ -1745,11 +1745,12 @@ fn build_decoupled_extraction_prompt(
             "  \"beats\": [{{\"beat_type\": \"...\", \"summary\": \"...\"}}],\n",
             "  \"continuity_notes\": [\"optional notes\"]\n",
             "}}\n\n",
-            "Rules:\n",
+            "- Rules:\n",
             "- Return a single valid JSON object only, with no markdown fences and no surrounding commentary.\n",
             "- Use only the allowed character_ids above; never invent character IDs.\n",
             "- Use empty arrays [] instead of null when a list has no updates.\n",
-            "- Keep `summary` factual and non-explicit so downstream non-explicit chapter overviews stay safe.\n\n",
+            "- Keep `summary` factual and non-explicit so downstream non-explicit chapter overviews stay safe.\n",
+            "- Keep each entry concise so the full JSON fits comfortably in one response, and always include 1-4 concrete structural beats for the scene.\n\n",
             "Accepted scene prose:\n{}\n"
         ),
         book_number,
@@ -1760,6 +1761,90 @@ fn build_decoupled_extraction_prompt(
         allowed_characters,
         prose
     )
+}
+
+fn handle_empty_or_push_fragment(
+    fragments: &mut Vec<String>,
+    output: String,
+    truncated: bool,
+    empty_truncated_rounds: &mut usize,
+    stage: &str,
+    chapter_number: i32,
+    scene_order: i32,
+) -> Result<bool> {
+    if output.trim().is_empty() && truncated {
+        *empty_truncated_rounds += 1;
+        if *empty_truncated_rounds >= 2 {
+            anyhow::bail!(
+                "{stage} output for chapter {chapter_number} scene {scene_order} was empty after \
+                 hitting max_tokens twice (likely consumed by hidden reasoning tokens; raise \
+                 max_tokens or disable thinking on this route)"
+            );
+        }
+        return Ok(true);
+    }
+    *empty_truncated_rounds = 0;
+    if !output.is_empty() {
+        fragments.push(output);
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_decoupled_extract_round(
+    client: &McpHarnessClient,
+    extract_route: &DraftRouteBinding,
+    extract_rating: Option<String>,
+    project_id: &str,
+    scene_id: Option<String>,
+    run_id: Option<String>,
+    extract_prompt: &str,
+    extract_hash: &str,
+    prior_output: &str,
+) -> Result<(String, bool)> {
+    if prior_output.trim().is_empty() {
+        let resp = client
+            .test_agent(&TestAgentInput {
+                agent_id: extract_route.agent_id.clone(),
+                test_prompt: Some(extract_prompt.to_string()),
+                route: Some(extract_route.route_name.clone()),
+                rating: extract_rating,
+                project_id: Some(project_id.to_string()),
+                book_id: None,
+                chapter_id: None,
+                scene_id,
+                run_id,
+                prompt_template_id: Some(
+                    HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID.to_string(),
+                ),
+                prompt_version: Some(HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_VERSION.to_string()),
+                context_packet_hash: Some(extract_hash.to_string()),
+            })
+            .await
+            .context("decoupled continuity extraction failed")?;
+        Ok((resp.output, resp.truncated))
+    } else {
+        let resp = client
+            .continue_generation(&ContinueGenerationInput {
+                route: extract_route.route_name.clone(),
+                original_prompt: extract_prompt.to_string(),
+                prior_output: prior_output.to_string(),
+                rating: extract_rating,
+                project_id: Some(project_id.to_string()),
+                book_id: None,
+                chapter_id: None,
+                scene_id,
+                run_id,
+                prompt_template_id: Some(
+                    HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID.to_string(),
+                ),
+                prompt_version: Some(HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_VERSION.to_string()),
+                context_packet_hash: Some(extract_hash.to_string()),
+            })
+            .await
+            .context("decoupled continuity extraction continuation failed")?;
+        Ok((resp.output, resp.truncated))
+    }
 }
 
 async fn ensure_decoupled_scene_package_ready(
@@ -1775,8 +1860,10 @@ async fn ensure_decoupled_scene_package_ready(
     let context_packet_hash = compute_prompt_packet_hash(&artifact.prompt);
 
     if artifact.plain_text_prose.is_none() {
+        let mut empty_truncated_rounds = 0usize;
         for _ in 0..MAX_GENERATION_ROUNDS {
-            if artifact.completion_fragments.is_empty() {
+            let current_prose = artifact.combined_prose();
+            if current_prose.trim().is_empty() {
                 let response = client
                     .test_agent(&TestAgentInput {
                         agent_id: artifact.agent_id.clone(),
@@ -1810,15 +1897,35 @@ async fn ensure_decoupled_scene_package_ready(
                 artifact.generation_id = response.generation_id;
                 artifact.generation_agent_id = response.generation_agent_id;
                 artifact.generation_output_sha256 = response.generation_output_sha256;
-                artifact.completion_fragments.push(response.output);
                 artifact.truncated = response.truncated;
-                artifact_store.save_json(artifact_path, artifact)?;
+                match handle_empty_or_push_fragment(
+                    &mut artifact.completion_fragments,
+                    response.output,
+                    response.truncated,
+                    &mut empty_truncated_rounds,
+                    "draft",
+                    artifact.chapter_number,
+                    artifact.scene_order,
+                ) {
+                    Ok(true) => {
+                        artifact_store.save_json(artifact_path, artifact)?;
+                        continue;
+                    }
+                    Ok(false) => {
+                        artifact_store.save_json(artifact_path, artifact)?;
+                    }
+                    Err(error) => {
+                        artifact.last_parse_error = Some(error.to_string());
+                        artifact_store.save_json(artifact_path, artifact)?;
+                        return Err(error);
+                    }
+                }
             } else if artifact.truncated {
                 let response = client
                     .continue_generation(&ContinueGenerationInput {
                         route: artifact.route_name.clone(),
                         original_prompt: artifact.prompt.clone(),
-                        prior_output: artifact.combined_output(),
+                        prior_output: current_prose,
                         rating: artifact.rating.clone(),
                         project_id: Some(state.project_id.clone()),
                         book_id: None,
@@ -1838,13 +1945,33 @@ async fn ensure_decoupled_scene_package_ready(
                 artifact.generation_id = response.generation_id;
                 artifact.generation_agent_id = response.generation_agent_id;
                 artifact.generation_output_sha256 = response.generation_output_sha256;
-                artifact.completion_fragments.push(response.output);
                 artifact.truncated = response.truncated;
-                artifact_store.save_json(artifact_path, artifact)?;
+                match handle_empty_or_push_fragment(
+                    &mut artifact.completion_fragments,
+                    response.output,
+                    response.truncated,
+                    &mut empty_truncated_rounds,
+                    "draft continuation",
+                    artifact.chapter_number,
+                    artifact.scene_order,
+                ) {
+                    Ok(true) => {
+                        artifact_store.save_json(artifact_path, artifact)?;
+                        continue;
+                    }
+                    Ok(false) => {
+                        artifact_store.save_json(artifact_path, artifact)?;
+                    }
+                    Err(error) => {
+                        artifact.last_parse_error = Some(error.to_string());
+                        artifact_store.save_json(artifact_path, artifact)?;
+                        return Err(error);
+                    }
+                }
             }
 
             if !artifact.truncated {
-                let prose = strip_optional_prose_fence(&artifact.combined_output());
+                let prose = strip_optional_prose_fence(&artifact.combined_prose());
                 if prose.trim().is_empty() {
                     artifact.last_parse_error =
                         Some("decoupled draft output was empty".to_string());
@@ -1891,46 +2018,78 @@ async fn ensure_decoupled_scene_package_ready(
         &prose,
     );
     let extract_hash = compute_prompt_packet_hash(&extract_prompt);
-    let extract_response = client
-        .test_agent(&TestAgentInput {
-            agent_id: extract_route.agent_id.clone(),
-            test_prompt: Some(extract_prompt),
-            route: Some(extract_route.route_name.clone()),
-            rating: extract_route
-                .rating
-                .clone()
-                .or_else(|| artifact.rating.clone()),
-            project_id: Some(state.project_id.clone()),
-            book_id: None,
-            chapter_id: None,
-            scene_id: scene.scene_id.clone(),
-            run_id,
-            prompt_template_id: Some(
-                HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID.to_string(),
-            ),
-            prompt_version: Some(HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_VERSION.to_string()),
-            context_packet_hash: Some(extract_hash),
-        })
-        .await
-        .context("decoupled continuity extraction failed")?;
+    let extract_rating = extract_route
+        .rating
+        .clone()
+        .or_else(|| artifact.rating.clone());
+
+    let mut extract_fragments: Vec<String> = Vec::new();
+    let mut extract_truncated = true;
+    let mut empty_extract_rounds = 0usize;
+    for _ in 0..MAX_GENERATION_ROUNDS {
+        let prior_output = extract_fragments.concat();
+        let (output, truncated) = dispatch_decoupled_extract_round(
+            client,
+            &extract_route,
+            extract_rating.clone(),
+            &state.project_id,
+            scene.scene_id.clone(),
+            run_id.clone(),
+            &extract_prompt,
+            &extract_hash,
+            &prior_output,
+        )
+        .await?;
+        extract_truncated = truncated;
+        match handle_empty_or_push_fragment(
+            &mut extract_fragments,
+            output,
+            truncated,
+            &mut empty_extract_rounds,
+            "continuity extraction",
+            artifact.chapter_number,
+            artifact.scene_order,
+        ) {
+            Ok(true) => continue,
+            Ok(false) => {
+                if !extract_truncated {
+                    break;
+                }
+            }
+            Err(error) => {
+                artifact.extraction_last_error = Some(error.to_string());
+                artifact_store.save_json(artifact_path, artifact)?;
+                return Err(error);
+            }
+        }
+    }
+    if extract_truncated {
+        let msg = format!(
+            "continuity extraction for chapter {} scene {} remained truncated after {} rounds \
+             (draft prose preserved)",
+            artifact.chapter_number, artifact.scene_order, MAX_GENERATION_ROUNDS
+        );
+        artifact.extraction_last_error = Some(msg.clone());
+        artifact_store.save_json(artifact_path, artifact)?;
+        anyhow::bail!("{msg}");
+    }
+    let raw_extraction = extract_fragments.concat();
 
     // Note: intentionally preserve Pass-1 generation_id/agent/sha256 receipt
     // on `artifact` so saving the scene binds to the prose draft pass.
-    match parse_model_json::<DecoupledSceneExtraction>(&extract_response.output).and_then(
-        |extracted| {
-            let package = GeneratedScenePackage {
-                full_text: prose.clone(),
-                summary: extracted.summary,
-                tone: extracted.tone,
-                character_states: extracted.character_states,
-                canonical_facts: extracted.canonical_facts,
-                relationship_updates: extracted.relationship_updates,
-                beats: extracted.beats,
-                continuity_notes: extracted.continuity_notes,
-            };
-            validate_scene_package(&package, scene)
-        },
-    ) {
+    match parse_model_json::<DecoupledSceneExtraction>(&raw_extraction).and_then(|extracted| {
+        let package = GeneratedScenePackage {
+            full_text: prose.clone(),
+            summary: extracted.summary,
+            tone: extracted.tone,
+            character_states: extracted.character_states,
+            canonical_facts: extracted.canonical_facts,
+            relationship_updates: extracted.relationship_updates,
+            beats: extracted.beats,
+            continuity_notes: extracted.continuity_notes,
+        };
+        validate_scene_package(&package, scene)
+    }) {
         Ok(package) => {
             artifact.package = Some(package);
             artifact.extraction_last_error = None;
@@ -2304,7 +2463,11 @@ fn assemble_decoupled_prose_prompt(
             .filter(|g| !g.is_empty())
             .collect();
         if !goals.is_empty() {
-            let _ = writeln!(out, "- POV drive: {}", goals.join("; "));
+            let _ = writeln!(
+                out,
+                "- POV drive: {} (character-level goal; defer to Scene objective below if already achieved)",
+                goals.join("; ")
+            );
         }
         let emo_parts: Vec<String> = pov
             .emotional_state
@@ -2559,7 +2722,7 @@ fn assemble_decoupled_prose_prompt(
                 .join("\n");
             let _ = writeln!(
                 out,
-                "Voice anchor ({} — cadence/tone reference ONLY, NOT canon):\n{quoted}\n",
+                "Voice anchor ({} — cadence/tone reference ONLY, NOT canon; match rhythm and voice, do NOT copy props, plot beats, or lines of dialogue):\n{quoted}\n",
                 sample.speaker.trim()
             );
         }
@@ -4500,8 +4663,58 @@ mod tests {
         assert!(prompt.contains("character:dave, character:ricky"));
         assert!(prompt.contains("location:vegas-strip"));
         assert!(prompt.contains("\"summary\":"));
+        assert!(prompt.contains("1-4 concrete structural beats"));
         assert!(prompt.contains("Dave slammed the briefcase shut."));
         assert!(!prompt.contains("\"full_text\":"));
+    }
+
+    #[test]
+    fn empty_truncated_round_retries_once_then_fails_with_reasoning_guidance() {
+        let mut fragments = Vec::new();
+        let mut empty_rounds = 0usize;
+
+        let retry = handle_empty_or_push_fragment(
+            &mut fragments,
+            "".to_string(),
+            true,
+            &mut empty_rounds,
+            "draft",
+            2,
+            1,
+        )
+        .expect("first empty truncated response requests retry");
+        assert!(retry);
+        assert!(fragments.is_empty(), "must not push empty fragment");
+        assert_eq!(empty_rounds, 1);
+
+        let err = handle_empty_or_push_fragment(
+            &mut fragments,
+            "   ".to_string(),
+            true,
+            &mut empty_rounds,
+            "draft",
+            2,
+            1,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("hidden reasoning tokens"), "{msg}");
+        assert!(msg.contains("disable thinking"), "{msg}");
+
+        // Non-empty fragment resets the consecutive empty counter and stitches cleanly.
+        let retry_non_empty = handle_empty_or_push_fragment(
+            &mut fragments,
+            "\"Ballpark,\" she".to_string(),
+            true,
+            &mut empty_rounds,
+            "draft",
+            2,
+            1,
+        )
+        .unwrap();
+        assert!(!retry_non_empty);
+        assert_eq!(empty_rounds, 0);
+        assert_eq!(fragments, vec!["\"Ballpark,\" she".to_string()]);
     }
 
     #[test]

@@ -1497,22 +1497,14 @@ impl SqliteSpindleService {
             .repository
             .list_scenes_by_chapter_and_branch(&chapter.id, &branch_id)
             .await?;
+        let scenes_with_facts = self
+            .scene_ids_with_active_canonical_facts(&input.project_id, &branch_id)
+            .await?;
         let scene_entries = scenes
             .into_iter()
-            .map(|s| spindle_core::models::SceneSpineEntry {
-                scene_id: s.id,
-                scene_order: s.scene_order,
-                word_count: s.full_text.split_whitespace().count(),
-                summary_first_line: s.summary.lines().next().unwrap_or("").to_string(),
-                has_canonical_facts: false, // Set in a later commit that joins canonical_fact.
-                content_rating: match s.content_rating.as_str() {
-                    "General" => spindle_core::models::ContentRating::General,
-                    "Teen" => spindle_core::models::ContentRating::Teen,
-                    "Mature" => spindle_core::models::ContentRating::Mature,
-                    "Explicit" => spindle_core::models::ContentRating::Explicit,
-                    _ => spindle_core::models::ContentRating::General,
-                },
-                tone: s.tone,
+            .map(|s| {
+                let has_facts = scenes_with_facts.contains(&s.id);
+                scene_spine_entry(s, has_facts)
             })
             .collect();
         Ok(ListChapterScenesOutput {
@@ -1596,6 +1588,9 @@ impl SqliteSpindleService {
                 .ok_or_else(|| anyhow::anyhow!("book not found"))?
         };
         let chapters = self.repository.list_chapters_by_book(&book.id).await?;
+        let scenes_with_facts = self
+            .scene_ids_with_active_canonical_facts(&input.project_id, &branch_id)
+            .await?;
         let mut chapter_entries = Vec::with_capacity(chapters.len());
         for ch in chapters {
             // Same branch-scoped spine predicate as `list_chapter_scenes` —
@@ -1611,20 +1606,9 @@ impl SqliteSpindleService {
                 scene_count: scenes.len(),
                 scenes: scenes
                     .into_iter()
-                    .map(|s| spindle_core::models::SceneSpineEntry {
-                        scene_id: s.id,
-                        scene_order: s.scene_order,
-                        word_count: s.full_text.split_whitespace().count(),
-                        summary_first_line: s.summary.lines().next().unwrap_or("").to_string(),
-                        has_canonical_facts: false,
-                        content_rating: match s.content_rating.as_str() {
-                            "General" => spindle_core::models::ContentRating::General,
-                            "Teen" => spindle_core::models::ContentRating::Teen,
-                            "Mature" => spindle_core::models::ContentRating::Mature,
-                            "Explicit" => spindle_core::models::ContentRating::Explicit,
-                            _ => spindle_core::models::ContentRating::General,
-                        },
-                        tone: s.tone,
+                    .map(|s| {
+                        let has_facts = scenes_with_facts.contains(&s.id);
+                        scene_spine_entry(s, has_facts)
                     })
                     .collect(),
             });
@@ -1985,5 +1969,49 @@ impl SqliteSpindleService {
             scene_id: input.scene_id,
             markers: summaries,
         })
+    }
+
+    async fn scene_ids_with_active_canonical_facts(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let facts = self
+            .repository
+            .list_canonical_facts_by_project_and_branch(project_id, branch_id)
+            .await?;
+        let mut scene_ids = std::collections::HashSet::new();
+        for fact in facts {
+            if fact.superseded_by.is_none() {
+                if let Some(id) = fact.scene_id {
+                    scene_ids.insert(id);
+                }
+                if let Some(id) = fact.source_scene_id {
+                    scene_ids.insert(id);
+                }
+            }
+        }
+        Ok(scene_ids)
+    }
+}
+
+fn scene_spine_entry(
+    s: crate::sqlite::records::Scene,
+    has_canonical_facts: bool,
+) -> spindle_core::models::SceneSpineEntry {
+    spindle_core::models::SceneSpineEntry {
+        scene_id: s.id,
+        scene_order: s.scene_order,
+        word_count: s.full_text.split_whitespace().count(),
+        summary_first_line: s.summary.lines().next().unwrap_or("").to_string(),
+        has_canonical_facts,
+        content_rating: match s.content_rating.as_str() {
+            "General" => spindle_core::models::ContentRating::General,
+            "Teen" => spindle_core::models::ContentRating::Teen,
+            "Mature" => spindle_core::models::ContentRating::Mature,
+            "Explicit" => spindle_core::models::ContentRating::Explicit,
+            _ => spindle_core::models::ContentRating::General,
+        },
+        tone: s.tone,
     }
 }
