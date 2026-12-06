@@ -4098,7 +4098,8 @@ fn canon_mine_output_contract() -> &'static str {
      - arc_milestone_reached: character_arc_id, milestone_label, reached_at\n\
      - quantity_change: subject_table (\"character\"), subject_id (exact bracketed id from Cast of the character who HOLDS/OWNS the balance or rank, never null), measure (exact declared measure), state: {\"amount\"?: number, \"unit\"?: string, \"band\"?: string, \"change_reason\"?: string}\n\
      - entity_candidate: kind (character|location|term) + the create tool's input\n\
-     Never emit null or a character name like \"[Fen]\" or \"FEN\" for character_id or subject_id — always copy the literal character:... ID string from inside the brackets in Cast."
+     Never emit null or a character name like \"[Fen]\" or \"FEN\" for character_id or subject_id — always copy the literal character:... ID string from inside the brackets in Cast. \
+     Never emit entity_candidate for a character already listed in Cast, and never emit synthetic placeholder IDs like PENDING_ENTITY_CREATE_*."
 }
 
 /// Assemble the full mining prompt from the header/instructions, the scene

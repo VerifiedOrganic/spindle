@@ -18,43 +18,107 @@ impl SqliteSpindleService {
         project_id: &str,
         scene_id: &str,
     ) -> Result<String> {
-        use spindle_core::voice::{VoiceDriftCharacter, character_present_in_scene};
+        use spindle_core::voice::character_present_with_aliases;
 
         let scene = self.repository.get_scene(scene_id).await?;
         let active_branch = self.repository.get_active_branch(project_id).await?;
         let cursor =
             crate::format::story_index(scene.book_number, scene.chapter_number, scene.scene_order);
 
-        // Present cast (deterministic by id). Every project character whose name
-        // appears in the prose.
         let all_characters = self
             .repository
             .list_characters_by_project(project_id)
             .await?;
-        let mut present: Vec<&crate::sqlite::records::Character> = all_characters
-            .iter()
-            .filter(|character| {
-                character_present_in_scene(
-                    &scene.full_text,
-                    &VoiceDriftCharacter {
-                        id: character.id.clone(),
-                        name: character.name.clone(),
-                    },
-                )
-            })
-            .collect();
-        present.sort_by(|a, b| a.id.cmp(&b.id));
-        let present_ids: Vec<String> = present.iter().map(|c| c.id.clone()).collect();
-
-        let pov_character_id = self
+        let chapter_plan = self
             .repository
             .list_chapter_plans_by_project(project_id)
             .await?
             .into_iter()
             .find(|plan| {
                 plan.book_number == scene.book_number && plan.chapter_number == scene.chapter_number
+            });
+        let pov_character_id = chapter_plan
+            .as_ref()
+            .and_then(|plan| plan.pov_character_id.clone());
+        let planned_scene_character_ids: std::collections::BTreeSet<String> = chapter_plan
+            .as_ref()
+            .and_then(|plan| {
+                plan.scenes
+                    .iter()
+                    .find(|planned| planned.scene_order == scene.scene_order)
             })
-            .and_then(|plan| plan.pov_character_id);
+            .map(|planned| planned.character_ids.iter().cloned().collect())
+            .unwrap_or_default();
+
+        // Count case-insensitive first/last name tokens so unique forenames
+        // (e.g. "Fen" for "Fen Orlov") resolve reliably even when prose omits surnames.
+        let mut first_token_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut last_token_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for character in &all_characters {
+            let trimmed = character.name.trim();
+            if let Some(first) = trimmed.split_whitespace().next()
+                && first.len() >= 3
+            {
+                *first_token_counts
+                    .entry(first.to_ascii_lowercase())
+                    .or_insert(0) += 1;
+            }
+            if let Some(last) = trimmed.split_whitespace().last()
+                && last.len() >= 3
+            {
+                *last_token_counts
+                    .entry(last.to_ascii_lowercase())
+                    .or_insert(0) += 1;
+            }
+        }
+
+        // Present cast (deterministic by id): full name, unique forename/surname,
+        // character aliases, chapter POV, or planned scene cast.
+        let mut present: Vec<&crate::sqlite::records::Character> = all_characters
+            .iter()
+            .filter(|character| {
+                if pov_character_id.as_deref() == Some(character.id.as_str())
+                    || planned_scene_character_ids.contains(&character.id)
+                {
+                    return true;
+                }
+                let trimmed = character.name.trim();
+                let mut aliases: Vec<String> = Vec::new();
+                if !trimmed.is_empty() {
+                    aliases.push(trimmed.to_string());
+                }
+                for alias in &character.aliases {
+                    if !alias.trim().is_empty() {
+                        aliases.push(alias.clone());
+                    }
+                }
+                if let Some(first) = trimmed.split_whitespace().next()
+                    && first.len() >= 3
+                    && first_token_counts
+                        .get(&first.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        == 1
+                {
+                    aliases.push(first.to_string());
+                }
+                if let Some(last) = trimmed.split_whitespace().last()
+                    && last.len() >= 3
+                    && last_token_counts
+                        .get(&last.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0)
+                        == 1
+                {
+                    aliases.push(last.to_string());
+                }
+                character_present_with_aliases(&scene.full_text, &aliases)
+            })
+            .collect();
+        present.sort_by(|a, b| a.id.cmp(&b.id));
+        let present_ids: Vec<String> = present.iter().map(|c| c.id.clone()).collect();
 
         let mut digest = MineDigest {
             cast: present
