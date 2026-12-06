@@ -2354,10 +2354,10 @@ struct BuiltScenePrompt {
 }
 
 fn format_extraction_evolving_fact_keys(
-    scene_context: &crate::mcp::SceneContextEnvelope,
+    canonical_facts: &[spindle_core::models::CanonicalFactReadModel],
 ) -> Vec<String> {
     let mut by_key = std::collections::BTreeMap::<String, String>::new();
-    for fact in &scene_context.canonical_facts {
+    for fact in canonical_facts {
         if fact.scope != "evolving" {
             continue;
         }
@@ -2543,7 +2543,8 @@ async fn build_scene_prompt(
 
     let extraction_cast_roster = format_extraction_cast_roster(scene, &scene_context);
     let extraction_location_label = format_extraction_location_label(scene, &scene_context);
-    let extraction_evolving_fact_keys = format_extraction_evolving_fact_keys(&scene_context);
+    let extraction_evolving_fact_keys =
+        format_extraction_evolving_fact_keys(&briefing.canonical_facts);
 
     if state.uses_decoupled_prose() {
         let prompt = assemble_decoupled_prose_prompt(
@@ -4068,7 +4069,6 @@ mod tests {
     ) -> SceneContextEnvelope {
         SceneContextEnvelope {
             hard_constraints: Vec::new(),
-            canonical_facts: Vec::new(),
             standards: "house standards".to_string(),
             novel: SceneContextNovelLayer {
                 reader_contract: ReaderContract {
@@ -5486,9 +5486,8 @@ mod tests {
         assert!(extract_prompt.contains("Existing evolving canonical_fact keys"));
         assert!(extract_prompt.contains("fen_fuel_cores (current: 1)"));
 
-        envelope
-            .canonical_facts
-            .push(spindle_core::models::CanonicalFactReadModel {
+        let canonical_facts = vec![
+            spindle_core::models::CanonicalFactReadModel {
                 canonical_fact_id: "canonical_fact:1".to_string(),
                 subject_table: "project".to_string(),
                 subject_id: None,
@@ -5502,10 +5501,8 @@ mod tests {
                 scope: "evolving".to_string(),
                 valid_from: None,
                 valid_until: None,
-            });
-        envelope
-            .canonical_facts
-            .push(spindle_core::models::CanonicalFactReadModel {
+            },
+            spindle_core::models::CanonicalFactReadModel {
                 canonical_fact_id: "canonical_fact:2".to_string(),
                 subject_table: "project".to_string(),
                 subject_id: None,
@@ -5519,8 +5516,9 @@ mod tests {
                 scope: "invariant".to_string(),
                 valid_from: None,
                 valid_until: None,
-            });
-        let keys = format_extraction_evolving_fact_keys(&envelope);
+            },
+        ];
+        let keys = format_extraction_evolving_fact_keys(&canonical_facts);
         assert_eq!(keys, vec!["fen_fuel_cores (current: 2)"]);
     }
 }

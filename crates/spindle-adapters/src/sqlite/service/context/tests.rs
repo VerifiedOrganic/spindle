@@ -5594,4 +5594,113 @@ mod secret_knowledge_gating {
                 .any(|o| o.text.contains("LOCKER_EXPLICIT_SECRET"))
         );
     }
+
+    #[tokio::test]
+    async fn get_chapter_briefing_surfaces_project_wide_evolving_canonical_facts() {
+        use spindle_core::models::{
+            CanonicalFactEntry, CanonicalFactScope, CommitSceneChangesInput,
+            GetChapterBriefingInput,
+        };
+
+        let (_tmp, svc) = fresh_service().await;
+        let proj = svc
+            .create_project(CreateProjectInput {
+                name: "BriefingEvolvingFacts".into(),
+                project_type: "serial".into(),
+                genre: "litrpg".into(),
+                reader_contract: ReaderContract {
+                    promise: "Track fuel cores across chapters.".into(),
+                    style_notes: Vec::new(),
+                    boundaries: Vec::new(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let fen = make_character(&svc, &proj.project_id, "Fen Orlov").await;
+        let loc = svc
+            .create_location(CreateLocationInput {
+                project_id: proj.project_id.clone(),
+                name: "Gantry Four".into(),
+                kind: "gantry".into(),
+                realm: None,
+                summary: "Repair gantry".into(),
+                initial_state: Default::default(),
+            })
+            .await
+            .unwrap();
+
+        let sc1 = svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                chapter_id: None,
+                scene_order: 1,
+                full_text: "Fen racked four fuel cores.".into(),
+                summary: "Fen holds four cores.".into(),
+                content_rating: ContentRating::General,
+                tone: None,
+                location_id: Some(loc.location_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        svc.commit_scene_changes(CommitSceneChangesInput {
+            project_id: proj.project_id.clone(),
+            scene_id: sc1.scene_id,
+            character_states: Vec::new(),
+            canonical_facts: vec![CanonicalFactEntry {
+                fact_type: Some("inventory".into()),
+                key: Some("fuel_cores".into()),
+                value: Some("4".into()),
+                subject_table: None,
+                subject_id: None,
+                predicate: None,
+                value_kind: None,
+                value_text: None,
+                value_number: None,
+                value_unit: None,
+                value_json: None,
+                aliases: Vec::new(),
+                scope: Some(CanonicalFactScope::Evolving),
+                valid_from: None,
+                valid_until: None,
+                context: None,
+                supersedes_fact_id: None,
+            }],
+            relationship_updates: Vec::new(),
+            accept_world_rule_risks: false,
+            accept_continuity_risks: false,
+            continuity_gate: None,
+        })
+        .await
+        .unwrap();
+
+        let briefing = svc
+            .get_chapter_briefing(GetChapterBriefingInput {
+                project_id: proj.project_id,
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: Some(2),
+                character_ids: vec![fen],
+                location_id: Some(loc.location_id),
+                format: Some(ContextFormat::Markdown),
+                budget_tokens: Some(4000),
+                recent_chapter_limit: Some(5),
+                token_budget: Some(4000),
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            briefing
+                .canonical_facts
+                .iter()
+                .any(|f| f.predicate == "fuel_cores" && f.scope == "evolving"),
+            "expected project-wide evolving fact `fuel_cores` in briefing.canonical_facts, got: {:?}",
+            briefing.canonical_facts
+        );
+    }
 }

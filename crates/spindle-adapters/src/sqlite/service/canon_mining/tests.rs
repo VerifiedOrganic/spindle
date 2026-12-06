@@ -688,3 +688,94 @@ fn normalize_mined_cast_ids_resolves_unique_placeholders_and_spares_ambiguity() 
     normalize_mined_cast_ids("quantity_change", &mut p4, &ambiguous_chars);
     assert_eq!(p4["subject_id"], "Fen");
 }
+
+#[tokio::test]
+async fn build_mine_prompt_for_scene_includes_forename_only_and_planned_cast() {
+    use spindle_core::models::{
+        CharacterEmotionalProfileData, CharacterVoiceProfileData, ContentRating,
+        SaveSceneDraftInput,
+    };
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = svc
+        .create_project(CreateProjectInput {
+            name: "ForenameCastMine".into(),
+            project_type: "serial".into(),
+            genre: "litrpg".into(),
+            reader_contract: ReaderContract {
+                promise: "Sharp ledger tracking.".into(),
+                style_notes: vec![],
+                boundaries: vec![],
+            },
+        })
+        .await
+        .unwrap();
+
+    let mk_char = |name: &str, role: &str| CreateCharacterInput {
+        aliases: Vec::new(),
+        project_id: project.project_id.clone(),
+        name: name.to_string(),
+        summary: format!("{name} summary"),
+        role: role.to_string(),
+        realm: None,
+        voice_profile: CharacterVoiceProfileData {
+            tone: None,
+            vocabulary: Vec::new(),
+            sentence_structure: Vec::new(),
+            tics: Vec::new(),
+            forbidden_words: Vec::new(),
+            example_lines: Vec::new(),
+            established_in_scene_id: None,
+            updated_at: None,
+        },
+        emotional_profile: CharacterEmotionalProfileData {
+            base_emotions: std::collections::BTreeMap::new(),
+            suppressed: Vec::new(),
+            triggers: Vec::new(),
+            defense_mechanisms: Vec::new(),
+            flex_range: None,
+        },
+        initial_state: None,
+    };
+    let fen = svc
+        .create_character(mk_char("Fen Orlov", "protagonist"))
+        .await
+        .unwrap();
+    let vesper = svc
+        .create_character(mk_char("Vesper Kroll", "syndicate_broker"))
+        .await
+        .unwrap();
+
+    // Prose deliberately omits "Orlov" and "Fen Orlov" — uses only forename "Fen".
+    let saved = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            chapter_id: None,
+            scene_order: 1,
+            full_text: "Fen tendered two cores to Vesper Kroll behind the bolted hatch."
+                .to_string(),
+            summary: "Fen settled with Vesper.".into(),
+            content_rating: ContentRating::Explicit,
+            tone: None,
+            location_id: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let prompt = svc
+        .build_mine_prompt_for_scene(&project.project_id, &saved.scene_id)
+        .await
+        .unwrap();
+    assert!(prompt.contains(&format!(
+        "Fen Orlov [{}] (role: protagonist)",
+        fen.character_id
+    )));
+    assert!(prompt.contains(&format!(
+        "Vesper Kroll [{}] (role: syndicate_broker)",
+        vesper.character_id
+    )));
+    assert!(prompt.contains("PENDING_ENTITY_CREATE_*"));
+}
