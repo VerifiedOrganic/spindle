@@ -518,7 +518,7 @@ async fn mine_prompt_lists_all_declared_quantity_schemes_and_nested_state_contra
     assert!(prompt.contains("`seal_credits` (units: credit; bands: Unranked < Brass)"));
     assert!(prompt.contains(&nell));
     assert!(prompt.contains("state: {\"amount\""));
-    assert!(prompt.contains("Never emit null for character_id or subject_id"));
+    assert!(prompt.contains("always copy the literal character:... ID string"));
 }
 
 #[tokio::test]
@@ -634,4 +634,57 @@ async fn build_mine_prompt_for_scene_includes_cast_roles_and_chapter_pov() {
         quill.character_id
     )));
     assert!(prompt.contains("HOLDS/OWNS"));
+}
+
+#[test]
+fn normalize_mined_cast_ids_resolves_unique_placeholders_and_spares_ambiguity() {
+    use crate::sqlite::records::Character;
+
+    let now = chrono::Utc::now();
+    let mk_char = |id: &str, name: &str, aliases: Vec<&str>| Character {
+        id: id.to_string(),
+        project_id: "project:1".to_string(),
+        branch_id: "branch:1".to_string(),
+        name: name.to_string(),
+        normalized_name: name.to_ascii_lowercase(),
+        summary: String::new(),
+        role: "supporting".to_string(),
+        realm: None,
+        appearance: None,
+        notes: None,
+        created_at: now,
+        updated_at: now,
+        aliases: aliases.into_iter().map(str::to_string).collect(),
+    };
+
+    let fen = mk_char("character:01FEN", "Fen Orlov", vec!["Orlov"]);
+    let vesper = mk_char("character:01VESPER", "Vesper Kroll", vec![]);
+    let chars = vec![fen.clone(), vesper.clone()];
+
+    // Bracketed first name resolves uniquely.
+    let mut p1 = serde_json::json!({
+        "subject_table": "character",
+        "subject_id": "[Fen]",
+        "measure": "fuel_cores",
+        "state": { "amount": 2 }
+    });
+    normalize_mined_cast_ids("quantity_change", &mut p1, &chars);
+    assert_eq!(p1["subject_id"], "character:01FEN");
+
+    // Uppercase first name resolves uniquely on character_state.
+    let mut p2 = serde_json::json!({ "character_id": "FEN", "status": ["tired"] });
+    normalize_mined_cast_ids("character_state", &mut p2, &chars);
+    assert_eq!(p2["character_id"], "character:01FEN");
+
+    // Existing valid ID is untouched.
+    let mut p3 = serde_json::json!({ "subject_id": "character:01VESPER" });
+    normalize_mined_cast_ids("quantity_change", &mut p3, &chars);
+    assert_eq!(p3["subject_id"], "character:01VESPER");
+
+    // Ambiguous first name across two characters stays untouched (never guesses).
+    let fen2 = mk_char("character:02FEN", "Fen Kroll", vec![]);
+    let ambiguous_chars = vec![fen, fen2];
+    let mut p4 = serde_json::json!({ "subject_id": "Fen" });
+    normalize_mined_cast_ids("quantity_change", &mut p4, &ambiguous_chars);
+    assert_eq!(p4["subject_id"], "Fen");
 }

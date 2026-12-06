@@ -469,10 +469,10 @@ fn append_checkpoint_directives(
             continue;
         }
         let formatted = format_checkpoint_directive(end_chapter, body);
-        if existing
-            .iter()
-            .any(|item| parse_checkpoint_directive(item).1 == body || item == &formatted)
-        {
+        if existing.iter().any(|item| {
+            let (existing_ch, existing_body) = parse_checkpoint_directive(item);
+            existing_body == body && (existing_ch.is_none() || existing_ch == Some(end_chapter))
+        }) {
             continue;
         }
         existing.push(formatted);
@@ -810,6 +810,41 @@ mod tests {
                 "Run-level: keep telemetry consistent",
                 "Zero cells left until the reactor heist",
             ]
+        );
+    }
+
+    #[test]
+    fn append_checkpoint_directives_allows_auto_approval_advance_after_prior_checkpoints() {
+        let mut directives = vec!["Run-level rule".to_string()];
+        let auto_msg = "auto-approved under auto_advisory: 0 blocking findings".to_string();
+
+        assert_eq!(
+            append_checkpoint_directives(&mut directives, 1, std::slice::from_ref(&auto_msg)),
+            1
+        );
+        // Same-checkpoint duplicate is skipped.
+        assert_eq!(
+            append_checkpoint_directives(&mut directives, 1, std::slice::from_ref(&auto_msg)),
+            0
+        );
+        // Ch 2 adds an operator directive.
+        assert_eq!(
+            append_checkpoint_directives(&mut directives, 2, &["Manual Ch 3 fix".to_string()]),
+            1
+        );
+        // Ch 3 auto-approves with identical body text — MUST still record [After Ch 3] so
+        // Ch 2's manual directive expires before Ch 4.
+        assert_eq!(
+            append_checkpoint_directives(&mut directives, 3, &[auto_msg]),
+            1
+        );
+        assert_eq!(
+            active_directives_for_chapter(&directives, 3),
+            vec!["Run-level rule", "Manual Ch 3 fix"]
+        );
+        assert_eq!(
+            active_directives_for_chapter(&directives, 4),
+            vec!["Run-level rule"]
         );
     }
 }

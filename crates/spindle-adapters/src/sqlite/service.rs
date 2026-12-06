@@ -3620,6 +3620,87 @@ fn canon_drop_null(object: &mut serde_json::Map<String, serde_json::Value>, key:
     }
 }
 
+/// If a model emits a name/bracketed placeholder such as `"[Fen]"` or `"FEN"` instead of a
+/// valid `character:...` id on `quantity_change`, `character_state`, or `knowledge_learned`,
+/// replace it with the matching character's id ONLY when there is an unambiguous (unique) case-
+/// insensitive match on full name, aliases, or first name token. Ambiguous or unknown labels are
+/// left untouched rather than guessing.
+pub(super) fn normalize_mined_cast_ids(
+    delta_class: &str,
+    payload: &mut serde_json::Value,
+    characters: &[crate::sqlite::records::Character],
+) {
+    let field_name = match delta_class {
+        "quantity_change" => {
+            let is_character_subject = payload
+                .get("subject_table")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().eq_ignore_ascii_case("character"))
+                .unwrap_or(true);
+            if !is_character_subject {
+                return;
+            }
+            "subject_id"
+        }
+        "character_state" | "knowledge_learned" => "character_id",
+        _ => return,
+    };
+
+    let Some(raw_val) = payload
+        .get(field_name)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+    else {
+        return;
+    };
+    if raw_val.is_empty() || characters.iter().any(|c| c.id == raw_val) {
+        return;
+    }
+
+    let cleaned = raw_val
+        .trim_matches(|ch: char| ch == '[' || ch == ']' || ch == '<' || ch == '>')
+        .trim();
+    if cleaned.is_empty() {
+        return;
+    }
+
+    let resolve_unique = |predicate: &dyn Fn(&crate::sqlite::records::Character) -> bool| {
+        let mut matched: Option<&str> = None;
+        for character in characters {
+            if predicate(character) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(character.id.as_str());
+            }
+        }
+        matched.map(str::to_string)
+    };
+
+    let resolved = resolve_unique(&|c| c.name.trim().eq_ignore_ascii_case(cleaned))
+        .or_else(|| {
+            resolve_unique(&|c| {
+                c.aliases
+                    .iter()
+                    .any(|alias| alias.trim().eq_ignore_ascii_case(cleaned))
+            })
+        })
+        .or_else(|| {
+            resolve_unique(&|c| {
+                c.name
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|first| first.eq_ignore_ascii_case(cleaned))
+            })
+        });
+
+    if let Some(id) = resolved
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(field_name.to_string(), serde_json::Value::String(id));
+    }
+}
+
 fn validate_canon_delta(
     raw: &RawCanonDelta,
     scene_prose: &str,
@@ -4017,7 +4098,7 @@ fn canon_mine_output_contract() -> &'static str {
      - arc_milestone_reached: character_arc_id, milestone_label, reached_at\n\
      - quantity_change: subject_table (\"character\"), subject_id (exact bracketed id from Cast of the character who HOLDS/OWNS the balance or rank, never null), measure (exact declared measure), state: {\"amount\"?: number, \"unit\"?: string, \"band\"?: string, \"change_reason\"?: string}\n\
      - entity_candidate: kind (character|location|term) + the create tool's input\n\
-     Never emit null for character_id or subject_id when referring to a Cast member; always copy their exact bracketed id."
+     Never emit null or a character name like \"[Fen]\" or \"FEN\" for character_id or subject_id — always copy the literal character:... ID string from inside the brackets in Cast."
 }
 
 /// Assemble the full mining prompt from the header/instructions, the scene

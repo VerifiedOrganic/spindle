@@ -1551,6 +1551,7 @@ async fn load_or_create_scene_artifact(
     }
     artifact.extraction_cast_roster = built.extraction_cast_roster;
     artifact.extraction_location_label = built.extraction_location_label;
+    artifact.extraction_evolving_fact_keys = built.extraction_evolving_fact_keys;
     artifact.research_source_ids = source_ids;
     artifact.research_note_ids = note_ids;
     artifact.research_claim_ids = claim_ids;
@@ -1743,6 +1744,7 @@ fn build_decoupled_extraction_prompt(
     prose: &str,
     cast_roster: &[String],
     location_label: Option<&str>,
+    evolving_fact_keys: &[String],
 ) -> String {
     let allowed_location = location_label
         .map(str::trim)
@@ -1766,6 +1768,19 @@ fn build_decoupled_extraction_prompt(
             scene.character_ids.join(", ")
         )
     };
+    let evolving_keys_block = if evolving_fact_keys.is_empty() {
+        String::new()
+    } else {
+        let mut block = String::from(
+            "- Existing evolving canonical_fact keys (REUSE these exact key names with \"scope\": \"evolving\" whenever updating the same counter, balance, rank, thermal reading, timer, or status — do NOT invent synonym keys):\n",
+        );
+        for entry in evolving_fact_keys {
+            block.push_str("  - ");
+            block.push_str(entry);
+            block.push('\n');
+        }
+        block
+    };
     format!(
         concat!(
             "Extract structured Story Bible continuity changes from the finished scene prose below and return VALID JSON ONLY.\n",
@@ -1774,7 +1789,7 @@ fn build_decoupled_extraction_prompt(
             "- Book {}, Chapter {}, Scene {}\n",
             "- Content rating: {}\n",
             "- Allowed location: {}\n",
-            "{}\n",
+            "{}{}\n",
             "Output JSON schema:\n",
             "{{\n",
             "  \"summary\": \"string (1-3 non-explicit factual sentences describing plot events and state changes)\",\n",
@@ -1801,6 +1816,7 @@ fn build_decoupled_extraction_prompt(
         scene.content_rating.as_str(),
         allowed_location,
         allowed_characters_block,
+        evolving_keys_block,
         prose
     )
 }
@@ -2073,6 +2089,7 @@ async fn ensure_decoupled_scene_package_ready(
         &prose,
         &artifact.extraction_cast_roster,
         artifact.extraction_location_label.as_deref(),
+        &artifact.extraction_evolving_fact_keys,
     );
     let extract_rating = extract_route
         .rating
@@ -2333,6 +2350,37 @@ struct BuiltScenePrompt {
     prompt: String,
     extraction_cast_roster: Vec<String>,
     extraction_location_label: Option<String>,
+    extraction_evolving_fact_keys: Vec<String>,
+}
+
+fn format_extraction_evolving_fact_keys(
+    scene_context: &crate::mcp::SceneContextEnvelope,
+) -> Vec<String> {
+    let mut by_key = std::collections::BTreeMap::<String, String>::new();
+    for fact in &scene_context.canonical_facts {
+        if fact.scope != "evolving" {
+            continue;
+        }
+        let key = fact.predicate.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = fact
+            .value_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| fact.value_number.map(|n| n.to_string()));
+        let formatted = match value {
+            Some(val) if val.len() <= 48 && !val.contains('\n') => {
+                format!("{key} (current: {val})")
+            }
+            _ => key.to_string(),
+        };
+        by_key.entry(key.to_string()).or_insert(formatted);
+    }
+    by_key.into_values().take(24).collect()
 }
 
 fn format_extraction_cast_roster(
@@ -2423,6 +2471,7 @@ async fn build_scene_prompt(
             prompt,
             extraction_cast_roster: Vec::new(),
             extraction_location_label: None,
+            extraction_evolving_fact_keys: Vec::new(),
         });
     }
 
@@ -2494,6 +2543,7 @@ async fn build_scene_prompt(
 
     let extraction_cast_roster = format_extraction_cast_roster(scene, &scene_context);
     let extraction_location_label = format_extraction_location_label(scene, &scene_context);
+    let extraction_evolving_fact_keys = format_extraction_evolving_fact_keys(&scene_context);
 
     if state.uses_decoupled_prose() {
         let prompt = assemble_decoupled_prose_prompt(
@@ -2508,6 +2558,7 @@ async fn build_scene_prompt(
             prompt,
             extraction_cast_roster,
             extraction_location_label,
+            extraction_evolving_fact_keys,
         });
     }
 
@@ -2529,6 +2580,7 @@ async fn build_scene_prompt(
         prompt,
         extraction_cast_roster,
         extraction_location_label,
+        extraction_evolving_fact_keys,
     })
 }
 
@@ -4016,6 +4068,7 @@ mod tests {
     ) -> SceneContextEnvelope {
         SceneContextEnvelope {
             hard_constraints: Vec::new(),
+            canonical_facts: Vec::new(),
             standards: "house standards".to_string(),
             novel: SceneContextNovelLayer {
                 reader_contract: ReaderContract {
@@ -4895,6 +4948,7 @@ mod tests {
             "Dave slammed the briefcase shut.",
             &[],
             None,
+            &[],
         );
 
         assert!(prompt.contains("Do NOT return or rewrite `full_text`"));
@@ -4943,6 +4997,7 @@ mod tests {
             "Dave tossed the ledger onto Ricky's bunk.",
             &cast_roster,
             location_label.as_deref(),
+            &[],
         );
 
         assert!(prompt.contains("Allowed location: The Strip (id: location:vegas-strip)"));
@@ -4962,6 +5017,7 @@ mod tests {
             "Dave shut the valve.",
             &["Dave (id: character:dave, role: protagonist)".to_string()],
             Some("The Strip (id: location:vegas-strip)"),
+            &[],
         );
         let repair = build_decoupled_extraction_repair_prompt(
             &base,
@@ -5416,8 +5472,55 @@ mod tests {
         assert!(prompt.contains("- Recent opening (vary entry): Rain hammered the salvage crane."));
         assert!(prompt.contains("- Recent ending (vary exit): He sealed the airlock bolt."));
 
-        let extract_prompt = build_decoupled_extraction_prompt(1, 4, &sc4, "prose", &[], None);
+        let extract_prompt = build_decoupled_extraction_prompt(
+            1,
+            4,
+            &sc4,
+            "prose",
+            &[],
+            None,
+            &["fen_fuel_cores (current: 1)".to_string()],
+        );
         assert!(extract_prompt.contains("\"scope\": \"invariant|evolving\""));
         assert!(extract_prompt.contains("set \"scope\": \"evolving\""));
+        assert!(extract_prompt.contains("Existing evolving canonical_fact keys"));
+        assert!(extract_prompt.contains("fen_fuel_cores (current: 1)"));
+
+        envelope
+            .canonical_facts
+            .push(spindle_core::models::CanonicalFactReadModel {
+                canonical_fact_id: "canonical_fact:1".to_string(),
+                subject_table: "project".to_string(),
+                subject_id: None,
+                predicate: "fen_fuel_cores".to_string(),
+                value_kind: "string".to_string(),
+                value_text: Some("2".to_string()),
+                value_number: None,
+                value_unit: None,
+                value_json: None,
+                aliases: Vec::new(),
+                scope: "evolving".to_string(),
+                valid_from: None,
+                valid_until: None,
+            });
+        envelope
+            .canonical_facts
+            .push(spindle_core::models::CanonicalFactReadModel {
+                canonical_fact_id: "canonical_fact:2".to_string(),
+                subject_table: "project".to_string(),
+                subject_id: None,
+                predicate: "immutable_charter".to_string(),
+                value_kind: "string".to_string(),
+                value_text: Some("permanent".to_string()),
+                value_number: None,
+                value_unit: None,
+                value_json: None,
+                aliases: Vec::new(),
+                scope: "invariant".to_string(),
+                valid_from: None,
+                valid_until: None,
+            });
+        let keys = format_extraction_evolving_fact_keys(&envelope);
+        assert_eq!(keys, vec!["fen_fuel_cores (current: 2)"]);
     }
 }

@@ -588,6 +588,8 @@ fn workspace_root() -> &'static Path {
 pub struct SceneContextEnvelope {
     #[serde(default)]
     pub hard_constraints: Vec<HardConstraint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canonical_facts: Vec<spindle_core::models::CanonicalFactReadModel>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub standards: String,
     pub novel: SceneContextNovelLayer,
