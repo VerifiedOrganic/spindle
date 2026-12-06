@@ -495,6 +495,7 @@ mod tests {
             max_revise_attempts: None,
             checkpoint_policy: None,
             replan_policy: None,
+            draft_mode: None,
             editorial: Some(spindle_core::drafting::EditorialRunConfig {
                 editorial_policy: Some(spindle_core::drafting::EditorialPolicy::CritiqueV1),
                 ..Default::default()
@@ -536,6 +537,7 @@ mod tests {
             max_revise_attempts: None,
             checkpoint_policy: None,
             replan_policy: None,
+            draft_mode: None,
             editorial: None,
             editorial_controller_path: None,
             chapters: Vec::new(),

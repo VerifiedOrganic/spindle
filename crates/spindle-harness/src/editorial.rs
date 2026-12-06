@@ -384,6 +384,7 @@ mod tests {
             max_revise_attempts: None,
             checkpoint_policy: None,
             replan_policy: None,
+            draft_mode: None,
             editorial,
             editorial_controller_path: None,
             chapters: Vec::new(),

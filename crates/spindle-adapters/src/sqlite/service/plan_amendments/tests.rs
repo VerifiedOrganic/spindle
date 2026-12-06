@@ -1332,6 +1332,7 @@ mod plan_ratify {
                     max_revise_attempts: None,
                     checkpoint_policy: None,
                     replan_policy: Some("propose_after_chapter".to_string()),
+                    draft_mode: None,
                 },
                 vec![AuthoringRunChapter {
                     authoring_run_id: run_id.clone(),

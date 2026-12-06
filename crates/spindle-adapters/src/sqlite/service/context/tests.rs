@@ -4494,9 +4494,9 @@ mod secret_knowledge_gating {
     async fn prepare_scene_populates_full_drafting_packet_v1_and_assembles_narrative_markdown() {
         use spindle_core::drafting::{NarrativePerson, NarrativeTense};
         use spindle_core::models::{
-            ContentRating, CreateLocationInput, CreateWorldRuleInput, PlanChapterInput,
-            PlanChapterSceneInput, PrepareSceneInput, SaveSceneDraftInput, SaveVoiceAnchorInput,
-            VoiceAnchorKind, WorldStateInput,
+            ContentRating, CreateLocationInput, CreateRelationshipInput, CreateSystemOverlayInput,
+            CreateWorldRuleInput, PlanChapterInput, PlanChapterSceneInput, PrepareSceneInput,
+            SaveSceneDraftInput, SaveVoiceAnchorInput, VoiceAnchorKind, WorldStateInput,
         };
 
         let (_tmp, svc) = fresh_service().await;
@@ -4514,6 +4514,29 @@ mod secret_knowledge_gating {
             .await
             .unwrap();
         let kael = make_character(&svc, &proj.project_id, "Kael").await;
+        let soren = make_character(&svc, &proj.project_id, "Soren").await;
+        svc.create_relationship(CreateRelationshipInput {
+            character_a_id: kael.clone(),
+            character_b_id: soren.clone(),
+            relationship_type: "rivalry".into(),
+            initial_trust: 1,
+            initial_tension: 8,
+            dynamics: vec!["Both want the same upgrade core".into()],
+        })
+        .await
+        .unwrap();
+        svc.create_system_overlay(CreateSystemOverlayInput {
+            project_id: proj.project_id.clone(),
+            system_name: "Conduit Lattice".into(),
+            system_type: "litrpg".into(),
+            rules: "Every core absorbs 15% max stamina upon binding.".into(),
+            visibility: "public".into(),
+            progression_currency: Some("Charge".into()),
+            stats: vec!["Charge".into(), "Overheat".into()],
+            advancement_tiers: vec!["Spark".into(), "Arc".into()],
+        })
+        .await
+        .unwrap();
         let loc = svc
             .create_location(CreateLocationInput {
                 project_id: proj.project_id.clone(),
@@ -4571,7 +4594,7 @@ mod secret_knowledge_gating {
                     scene_order: 2,
                     summary: "Kael claims the core before the alarm locks.".into(),
                     beat_structure: vec!["Trigger defense".into(), "Seize core".into()],
-                    character_ids: vec![kael.clone()],
+                    character_ids: vec![kael.clone(), soren.clone()],
                     location_id: Some(loc.location_id.clone()),
                     content_rating: Some(ContentRating::General),
                     purpose: "Claim the upgrade at cost".into(),
@@ -4622,7 +4645,7 @@ mod secret_knowledge_gating {
                 book_number: Some(1),
                 chapter_number: Some(1),
                 scene_order: Some(2),
-                character_ids: vec![kael.clone()],
+                character_ids: vec![kael.clone(), soren.clone()],
                 location_id: Some(loc.location_id.clone()),
                 intent: None,
                 budget_tokens: None,
@@ -4638,6 +4661,34 @@ mod secret_knowledge_gating {
         assert!(packet.scene_card.chapter.is_closer);
         assert_eq!(packet.scene_card.pov.person, NarrativePerson::First);
         assert_eq!(packet.scene_card.pov.tense, NarrativeTense::Present);
+        assert!(
+            packet.scene_card.opposition.contains("Soren")
+                && packet.scene_card.opposition.contains("tension 8"),
+            "unexpected opposition: {}",
+            packet.scene_card.opposition
+        );
+        assert_eq!(
+            packet.scene_card.intended_outcome,
+            "Claim the upgrade at cost"
+        );
+        assert!(
+            packet
+                .scene_card
+                .value_shift
+                .after
+                .contains("Claim the upgrade at cost")
+        );
+        assert_eq!(
+            packet.scene_card.prohibited_outcomes,
+            vec!["No fade-to-black cuts during combat".to_string()]
+        );
+        assert!(
+            packet
+                .continuity
+                .facts
+                .iter()
+                .any(|f| f.text.contains("Conduit Lattice") && f.text.contains("Charge"))
+        );
         assert!(!packet.hard_constraints.is_empty());
         assert!(!packet.continuity.character_states.is_empty());
         assert!(
@@ -4690,6 +4741,9 @@ mod secret_knowledge_gating {
         assert!(user.contains("CRAFT RUBRIC scene-craft-v2"));
         assert!(user.contains("PRIOR_TAIL_MARKER"));
         assert!(user.contains("VOICE_ANCHOR_MARKER"));
+        assert!(user.contains("Soren"));
+        assert!(user.contains("No fade-to-black cuts during combat"));
+        assert!(user.contains("Conduit Lattice"));
         assert!(!user.contains("\"proposition_id\""));
     }
 }

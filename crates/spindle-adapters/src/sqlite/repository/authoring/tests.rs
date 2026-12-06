@@ -103,6 +103,7 @@ async fn run_events_survive_a_subsequent_run_state_save() {
         max_revise_attempts: None,
         checkpoint_policy: None,
         replan_policy: None,
+        draft_mode: None,
     };
     repo.save_authoring_run(run, Vec::new(), Vec::new(), Vec::new())
         .await

@@ -65,6 +65,7 @@ pub(super) fn map_harness_to_records(
         max_revise_attempts: state.max_revise_attempts,
         checkpoint_policy: state.checkpoint_policy.clone(),
         replan_policy: state.replan_policy.clone(),
+        draft_mode: state.draft_mode.clone(),
     };
 
     let mut chapters = Vec::new();
@@ -256,6 +257,7 @@ pub(super) fn map_records_to_harness(
         max_revise_attempts: run.max_revise_attempts,
         checkpoint_policy: run.checkpoint_policy.clone(),
         replan_policy: run.replan_policy.clone(),
+        draft_mode: run.draft_mode.clone(),
         resolved_editorial: None,
         editorial_controller_path: None,
         chapters: ch_states,
@@ -484,6 +486,10 @@ impl ToolRouter {
             .replan_policy
             .and_then(AuthoringReplanPolicy::into_persisted_option);
 
+        let draft_mode = input
+            .draft_mode
+            .and_then(AuthoringDraftMode::into_persisted_option);
+
         let prep_input = AuthoringPrepareRunInput {
             project_id: project_id.clone(),
             book_number: input.book_number,
@@ -577,6 +583,7 @@ impl ToolRouter {
             max_revise_attempts,
             checkpoint_policy,
             replan_policy,
+            draft_mode,
             editorial: None,
             editorial_controller_path: None,
             chapters: chapter_seeds,

@@ -491,3 +491,81 @@ async fn pre_v0059_database_upgrades_additively() {
         .unwrap();
     assert!(anchors.is_empty());
 }
+
+#[tokio::test]
+async fn pre_v0060_database_upgrades_additively() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("pre_v0060.db");
+    let _warm = SqlitePool::open(&tmp.path().join("warm59.db"))
+        .await
+        .unwrap();
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        crate::sqlite::migrations::runner()
+            .set_target(refinery::Target::Version(59))
+            .run(&mut conn)
+            .unwrap();
+        let has_col: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('authoring_run') WHERE name='draft_mode'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_col, 0, "draft_mode must not exist before V0060");
+
+        let now = timestamp_to_micros(chrono::Utc::now());
+        conn.execute(
+            "INSERT INTO project (id, name, project_type, genre, reader_contract, \
+                 created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                "project:legacy59",
+                "Legacy59",
+                "novel",
+                "scifi",
+                r#"{"promise":"p","style_notes":[],"boundaries":[]}"#,
+                now,
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bible_branch (id, project_id, name, status, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "bible_branch:legacy59",
+                "project:legacy59",
+                "main",
+                "active",
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO authoring_run (
+                id, project_id, active_branch_id, book_number, start_chapter, end_chapter,
+                checkpoint_interval, last_checkpoint_end_chapter, artifacts_dir,
+                editorial_directives, status, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, 1, 1, 1, 1, 0, '../artifacts', '[]', 'active', ?4, ?4)",
+            rusqlite::params![
+                "authoring_run:legacy59",
+                "project:legacy59",
+                "bible_branch:legacy59",
+                now
+            ],
+        )
+        .unwrap();
+    }
+
+    let pool = SqlitePool::open(&db_path).await.unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let repo = Repository::new(pool, data_dir);
+
+    let (run, _, _, _) = repo
+        .get_authoring_run("authoring_run:legacy59")
+        .await
+        .unwrap()
+        .expect("legacy authoring run must load after V0060 migration");
+    assert_eq!(run.draft_mode, None);
+}

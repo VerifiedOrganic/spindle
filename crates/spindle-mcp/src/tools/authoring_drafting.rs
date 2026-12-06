@@ -584,7 +584,9 @@ impl ToolRouter {
                     executed_action: "none".to_string(),
                     message: format!(
                         "Host draft required for non-explicit scene {chapter_number}.{scene_order}. \
-                         Draft this scene in the active assistant chat using Spindle context, then call authoring_save_scene_draft \
+                         Call prepare_scene (which loads recent_chapter_prose, voice_samples, style_directive, \
+                         and drafting_packet_v1) first, draft this scene in the active assistant chat using \
+                         Spindle context, then call authoring_save_scene_draft \
                          with project_id={}, run_id={}, book_number={}, chapter_number={}, \
                          scene_order={}, content_rating={}, full_text, summary, character_states, canonical_facts, \
                          relationship_updates, beats, and continuity_notes. This structured continuity package is required; \

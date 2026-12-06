@@ -9135,6 +9135,9 @@ pub struct AuthoringStartRunInput {
     // undrafted future chapters for operator ratification (never auto-applied).
     #[serde(default)]
     pub replan_policy: Option<AuthoringReplanPolicy>,
+    /// Scene drafting output mode (`legacy_json` or `decoupled_prose` for plain-text prose drafting + separate extraction).
+    #[serde(default)]
+    pub draft_mode: Option<AuthoringDraftMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -9757,6 +9760,73 @@ pub fn validate_replan_policy(policy: Option<&str>) -> Result<Option<String>, St
         Some(raw) => raw
             .parse::<AuthoringReplanPolicy>()
             .map(AuthoringReplanPolicy::into_persisted_option),
+    }
+}
+
+/// Valid `draft_mode` values for an authoring run.
+pub const AUTHORING_DRAFT_MODES: [&str; 2] = ["legacy_json", "decoupled_prose"];
+
+/// Scene drafting output mode for an authoring run (`legacy_json` or `decoupled_prose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthoringDraftMode {
+    /// Drafts and extracts continuity in a single JSON-formatted agent response.
+    #[default]
+    LegacyJson,
+    /// Drafts raw plain-text prose first using a narrative Director's Card, then extracts continuity separately on a cleared route.
+    DecoupledProse,
+}
+
+impl AuthoringDraftMode {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::LegacyJson => "legacy_json",
+            Self::DecoupledProse => "decoupled_prose",
+        }
+    }
+
+    pub fn into_persisted_option(self) -> Option<String> {
+        match self {
+            Self::LegacyJson => None,
+            Self::DecoupledProse => Some("decoupled_prose".to_string()),
+        }
+    }
+}
+
+impl std::str::FromStr for AuthoringDraftMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "legacy_json" => Ok(Self::LegacyJson),
+            "decoupled_prose" => Ok(Self::DecoupledProse),
+            _ => Err(raw.to_string()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AuthoringDraftMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse::<Self>().map_err(|rejected| {
+            serde::de::Error::custom(format!(
+                "draft_mode must be one of {:?}, got {:?}",
+                AUTHORING_DRAFT_MODES, rejected
+            ))
+        })
+    }
+}
+
+/// Validate and canonicalize an optional `draft_mode` from run input.
+pub fn validate_draft_mode(mode: Option<&str>) -> Result<Option<String>, String> {
+    match mode {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<AuthoringDraftMode>()
+            .map(AuthoringDraftMode::into_persisted_option),
     }
 }
 
@@ -10572,6 +10642,26 @@ mod tests {
     }
 
     #[test]
+    fn validate_draft_mode_accepts_known_and_rejects_unknown() {
+        assert_eq!(validate_draft_mode(None), Ok(None));
+        assert_eq!(validate_draft_mode(Some("legacy_json")), Ok(None));
+        assert_eq!(validate_draft_mode(Some("  Legacy_Json ")), Ok(None));
+        assert_eq!(
+            validate_draft_mode(Some("decoupled_prose")),
+            Ok(Some("decoupled_prose".to_string()))
+        );
+        assert_eq!(
+            validate_draft_mode(Some("DECOUPLED_PROSE")),
+            Ok(Some("decoupled_prose".to_string()))
+        );
+        assert_eq!(
+            validate_draft_mode(Some("plaintext")),
+            Err("plaintext".to_string())
+        );
+        assert_eq!(AUTHORING_DRAFT_MODES, ["legacy_json", "decoupled_prose"]);
+    }
+
+    #[test]
     fn validate_checkpoint_policy_accepts_known_and_rejects_unknown() {
         // None (default) and explicit "manual" both canonicalize to None so the
         // run persists NULL = manual = byte-identical to the pre-policy flow.
@@ -11160,6 +11250,31 @@ mod tests {
                 &serde_json::to_string(&parsed).expect("serialize checkpoint policy"),
             )
             .expect("round-trip checkpoint policy");
+            assert_eq!(round_tripped, expected);
+        }
+
+        for (raw, expected, persisted) in [
+            ("legacy_json", AuthoringDraftMode::LegacyJson, None),
+            ("  Legacy_Json ", AuthoringDraftMode::LegacyJson, None),
+            (
+                "decoupled_prose",
+                AuthoringDraftMode::DecoupledProse,
+                Some("decoupled_prose".to_string()),
+            ),
+            (
+                "  DECOUPLED_PROSE ",
+                AuthoringDraftMode::DecoupledProse,
+                Some("decoupled_prose".to_string()),
+            ),
+        ] {
+            let parsed: AuthoringDraftMode =
+                serde_json::from_value(serde_json::json!(raw)).expect("parse draft mode");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.into_persisted_option(), persisted);
+            let round_tripped: AuthoringDraftMode = serde_json::from_str(
+                &serde_json::to_string(&parsed).expect("serialize draft mode"),
+            )
+            .expect("round-trip draft mode");
             assert_eq!(round_tripped, expected);
         }
     }

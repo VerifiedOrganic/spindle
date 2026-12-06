@@ -4969,11 +4969,138 @@ fn build_drafting_packet_v1_for_prepare_scene(
     let (person, tense) = infer_pov_person_and_tense(style_directive, reader_contract);
     let entry_emotion = format_emotional_state(&pov_char.emotional_state);
 
+    let planned_scene = chapter_plan.and_then(|plan| {
+        placement
+            .scene_order
+            .and_then(|order| plan.scenes.iter().find(|s| s.scene_order == order))
+    });
+    let planned_purpose = planned_scene
+        .map(|s| s.purpose.trim())
+        .filter(|s| !s.is_empty());
+
     let scene_index = placement.scene_order.unwrap_or(1).max(1) as u32;
     let planned_scene_count = chapter_plan
         .map(|plan| plan.scenes.len() as u32)
         .filter(|&count| count > 0);
     let is_closer = planned_scene_count.is_some_and(|count| scene_index >= count);
+
+    let char_name = |id: &str| -> String {
+        context
+            .scene
+            .characters
+            .iter()
+            .find(|c| c.character_id == id)
+            .map(|c| c.name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let relationship_opposition = context
+        .scene
+        .relationships
+        .iter()
+        .filter(|rel| rel.tension >= 4)
+        .max_by_key(|rel| rel.tension)
+        .map(|rel| {
+            let src = char_name(&rel.source_character_id);
+            let dst = char_name(&rel.target_character_id);
+            let dyn_note = rel
+                .dynamics
+                .iter()
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty());
+            match dyn_note {
+                Some(note) => format!(
+                    "{src} vs {dst} ({}, tension {}): {note}",
+                    rel.relationship_type.trim(),
+                    rel.tension
+                ),
+                None => format!(
+                    "{src} vs {dst} ({}, tension {})",
+                    rel.relationship_type.trim(),
+                    rel.tension
+                ),
+            }
+        });
+    let conflict_thread = purpose
+        .active_threads
+        .iter()
+        .find(|t| t.kind.eq_ignore_ascii_case("conflict"))
+        .map(|t| {
+            let name = t.name.trim();
+            let stmt = t.statement.trim();
+            if !name.is_empty() && !stmt.is_empty() {
+                format!("{name}: {stmt}")
+            } else if !stmt.is_empty() {
+                stmt.to_string()
+            } else {
+                name.to_string()
+            }
+        })
+        .filter(|s| !s.trim().is_empty());
+    let threat_opposition = context
+        .scene
+        .world_state
+        .threat_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|lvl| format!("Environmental threat: {lvl}"));
+    let opposition = truncate_chars(
+        relationship_opposition
+            .as_deref()
+            .or(conflict_thread.as_deref())
+            .or(threat_opposition.as_deref())
+            .unwrap_or("Scene conflict"),
+        180,
+    );
+    let intended_outcome = planned_purpose
+        .map(|p| truncate_chars(p, 160))
+        .unwrap_or_else(|| goal.clone());
+    let value_shift = if let Some(thread) = purpose
+        .active_threads
+        .iter()
+        .find(|t| t.kind.eq_ignore_ascii_case("theme") || t.kind.eq_ignore_ascii_case("conflict"))
+        .filter(|t| !t.name.trim().is_empty() || !t.statement.trim().is_empty())
+    {
+        let axis = if !thread.name.trim().is_empty() {
+            truncate_chars(thread.name.trim(), 80)
+        } else {
+            truncate_chars(thread.kind.trim(), 40)
+        };
+        let after = if !thread.statement.trim().is_empty() {
+            truncate_chars(thread.statement.trim(), 120)
+        } else {
+            "shifted".to_string()
+        };
+        ValueShift {
+            axis,
+            before: "opening tension".to_string(),
+            after,
+        }
+    } else if let Some(p) = planned_purpose {
+        ValueShift {
+            axis: "scene turn".to_string(),
+            before: "entering state".to_string(),
+            after: truncate_chars(p, 120),
+        }
+    } else {
+        ValueShift {
+            axis: "narrative".to_string(),
+            before: "opening".to_string(),
+            after: "shifted".to_string(),
+        }
+    };
+    let boundary_source: &[String] = style_directive
+        .filter(|dir| !dir.boundaries.is_empty())
+        .map(|dir| dir.boundaries.as_slice())
+        .unwrap_or(reader_contract.boundaries.as_slice());
+    let prohibited_outcomes: Vec<String> = boundary_source
+        .iter()
+        .map(|b| b.trim())
+        .filter(|b| !b.is_empty())
+        .take(6)
+        .map(|b| truncate_chars(b, 160))
+        .collect();
 
     let story_clock = context
         .novel
@@ -5096,6 +5223,34 @@ fn build_drafting_packet_v1_for_prepare_scene(
                 200,
             ),
             relevance: 700,
+            recency: 100,
+        });
+    }
+    for (idx, ov) in context.novel.system_overlays.iter().take(8).enumerate() {
+        let name = ov.system_name.trim();
+        let rules = ov.rules.trim();
+        let sys_type = ov.system_type.trim();
+        if name.is_empty() && rules.is_empty() {
+            continue;
+        }
+        let mut text = if !sys_type.is_empty() {
+            format!("[System: {name} ({sys_type})]")
+        } else {
+            format!("[System: {name}]")
+        };
+        if !rules.is_empty() {
+            text.push(' ');
+            text.push_str(rules);
+        }
+        if !ov.stats.is_empty() {
+            text.push_str(" | stats: ");
+            text.push_str(&ov.stats.join(", "));
+        }
+        facts.push(PacketItem {
+            source: canon_source.clone(),
+            proposition_id: format!("sys:{idx}:{}", ov.system_name),
+            text: truncate_chars(&text, 240),
+            relevance: 850,
             recency: 100,
         });
     }
@@ -5313,14 +5468,10 @@ fn build_drafting_packet_v1_for_prepare_scene(
                 source: canon_source,
             },
             goal: goal.clone(),
-            opposition: "Scene conflict".to_string(),
+            opposition,
             turn,
-            intended_outcome: goal,
-            value_shift: ValueShift {
-                axis: "narrative".to_string(),
-                before: "opening".to_string(),
-                after: "shifted".to_string(),
-            },
+            intended_outcome,
+            value_shift,
             emotion: EmotionShift {
                 entry: entry_emotion,
                 exit: "changed".to_string(),
@@ -5357,7 +5508,7 @@ fn build_drafting_packet_v1_for_prepare_scene(
                 .iter()
                 .map(|p| truncate_chars(&p.description, 120))
                 .collect(),
-            prohibited_outcomes: Vec::new(),
+            prohibited_outcomes,
         },
         hard_constraints,
         continuity: PacketContinuity {

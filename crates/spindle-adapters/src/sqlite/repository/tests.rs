@@ -141,6 +141,7 @@ async fn seed_authoring_run(repo: &Repository, project: &Project, branch: &Bible
         max_revise_attempts: None,
         checkpoint_policy: None,
         replan_policy: None,
+        draft_mode: None,
     };
     repo.save_authoring_run(run, Vec::new(), Vec::new(), Vec::new())
         .await

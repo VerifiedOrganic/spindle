@@ -1027,3 +1027,20 @@ voice anchors (`VoiceAnchor`), recent chapter prose (`recent_chapter_prose`), an
 offloaded generation receipts never cross to non-explicit or unrated targets,
 replacing explicit neighbor prose with summaries whenever `target_rating` is not
 explicit.
+
+### Decoupled Prose Drafting (`draft_mode = "decoupled_prose"`)
+
+Starting an authoring run with `draft_mode = "decoupled_prose"` splits offloaded
+autonomous drafting into two passes:
+
+1. **Pass 1 (`draft`)**: Renders a `## DIRECTOR'S CARD` + voice/momentum prompt and
+   generates raw UTF-8 scene prose (no JSON wrapper), binding a `generation_id`
+   receipt on a route cleared for the scene's rating.
+2. **Pass 2 (`["extract", "mine", "draft"]`)**: Resolves the first extraction route
+   whose agent is active, non-local, and cleared for the scene's rating (skipping
+   non-explicit agents and failing closed when none clears), then extracts
+   structured continuity changes while preserving Pass-1 prose across retries.
+
+Operators may optionally declare a dedicated explicit `route = "extract"` rule
+bound to `venice-explicit` (`rating = "explicit"`), or rely on fallback to explicit
+`mine` / `draft`.

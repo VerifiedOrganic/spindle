@@ -40,6 +40,17 @@ pub const HARNESS_CHAPTER_SUMMARY_PROMPT_TEMPLATE_ID: &str = "harness.chapter_su
 /// Stable prompt template version for `HARNESS_CHAPTER_SUMMARY_PROMPT_TEMPLATE_ID`.
 pub const HARNESS_CHAPTER_SUMMARY_PROMPT_VERSION: &str = "v1";
 
+/// Stable prompt template identifier for the harness decoupled plain-text scene drafter prompt.
+pub const HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_TEMPLATE_ID: &str = "harness.scene_draft_decoupled";
+/// Stable prompt template version for `HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_TEMPLATE_ID`.
+pub const HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_VERSION: &str = "v1";
+
+/// Stable prompt template identifier for the harness decoupled continuity extraction prompt.
+pub const HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID: &str =
+    "harness.scene_extract_decoupled";
+/// Stable prompt template version for `HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID`.
+pub const HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_VERSION: &str = "v1";
+
 fn infer_authoring_run_id(state_path: &Path) -> Option<String> {
     let run_dir = state_path.parent()?;
     let runs_parent = run_dir.parent()?;
@@ -1511,6 +1522,9 @@ async fn load_or_create_scene_artifact(
         draft_route.rating.clone(),
         prompt,
     );
+    if state.uses_decoupled_prose() && !draft_route.caller_should_send_brief {
+        artifact.draft_mode = Some("decoupled_prose".to_string());
+    }
     artifact.research_source_ids = source_ids;
     artifact.research_note_ids = note_ids;
     artifact.research_claim_ids = claim_ids;
@@ -1537,6 +1551,22 @@ async fn ensure_scene_package_ready(
 ) -> Result<()> {
     if artifact.is_ready() {
         return Ok(());
+    }
+
+    let is_decoupled = artifact.draft_mode.as_deref() == Some("decoupled_prose")
+        || (state.uses_decoupled_prose() && !draft_route.caller_should_send_brief);
+    if is_decoupled {
+        artifact.draft_mode = Some("decoupled_prose".to_string());
+        return ensure_decoupled_scene_package_ready(
+            state_path,
+            state,
+            client,
+            artifact_store,
+            scene,
+            artifact,
+            artifact_path,
+        )
+        .await;
     }
 
     let (prompt_template_id, prompt_version) = if draft_route.caller_should_send_brief {
@@ -1650,6 +1680,270 @@ async fn ensure_scene_package_ready(
         artifact.scene_order,
         MAX_GENERATION_ROUNDS
     );
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct DecoupledSceneExtraction {
+    summary: String,
+    #[serde(default)]
+    tone: Option<String>,
+    #[serde(default)]
+    character_states: Vec<spindle_core::models::CharacterStatePatchEntry>,
+    #[serde(default)]
+    canonical_facts: Vec<spindle_core::models::CanonicalFactEntry>,
+    #[serde(default)]
+    relationship_updates: Vec<spindle_core::models::RelationshipUpdateEntry>,
+    #[serde(default)]
+    beats: Vec<spindle_core::models::AnnotatedBeatInput>,
+    #[serde(default)]
+    continuity_notes: Vec<String>,
+}
+
+fn strip_optional_prose_fence(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix("```")
+        && let Some(inner_and_tail) = after_open.split_once('\n').map(|(_, rest)| rest)
+        && let Some(stripped) = inner_and_tail.trim_end().strip_suffix("```")
+    {
+        return stripped.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn build_decoupled_extraction_prompt(
+    book_number: i32,
+    chapter_number: i32,
+    scene: &crate::state::SceneState,
+    prose: &str,
+) -> String {
+    let allowed_characters = if scene.character_ids.is_empty() {
+        "(none)".to_string()
+    } else {
+        scene.character_ids.join(", ")
+    };
+    format!(
+        concat!(
+            "Extract structured Story Bible continuity changes from the finished scene prose below and return VALID JSON ONLY.\n",
+            "Do NOT return or rewrite `full_text` — prose is already persisted.\n\n",
+            "Scene placement:\n",
+            "- Book {}, Chapter {}, Scene {}\n",
+            "- Content rating: {}\n",
+            "- Allowed location_id: {}\n",
+            "- Allowed character_ids: [{}]\n\n",
+            "Output JSON schema:\n",
+            "{{\n",
+            "  \"summary\": \"string (1-3 non-explicit factual sentences describing plot events and state changes)\",\n",
+            "  \"tone\": \"optional string\",\n",
+            "  \"character_states\": [{{\"character_id\": \"...\", \"changes\": {{\"status\": [\"...\"], \"notes\": [\"...\"]}}}}],\n",
+            "  \"canonical_facts\": [{{\"fact_type\": \"...\", \"key\": \"...\", \"value\": \"...\", \"context\": \"optional\"}}],\n",
+            "  \"relationship_updates\": [{{\"character_a_id\": \"...\", \"character_b_id\": \"...\", \"trust_delta\": 0, \"tension_delta\": 0, \"reason\": \"...\"}}],\n",
+            "  \"beats\": [{{\"beat_type\": \"...\", \"summary\": \"...\"}}],\n",
+            "  \"continuity_notes\": [\"optional notes\"]\n",
+            "}}\n\n",
+            "Rules:\n",
+            "- Return a single valid JSON object only, with no markdown fences and no surrounding commentary.\n",
+            "- Use only the allowed character_ids above; never invent character IDs.\n",
+            "- Use empty arrays [] instead of null when a list has no updates.\n",
+            "- Keep `summary` factual and non-explicit so downstream non-explicit chapter overviews stay safe.\n\n",
+            "Accepted scene prose:\n{}\n"
+        ),
+        book_number,
+        chapter_number,
+        scene.scene_order,
+        scene.content_rating.as_str(),
+        scene.location_id,
+        allowed_characters,
+        prose
+    )
+}
+
+async fn ensure_decoupled_scene_package_ready(
+    state_path: &Path,
+    state: &HarnessState,
+    client: &McpHarnessClient,
+    artifact_store: &ArtifactStore,
+    scene: &crate::state::SceneState,
+    artifact: &mut SceneGenerationArtifact,
+    artifact_path: &str,
+) -> Result<()> {
+    let run_id = infer_authoring_run_id(state_path);
+    let context_packet_hash = compute_prompt_packet_hash(&artifact.prompt);
+
+    if artifact.plain_text_prose.is_none() {
+        for _ in 0..MAX_GENERATION_ROUNDS {
+            if artifact.completion_fragments.is_empty() {
+                let response = client
+                    .test_agent(&TestAgentInput {
+                        agent_id: artifact.agent_id.clone(),
+                        test_prompt: Some(artifact.prompt.clone()),
+                        route: Some(artifact.route_name.clone()),
+                        rating: artifact.rating.clone(),
+                        project_id: Some(state.project_id.clone()),
+                        book_id: None,
+                        chapter_id: None,
+                        scene_id: scene.scene_id.clone(),
+                        run_id: run_id.clone(),
+                        prompt_template_id: Some(
+                            HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_TEMPLATE_ID.to_string(),
+                        ),
+                        prompt_version: Some(
+                            HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_VERSION.to_string(),
+                        ),
+                        context_packet_hash: Some(context_packet_hash.clone()),
+                    })
+                    .await
+                    .context("decoupled draft generation failed on initial call")?;
+                if response.route_name != artifact.route_name {
+                    anyhow::bail!(
+                        "draft generation used route {} instead of expected {}",
+                        response.route_name,
+                        artifact.route_name
+                    );
+                }
+                artifact.adapter_kind = Some(response.adapter_kind);
+                artifact.model_name = Some(response.model_name);
+                artifact.generation_id = response.generation_id;
+                artifact.generation_agent_id = response.generation_agent_id;
+                artifact.generation_output_sha256 = response.generation_output_sha256;
+                artifact.completion_fragments.push(response.output);
+                artifact.truncated = response.truncated;
+                artifact_store.save_json(artifact_path, artifact)?;
+            } else if artifact.truncated {
+                let response = client
+                    .continue_generation(&ContinueGenerationInput {
+                        route: artifact.route_name.clone(),
+                        original_prompt: artifact.prompt.clone(),
+                        prior_output: artifact.combined_output(),
+                        rating: artifact.rating.clone(),
+                        project_id: Some(state.project_id.clone()),
+                        book_id: None,
+                        chapter_id: None,
+                        scene_id: scene.scene_id.clone(),
+                        run_id: run_id.clone(),
+                        prompt_template_id: Some(
+                            HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_TEMPLATE_ID.to_string(),
+                        ),
+                        prompt_version: Some(
+                            HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_VERSION.to_string(),
+                        ),
+                        context_packet_hash: Some(context_packet_hash.clone()),
+                    })
+                    .await
+                    .context("decoupled draft continuation failed")?;
+                artifact.generation_id = response.generation_id;
+                artifact.generation_agent_id = response.generation_agent_id;
+                artifact.generation_output_sha256 = response.generation_output_sha256;
+                artifact.completion_fragments.push(response.output);
+                artifact.truncated = response.truncated;
+                artifact_store.save_json(artifact_path, artifact)?;
+            }
+
+            if !artifact.truncated {
+                let prose = strip_optional_prose_fence(&artifact.combined_output());
+                if prose.trim().is_empty() {
+                    artifact.last_parse_error =
+                        Some("decoupled draft output was empty".to_string());
+                    artifact.clear_generation();
+                    artifact_store.save_json(artifact_path, artifact)?;
+                    anyhow::bail!(
+                        "draft output for chapter {} scene {} was empty",
+                        artifact.chapter_number,
+                        artifact.scene_order
+                    );
+                }
+                artifact.plain_text_prose = Some(prose);
+                artifact.last_parse_error = None;
+                artifact_store.save_json(artifact_path, artifact)?;
+                break;
+            }
+        }
+        if artifact.plain_text_prose.is_none() {
+            artifact_store.save_json(artifact_path, artifact)?;
+            anyhow::bail!(
+                "draft output for chapter {} scene {} is still truncated after {} rounds",
+                artifact.chapter_number,
+                artifact.scene_order,
+                MAX_GENERATION_ROUNDS
+            );
+        }
+    }
+
+    let prose = artifact
+        .plain_text_prose
+        .clone()
+        .context("plain-text prose missing before decoupled extraction")?;
+    let extract_route = client
+        .resolve_extraction_route(Some(scene.content_rating.clone()))
+        .await?;
+    artifact.extraction_route_name = Some(extract_route.route_name.clone());
+    artifact.extraction_agent_id = Some(extract_route.agent_id.clone());
+    artifact_store.save_json(artifact_path, artifact)?;
+
+    let extract_prompt = build_decoupled_extraction_prompt(
+        state.book_number,
+        artifact.chapter_number,
+        scene,
+        &prose,
+    );
+    let extract_hash = compute_prompt_packet_hash(&extract_prompt);
+    let extract_response = client
+        .test_agent(&TestAgentInput {
+            agent_id: extract_route.agent_id.clone(),
+            test_prompt: Some(extract_prompt),
+            route: Some(extract_route.route_name.clone()),
+            rating: extract_route
+                .rating
+                .clone()
+                .or_else(|| artifact.rating.clone()),
+            project_id: Some(state.project_id.clone()),
+            book_id: None,
+            chapter_id: None,
+            scene_id: scene.scene_id.clone(),
+            run_id,
+            prompt_template_id: Some(
+                HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID.to_string(),
+            ),
+            prompt_version: Some(HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_VERSION.to_string()),
+            context_packet_hash: Some(extract_hash),
+        })
+        .await
+        .context("decoupled continuity extraction failed")?;
+
+    // Note: intentionally preserve Pass-1 generation_id/agent/sha256 receipt
+    // on `artifact` so saving the scene binds to the prose draft pass.
+    match parse_model_json::<DecoupledSceneExtraction>(&extract_response.output).and_then(
+        |extracted| {
+            let package = GeneratedScenePackage {
+                full_text: prose.clone(),
+                summary: extracted.summary,
+                tone: extracted.tone,
+                character_states: extracted.character_states,
+                canonical_facts: extracted.canonical_facts,
+                relationship_updates: extracted.relationship_updates,
+                beats: extracted.beats,
+                continuity_notes: extracted.continuity_notes,
+            };
+            validate_scene_package(&package, scene)
+        },
+    ) {
+        Ok(package) => {
+            artifact.package = Some(package);
+            artifact.extraction_last_error = None;
+            artifact.last_parse_error = None;
+            artifact_store.save_json(artifact_path, artifact)?;
+            Ok(())
+        }
+        Err(error) => {
+            artifact.extraction_last_error = Some(error.to_string());
+            artifact_store.save_json(artifact_path, artifact)?;
+            Err(error).with_context(|| {
+                format!(
+                    "continuity extraction for chapter {} scene {} was invalid (draft prose preserved)",
+                    artifact.chapter_number, artifact.scene_order
+                )
+            })
+        }
+    }
 }
 
 async fn load_or_create_summary_artifact(
@@ -1859,11 +2153,6 @@ async fn build_scene_prompt(
             sections: Some(host_path_scene_context_sections()),
         })
         .await?;
-    let scene_writer_skill = client
-        .read_text_resource("bible://skills/scene-writer".to_string())
-        .await
-        .context("failed to load scene-writer skill resource")?;
-
     let mut research_section = String::new();
     if let Some(pack) = research_pack
         .filter(|p| !p.sources.is_empty() || !p.notes.is_empty() || !p.claims.is_empty())
@@ -1914,6 +2203,22 @@ async fn build_scene_prompt(
         research_section.push('\n');
     }
 
+    if state.uses_decoupled_prose() {
+        return assemble_decoupled_prose_prompt(
+            state,
+            chapter,
+            scene,
+            &scene_context,
+            briefing.chapter_plan.as_ref(),
+            &research_section,
+        );
+    }
+
+    let scene_writer_skill = client
+        .read_text_resource("bible://skills/scene-writer".to_string())
+        .await
+        .context("failed to load scene-writer skill resource")?;
+
     assemble_host_scene_prompt(
         state,
         chapter,
@@ -1923,6 +2228,367 @@ async fn build_scene_prompt(
         &scene_writer_skill,
         research_section,
     )
+}
+
+fn assemble_decoupled_prose_prompt(
+    state: &HarnessState,
+    chapter: &crate::state::ChapterState,
+    scene: &crate::state::SceneState,
+    scene_context: &crate::mcp::SceneContextEnvelope,
+    chapter_plan: Option<&spindle_core::models::ChapterPlanBriefing>,
+    research_section: &str,
+) -> Result<String> {
+    use std::fmt::Write;
+
+    let mut out = String::from(
+        "You are a skilled fiction novelist drafting the next scene of an ongoing serial/book.\n\
+         Return ONLY raw UTF-8 scene prose — no JSON, no markdown code fences, no commentary, and no scene headers.\n\
+         Write deep inside the POV character's sensory reality and voice, honoring every hard constraint, knowledge boundary, and content rating.\n\n",
+    );
+
+    let planned_scene = chapter_plan.and_then(|plan| {
+        plan.scenes
+            .iter()
+            .find(|s| s.scene_order == scene.scene_order)
+    });
+    let total_scenes = chapter_plan
+        .map(|plan| plan.scenes.len())
+        .filter(|&n| n > 0)
+        .unwrap_or(chapter.scenes.len());
+    let is_closer = scene.scene_order as usize >= total_scenes && total_scenes > 0;
+
+    let pov_char = chapter
+        .pov_character_id
+        .as_deref()
+        .and_then(|id| {
+            scene_context
+                .scene
+                .characters
+                .iter()
+                .find(|c| c.character_id == id)
+        })
+        .or_else(|| scene_context.scene.characters.first());
+
+    out.push_str("## DIRECTOR'S CARD\n");
+    let _ = writeln!(
+        out,
+        "- Placement: Book {}, Chapter {}, Scene {} of {}{}",
+        state.book_number,
+        chapter.chapter_number,
+        scene.scene_order,
+        total_scenes.max(1),
+        if is_closer { " (chapter closer)" } else { "" }
+    );
+    if let Some(pov) = pov_char {
+        let _ = writeln!(out, "- POV: {} ({})", pov.name.trim(), pov.role.trim());
+    } else if let Some(pov_id) = chapter.pov_character_id.as_deref() {
+        let _ = writeln!(out, "- POV: {pov_id}");
+    }
+    let _ = writeln!(
+        out,
+        "- Setting: {} ({}) — {}",
+        scene_context.scene.location.name.trim(),
+        scene_context.scene.location.kind.trim(),
+        scene_context.scene.location.summary.trim()
+    );
+    if !scene_context.scene.world_state.sensory_details.is_empty() {
+        let _ = writeln!(
+            out,
+            "- Sensory atmosphere: {}",
+            scene_context.scene.world_state.sensory_details.join("; ")
+        );
+    }
+    if let Some(planned) = planned_scene {
+        if !planned.summary.trim().is_empty() {
+            let _ = writeln!(out, "- Scene objective: {}", planned.summary.trim());
+        }
+        if !planned.purpose.trim().is_empty() {
+            let _ = writeln!(out, "- Structural purpose: {}", planned.purpose.trim());
+        }
+        if !planned.beat_structure.is_empty() {
+            let _ = writeln!(
+                out,
+                "- Beats to turn on: {}",
+                planned.beat_structure.join(" -> ")
+            );
+        }
+    } else if !chapter.synopsis.trim().is_empty() {
+        let _ = writeln!(out, "- Chapter synopsis: {}", chapter.synopsis.trim());
+    }
+
+    let mut friction = Vec::new();
+    for rel in &scene_context.scene.relationships {
+        if rel.tension >= 4 || !rel.dynamics.is_empty() {
+            let dyn_text = if rel.dynamics.is_empty() {
+                rel.relationship_type.clone()
+            } else {
+                rel.dynamics.join(", ")
+            };
+            friction.push(format!(
+                "{} vs {} ({dyn_text}, tension {})",
+                rel.source_character_id, rel.target_character_id, rel.tension
+            ));
+        }
+    }
+    if let Some(threat) = scene_context
+        .scene
+        .world_state
+        .threat_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        friction.push(format!("Location threat: {threat}"));
+    }
+    if let Some(status) = scene_context
+        .scene
+        .world_state
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        friction.push(format!("Location status: {status}"));
+    }
+    if !friction.is_empty() {
+        let _ = writeln!(out, "- Active dramatic friction: {}", friction.join(" | "));
+    }
+    if scene_context.scene.agency_check.needs_active_choice {
+        let warn = scene_context
+            .scene
+            .agency_check
+            .warning
+            .as_deref()
+            .unwrap_or("POV must make an active, costly choice that drives events.");
+        let _ = writeln!(out, "- Agency demand: {warn}");
+    }
+    if !scene_context.novel.pacing_directives.is_empty()
+        || scene_context.novel.realized_intensity_trend.is_some()
+    {
+        let mut pbits = Vec::new();
+        if let Some(trend) = scene_context
+            .novel
+            .realized_intensity_trend
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            pbits.push(format!("intensity trend: {trend}"));
+        }
+        for dir in &scene_context.novel.pacing_directives {
+            pbits.push(format!(
+                "{} [{}] (next: {})",
+                dir.character_id,
+                dir.status,
+                dir.next_milestone.as_deref().unwrap_or("advance")
+            ));
+        }
+        let _ = writeln!(out, "- Pacing: {}", pbits.join("; "));
+    }
+    if !scene_context.novel.system_overlays.is_empty() {
+        let overlays = scene_context
+            .novel
+            .system_overlays
+            .iter()
+            .map(|ov| {
+                if ov.stats.is_empty() {
+                    format!("{}: {}", ov.system_name, ov.rules)
+                } else {
+                    format!(
+                        "{} [stats: {}]: {}",
+                        ov.system_name,
+                        ov.stats.join(", "),
+                        ov.rules
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let _ = writeln!(out, "- System / progression rules: {overlays}");
+    }
+    let _ = writeln!(
+        out,
+        "- Content rating: {}{}",
+        scene.content_rating.as_str(),
+        scene
+            .tone
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| format!(" | Target tone: {t}"))
+            .unwrap_or_default()
+    );
+    out.push('\n');
+
+    out.push_str("## PROJECT STYLE & VOICE CONTRACT\n");
+    if let Some(style_md) = scene_context
+        .novel
+        .style_directive
+        .as_ref()
+        .and_then(|d| d.render_markdown())
+    {
+        out.push_str(style_md.trim());
+        out.push_str("\n\n");
+    } else {
+        let rc = &scene_context.novel.reader_contract;
+        if !rc.promise.trim().is_empty() {
+            let _ = writeln!(out, "- Reader promise: {}", rc.promise.trim());
+        }
+        for note in &rc.style_notes {
+            let _ = writeln!(out, "- Style note: {}", note.trim());
+        }
+        for boundary in &rc.boundaries {
+            let _ = writeln!(out, "- Boundary: {}", boundary.trim());
+        }
+        out.push('\n');
+    }
+
+    let hc = format_hard_constraints_section(&scene_context.hard_constraints);
+    if !hc.is_empty() {
+        out.push_str("## HARD CONSTRAINTS\n");
+        out.push_str(&hc);
+    }
+
+    if let Some(threads) = format_threads_to_advance(
+        &scene_context.novel.active_threads,
+        &scene_context.novel.narrative_promises_due,
+    ) {
+        out.push_str(&threads);
+        out.push_str("\n\n");
+    }
+
+    if !scene_context.voice_samples.is_empty()
+        || !scene_context.scene_negatives.is_empty()
+        || scene_context.compact_shelf_digest.is_some()
+    {
+        out.push_str("## VOICE ANCHORS & ANTI-SLOP\n");
+        for sample in &scene_context.voice_samples {
+            let quoted = sample
+                .excerpt
+                .trim()
+                .lines()
+                .map(|line| format!("> {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = writeln!(
+                out,
+                "Voice anchor ({} — cadence/tone reference ONLY, NOT canon):\n{quoted}\n",
+                sample.speaker.trim()
+            );
+        }
+        for neg in &scene_context.scene_negatives {
+            let _ = writeln!(out, "- Avoid: {}", neg.note.trim());
+        }
+        if let Some(digest) = scene_context.compact_shelf_digest.as_ref() {
+            out.push_str(
+                &spindle_core::style::antislop::render_compact_shelf_digest_markdown(digest),
+            );
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    if !scene_context.scene.characters.is_empty()
+        || !scene_context.novel.knowledge_briefing.is_empty()
+        || !scene_context.novel.future_knowledge_briefing.is_empty()
+        || !research_section.is_empty()
+    {
+        out.push_str("## CAST, RELATIONSHIPS & KNOWLEDGE BOUNDARIES\n");
+        for ch in &scene_context.scene.characters {
+            let _ = writeln!(
+                out,
+                "- {} ({}, id: {}): {}{}{}",
+                ch.name.trim(),
+                ch.role.trim(),
+                ch.character_id,
+                ch.summary.trim(),
+                if ch.goals.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | Goals: {}", ch.goals.join("; "))
+                },
+                if ch.status.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | Status: {}", ch.status.join("; "))
+                }
+            );
+        }
+        for k in &scene_context.novel.knowledge_briefing {
+            let _ = writeln!(
+                out,
+                "- Known ({}): {} -> {}",
+                k.scope, k.character_id, k.fact
+            );
+        }
+        for fk in &scene_context.novel.future_knowledge_briefing {
+            let _ = writeln!(
+                out,
+                "- MUST NOT KNOW YET ({} learns later at Bk {} Ch {}): {}",
+                fk.character_id,
+                fk.learned_at.book_number,
+                fk.learned_at.chapter_number,
+                fk.knowledge_summary
+            );
+        }
+        if !research_section.is_empty() {
+            out.push('\n');
+            out.push_str(research_section.trim());
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    if !state.editorial_directives.is_empty() {
+        out.push_str("## EDITORIAL DIRECTIVES\n");
+        out.push_str(&render_directives(&state.editorial_directives));
+        out.push_str("\n\n");
+    }
+
+    if !scene_context.novel.recent_chapter_prose.is_empty() {
+        out.push_str("## CHAPTER PROSE SO FAR\n");
+        for excerpt in &scene_context.novel.recent_chapter_prose {
+            if let Some(reason) = excerpt.elided_reason.as_deref() {
+                let _ = writeln!(
+                    out,
+                    "### Ch {}.{}\n[prose withheld — {}]\nSummary: {}\n",
+                    excerpt.chapter_number,
+                    excerpt.scene_order,
+                    reason,
+                    excerpt.prose.trim()
+                );
+            } else if excerpt.truncated {
+                let _ = writeln!(
+                    out,
+                    "### Ch {}.{} (continued)\n…{}\n",
+                    excerpt.chapter_number,
+                    excerpt.scene_order,
+                    excerpt.prose.trim()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "### Ch {}.{}\n{}\n",
+                    excerpt.chapter_number,
+                    excerpt.scene_order,
+                    excerpt.prose.trim()
+                );
+            }
+        }
+    } else if let Some(tail) = scene_context.novel.previous_scene_tail.as_ref() {
+        out.push_str("## PRIOR SCENE TAIL\n");
+        if let Some(reason) = tail.elided_reason.as_deref() {
+            let _ = writeln!(
+                out,
+                "[prose withheld — {reason}]\nSummary: {}\n",
+                tail.excerpt.trim()
+            );
+        } else {
+            let _ = writeln!(out, "{}\n", tail.excerpt.trim());
+        }
+    }
+
+    out.push_str("Write the scene prose now.\n");
+    Ok(out)
 }
 
 /// Assemble the host-embedded mega-prompt from data already in hand. Pure and
@@ -2709,6 +3375,7 @@ mod tests {
             max_revise_attempts: None,
             checkpoint_policy: None,
             replan_policy: None,
+            draft_mode: None,
             resolved_editorial: None,
             editorial_controller_path: None,
             chapters: Vec::new(),
@@ -3188,6 +3855,7 @@ mod tests {
             max_revise_attempts: None,
             checkpoint_policy: None,
             replan_policy: None,
+            draft_mode: None,
             resolved_editorial: None,
             editorial_controller_path: None,
             chapters: Vec::new(),
@@ -3505,5 +4173,159 @@ mod tests {
             vec!["Scene 1: The ledger stays in Dave's coat.".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decoupled_prose_prompt_renders_directors_card_chapter_prose_and_no_json_schema() {
+        use spindle_core::models::{
+            ChapterPlanBriefing, ChapterProseExcerpt, PlannedScene, RelationshipSummary,
+            SystemOverlaySummary,
+        };
+        use spindle_core::style::{NarratorVoice, StyleDirective, antislop::VoiceSample};
+
+        let mut state = sample_state();
+        state.draft_mode = Some("decoupled_prose".to_string());
+        let mut chapter = sample_chapter();
+        let scene = sample_scene();
+        chapter.scenes = vec![scene.clone()];
+
+        let mut envelope = sample_envelope(
+            vec![thread("conflict", "Pit Boss", "Louie suspects a skimmer.")],
+            vec![],
+        );
+        envelope.novel.style_directive = Some(StyleDirective::assemble(
+            "scifi-noir",
+            "serial",
+            "Sharp banter and brutal progression",
+            vec!["Keep prose concrete and tactile".to_string()],
+            vec!["No fade-to-black cuts".to_string()],
+            Vec::new(),
+            Some(NarratorVoice {
+                pacing_feel: Some("snappy".to_string()),
+                ..Default::default()
+            }),
+        ));
+        envelope.novel.system_overlays.push(SystemOverlaySummary {
+            system_name: "NeuroLink".to_string(),
+            system_type: "hud".to_string(),
+            visibility: "pov_only".to_string(),
+            rules: "Overclocking costs stamina".to_string(),
+            stats: vec!["Overclock: 2/3".to_string()],
+        });
+        envelope.voice_samples.push(VoiceSample {
+            speaker: "Dave".to_string(),
+            excerpt: "The tumbler smelled like gin and cheap alibis.".to_string(),
+            source: "voice_anchor:1".to_string(),
+        });
+        envelope.scene.relationships.push(RelationshipSummary {
+            relationship_id: "rel:1".to_string(),
+            source_character_id: "character:dave".to_string(),
+            target_character_id: "character:ricky".to_string(),
+            relationship_type: "rival".to_string(),
+            trust: 2,
+            tension: 8,
+            dynamics: vec!["owed blood debt".to_string()],
+        });
+        envelope
+            .novel
+            .recent_chapter_prose
+            .push(ChapterProseExcerpt {
+                scene_id: "scene:prev".to_string(),
+                chapter_number: 1,
+                scene_order: 1,
+                prose: "Dave pocketed the cold chip before the elevator chimed.".to_string(),
+                elided_reason: None,
+                truncated: false,
+            });
+
+        let plan = ChapterPlanBriefing {
+            synopsis: "Casino confrontation".to_string(),
+            pov_character_id: Some("character:dave".to_string()),
+            target_theme_ids: Vec::new(),
+            target_conflict_ids: Vec::new(),
+            target_plot_line_ids: Vec::new(),
+            scenes: vec![PlannedScene {
+                scene_order: 1,
+                summary: "Dave corners Ricky behind the cage.".to_string(),
+                beat_structure: vec!["Pin Ricky".to_string(), "Extract the key".to_string()],
+                character_ids: vec!["character:dave".to_string(), "character:ricky".to_string()],
+                location_id: Some("location:vegas-strip".to_string()),
+                content_rating: Some(ContentRating::Mature),
+                purpose: "Force Ricky to flip before security arrives".to_string(),
+                research_required: None,
+                research_tags: Vec::new(),
+                explicit_query: None,
+            }],
+        };
+
+        let prompt =
+            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, Some(&plan), "")
+                .expect("decoupled prose prompt assembles");
+
+        assert!(prompt.contains("## DIRECTOR'S CARD"));
+        assert!(prompt.contains("Dave corners Ricky behind the cage."));
+        assert!(prompt.contains("owed blood debt"));
+        assert!(prompt.contains("NeuroLink [stats: Overclock: 2/3]"));
+        assert!(prompt.contains("## VOICE ANCHORS & ANTI-SLOP"));
+        assert!(prompt.contains("> The tumbler smelled like gin and cheap alibis."));
+        assert!(prompt.contains("## CHAPTER PROSE SO FAR"));
+        assert!(prompt.contains("Dave pocketed the cold chip"));
+        assert!(prompt.contains("Write the scene prose now."));
+        assert!(!prompt.contains("Output schema:"));
+        assert!(!prompt.contains("Return valid JSON only"));
+        assert!(!prompt.contains("Scene-writer skill guidance:"));
+    }
+
+    #[test]
+    fn decoupled_prose_prompt_respects_cross_rating_elision_in_recent_chapter_prose() {
+        use spindle_core::models::ChapterProseExcerpt;
+
+        let state = sample_state();
+        let chapter = sample_chapter();
+        let scene = sample_scene();
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        envelope
+            .novel
+            .recent_chapter_prose
+            .push(ChapterProseExcerpt {
+                scene_id: "scene:1".to_string(),
+                chapter_number: 1,
+                scene_order: 1,
+                prose: "Dave and Mara closed the penthouse deal.".to_string(),
+                elided_reason: Some("previous scene is explicit".to_string()),
+                truncated: false,
+            });
+
+        let prompt = assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, "")
+            .expect("prompt assembles");
+
+        assert!(prompt.contains("[prose withheld — previous scene is explicit]"));
+        assert!(prompt.contains("Summary: Dave and Mara closed the penthouse deal."));
+    }
+
+    #[test]
+    fn strip_optional_prose_fence_preserves_plain_prose_and_unwraps_markdown_fence() {
+        let plain = "Rain beat against the corrugated awning.\n\nShe stayed outside.";
+        assert_eq!(strip_optional_prose_fence(plain), plain);
+
+        let fenced = "```markdown\nRain beat against the awning.\n```\n";
+        assert_eq!(
+            strip_optional_prose_fence(fenced),
+            "Rain beat against the awning."
+        );
+    }
+
+    #[test]
+    fn decoupled_extraction_prompt_excludes_full_text_from_schema_and_lists_allowed_ids() {
+        let scene = sample_scene();
+        let prompt =
+            build_decoupled_extraction_prompt(1, 2, &scene, "Dave slammed the briefcase shut.");
+
+        assert!(prompt.contains("Do NOT return or rewrite `full_text`"));
+        assert!(prompt.contains("character:dave, character:ricky"));
+        assert!(prompt.contains("location:vegas-strip"));
+        assert!(prompt.contains("\"summary\":"));
+        assert!(prompt.contains("Dave slammed the briefcase shut."));
+        assert!(!prompt.contains("\"full_text\":"));
     }
 }

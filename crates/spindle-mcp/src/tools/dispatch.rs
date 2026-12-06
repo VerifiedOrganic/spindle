@@ -1176,5 +1176,17 @@ fn authoring_start_run_policy_rejection(
             ),
         });
     }
+    if let Some(raw) = args.get("draft_mode").and_then(|value| value.as_str())
+        && let Err(rejected) = raw.parse::<AuthoringDraftMode>()
+    {
+        return Some(AuthoringStartRunOutput {
+            run_id: String::new(),
+            status: "blocked".to_string(),
+            message: format!(
+                "Cannot start authoring run: draft_mode must be one of {:?}, got {:?}",
+                AUTHORING_DRAFT_MODES, rejected
+            ),
+        });
+    }
     None
 }

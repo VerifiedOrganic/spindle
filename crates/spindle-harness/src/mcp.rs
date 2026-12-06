@@ -383,6 +383,23 @@ impl McpHarnessClient {
         select_draft_route_binding(&routes, &routing, &agents, rating)
     }
 
+    pub async fn resolve_extraction_route(
+        &self,
+        rating: Option<ContentRating>,
+    ) -> Result<DraftRouteBinding> {
+        let routes: Vec<ModelRouteSummary> = self
+            .read_json_resource("bible://system/model-routes".to_string())
+            .await?;
+        let routing: AgentRoutingConfigOutput = self
+            .read_json_resource("bible://config/routing".to_string())
+            .await?;
+        let agents: ListAgentsOutput = self
+            .read_json_resource("bible://config/agents".to_string())
+            .await?;
+
+        select_extraction_route_binding(&routes, &routing, &agents, rating)
+    }
+
     pub async fn list_all_tools(&self) -> Result<Vec<rmcp::model::Tool>> {
         self.client
             .peer()
@@ -425,43 +442,44 @@ impl McpHarnessClient {
     }
 }
 
-fn select_draft_route_binding(
+fn select_route_binding_for(
+    route_name: &str,
     routes: &[ModelRouteSummary],
     routing: &AgentRoutingConfigOutput,
     agents: &ListAgentsOutput,
     rating: Option<ContentRating>,
 ) -> Result<DraftRouteBinding> {
     let requested_rating = rating.map(|rating| rating.as_str().to_string());
-    let draft_rule = requested_rating
+    let matched_rule = requested_rating
         .as_deref()
         .and_then(|rating| {
-            routing
-                .rules
-                .iter()
-                .find(|rule| rule.route_name == "draft" && rule.rating.as_deref() == Some(rating))
+            routing.rules.iter().find(|rule| {
+                rule.route_name == route_name && rule.rating.as_deref() == Some(rating)
+            })
         })
         .or_else(|| {
             routing
                 .rules
                 .iter()
-                .find(|rule| rule.route_name == "draft" && rule.rating.is_none())
+                .find(|rule| rule.route_name == route_name && rule.rating.is_none())
         })
-        .context("missing routing rule for route 'draft'")?;
+        .with_context(|| format!("missing routing rule for route '{route_name}'"))?;
 
     let route = routes
         .iter()
         .find(|route| {
-            route.route_name == "draft" && route.rating.as_deref() == draft_rule.rating.as_deref()
+            route.route_name == route_name
+                && route.rating.as_deref() == matched_rule.rating.as_deref()
         })
         .or_else(|| {
             routes
                 .iter()
-                .find(|route| route.route_name == "draft" && route.rating.is_none())
+                .find(|route| route.route_name == route_name && route.rating.is_none())
         })
-        .context("missing model route named 'draft'")?;
+        .with_context(|| format!("missing model route named '{route_name}'"))?;
     if route.adapter_kind == "local" {
         anyhow::bail!(
-            "draft route resolves to local adapter {}; configure a real draft model before running the harness",
+            "{route_name} route resolves to local adapter {}; configure a real model before running the harness",
             route.model_name
         );
     }
@@ -469,16 +487,16 @@ fn select_draft_route_binding(
     let agent = agents
         .agents
         .iter()
-        .find(|agent| agent.id == draft_rule.agent_id)
+        .find(|agent| agent.id == matched_rule.agent_id)
         .with_context(|| {
             format!(
-                "routing rule for draft references unknown agent {}",
-                draft_rule.agent_id
+                "routing rule for {route_name} references unknown agent {}",
+                matched_rule.agent_id
             )
         })?;
     if agent.status != spindle_core::models::AgentConfigStatus::Active {
         anyhow::bail!(
-            "draft agent {} is not active ({:?})",
+            "{route_name} agent {} is not active ({:?})",
             agent.id,
             agent.status
         );
@@ -490,7 +508,7 @@ fn select_draft_route_binding(
             .any(|declared| declared.trim().eq_ignore_ascii_case(rating));
         if !covered {
             anyhow::bail!(
-                "route `draft` resolved to agent `{}`, which is not cleared for rating `{}`",
+                "route `{route_name}` resolved to agent `{}`, which is not cleared for rating `{}`",
                 agent.id,
                 rating
             );
@@ -499,9 +517,41 @@ fn select_draft_route_binding(
     Ok(DraftRouteBinding {
         route_name: route.route_name.clone(),
         agent_id: agent.id.clone(),
-        rating: draft_rule.rating.clone().or(requested_rating),
+        rating: matched_rule.rating.clone().or(requested_rating),
         caller_should_send_brief: route.caller_should_send_brief,
     })
+}
+
+fn select_draft_route_binding(
+    routes: &[ModelRouteSummary],
+    routing: &AgentRoutingConfigOutput,
+    agents: &ListAgentsOutput,
+    rating: Option<ContentRating>,
+) -> Result<DraftRouteBinding> {
+    select_route_binding_for("draft", routes, routing, agents, rating)
+}
+
+fn select_extraction_route_binding(
+    routes: &[ModelRouteSummary],
+    routing: &AgentRoutingConfigOutput,
+    agents: &ListAgentsOutput,
+    rating: Option<ContentRating>,
+) -> Result<DraftRouteBinding> {
+    let mut reasons = Vec::new();
+    for candidate in ["extract", "mine", "draft"] {
+        match select_route_binding_for(candidate, routes, routing, agents, rating.clone()) {
+            Ok(binding) => return Ok(binding),
+            Err(err) => reasons.push(format!("{candidate}: {err}")),
+        }
+    }
+    let rating_label = rating
+        .as_ref()
+        .map(ContentRating::as_str)
+        .unwrap_or("unspecified");
+    anyhow::bail!(
+        "no extraction route ([extract, mine, draft]) is cleared for rating `{rating_label}`: {}",
+        reasons.join("; ")
+    )
 }
 
 fn parse_call_tool_result<T>(tool_name: &str, result: &rmcp::model::CallToolResult) -> Result<T>
@@ -861,5 +911,116 @@ mod tests {
         let pack = pack_with_note_tags(&[]);
 
         assert!(research_pack_tags_match(&[], &pack));
+    }
+
+    #[test]
+    fn select_extraction_route_binding_prefers_extract_when_cleared() {
+        let routes = vec![
+            route("extract", "extract-model", None),
+            route("mine", "mine-model", None),
+            route("draft", "draft-model", None),
+        ];
+        let routing = AgentRoutingConfigOutput {
+            source_path: None,
+            health_checks_enabled: false,
+            rules: vec![
+                rule_for_route("extract", "extractor", None),
+                rule_for_route("mine", "miner", None),
+                rule_for_route("draft", "drafter", None),
+            ],
+        };
+        let agents = ListAgentsOutput {
+            source_path: None,
+            health_checks_enabled: false,
+            agents: vec![agent("extractor"), agent("miner"), agent("drafter")],
+            config_error: None,
+        };
+
+        let binding = select_extraction_route_binding(
+            &routes,
+            &routing,
+            &agents,
+            Some(ContentRating::General),
+        )
+        .unwrap();
+
+        assert_eq!(binding.route_name, "extract");
+        assert_eq!(binding.agent_id, "extractor");
+    }
+
+    #[test]
+    fn select_extraction_route_binding_skips_uncleared_extract_to_explicit_mine() {
+        let routes = vec![
+            route("extract", "general-extract", None),
+            route("mine", "explicit-mine", Some("explicit")),
+            route("draft", "explicit-draft", Some("explicit")),
+        ];
+        let routing = AgentRoutingConfigOutput {
+            source_path: None,
+            health_checks_enabled: false,
+            rules: vec![
+                rule_for_route("extract", "safe-only", None),
+                rule_for_route("mine", "venice-mine", Some("explicit")),
+                rule_for_route("draft", "venice-draft", Some("explicit")),
+            ],
+        };
+        let agents = ListAgentsOutput {
+            source_path: None,
+            health_checks_enabled: false,
+            agents: vec![
+                agent_with_ratings("safe-only", &["general", "teen", "mature"]),
+                agent_with_ratings("venice-mine", &["general", "explicit"]),
+                agent_with_ratings("venice-draft", &["explicit"]),
+            ],
+            config_error: None,
+        };
+
+        let binding = select_extraction_route_binding(
+            &routes,
+            &routing,
+            &agents,
+            Some(ContentRating::Explicit),
+        )
+        .unwrap();
+
+        assert_eq!(binding.route_name, "mine");
+        assert_eq!(binding.agent_id, "venice-mine");
+        assert_eq!(binding.rating.as_deref(), Some("explicit"));
+    }
+
+    #[test]
+    fn select_extraction_route_binding_fails_closed_when_none_cleared_for_explicit() {
+        let routes = vec![
+            route("extract", "general-extract", None),
+            route("mine", "general-mine", None),
+            route("draft", "general-draft", None),
+        ];
+        let routing = AgentRoutingConfigOutput {
+            source_path: None,
+            health_checks_enabled: false,
+            rules: vec![
+                rule_for_route("extract", "safe-agent", None),
+                rule_for_route("mine", "safe-agent", None),
+                rule_for_route("draft", "safe-agent", None),
+            ],
+        };
+        let agents = ListAgentsOutput {
+            source_path: None,
+            health_checks_enabled: false,
+            agents: vec![agent_with_ratings(
+                "safe-agent",
+                &["general", "teen", "mature"],
+            )],
+            config_error: None,
+        };
+
+        let err = select_extraction_route_binding(
+            &routes,
+            &routing,
+            &agents,
+            Some(ContentRating::Explicit),
+        )
+        .expect_err("explicit extraction must fail closed when no route is cleared");
+        assert!(err.to_string().contains("explicit"), "err: {err:#}");
     }
 }
