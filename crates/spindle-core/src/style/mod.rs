@@ -207,6 +207,62 @@ fn contains_unnegated(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn is_qualified_tonal_humor(haystack: &str, match_pos: usize) -> bool {
+    let prefix = &haystack[..match_pos];
+    let clause_start = prefix
+        .rfind(['\n', '.', ';', ',', ':', '(', '[', '!'])
+        .map_or(0, |idx| idx + 1);
+    let clause = prefix[clause_start..].trim_end();
+    if clause.is_empty() {
+        return false;
+    }
+    clause
+        .split_whitespace()
+        .rev()
+        .take(3)
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-'))
+        .any(|word| {
+            matches!(
+                word,
+                "dark"
+                    | "dry"
+                    | "sardonic"
+                    | "gallows"
+                    | "deadpan"
+                    | "wry"
+                    | "bitter"
+                    | "bleak"
+                    | "black"
+                    | "grim"
+                    | "subtle"
+                    | "occasional"
+                    | "undertone"
+                    | "touch"
+                    | "hint"
+                    | "flash"
+                    | "undercurrent"
+                    | "no"
+                    | "without"
+                    | "not"
+                    | "zero"
+            )
+        })
+}
+
+fn contains_primary_comedy_humor(haystack: &str) -> bool {
+    ["humor", "humour"].iter().any(|needle| {
+        let mut offset = 0usize;
+        while let Some(rel) = haystack[offset..].find(needle) {
+            let abs = offset + rel;
+            if !is_qualified_tonal_humor(haystack, abs) {
+                return true;
+            }
+            offset = abs + needle.len();
+        }
+        false
+    })
+}
+
 impl StyleDirective {
     /// Assemble a directive from its three sources. `narrator_voice` is dropped
     /// if empty so callers can treat `None`/empty uniformly.
@@ -282,8 +338,6 @@ impl StyleDirective {
             "comedy",
             "comedic",
             "funny",
-            "humor",
-            "humour",
             "raunchy",
             "laugh",
             "satire",
@@ -293,7 +347,7 @@ impl StyleDirective {
             "slapstick",
             "hilar",
             "absurd",
-        ]);
+        ]) || contains_primary_comedy_humor(&haystack);
         let wants_fast_pacing = has_any(&[
             "punchy",
             "snappy",
@@ -882,5 +936,47 @@ mod tests {
             None,
         );
         assert!(!mixed.intent().wants_explicit_nsfw);
+    }
+
+    #[test]
+    fn dark_sardonic_humor_does_not_force_comedy_enforcement() {
+        let directive = StyleDirective::assemble(
+            "Sci-Fi Progression LitRPG",
+            "serial",
+            "Orbital salvage thriller with earned explicit stakes.",
+            vec![
+                "Close third POV with dark sardonic humor under pressure.".to_string(),
+                "Keep tactical alerts punchy.".to_string(),
+            ],
+            vec![],
+            vec![],
+            None,
+        );
+        let intent = directive.intent();
+        assert!(!intent.wants_comedy);
+        let rendered = directive.render_markdown().expect("rendered");
+        assert!(!rendered.contains("not funny, it has failed"));
+
+        let dry_gallows = StyleDirective::assemble(
+            "Grimdark",
+            "novel",
+            "War drama with dry gallows humor and occasional biting humour.",
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        assert!(!dry_gallows.intent().wants_comedy);
+
+        let comedy_humorous = StyleDirective::assemble(
+            "Fantasy",
+            "webnovel",
+            "Humorous fantasy adventure about a bumbling alchemist.",
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        assert!(comedy_humorous.intent().wants_comedy);
     }
 }

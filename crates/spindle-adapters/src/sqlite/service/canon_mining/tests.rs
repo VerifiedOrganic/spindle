@@ -414,3 +414,103 @@ async fn mine_scene_canon_digest_excludes_out_of_circle_secret_key() {
     // Content rating unaffected (guards the plumbing).
     let _ = ContentRating::General;
 }
+
+#[tokio::test]
+async fn mine_prompt_lists_all_declared_quantity_schemes_and_nested_state_contract() {
+    use spindle_core::models::{
+        ContentRating, DraftAuthorship, QuantityBand, QuantityDenomination, QuantityScheme,
+        SaveSceneDraftInput, SetProjectQuantitySchemeInput,
+    };
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = svc
+        .create_project(CreateProjectInput {
+            name: "MultiSchemeMine".into(),
+            project_type: "serial".into(),
+            genre: "litrpg".into(),
+            reader_contract: ReaderContract {
+                promise: "Tight resource tracking.".into(),
+                style_notes: vec![],
+                boundaries: vec![],
+            },
+        })
+        .await
+        .unwrap();
+    let nell = seed_character(&svc, &project.project_id, "Nell").await;
+    svc.set_project_quantity_scheme(SetProjectQuantitySchemeInput {
+        project_id: project.project_id.clone(),
+        scheme: QuantityScheme {
+            measure: "core_charge".to_string(),
+            denominations: vec![QuantityDenomination {
+                name: "pulse".to_string(),
+                per_base: 1,
+            }],
+            bands: vec![QuantityBand {
+                name: "empty".to_string(),
+                lower_bound: Some(0),
+            }],
+            max_band_jump: Some(1),
+        },
+    })
+    .await
+    .unwrap();
+    svc.set_project_quantity_scheme(SetProjectQuantitySchemeInput {
+        project_id: project.project_id.clone(),
+        scheme: QuantityScheme {
+            measure: "seal_credits".to_string(),
+            denominations: vec![QuantityDenomination {
+                name: "credit".to_string(),
+                per_base: 1,
+            }],
+            bands: vec![
+                QuantityBand {
+                    name: "Unranked".to_string(),
+                    lower_bound: Some(0),
+                },
+                QuantityBand {
+                    name: "Brass".to_string(),
+                    lower_bound: Some(3),
+                },
+            ],
+            max_band_jump: Some(1),
+        },
+    })
+    .await
+    .unwrap();
+
+    let saved = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            authorship: DraftAuthorship::Assistant,
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            chapter_id: None,
+            scene_order: 1,
+            full_text: "Nell spent her last pulse and hit three credits to unlock Brass."
+                .to_string(),
+            summary: "Nell advanced to Brass.".to_string(),
+            content_rating: ContentRating::General,
+            tone: Some("tense".to_string()),
+            source_path: None,
+            location_id: None,
+            generation_id: None,
+            research_source_ids: vec![],
+            research_note_ids: vec![],
+            research_claim_ids: vec![],
+            research_query_pack_input: None,
+            research_context_hash: None,
+            knowledge_learned: vec![],
+        })
+        .await
+        .unwrap();
+
+    let prompt = svc
+        .build_mine_prompt_for_scene(&project.project_id, &saved.scene_id)
+        .await
+        .unwrap();
+    assert!(prompt.contains("`core_charge` (units: pulse; bands: empty)"));
+    assert!(prompt.contains("`seal_credits` (units: credit; bands: Unranked < Brass)"));
+    assert!(prompt.contains(&nell));
+    assert!(prompt.contains("state: {\"amount\""));
+    assert!(prompt.contains("Never emit null for character_id or subject_id"));
+}

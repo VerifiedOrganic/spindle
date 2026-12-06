@@ -3708,6 +3708,24 @@ pub const READER_SIM_PRIOR_ECHO_CHARS: usize = 40;
 /// from the project's reader contract ("you are the reader this book
 /// promises…"); the prior notes carry the reader's rolling memory; the prose
 /// block is the chapter's scenes in spine order. Strict JSON out.
+pub(crate) fn is_non_explicit_question(text: &str) -> bool {
+    const EXACT_EXPLICIT_WORDS: &[&str] = &[
+        "sex", "cum", "cock", "dick", "cunt", "clit", "lust", "nude", "naked", "porn", "smut",
+        "groin", "nipple", "nipples", "penis", "vagina", "pussy",
+    ];
+    const EXPLICIT_PREFIXES: &[&str] = &[
+        "sexual", "orgasm", "erotic", "fuck", "arous", "intima", "explicit", "seduc",
+    ];
+    !text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|raw| {
+            let w = raw.to_ascii_lowercase();
+            EXACT_EXPLICIT_WORDS.contains(&w.as_str())
+                || EXPLICIT_PREFIXES.iter().any(|p| w.starts_with(p))
+        })
+}
+
 fn build_reader_sim_prompt(
     contract: &spindle_core::models::ReaderContract,
     style_directive: &spindle_core::style::StyleDirective,
@@ -3753,10 +3771,12 @@ fn build_reader_sim_prompt(
          [{{\"severity\":\"info|warning\",\"description\":\"<a craft observation>\"}}]}}\n\
          `notes` REPLACES your prior notes (self-contained, not a diff). Raise a \
          concern only for a real craft signal (engagement dip, retread, unpaid \
-         setup); an empty concerns array is fine. Also return `open_questions`, an array of \
-         at most 12 unresolved reader questions, preserving older questions until the prose \
-         answers them. Keep those separate from your replacement notes. Missing chapters \
-         are unknown; never invent events to fill a gap.",
+         setup); an empty concerns array is fine. Also return `open_questions` (up to 12 \
+         unresolved reader questions, preserving older unanswered ones) and \
+         `safe_plot_questions` (the subset of strictly non-explicit plot, world, mystery, and \
+         tactical questions containing zero sexual/explicit details, safe to surface in \
+         general-rated chapters). Keep those separate from your replacement notes. Missing \
+         chapters are unknown; never invent events to fill a gap.",
         header = READER_SIM_HEADER,
         promise = contract.promise,
         style = style,
@@ -3773,6 +3793,8 @@ fn build_reader_sim_prompt(
 struct RawReaderSimOutput {
     #[serde(default)]
     open_questions: Option<Vec<String>>,
+    #[serde(default)]
+    safe_plot_questions: Option<Vec<String>>,
     engagement: String,
     #[serde(default)]
     notes: String,
@@ -3790,6 +3812,7 @@ struct RawReaderSimConcern {
 /// The normalized reader-sim read (engagement + notes + validated concerns).
 struct ParsedReaderSim {
     open_questions: Option<Vec<String>>,
+    safe_plot_questions: Option<Vec<String>>,
     engagement: String,
     notes: String,
     concerns: Vec<spindle_core::models::ReaderSimConcern>,
@@ -3833,6 +3856,7 @@ fn parse_reader_sim_output(output: &str) -> Option<ParsedReaderSim> {
         .collect();
     Some(ParsedReaderSim {
         open_questions: raw.open_questions,
+        safe_plot_questions: raw.safe_plot_questions,
         engagement,
         notes: raw.notes,
         concerns,
@@ -3966,14 +3990,15 @@ fn canon_mine_output_contract() -> &'static str {
      - consequence_delivered: conflict_id, consequence_index, delivered=true\n\
      - escalation_demonstrated: conflict_id, stage_index, demonstrated_at\n\
      - arc_milestone_reached: character_arc_id, milestone_label, reached_at\n\
-     - quantity_change: character_id, measure, amount|band, change_reason\n\
-     - entity_candidate: kind (character|location|term) + the create tool's input"
+     - quantity_change: subject_table (\"character\"), subject_id (exact bracketed id from Cast, never null), measure (exact declared measure), state: {\"amount\"?: number, \"unit\"?: string, \"band\"?: string, \"change_reason\"?: string}\n\
+     - entity_candidate: kind (character|location|term) + the create tool's input\n\
+     Never emit null for character_id or subject_id when referring to a Cast member; always copy their exact bracketed id."
 }
 
 /// Assemble the full mining prompt from the header/instructions, the scene
 /// prose, the current-state digest, the optional quantity-scheme guidance, and
-/// the output contract. Pure — the service builds `digest`/`scheme_name`.
-fn build_mine_prompt(scene_text: &str, digest: &str, quantity_scheme_name: Option<&str>) -> String {
+/// the output contract. Pure — the service builds `digest`/`quantity_schemes`.
+fn build_mine_prompt(scene_text: &str, digest: &str, quantity_schemes: &[String]) -> String {
     use crate::sqlite::import::prompts::FICTION_FRAME_PREFIX;
 
     let mut prompt = String::new();
@@ -3997,10 +4022,17 @@ fn build_mine_prompt(scene_text: &str, digest: &str, quantity_scheme_name: Optio
         prompt.push_str(digest);
         prompt.push('\n');
     }
-    if let Some(name) = quantity_scheme_name {
-        prompt.push_str(&format!(
-            "Quantity scheme in play: `{name}` — use quantity_change deltas for measured amounts of this scheme.\n\n"
-        ));
+    if !quantity_schemes.is_empty() {
+        prompt.push_str("Declared quantity schemes in play:\n");
+        for scheme in quantity_schemes {
+            prompt.push_str("  - ");
+            prompt.push_str(scheme);
+            prompt.push('\n');
+        }
+        prompt.push_str(
+            "Use ONLY these exact declared measure names and declared units/bands for quantity_change deltas; \
+             do not invent measures or log unrelated currency bids under the wrong measure.\n\n",
+        );
     }
     prompt.push_str(canon_mine_output_contract());
     prompt

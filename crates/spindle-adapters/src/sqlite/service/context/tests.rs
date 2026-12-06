@@ -5061,6 +5061,7 @@ mod secret_knowledge_gating {
             source_hash: "hash-gen-1".to_string(),
             chapters_read: vec!["1:1".to_string()],
             open_questions: vec!["Who sabotaged the relay lock?".to_string()],
+            safe_open_questions: Vec::new(),
             rating: "general".to_string(),
             outcome: ReaderSimChapterOutcome {
                 open_questions: Some(vec!["Who sabotaged the relay lock?".to_string()]),
@@ -5146,6 +5147,10 @@ mod secret_knowledge_gating {
             open_questions: vec![
                 "EXPLICIT_QUESTION_SECRET: Did Vesper keep the collar key?".into(),
             ],
+            safe_open_questions: vec![
+                "Why did Kestrel buy the berths?".into(),
+                "Was their explicit intimacy safe?".into(),
+            ],
             rating: "explicit".to_string(),
             outcome: ReaderSimChapterOutcome {
                 open_questions: Some(vec![
@@ -5203,6 +5208,32 @@ mod secret_knowledge_gating {
                 .any(|t| t.statement.contains("EXPLICIT_QUESTION_SECRET")),
             "explicit reader questions must never leak to General scenes"
         );
+        assert!(
+            !ctx_gen_blocked
+                .novel
+                .active_threads
+                .iter()
+                .any(|t| t.statement.contains("explicit intimacy")),
+            "explicit-worded safe_open_questions must be filtered fail-closed"
+        );
+        assert!(
+            ctx_gen_blocked
+                .novel
+                .active_threads
+                .iter()
+                .any(|t| t.statement == "Why did Kestrel buy the berths?"),
+            "non-explicit safe_open_questions must carry into General scenes: {:?}",
+            ctx_gen_blocked.novel.active_threads
+        );
+        assert!(crate::sqlite::service::is_non_explicit_question(
+            "Who signed the corporate document?"
+        ));
+        assert!(crate::sqlite::service::is_non_explicit_question(
+            "Who accumulated the escrow bids?"
+        ));
+        assert!(!crate::sqlite::service::is_non_explicit_question(
+            "Was their explicit intimacy safe?"
+        ));
 
         let ctx_explicit_ok = svc
             .get_scene_context(GetSceneContextInput {
@@ -5383,5 +5414,184 @@ mod secret_knowledge_gating {
         assert!(assembled.messages.user.contains("- [repeated phrase]"));
         assert!(assembled.messages.user.contains("copper ozone lingered"));
         assert!(!assembled.messages.user.contains("EXPLICIT_SECRET"));
+    }
+
+    #[tokio::test]
+    async fn recent_chapter_prose_keeps_earlier_cleared_scene_when_prior_closer_is_elided() {
+        use spindle_core::models::{
+            ContentRating, CreateLocationInput, PlanChapterInput, PlanChapterSceneInput,
+            PrepareSceneInput, SaveSceneDraftInput,
+        };
+
+        let (_tmp, svc) = fresh_service().await;
+        let proj = svc
+            .create_project(CreateProjectInput {
+                name: "CrossRatingFallback".into(),
+                project_type: "webseries".into(),
+                genre: "scifi".into(),
+                reader_contract: ReaderContract {
+                    promise: "Keep continuity and voice sharp.".into(),
+                    style_notes: vec![],
+                    boundaries: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        let kael = make_character(&svc, &proj.project_id, "Kael").await;
+        let loc = svc
+            .create_location(CreateLocationInput {
+                project_id: proj.project_id.clone(),
+                name: "Reactor Bay".into(),
+                kind: "bay".into(),
+                realm: None,
+                summary: "Hot reactor deck.".into(),
+                initial_state: Default::default(),
+            })
+            .await
+            .unwrap();
+
+        svc.save_scene_draft(SaveSceneDraftInput {
+            authorship: spindle_core::models::DraftAuthorship::Assistant,
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            chapter_id: None,
+            scene_order: 1,
+            full_text:
+                "REACTOR_BAY_GENERAL_PROSE opened cleanly over the bilge plate.\n\nThe seal held."
+                    .into(),
+            summary: "Kael locked the reactor seal.".into(),
+            content_rating: ContentRating::General,
+            tone: Some("tense".into()),
+            source_path: None,
+            location_id: Some(loc.location_id.clone()),
+            generation_id: None,
+            research_source_ids: vec![],
+            research_note_ids: vec![],
+            research_claim_ids: vec![],
+            research_query_pack_input: None,
+            research_context_hash: None,
+            knowledge_learned: vec![],
+        })
+        .await
+        .unwrap();
+
+        svc.save_scene_draft(SaveSceneDraftInput {
+            authorship: spindle_core::models::DraftAuthorship::Assistant,
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            chapter_id: None,
+            scene_order: 2,
+            full_text: "LOCKER_EXPLICIT_SECRET on the locker bench.".into(),
+            summary: "Safe locker summary.".into(),
+            content_rating: ContentRating::Explicit,
+            tone: Some("charged".into()),
+            source_path: None,
+            location_id: Some(loc.location_id.clone()),
+            generation_id: None,
+            research_source_ids: vec![],
+            research_note_ids: vec![],
+            research_claim_ids: vec![],
+            research_query_pack_input: None,
+            research_context_hash: None,
+            knowledge_learned: vec![],
+        })
+        .await
+        .unwrap();
+
+        svc.plan_chapter(PlanChapterInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            pov_character_id: Some(kael.clone()),
+            synopsis: "Next shift ambush.".into(),
+            target_theme_ids: vec![],
+            target_conflict_ids: vec![],
+            target_plot_line_ids: vec![],
+            scenes: vec![PlanChapterSceneInput {
+                scene_order: 1,
+                summary: "Next shift.".into(),
+                beat_structure: vec!["Ambush".into()],
+                character_ids: vec![kael.clone()],
+                location_id: Some(loc.location_id.clone()),
+                content_rating: Some(ContentRating::General),
+                purpose: "Test cleared fallback.".into(),
+                ..Default::default()
+            }],
+        })
+        .await
+        .unwrap();
+
+        let ctx = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 2,
+                chapter_id: None,
+                scene_order: 1,
+                character_ids: vec![kael.clone()],
+                max_character_count: None,
+                location_id: loc.location_id.clone(),
+                format: Some(ContextFormat::Json),
+                budget_tokens: Some(12_000),
+                token_budget: None,
+                sections: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(ctx.novel.recent_chapter_prose.len(), 2);
+        assert_eq!(ctx.novel.recent_chapter_prose[0].scene_order, 1);
+        assert!(
+            ctx.novel.recent_chapter_prose[0]
+                .prose
+                .contains("REACTOR_BAY_GENERAL_PROSE")
+        );
+        assert!(ctx.novel.recent_chapter_prose[0].elided_reason.is_none());
+        assert_eq!(ctx.novel.recent_chapter_prose[1].scene_order, 2);
+        assert_eq!(
+            ctx.novel.recent_chapter_prose[1].prose,
+            "Safe locker summary."
+        );
+        assert!(
+            !ctx.novel.recent_chapter_prose[1]
+                .prose
+                .contains("LOCKER_EXPLICIT_SECRET")
+        );
+        assert!(ctx.novel.recent_chapter_prose[1].elided_reason.is_some());
+
+        let prep = svc
+            .prepare_scene(PrepareSceneInput {
+                project_id: proj.project_id,
+                branch_id: None,
+                scene_id: None,
+                chapter_id: None,
+                book_number: Some(1),
+                chapter_number: Some(2),
+                scene_order: Some(1),
+                character_ids: vec![kael],
+                location_id: Some(loc.location_id),
+                intent: None,
+                budget_tokens: None,
+                research_query: None,
+            })
+            .await
+            .unwrap();
+        let packet = prep.drafting_packet_v1.expect("drafting packet");
+        assert!(
+            packet
+                .editorial_memory
+                .recent_openings
+                .iter()
+                .any(|o| o.text.contains("REACTOR_BAY_GENERAL_PROSE"))
+        );
+        assert!(
+            !packet
+                .editorial_memory
+                .recent_openings
+                .iter()
+                .any(|o| o.text.contains("LOCKER_EXPLICIT_SECRET"))
+        );
     }
 }

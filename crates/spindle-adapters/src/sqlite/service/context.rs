@@ -2315,17 +2315,53 @@ impl SqliteSpindleService {
                     (list, crate::format::CHAPTER_PROSE_SO_FAR_CHARS)
                 }
                 Some(scenes) if input.chapter_number > 1 => {
-                    let last = scenes
+                    let mut prev_ch_scenes: Vec<&crate::sqlite::records::Scene> = scenes
                         .iter()
                         .filter(|scene| {
                             scene.book_number == input.book_number
                                 && scene.chapter_number == input.chapter_number - 1
                         })
-                        .max_by_key(|scene| scene.scene_order);
-                    (
-                        last.into_iter().collect(),
-                        crate::format::PRIOR_CHAPTER_HANDOFF_CHARS,
-                    )
+                        .collect();
+                    prev_ch_scenes.sort_by_key(|scene| scene.scene_order);
+                    let candidates = match prev_ch_scenes.last().copied() {
+                        Some(last_scene) => {
+                            let last_allowed = matches!(
+                                cross_rating_prose_disposition(
+                                    last_scene,
+                                    target_rating_str.as_deref()
+                                ),
+                                CrossRatingProse::Allowed
+                            );
+                            if last_allowed {
+                                vec![last_scene]
+                            } else {
+                                // When the prior chapter's closer is elided/withheld across a
+                                // rating boundary, also include the latest rating-cleared scene
+                                // from that chapter so EditorialMemory stays populated.
+                                let earlier_allowed = prev_ch_scenes[..prev_ch_scenes.len() - 1]
+                                    .iter()
+                                    .rev()
+                                    .copied()
+                                    .find(|s| {
+                                        matches!(
+                                            cross_rating_prose_disposition(
+                                                s,
+                                                target_rating_str.as_deref()
+                                            ),
+                                            CrossRatingProse::Allowed
+                                        )
+                                    });
+                                let mut picked = Vec::new();
+                                if let Some(earlier) = earlier_allowed {
+                                    picked.push(earlier);
+                                }
+                                picked.push(last_scene);
+                                picked
+                            }
+                        }
+                        None => Vec::new(),
+                    };
+                    (candidates, crate::format::PRIOR_CHAPTER_HANDOFF_CHARS)
                 }
                 _ => (Vec::new(), 0),
             };

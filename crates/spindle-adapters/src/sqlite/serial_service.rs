@@ -232,11 +232,18 @@ impl SqliteSpindleService {
                     let Some(record) = record else {
                         return Ok(Vec::new());
                     };
-                    if record.rating.trim().eq_ignore_ascii_case("explicit") && !target_explicit {
-                        return Ok(Vec::new());
-                    }
-                    Ok(record
-                        .open_questions
+                    let questions_source = if record.rating.trim().eq_ignore_ascii_case("explicit")
+                        && !target_explicit
+                    {
+                        record
+                            .safe_open_questions
+                            .into_iter()
+                            .filter(|q| super::service::is_non_explicit_question(q))
+                            .collect::<Vec<_>>()
+                    } else {
+                        record.open_questions
+                    };
+                    Ok(questions_source
                         .into_iter()
                         .map(|q| q.trim().to_string())
                         .filter(|q| !q.is_empty())
@@ -338,8 +345,8 @@ impl SqliteSpindleService {
         .flatten()
         .max_by_key(|r| serial_rating_rank(r))
         .unwrap_or_else(|| "general".into());
-        let mut outcome = self
-            .reader_sim_chapter(spindle_core::models::ReaderSimChapterInput {
+        let (mut outcome, safe_plot_questions) = self
+            .reader_sim_chapter_with_safe_questions(spindle_core::models::ReaderSimChapterInput {
                 project_id: input.project_id.clone(),
                 scene_ids: source.scene_ids.clone(),
                 rating: Some(rating.clone()),
@@ -371,6 +378,23 @@ impl SqliteSpindleService {
             .take(12)
             .map(|q| crate::format::truncate_to_bytes(&q, 240).to_string())
             .collect::<Vec<_>>();
+        let safe_raw = if rating.trim().eq_ignore_ascii_case("explicit") {
+            safe_plot_questions.unwrap_or_else(|| {
+                prior
+                    .as_ref()
+                    .map(|p| p.safe_open_questions.clone())
+                    .unwrap_or_default()
+            })
+        } else {
+            safe_plot_questions.unwrap_or_else(|| questions.clone())
+        };
+        let safe_questions = safe_raw
+            .into_iter()
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty() && super::service::is_non_explicit_question(q))
+            .take(12)
+            .map(|q| crate::format::truncate_to_bytes(&q, 240).to_string())
+            .collect::<Vec<_>>();
         outcome.open_questions = Some(questions.clone());
         let mut chapters_read = prior
             .as_ref()
@@ -386,6 +410,7 @@ impl SqliteSpindleService {
             source_hash: source_hash.clone(),
             chapters_read,
             open_questions: questions,
+            safe_open_questions: safe_questions,
             rating,
             outcome: outcome.clone(),
         };
