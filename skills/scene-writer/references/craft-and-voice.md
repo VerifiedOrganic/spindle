@@ -34,6 +34,13 @@ Use Scene and Sequel patterns in service of the project's genre and reader contr
 - **Homogeneous Voices**: Interchangeable dialogue across cast members. *Fix*: Re-read each character's voice profile and prior lines; strip dialogue tags to test whether each speaker remains identifiable.
 - **Stakes Deflation**: Stated threats fail to bite. *Fix*: Enforce `world_rules` and deliver real costs when a plan goes wrong.
 
+## 4. Genre Craft Engines (Webseries, Progression/LitRPG, Sci-Fi, Explicit)
+
+- **Progression & LitRPG**: Earn every climb through tactical pressure, hard trade-offs, or real cost rather than off-screen stat inflation. Make before-and-after capability changes concrete on page, keep system prompts sharp and causally integrated with action, and never drown a scene in stacked stat-sheet walls.
+- **Sci-Fi**: Treat hardware, heat, power, latency, orbital geometry, vacuum, and cybernetic limits as dramatic fuel grounded in immediate sensory feedback rather than handwaved solutions.
+- **Explicit / NSFW Integration**: Never fade to black or retreat into clinical summaries inside explicit-rated scenes. Keep physical intimacy anchored in character voice, power dynamics, mutual vulnerability or friction, and lasting relationship or plot consequences that reverberate into the next chapter.
+- **Webseries Momentum**: Avoid deflating sleep-it-off or tomorrow wrap-up endings. Close chapters on active tension, a reversal, a discovery, or a costly choice that pulls the reader straight into the next episode (unless the contract explicitly calls for quiet resolution).
+
 <!-- tool: annotate_scene_beats -->
 <!-- tool: check_consistency -->
 <!-- tool: get_character_snapshot -->

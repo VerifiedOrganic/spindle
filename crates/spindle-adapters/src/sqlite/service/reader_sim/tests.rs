@@ -266,3 +266,43 @@ async fn reader_sim_chapter_skips_empty_prose_without_model_call() {
         "no dispatch on empty scenes"
     );
 }
+
+#[test]
+fn build_reader_sim_prompt_injects_genre_lenses_only_when_declared() {
+    use spindle_core::models::ReaderContract;
+    use spindle_core::style::StyleDirective;
+
+    let contract = ReaderContract {
+        promise: "LitRPG webseries climb with sci-fi hazards and explicit chemistry.".into(),
+        style_notes: vec![],
+        boundaries: vec![],
+    };
+    let genre_directive = StyleDirective::assemble(
+        "Sci-Fi LitRPG",
+        "webseries",
+        &contract.promise,
+        vec![],
+        vec![],
+        vec![],
+        None,
+    );
+    let enriched = build_reader_sim_prompt(
+        &contract,
+        &genre_directive,
+        "",
+        "[chapter 1 scene 1]\nProse.",
+    );
+    assert!(enriched.contains("Genre lens to watch for:"));
+    assert!(enriched.contains("LitRPG integration:"));
+    assert!(enriched.contains("Sci-fi grounding:"));
+    assert!(enriched.contains("Explicit chemistry:"));
+    assert!(enriched.contains("Serial pull:"));
+
+    let plain = build_reader_sim_prompt(
+        &contract,
+        &StyleDirective::default(),
+        "",
+        "[chapter 1 scene 1]\nProse.",
+    );
+    assert!(!plain.contains("Genre lens to watch for:"));
+}

@@ -1587,6 +1587,7 @@ pub(crate) fn validate_chapter_plan_style(
                 Some(&declared_tone)
             },
             is_chapter_end: scene.scene_order == max_order,
+            content_rating: scene.content_rating.as_ref().map(|r| r.as_str()),
         });
         for hit in hits {
             warnings.push(format!("Scene {}: {}", scene.scene_order, hit.message));
@@ -1606,6 +1607,7 @@ fn derive_genre_concerns(
         prose: &scene.full_text,
         declared_tone: scene.tone.as_deref(),
         is_chapter_end: false,
+        content_rating: Some(scene.content_rating.as_str()),
     });
     let mut concerns: Vec<String> = hits.into_iter().map(|hit| hit.message).collect();
     if concerns.is_empty() {
@@ -3708,6 +3710,7 @@ pub const READER_SIM_PRIOR_ECHO_CHARS: usize = 40;
 /// block is the chapter's scenes in spine order. Strict JSON out.
 fn build_reader_sim_prompt(
     contract: &spindle_core::models::ReaderContract,
+    style_directive: &spindle_core::style::StyleDirective,
     prior_notes: &str,
     prose: &str,
 ) -> String {
@@ -3726,11 +3729,18 @@ fn build_reader_sim_prompt(
     } else {
         prior_notes.to_string()
     };
+    let questions = style_directive.target_reader_questions();
+    let lens_block = if questions.is_empty() {
+        String::new()
+    } else {
+        format!("Genre lens to watch for:\n- {}\n", questions.join("\n- "))
+    };
     format!(
         "You are performing a {header}.\n\
          You are the reader this book promises: {promise}\n\
          Style you were promised: {style}\n\
          Boundaries you were promised: {boundaries}\n\
+         {lens_block}\
          You read chapters IN ORDER and you REMEMBER. Below are your cumulative \
          notes from everything you have read so far, then the next chapter's prose \
          in spine order. Read the new chapter as this reader, update your memory, \
@@ -3751,6 +3761,7 @@ fn build_reader_sim_prompt(
         promise = contract.promise,
         style = style,
         boundaries = boundaries,
+        lens_block = lens_block,
         prior = prior,
         prose = prose,
     )

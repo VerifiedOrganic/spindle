@@ -1594,6 +1594,13 @@ impl SqliteSpindleService {
             .iter()
             .map(|c| c.id.clone())
             .collect::<Vec<_>>();
+        let character_names: std::collections::BTreeMap<String, String> = included_characters
+            .iter()
+            .filter_map(|c| {
+                let trimmed = c.name.trim();
+                (!trimmed.is_empty()).then(|| (c.id.clone(), trimmed.to_string()))
+            })
+            .collect();
         let world_rule_context_characters = included_characters
             .iter()
             .map(|character| WorldRuleContextCharacter {
@@ -1821,20 +1828,25 @@ impl SqliteSpindleService {
             Vec::new()
         };
 
-        let agency_check = if want_agency_check {
-            let recent_scenes = self
-                .repository
-                .list_recent_scenes_by_project_and_branch(
-                    &input.project_id,
-                    &active_branch.id,
-                    input.book_number,
-                    input.chapter_number,
-                    input.scene_order,
-                    50,
-                )
-                .await?;
+        let recent_scenes = if want_agency_check {
+            Some(
+                self.repository
+                    .list_recent_scenes_by_project_and_branch(
+                        &input.project_id,
+                        &active_branch.id,
+                        input.book_number,
+                        input.chapter_number,
+                        input.scene_order,
+                        50,
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let agency_check = if let Some(recent_scenes) = recent_scenes.as_deref() {
             agency_check_from_scene_history(
-                &recent_scenes,
+                recent_scenes,
                 &resolved_characters,
                 input.book_number,
                 input.chapter_number,
@@ -2353,6 +2365,11 @@ impl SqliteSpindleService {
             Vec::new()
         };
 
+        let wants_progression_cadence = !system_overlays.is_empty() || {
+            let intent = style_directive.intent();
+            intent.wants_progression || intent.wants_litrpg
+        };
+
         let mut novel_layer = SceneContextNovelLayer {
             reader_contract: if want_reader_contract {
                 project.reader_contract.into_core()
@@ -2511,6 +2528,26 @@ impl SqliteSpindleService {
         if !quantity_schemes.is_empty() {
             let cursor_index =
                 story_index(input.book_number, input.chapter_number, input.scene_order);
+            let prior_scenes_for_drought = if wants_progression_cadence {
+                match recent_scenes {
+                    Some(scenes) => Some(scenes),
+                    None => Some(
+                        self.repository
+                            .list_recent_scenes_by_project_and_branch(
+                                &input.project_id,
+                                &active_branch.id,
+                                input.book_number,
+                                input.chapter_number,
+                                input.scene_order,
+                                50,
+                            )
+                            .await?,
+                    ),
+                }
+            } else {
+                None
+            };
+            let current_pos = (input.book_number, input.chapter_number, input.scene_order);
             let mut lines: Vec<String> = Vec::new();
             for character_id in &input.character_ids {
                 for stored_scheme in &quantity_schemes {
@@ -2540,7 +2577,11 @@ impl SqliteSpindleService {
                         }
                     }
                     if !parts.is_empty() {
-                        let mut line = format!("- {character_id} {measure}: {}", parts.join(", "));
+                        let display = match character_names.get(character_id.as_str()) {
+                            Some(name) => format!("{name} ({character_id})"),
+                            None => character_id.clone(),
+                        };
+                        let mut line = format!("- {display} {measure}: {}", parts.join(", "));
                         // Per-book trajectory: note where this measure started the
                         // book so the model keeps the arc consistent, not just the
                         // current value (a pure read; no digest table).
@@ -2563,6 +2604,22 @@ impl SqliteSpindleService {
                                 " (book {} so far: {first_band} → {current_band})",
                                 input.book_number
                             ));
+                        }
+                        if let Some(prior_scenes) = prior_scenes_for_drought.as_deref() {
+                            let state_pos =
+                                (state.book_number, state.chapter_number, state.scene_order);
+                            let unchanged_scenes = prior_scenes
+                                .iter()
+                                .filter(|s| {
+                                    let pos = (s.book_number, s.chapter_number, s.scene_order);
+                                    pos > state_pos && pos < current_pos
+                                })
+                                .count();
+                            if unchanged_scenes >= 3 {
+                                line.push_str(&format!(
+                                    " (unchanged for {unchanged_scenes} scenes — consider a tangible build choice, capability shift, or tactical cost)"
+                                ));
+                            }
                         }
                         lines.push(line);
                     }

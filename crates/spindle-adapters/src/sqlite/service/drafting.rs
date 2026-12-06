@@ -664,6 +664,7 @@ impl SqliteSpindleService {
             prose: &scene.full_text,
             declared_tone: save_input.tone.as_deref(),
             is_chapter_end: false,
+            content_rating: Some(scene.content_rating.as_str()),
         });
         let tone_deviation = style_hits
             .iter()

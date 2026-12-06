@@ -4746,4 +4746,222 @@ mod secret_knowledge_gating {
         assert!(user.contains("Conduit Lattice"));
         assert!(!user.contains("\"proposition_id\""));
     }
+
+    #[tokio::test]
+    async fn scene_context_quantity_progression_drought_nudge_gates_by_scene_gap_and_genre() {
+        use spindle_core::models::{
+            CommitQuantityStateInput, ContentRating, ContextFormat, CreateLocationInput,
+            GetSceneContextInput, QuantityBand, QuantityScheme, QuantityState, SaveSceneDraftInput,
+            SetProjectQuantitySchemeInput,
+        };
+
+        let (_tmp, svc) = fresh_service().await;
+        let litrpg_proj = svc
+            .create_project(CreateProjectInput {
+                name: "drought-litrpg".into(),
+                project_type: "webseries".into(),
+                genre: "LitRPG".into(),
+                reader_contract: ReaderContract {
+                    promise: "Tactical progression climb with real build trade-offs.".into(),
+                    style_notes: vec![],
+                    boundaries: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        let kael = seed_character(&svc, &litrpg_proj.project_id, "Kael").await;
+        svc.set_project_quantity_scheme(SetProjectQuantitySchemeInput {
+            project_id: litrpg_proj.project_id.clone(),
+            scheme: QuantityScheme {
+                measure: "tier".into(),
+                denominations: vec![],
+                bands: vec![
+                    QuantityBand {
+                        name: "bronze".into(),
+                        lower_bound: None,
+                    },
+                    QuantityBand {
+                        name: "silver".into(),
+                        lower_bound: None,
+                    },
+                ],
+                max_band_jump: Some(1),
+            },
+        })
+        .await
+        .unwrap();
+        let loc = svc
+            .create_location(CreateLocationInput {
+                project_id: litrpg_proj.project_id.clone(),
+                name: "Spire".into(),
+                kind: "tower".into(),
+                realm: None,
+                summary: "Conduit tower.".into(),
+                initial_state: Default::default(),
+            })
+            .await
+            .unwrap();
+
+        svc.commit_quantity_state(CommitQuantityStateInput {
+            project_id: litrpg_proj.project_id.clone(),
+            subject_table: "character".into(),
+            subject_id: kael.clone(),
+            measure: "tier".into(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            scene_id: None,
+            state: QuantityState {
+                band: Some("bronze".into()),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+
+        for order in 2..=4 {
+            svc.save_scene_draft(SaveSceneDraftInput {
+                project_id: litrpg_proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: order,
+                full_text: format!("Kael crossed sector {order} under heavy suppressive fire."),
+                summary: format!("Sector {order} crossing."),
+                content_rating: ContentRating::General,
+                location_id: Some(loc.location_id.clone()),
+                authorship: spindle_core::models::DraftAuthorship::Assistant,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        // Only 2 intervening scenes before 1.1.4 -> no drought nudge yet.
+        let ctx_early = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: litrpg_proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                chapter_id: None,
+                scene_order: 4,
+                character_ids: vec![kael.clone()],
+                max_character_count: None,
+                location_id: loc.location_id.clone(),
+                format: Some(ContextFormat::Json),
+                budget_tokens: None,
+                token_budget: None,
+                sections: None,
+            })
+            .await
+            .unwrap();
+        let wealth_early = ctx_early
+            .hard_constraints
+            .iter()
+            .find(|c| c.id == "[WEALTH/STATE]")
+            .expect("[WEALTH/STATE] present");
+        assert!(wealth_early.statement.contains(&format!("Kael ({kael})")));
+        assert!(!wealth_early.statement.contains("unchanged for"));
+
+        // 3 intervening scenes before 1.1.5 -> drought nudge fires.
+        let ctx_late = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: litrpg_proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                chapter_id: None,
+                scene_order: 5,
+                character_ids: vec![kael.clone()],
+                max_character_count: None,
+                location_id: loc.location_id,
+                format: Some(ContextFormat::Json),
+                budget_tokens: None,
+                token_budget: None,
+                sections: None,
+            })
+            .await
+            .unwrap();
+        let wealth_late = ctx_late
+            .hard_constraints
+            .iter()
+            .find(|c| c.id == "[WEALTH/STATE]")
+            .expect("[WEALTH/STATE] present");
+        assert!(
+            wealth_late
+                .statement
+                .contains("unchanged for 3 scenes — consider a tangible build choice"),
+            "expected progression drought nudge, got: {}",
+            wealth_late.statement
+        );
+
+        // Non-progression project with 3 intervening scenes does NOT emit the progression nudge.
+        let drama_id = project_with_wealth_scheme(&svc, "no-prog-drought").await;
+        let mara = seed_character(&svc, &drama_id, "Mara").await;
+        let dock = svc
+            .create_location(CreateLocationInput {
+                project_id: drama_id.clone(),
+                name: "Harbor".into(),
+                kind: "port".into(),
+                realm: None,
+                summary: "Quiet docks.".into(),
+                initial_state: Default::default(),
+            })
+            .await
+            .unwrap();
+        svc.commit_quantity_state(CommitQuantityStateInput {
+            project_id: drama_id.clone(),
+            subject_table: "character".into(),
+            subject_id: mara.clone(),
+            measure: "wealth".into(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            scene_id: None,
+            state: QuantityState {
+                band: Some("comfortable".into()),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        for order in 2..=4 {
+            svc.save_scene_draft(SaveSceneDraftInput {
+                project_id: drama_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: order,
+                full_text: format!("Mara audited harbor ledgers in scene {order}."),
+                summary: format!("Ledger audit {order}."),
+                content_rating: ContentRating::General,
+                location_id: Some(dock.location_id.clone()),
+                authorship: spindle_core::models::DraftAuthorship::Assistant,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        let drama_ctx = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: drama_id,
+                book_number: 1,
+                chapter_number: 1,
+                chapter_id: None,
+                scene_order: 5,
+                character_ids: vec![mara.clone()],
+                max_character_count: None,
+                location_id: dock.location_id,
+                format: Some(ContextFormat::Json),
+                budget_tokens: None,
+                token_budget: None,
+                sections: None,
+            })
+            .await
+            .unwrap();
+        let drama_wealth = drama_ctx
+            .hard_constraints
+            .iter()
+            .find(|c| c.id == "[WEALTH/STATE]")
+            .expect("[WEALTH/STATE] present");
+        assert!(drama_wealth.statement.contains(&format!("Mara ({mara})")));
+        assert!(!drama_wealth.statement.contains("unchanged for"));
+    }
 }

@@ -11,6 +11,8 @@ pub struct SceneSnapshot {
     /// Single POV character for this scene when the project declares one.
     #[allow(dead_code)]
     pub pov_character_id: Option<String>,
+    /// Scene content rating (`general`, `teen`, `mature`, `explicit`).
+    pub content_rating: Option<String>,
 }
 
 #[derive(Debug, Clone)]
