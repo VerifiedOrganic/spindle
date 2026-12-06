@@ -4802,10 +4802,8 @@ fn format_canonical_fact_item(
             Some(unit) => format!("{num} {unit}"),
             None => num.to_string(),
         }
-    } else if let Some(json_val) = fact.value_json.as_ref() {
-        json_val.to_string()
     } else {
-        return None;
+        fact.value_json.as_ref()?.to_string()
     };
     let subject = fact
         .subject_id
