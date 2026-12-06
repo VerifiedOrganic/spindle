@@ -73,6 +73,10 @@ pub struct SceneGenerationArtifact {
     pub extraction_agent_id: Option<String>,
     #[serde(default)]
     pub extraction_last_error: Option<String>,
+    #[serde(default)]
+    pub extraction_cast_roster: Vec<String>,
+    #[serde(default)]
+    pub extraction_location_label: Option<String>,
 }
 
 impl SceneGenerationArtifact {
@@ -117,6 +121,8 @@ impl SceneGenerationArtifact {
             extraction_route_name: None,
             extraction_agent_id: None,
             extraction_last_error: None,
+            extraction_cast_roster: Vec::new(),
+            extraction_location_label: None,
         }
     }
 

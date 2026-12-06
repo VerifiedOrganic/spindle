@@ -155,6 +155,58 @@ pub struct StyleIntent {
     pub is_literary: bool,
 }
 
+fn is_negated_before(haystack: &str, match_pos: usize) -> bool {
+    let prefix = &haystack[..match_pos];
+    let clause_start = prefix
+        .rfind(['\n', '.', ';', ',', ':', '(', '[', '!'])
+        .map_or(0, |idx| idx + 1);
+    let clause = prefix[clause_start..].trim_end();
+    if clause.is_empty() {
+        return false;
+    }
+    if ["anti-", "non-", "no-", "zero-", "never-"]
+        .iter()
+        .any(|prefix| clause.ends_with(prefix))
+    {
+        return true;
+    }
+    clause
+        .split_whitespace()
+        .rev()
+        .take(5)
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-'))
+        .any(|word| {
+            matches!(
+                word,
+                "no" | "zero"
+                    | "never"
+                    | "not"
+                    | "without"
+                    | "avoid"
+                    | "avoiding"
+                    | "refuse"
+                    | "refusing"
+                    | "don't"
+                    | "dont"
+                    | "doesn't"
+                    | "won't"
+                    | "anti"
+            )
+        })
+}
+
+fn contains_unnegated(haystack: &str, needle: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let abs = offset + rel;
+        if !is_negated_before(haystack, abs) {
+            return true;
+        }
+        offset = abs + needle.len();
+    }
+    false
+}
+
 impl StyleDirective {
     /// Assemble a directive from its three sources. `narrator_voice` is dropped
     /// if empty so callers can treat `None`/empty uniformly.
@@ -321,15 +373,17 @@ impl StyleDirective {
             "cybernetic",
             "post-human",
         ]);
-        let declines_explicit = has_any(&[
+        let has_unnegated_any = |needles: &[&str]| {
+            needles
+                .iter()
+                .any(|needle| contains_unnegated(&haystack, needle))
+        };
+        let declines_explicit = has_unnegated_any(&[
             "fade to black",
             "fade-to-black",
             "closed door",
             "closed-door",
-            "clean romance",
-            "no explicit",
-            "no nsfw",
-        ]);
+        ]) || has_any(&["clean romance", "no explicit", "no nsfw"]);
         let wants_explicit_nsfw = !declines_explicit
             && has_any(&[
                 "nsfw", "erotica", "erotic", "explicit", "smut", "porn", "spice", "spicy", "harem",
@@ -760,5 +814,73 @@ mod tests {
                 .iter()
                 .any(|q| q.starts_with("Explicit chemistry:"))
         );
+    }
+
+    #[test]
+    fn negated_fade_to_black_enables_explicit_nsfw_intent() {
+        let directive = StyleDirective::assemble(
+            "Sci-Fi Progression",
+            "webseries",
+            "Explicit on-page intimacy with zero fade-to-black.",
+            vec![],
+            vec!["No fade-to-black during pivotal explicit scenes.".to_string()],
+            vec![],
+            None,
+        );
+        let intent = directive.intent();
+        assert!(intent.wants_explicit_nsfw);
+        let rendered = directive.render_markdown().expect("rendered");
+        assert!(rendered.contains("Never fade to black"));
+        assert!(
+            directive
+                .target_reader_questions()
+                .iter()
+                .any(|q| q.starts_with("Explicit chemistry:"))
+        );
+
+        let never_directive = StyleDirective::assemble(
+            "Romance",
+            "webseries",
+            "Spicy romance — never fade to black or closed-door shortcuts.",
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        assert!(never_directive.intent().wants_explicit_nsfw);
+
+        // Sentence and comma boundaries must NOT leak negation into a genuine fade-to-black rule.
+        let sentence_split = StyleDirective::assemble(
+            "Romance",
+            "webseries",
+            "Spicy romance.",
+            vec!["No cliffhangers. Fade-to-black romance.".to_string()],
+            vec![],
+            vec![],
+            None,
+        );
+        assert!(!sentence_split.intent().wants_explicit_nsfw);
+
+        let comma_split = StyleDirective::assemble(
+            "Romance",
+            "webseries",
+            "Spicy romance.",
+            vec!["No gore, closed-door romance.".to_string()],
+            vec![],
+            vec![],
+            None,
+        );
+        assert!(!comma_split.intent().wants_explicit_nsfw);
+
+        let mixed = StyleDirective::assemble(
+            "Romance",
+            "webseries",
+            "Spicy romance.",
+            vec!["No fade-to-black in combat; fade-to-black in romance.".to_string()],
+            vec![],
+            vec![],
+            None,
+        );
+        assert!(!mixed.intent().wants_explicit_nsfw);
     }
 }

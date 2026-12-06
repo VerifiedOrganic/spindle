@@ -10833,6 +10833,9 @@ elif route == "mine":
     ):
         sys.stderr.write("extraction prompt missing Pass-1 prose or constraint\n")
         sys.exit(4)
+    if "HEALED_EXPLICIT_PROSE_MARKER" in prompt and "IMPORTANT RETRY CORRECTION" not in prompt:
+        print('{"summary": "broken"')
+        sys.exit(0)
     print(json.dumps({
         "summary": "Mara and Soren seal the Ash Vault breach under intimate fire.",
         "tone": "charged",
@@ -11166,7 +11169,15 @@ rating = "explicit"
     assert_eq!(
         draft_dispatches.len(),
         2,
-        "expected exactly 2 draft dispatches (initial + revise) on venice-draft: {dispatches:?}"
+        "expected exactly 2 draft dispatches (initial + revise; Pass-2 repair retry must not re-draft Pass 1): {dispatches:?}"
+    );
+    assert!(
+        draft_dispatches.iter().all(|r| matches!(
+            r,
+            DispatchRecord::Dispatch { prompt, .. }
+                if prompt.contains("Never fade to black")
+        )),
+        "zero/no fade-to-black project directive must emit 'Never fade to black' genre mandate: {draft_dispatches:?}"
     );
     assert!(
         draft_dispatches.iter().any(|r| matches!(
@@ -11194,16 +11205,26 @@ rating = "explicit"
         .collect();
     assert_eq!(
         mine_dispatches.len(),
-        2,
-        "expected 2 extraction dispatches on venice-mine: {dispatches:?}"
+        3,
+        "expected 3 extraction dispatches (initial + healed malformed + healed 1-shot repair retry): {dispatches:?}"
+    );
+    assert!(
+        mine_dispatches.iter().all(|r| matches!(
+            r,
+            DispatchRecord::Dispatch { prompt, .. }
+                if prompt.contains(&format!("Mara (id: {}, role: protagonist)", mara.character_id))
+                    && prompt.contains(&format!("Soren (id: {}, role: rival)", soren.character_id))
+        )),
+        "expected named cast roster in every Pass-2 extraction prompt: {mine_dispatches:?}"
     );
     assert!(
         mine_dispatches.iter().any(|r| matches!(
             r,
             DispatchRecord::Dispatch { prompt, .. }
                 if prompt.contains("HEALED_EXPLICIT_PROSE_MARKER")
+                    && prompt.contains("IMPORTANT RETRY CORRECTION")
         )),
-        "expected Pass-2 extraction on healed explicit prose: {mine_dispatches:?}"
+        "expected Pass-2 extraction 1-shot repair retry on healed explicit prose: {mine_dispatches:?}"
     );
 
     assert!(
