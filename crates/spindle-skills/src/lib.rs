@@ -138,7 +138,7 @@ mod profile_contract_tests {
             }
         }
         let full = profiles.iter().find(|p| p.name == "full").unwrap();
-        assert_eq!(full.tools.len(), 177);
+        assert_eq!(full.tools.len(), 179);
         for profile in profiles {
             for tool in profile.tools {
                 assert!(
@@ -152,7 +152,9 @@ mod profile_contract_tests {
             "apply_style_profile",
             "bind_canonical_fact_to_scene",
             "continue_generation",
+            "list_voice_anchors",
             "mine_scene_canon",
+            "save_voice_anchor",
         ] {
             assert!(full.tools.contains(&tool), "full is missing {tool}");
         }

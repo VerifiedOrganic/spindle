@@ -74,7 +74,7 @@ impl ToolRouter {
         // internal token (used by the authoring harness back-dispatch) may reach
         // the internal-only arms below; external callers cannot.
         let internal_call = self.serialization_state.is_internal_token(internal_token);
-        if !self.has_tool(name) && !(internal_call && static_tool_names().contains(name)) {
+        if !(self.has_tool(name) || internal_call && static_tool_names().contains(name)) {
             return Ok(structured_error_result(&anyhow::anyhow!(
                 "unknown tool: {name}"
             )));
@@ -190,6 +190,14 @@ impl ToolRouter {
             },
             "set_narrator_voice" => {
                 self.invoke(arguments, |input| self.service.set_narrator_voice(input))
+                    .await
+            }
+            "save_voice_anchor" => {
+                self.invoke(arguments, |input| self.service.save_voice_anchor(input))
+                    .await
+            }
+            "list_voice_anchors" => {
+                self.invoke(arguments, |input| self.service.list_voice_anchors(input))
                     .await
             }
             "set_project_calendar" => {

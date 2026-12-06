@@ -749,5 +749,13 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
             "authoring_cancel_run",
             "Pause/cancel the active authoring run without deleting progress",
         ),
+        tool::<SaveVoiceAnchorInput, SaveVoiceAnchorOutput>(
+            "save_voice_anchor",
+            "Pin or update a golden prose excerpt or anti-example voice anchor for drafting style calibration.",
+        ),
+        tool::<ListVoiceAnchorsInput, ListVoiceAnchorsOutput>(
+            "list_voice_anchors",
+            "List active-branch voice anchors for a project, optionally filtered by character or kind.",
+        ),
     ]
 }

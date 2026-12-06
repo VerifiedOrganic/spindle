@@ -539,6 +539,7 @@ mod semantic_judge;
 mod source_bridge;
 mod structure;
 mod validators;
+mod voice_anchors;
 mod writer;
 
 #[cfg(test)]

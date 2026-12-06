@@ -135,6 +135,7 @@ pub(super) fn tool_requires_session_serialization(name: &str) -> bool {
             | "list_chapter_scenes"
             | "list_revision_markers"
             | "list_scene_versions"
+            | "list_voice_anchors"
             | "check_consistency"
             | "search_bible"
             | "find_scenes_referencing"

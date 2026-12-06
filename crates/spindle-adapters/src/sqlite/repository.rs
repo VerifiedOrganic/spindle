@@ -779,6 +779,7 @@ mod snapshots;
 mod style;
 mod timeline;
 mod validation;
+mod voice_anchors;
 mod world;
 mod writer;
 

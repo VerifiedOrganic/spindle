@@ -682,7 +682,7 @@ impl SqliteSpindleService {
             // Canonical death + current-scene cast state is presence after
             // death even when the prose uses a pronoun or an unlisted verb.
             // Otherwise require a named/alive action to avoid mere mentions.
-            if !has_action && !(current_scene_state && life_death.is_some()) {
+            if !(has_action || current_scene_state && life_death.is_some()) {
                 continue;
             }
             let dead_status = match (state_death, life_death) {

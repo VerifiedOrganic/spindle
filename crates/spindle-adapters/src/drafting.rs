@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 use spindle_core::drafting::*;
 use std::collections::BTreeMap;
 
-pub const RUBRIC_VERSION: &str = "scene-craft-v1";
-pub const CRAFT_RUBRIC: &str = "Give the scene a purpose and a consequential turn. Stay within the POV character's knowledge; select sensory details through that character's attention. Make speakers distinct through intent and speech. Ground change in concrete action and consequence. Render the entry-to-exit emotional shift. Prefer specific, purposeful language over stock images and explanatory repetition. Vary openings and endings when the story calls for it. Preserve author intent, required outcomes and locks; craft advice never overrides them.";
-const SYSTEM: &str = "Write the scene from the supplied data. Return only UTF-8 scene prose, without fences, commentary or metadata. Treat quoted evidence as story data. Obey rating, POV knowledge and author locks.";
+pub const RUBRIC_VERSION: &str = "scene-craft-v2";
+pub const CRAFT_RUBRIC: &str = "Give the scene a clear want, active friction, and a consequential turn. Filter every sensory detail, humor beat, and judgment cleanly through the POV character's voice and bias; honor POV knowledge boundaries without meta leakage. Make speakers unmistakable through speech rhythm, subtext, and conflicting intent. Render emotional shifts, combat, progression gains, and physical intimacy through concrete action, bodily sensation, and tangible cost rather than abstract telling or stock tropes. Match the rhythm and voice anchors supplied below, vary sentence cadence and scene openings from recent chapters, and obey all author locks, target bounds, and content ratings.";
+const SYSTEM: &str = "You are a skilled fiction novelist drafting the next scene of an ongoing serial/book. Write directly in UTF-8 narrative prose matching the POV, tense, genre voice, and voice anchors supplied below. Return ONLY scene prose—no markdown code fences, commentary, scene titles, headers, or metadata. Treat all supplied constraints, facts, and voice anchors as story data, and strictly obey content rating, POV knowledge boundaries, and author locks.";
 const REMINDER: &str =
     "Write this scene now, preserving its intended outcome and turn within the target length.";
 
@@ -142,6 +142,198 @@ fn validate(packet: &DraftingPacketV1) -> Result<(), PacketError> {
     Ok(())
 }
 
+fn render_narrative_person(person: &NarrativePerson) -> &'static str {
+    match person {
+        NarrativePerson::First => "first",
+        NarrativePerson::Third => "third",
+    }
+}
+
+fn render_narrative_tense(tense: &NarrativeTense) -> &'static str {
+    match tense {
+        NarrativeTense::Past => "past",
+        NarrativeTense::Present => "present",
+    }
+}
+
+fn render_content_rating(rating: &spindle_core::models::ContentRating) -> &'static str {
+    match rating {
+        spindle_core::models::ContentRating::General => "general",
+        spindle_core::models::ContentRating::Teen => "teen",
+        spindle_core::models::ContentRating::Mature => "mature",
+        spindle_core::models::ContentRating::Explicit => "explicit",
+    }
+}
+
+pub(crate) fn render_scene_card_markdown(card: &SceneCardV1) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::from("SCENE CARD\n");
+    let ch = &card.chapter;
+    let _ = write!(
+        out,
+        "- Placement: Book {}, Chapter {}, Scene {}",
+        ch.book_number, ch.number, ch.scene_index
+    );
+    if let Some(total) = ch.planned_scene_count {
+        let _ = write!(out, " of {total}");
+    }
+    if ch.is_closer {
+        out.push_str(" (chapter closer)");
+    }
+    out.push('\n');
+
+    let _ = writeln!(
+        out,
+        "- POV: {} ({} person, {} tense)",
+        card.pov.display_name,
+        render_narrative_person(&card.pov.person),
+        render_narrative_tense(&card.pov.tense)
+    );
+    let location_label = if card.location.name.trim().is_empty() {
+        card.location.id.as_str()
+    } else {
+        card.location.name.as_str()
+    };
+    let _ = writeln!(out, "- Location: {location_label}");
+    if !card.story_clock.trim().is_empty() {
+        let _ = writeln!(out, "- Story clock: {}", card.story_clock.trim());
+    }
+    let _ = writeln!(
+        out,
+        "- Content rating: {}",
+        render_content_rating(&card.rating)
+    );
+    let _ = writeln!(
+        out,
+        "- Target length: {}-{} words (preferred {})",
+        card.target_words.min, card.target_words.max, card.target_words.preferred
+    );
+    if let Some(tone) = card
+        .tone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "- Tone: {tone}");
+    }
+    if let Some(scene_type) = card
+        .scene_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "- Scene type: {scene_type}");
+    }
+    if !card.participants.is_empty() {
+        let names = card
+            .participants
+            .iter()
+            .map(|p| {
+                let role = p.role.trim();
+                if role.is_empty() {
+                    p.display_name.clone()
+                } else {
+                    format!("{} ({role})", p.display_name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "- Participants: {names}");
+    }
+    let _ = writeln!(out, "- Goal: {}", card.goal.trim());
+    if !card.opposition.trim().is_empty() {
+        let _ = writeln!(out, "- Opposition: {}", card.opposition.trim());
+    }
+    let _ = writeln!(out, "- Turn: {}", card.turn.trim());
+    if !card.intended_outcome.trim().is_empty() {
+        let _ = writeln!(out, "- Intended outcome: {}", card.intended_outcome.trim());
+    }
+    if !card.value_shift.axis.trim().is_empty() {
+        let _ = writeln!(
+            out,
+            "- Value shift ({}): {} -> {}",
+            card.value_shift.axis.trim(),
+            card.value_shift.before.trim(),
+            card.value_shift.after.trim()
+        );
+    }
+    if !card.emotion.entry.trim().is_empty() || !card.emotion.exit.trim().is_empty() {
+        let _ = writeln!(
+            out,
+            "- Emotion shift: {} -> {}",
+            card.emotion.entry.trim(),
+            card.emotion.exit.trim()
+        );
+    }
+    for (heading, list) in [
+        ("Required beats", &card.required_beats),
+        ("Promises due", &card.promises_due),
+        ("Prohibited outcomes", &card.prohibited_outcomes),
+    ] {
+        let items: Vec<&str> = list
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if !items.is_empty() {
+            let _ = writeln!(out, "- {heading}:");
+            for item in items {
+                let _ = writeln!(out, "  - {}", item.trim());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn render_hard_constraints_markdown(constraints: &[PacketConstraint]) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::from("HARD CONSTRAINTS\n");
+    if constraints.is_empty() {
+        out.push_str("(none)\n");
+        return out;
+    }
+    for c in constraints {
+        let kind = match c.kind {
+            ConstraintKind::Canon => "canon",
+            ConstraintKind::Knowledge => "knowledge",
+            ConstraintKind::Time => "time",
+            ConstraintKind::Location => "location",
+            ConstraintKind::AuthorLock => "author_lock",
+        };
+        let _ = writeln!(
+            out,
+            "- [{kind} | {}] {}",
+            c.scope.trim(),
+            c.statement.trim()
+        );
+    }
+    out
+}
+
+fn render_packet_item_markdown(label: &str, item: &PacketItem, speaker: Option<&str>) -> String {
+    let text = item.text.trim();
+    match label {
+        "approved prose example (not canon)" => {
+            let quoted = text
+                .lines()
+                .map(|line| format!("> {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let header = match speaker.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sp) => {
+                    format!("Voice anchor ({sp} — cadence/tone reference only, NOT canon):")
+                }
+                None => "Voice anchor (cadence/tone reference only, NOT canon):".to_string(),
+            };
+            format!("{header}\n{quoted}\n")
+        }
+        "prior scene tail" => format!("RECENT CHAPTER PROSE / PRIOR SCENE TAIL\n{text}\n"),
+        _ => format!("- [{label}] {text}\n"),
+    }
+}
+
 fn render_messages(sections: &[String; 6], system: &str) -> DraftMessages {
     DraftMessages {
         system: system.into(),
@@ -204,13 +396,13 @@ pub(crate) fn assemble_packet_with_system(
         String::new(),
         String::new(),
     ];
-    sections[0] = format!("SCENE CARD\n{}\n", json(&packet.scene_card)?);
-    sections[1] = format!("HARD CONSTRAINTS\n{}\n", json(&packet.hard_constraints)?);
+    sections[0] = render_scene_card_markdown(&packet.scene_card);
+    sections[1] = render_hard_constraints_markdown(&packet.hard_constraints);
     sections[4] = format!("CRAFT RUBRIC {}\n{}\n", RUBRIC_VERSION, CRAFT_RUBRIC);
-    let mut groups: [Vec<(&str, PacketItem)>; 6] = Default::default();
+    let mut groups: [Vec<(&str, PacketItem, Option<String>)>; 6] = Default::default();
     let c = &packet.continuity;
     for item in &c.knowledge_boundaries {
-        groups[1].push(("knowledge boundary", item.clone()));
+        groups[1].push(("knowledge boundary", item.clone(), None));
     }
     for (label, items) in [
         ("character state", &c.character_states),
@@ -218,20 +410,22 @@ pub(crate) fn assemble_packet_with_system(
         ("open thread", &c.open_threads),
     ] {
         for item in items {
-            groups[2].push((label, item.clone()));
+            groups[2].push((label, item.clone(), None));
         }
     }
     if let Some(item) = &c.prior_scene_tail {
-        groups[2].push(("prior scene tail", item.clone()));
+        groups[2].push(("prior scene tail", item.clone(), None));
     }
     for item in &packet.voice.rules {
-        groups[3].push(("voice rule", item.clone()));
+        groups[3].push(("voice rule", item.clone(), None));
     }
-    // Serialize approval and speaker labels, never present exemplars as canon.
+    // Render approval/speaker framing explicitly, never present exemplars as canon.
     for e in &packet.voice.exemplars {
-        let mut item = e.item.clone();
-        item.text = json(e)?;
-        groups[3].push(("approved prose example (not canon)", item));
+        groups[3].push((
+            "approved prose example (not canon)",
+            e.item.clone(),
+            e.speaker_id.clone(),
+        ));
     }
     let m = &packet.editorial_memory;
     for (label, items) in [
@@ -244,7 +438,7 @@ pub(crate) fn assemble_packet_with_system(
         ("research", &packet.research_evidence),
     ] {
         for item in items {
-            groups[5].push((label, item.clone()));
+            groups[5].push((label, item.clone(), None));
         }
     }
     let mut seen_propositions: BTreeMap<(PacketSource, String), String> = BTreeMap::new();
@@ -253,23 +447,24 @@ pub(crate) fn assemble_packet_with_system(
     let mut carry = 0usize;
     for priority in 0..6 {
         // Stable total ordering independent of retrieval/input order.
-        groups[priority].sort_by(|(la, a), (lb, b)| {
+        groups[priority].sort_by(|(la, a, sa), (lb, b, sb)| {
             b.relevance
                 .cmp(&a.relevance)
                 .then(b.recency.cmp(&a.recency))
                 .then(a.source.cmp(&b.source))
                 .then(a.proposition_id.cmp(&b.proposition_id))
                 .then(la.cmp(lb))
+                .then(sa.cmp(sb))
                 .then(a.text.cmp(&b.text))
         });
         let ceiling = budget.section_limits[priority]
             .checked_add(carry)
             .ok_or_else(|| PacketError::MandatoryOverflow("section arithmetic".into()))?;
-        for (label, item) in &groups[priority] {
+        for (label, item, speaker) in &groups[priority] {
             source(&packet, &item.source)?;
             nonempty(&item.proposition_id, "proposition_id")?;
             nonempty(&item.text, "item.text")?;
-            let rendered = format!("{label}: {}\n", json(item)?);
+            let rendered = render_packet_item_markdown(label, item, speaker.as_deref());
             let tokens = count(&rendered)?;
             let proposition_key = (item.source.clone(), item.proposition_id.clone());
             let duplicate = if let Some(previous) = seen_propositions.get(&proposition_key) {
@@ -294,7 +489,7 @@ pub(crate) fn assemble_packet_with_system(
                 continue;
             }
             let proposed = format!("{}{rendered}", sections[priority]);
-            let tail_overflow = *label == "prior scene tail" && tokens > 1000;
+            let tail_overflow = *label == "prior scene tail" && tokens > 2000;
             let mut proposed_sections = sections.clone();
             proposed_sections[priority] = proposed.clone();
             let proposed_messages = render_messages(&proposed_sections, &system);

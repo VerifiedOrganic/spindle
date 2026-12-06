@@ -2817,6 +2817,7 @@ mod tests {
                 economy_briefing: Vec::new(),
                 active_threads,
                 previous_scene_tail: None,
+                recent_chapter_prose: Vec::new(),
             },
             scene: SceneContextSceneLayer {
                 location: LocationSummary {

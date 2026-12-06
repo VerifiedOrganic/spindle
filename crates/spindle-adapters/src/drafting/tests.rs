@@ -397,12 +397,69 @@ fn proposition_ids_are_local_to_the_full_branch_aware_source() {
             p.continuity.character_states = vec![a.clone(), b.clone()];
             let prepared = assemble(p.clone());
             assert!(prepared.packet.assembly.unwrap().omissions.is_empty());
-            assert!(prepared.messages.user.contains(&json(&a).unwrap()));
-            assert!(prepared.messages.user.contains(&json(&b).unwrap()));
+            if same_text {
+                assert_eq!(prepared.messages.user.matches(&a.text).count(), 2);
+            } else {
+                assert!(prepared.messages.user.contains(&a.text));
+                assert!(prepared.messages.user.contains(&b.text));
+            }
             p.continuity.character_states.reverse();
             assert_eq!(prepared.messages, assemble(p).messages);
         }
     }
+}
+
+#[test]
+fn drafting_packet_renders_clean_narrative_markdown_without_json_metadata() {
+    let mut p = fixture();
+    p.hard_constraints.push(PacketConstraint {
+        id: "lock-bell".into(),
+        kind: ConstraintKind::AuthorLock,
+        statement: "The silver bell tolls once before midnight.".into(),
+        source: p.scene_card.source.clone(),
+        scope: "scene".into(),
+    });
+    let cs_item = item(
+        &mut p,
+        "char-state-1",
+        "Maë keeps her cracked wrist tucked inside her coat.",
+    );
+    p.continuity.character_states.push(cs_item);
+    p.continuity.prior_scene_tail = Some(item(
+        &mut p,
+        "tail-1",
+        "Rain hammered the sluice gate while the lantern swung dry.",
+    ));
+    let voice_rule_item = item(
+        &mut p,
+        "voice-rule-1",
+        "Keep sentence cadence sharp; avoid explanatory abstraction.",
+    );
+    p.voice.rules.push(voice_rule_item);
+    let ex_item = item(
+        &mut p,
+        "anchor-1",
+        "Copper tasted sharp under her tongue before the door even unlatched.",
+    );
+    let rev = ex_item.source.revision_hash.clone();
+    p.voice.exemplars.push(ApprovedExemplar {
+        item: ex_item,
+        speaker_id: Some("Narrator".into()),
+        approved_revision_hash: rev,
+    });
+
+    let prepared = assemble(p);
+    let msg = &prepared.messages.user;
+    assert!(msg.contains("SCENE CARD"));
+    assert!(msg.contains("HARD CONSTRAINTS"));
+    assert!(msg.contains("- [author_lock | scene] The silver bell tolls once before midnight."));
+    assert!(msg.contains("CRAFT RUBRIC scene-craft-v2"));
+    assert!(msg.contains("RECENT CHAPTER PROSE / PRIOR SCENE TAIL"));
+    assert!(msg.contains("Voice anchor (Narrator"));
+    assert!(msg.contains("> Copper tasted sharp under her tongue before the door even unlatched."));
+    assert!(!msg.contains("\"proposition_id\""));
+    assert!(!msg.contains("\"approved_revision_hash\""));
+    assert!(!msg.contains("\"source_id\""));
 }
 
 fn receipt_for(text: &str) -> spindle_core::drafting::extraction::DraftReceiptBinding {

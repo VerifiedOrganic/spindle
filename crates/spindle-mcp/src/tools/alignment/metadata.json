@@ -256,10 +256,12 @@
           "list_style_profile_applications",
           "list_style_profiles",
           "list_style_revision_patch_audits",
+          "list_voice_anchors",
           "plan_style_revision",
           "refresh_style_profile",
           "rollback_style_profile_application",
-          "rollback_style_revision_patch"
+          "rollback_style_revision_patch",
+          "save_voice_anchor"
         ],
         "trigger": "Load for style-profile editing and recovery."
       }
@@ -573,6 +575,7 @@
       "get_writer_state",
       "list_book_chapters",
       "list_chapter_scenes",
+      "list_voice_anchors",
       "plan_chapter",
       "prepare_scene",
       "record_knowledge",
@@ -581,6 +584,7 @@
       "run_dual_persona_review",
       "save_scene_draft",
       "save_summary",
+      "save_voice_anchor",
       "set_active_project",
       "set_scene_clock",
       "update_character",

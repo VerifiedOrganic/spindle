@@ -15,14 +15,14 @@ use std::collections::BTreeSet;
 use spindle_core::context_bundle::{estimate_json_tokens, estimate_text_tokens};
 use spindle_core::models::{
     ActiveThreadSummary, AgencyCheckSummary, BookOutline, BranchSummary, CanonicalFactReadModel,
-    ChapterBriefingSceneSeed, ChapterOutline, ChapterPlanBriefing, ChapterSummaryBriefing,
-    CharacterStateSummary, ConsistencyScope, ContextFormat, EconomySummary, FutureKnowledgeSummary,
-    GetSceneDeleteImpactOutput, GetSceneMoveImpactOutput, HardConstraint, KnowledgeBriefingItem,
-    LocationSummary, NarrativePromiseDueSummary, PacingDirectiveSummary, PreviousSceneTail,
-    ReaderContract, RecentSceneSummary, RelationshipSummary, SceneContextNovelLayer,
-    SceneContextOutput, SceneContextSceneLayer, SceneDeleteImpactGroup, SceneMoveImpactGroup,
-    SearchBibleResultItem, SystemOverlaySummary, TimelineEventSummary, WorldStateSummary,
-    WriterIntent, WriterState, WriterStateOmission,
+    ChapterBriefingSceneSeed, ChapterOutline, ChapterPlanBriefing, ChapterProseExcerpt,
+    ChapterSummaryBriefing, CharacterStateSummary, ConsistencyScope, ContextFormat, EconomySummary,
+    FutureKnowledgeSummary, GetSceneDeleteImpactOutput, GetSceneMoveImpactOutput, HardConstraint,
+    KnowledgeBriefingItem, LocationSummary, NarrativePromiseDueSummary, PacingDirectiveSummary,
+    PreviousSceneTail, ReaderContract, RecentSceneSummary, RelationshipSummary,
+    SceneContextNovelLayer, SceneContextOutput, SceneContextSceneLayer, SceneDeleteImpactGroup,
+    SceneMoveImpactGroup, SearchBibleResultItem, SystemOverlaySummary, TimelineEventSummary,
+    WorldStateSummary, WriterIntent, WriterState, WriterStateOmission,
 };
 use spindle_core::subject_snapshot::{RenderDepth, SubjectSnapshot as SnapshotSubject};
 
@@ -1181,6 +1181,11 @@ pub fn format_scene_context_markdown_with_packet(
     if !previous_scene_tail_markdown.is_empty() {
         lines.push(previous_scene_tail_markdown);
     }
+    let recent_chapter_prose_markdown =
+        format_scene_context_recent_chapter_prose_markdown(&novel.recent_chapter_prose);
+    if !recent_chapter_prose_markdown.is_empty() {
+        lines.push(recent_chapter_prose_markdown);
+    }
     lines.push(format_scene_context_characters_markdown(&scene.characters));
     lines.push(scene_context_subjects_markdown(&novel.subjects));
     lines.push(format_scene_context_semantic_references_markdown(
@@ -1549,6 +1554,41 @@ pub fn format_scene_context_active_threads_markdown(items: &[ActiveThreadSummary
 
 /// Maximum length, in characters, of a previous-scene closing excerpt.
 pub const PREVIOUS_SCENE_TAIL_CHARS: usize = 1200;
+/// Total character budget for earlier prose from the current chapter.
+pub const CHAPTER_PROSE_SO_FAR_CHARS: usize = 8_000;
+/// Maximum character budget for the closing scene of the previous chapter at scene 1.
+pub const PRIOR_CHAPTER_HANDOFF_CHARS: usize = 2_400;
+
+/// Take up to `max_chars` from the end of `full_text` on a valid UTF-8 char boundary.
+/// When truncated, prefers starting cleanly at a paragraph break inside the leading
+/// 25% of the window so the excerpt reads cleanly.
+pub fn scene_tail_paragraph_safe(full_text: &str, max_chars: usize) -> Option<(String, bool)> {
+    if full_text.trim().is_empty() || max_chars == 0 {
+        return None;
+    }
+    let char_count = full_text.chars().count();
+    if char_count <= max_chars {
+        return Some((full_text.to_string(), false));
+    }
+    let skip = char_count - max_chars;
+    let start_byte = full_text
+        .char_indices()
+        .nth(skip)
+        .map(|(idx, _)| idx)
+        .unwrap_or(full_text.len());
+    let tail = &full_text[start_byte..];
+    let mut paragraph_scan_limit = tail.len() / 4;
+    while paragraph_scan_limit > 0 && !tail.is_char_boundary(paragraph_scan_limit) {
+        paragraph_scan_limit -= 1;
+    }
+    if let Some(break_offset) = tail[..paragraph_scan_limit].find("\n\n") {
+        let candidate = tail[break_offset + 2..].trim_start_matches('\n');
+        if !candidate.trim().is_empty() {
+            return Some((candidate.to_string(), true));
+        }
+    }
+    Some((tail.to_string(), true))
+}
 
 /// Char-boundary-safe closing excerpt: the final at most
 /// [`PREVIOUS_SCENE_TAIL_CHARS`] characters of `full_text`, taken from the END.
@@ -1556,22 +1596,35 @@ pub const PREVIOUS_SCENE_TAIL_CHARS: usize = 1200;
 /// excerpt is never surfaced. The cut always lands on a char boundary, so
 /// multibyte text near the budget is never split.
 pub fn scene_closing_excerpt(full_text: &str) -> Option<String> {
-    if full_text.trim().is_empty() {
-        return None;
+    scene_tail_paragraph_safe(full_text, PREVIOUS_SCENE_TAIL_CHARS).map(|(text, _)| text)
+}
+
+/// Render the CHAPTER PROSE SO FAR block for scene-context markdown.
+/// Returns an empty string when there are no earlier excerpts.
+pub fn format_scene_context_recent_chapter_prose_markdown(items: &[ChapterProseExcerpt]) -> String {
+    if items.is_empty() {
+        return String::new();
     }
-    let char_count = full_text.chars().count();
-    if char_count <= PREVIOUS_SCENE_TAIL_CHARS {
-        return Some(full_text.to_string());
+    let mut blocks = vec!["\n## CHAPTER PROSE SO FAR".to_string()];
+    for item in items {
+        if let Some(reason) = item.elided_reason.as_deref() {
+            blocks.push(format!(
+                "\n### Ch {}.{}\n[prose withheld — {}]\nSummary: {}",
+                item.chapter_number, item.scene_order, reason, item.prose
+            ));
+        } else if item.truncated {
+            blocks.push(format!(
+                "\n### Ch {}.{} (continued)\n…{}",
+                item.chapter_number, item.scene_order, item.prose
+            ));
+        } else {
+            blocks.push(format!(
+                "\n### Ch {}.{}\n{}",
+                item.chapter_number, item.scene_order, item.prose
+            ));
+        }
     }
-    // Skip the leading chars beyond the budget and start the byte slice at the
-    // boundary of the first char we keep, so the tail is always valid UTF-8.
-    let skip = char_count - PREVIOUS_SCENE_TAIL_CHARS;
-    let start_byte = full_text
-        .char_indices()
-        .nth(skip)
-        .map(|(idx, _)| idx)
-        .unwrap_or(full_text.len());
-    Some(full_text[start_byte..].to_string())
+    blocks.join("\n")
 }
 
 /// Render the PREVIOUS SCENE (closing) block for scene-context markdown.
@@ -3168,6 +3221,14 @@ pub fn build_scene_context_bundle(
         json!({ "novel": { "previous_scene_tail": novel.previous_scene_tail } }),
     )));
     bundle.push_section(Box::new(SceneContextBundleSection::new(
+        "recent_chapter_prose",
+        SectionKind::Supplementary(8),
+        format_scene_context_recent_chapter_prose_markdown(&novel.recent_chapter_prose)
+            .trim_start_matches('\n')
+            .to_string(),
+        json!({ "novel": { "recent_chapter_prose": novel.recent_chapter_prose } }),
+    )));
+    bundle.push_section(Box::new(SceneContextBundleSection::new(
         "pacing_directives",
         SectionKind::Supplementary(4),
         format_scene_context_pacing_markdown(
@@ -3246,6 +3307,7 @@ pub fn apply_scene_context_bundle_trims(
             "narrative_promises_due" => novel.narrative_promises_due.clear(),
             "active_threads" => novel.active_threads.clear(),
             "previous_scene_tail" => novel.previous_scene_tail = None,
+            "recent_chapter_prose" => novel.recent_chapter_prose.clear(),
             "knowledge_briefing" => novel.knowledge_briefing.clear(),
             "semantic_references" => novel.semantic_references.clear(),
             "location" => scene.location = empty_location_summary(),

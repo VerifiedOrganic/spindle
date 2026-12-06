@@ -81,6 +81,8 @@ pub(super) fn tool_supports_session_branch_default(name: &str) -> bool {
             | "get_character_snapshot"
             | "set_character_voice_profile"
             | "batch_set_character_voice_profiles"
+            | "save_voice_anchor"
+            | "list_voice_anchors"
             | "run_dual_persona_review"
             | "record_knowledge"
             | "record_note"

@@ -1476,3 +1476,175 @@ async fn prepare_scene_dependency_tokens_detect_scene_canon_style_and_plan_stale
     assert!(!after_quantity.fresh);
     assert_eq!(after_quantity.stale_components, vec!["canon".to_string()]);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn voice_anchors_mcp_crud_session_default_and_rating_gate() {
+    let router = router().await;
+
+    let project = invoke_json(
+        &router,
+        "create_project",
+        json!({
+            "name": "Voice Anchor MCP Test",
+            "project_type": "serial",
+            "genre": "scifi",
+            "reader_contract": {
+                "promise": "Sharp banter and earned explicit chemistry",
+                "style_notes": ["Tight close third"],
+                "boundaries": []
+            }
+        }),
+    )
+    .await;
+    let project_id = project["project_id"].as_str().unwrap().to_string();
+
+    invoke_json(
+        &router,
+        "set_active_project",
+        json!({ "project_id": project_id }),
+    )
+    .await;
+
+    let mara = invoke_json(
+        &router,
+        "create_character",
+        json!({
+            "name": "Mara",
+            "role": "protagonist",
+            "summary": "Dockside smuggler."
+        }),
+    )
+    .await;
+    let mara_id = mara["character_id"].as_str().unwrap().to_string();
+
+    let loc = invoke_json(
+        &router,
+        "create_location",
+        json!({
+            "name": "Berth 7",
+            "kind": "dock",
+            "summary": "Salt-crusted pressurized hangar."
+        }),
+    )
+    .await;
+    let location_id = loc["location_id"].as_str().unwrap().to_string();
+
+    // Omit project_id and branch_id to exercise session default injection.
+    invoke_json(
+        &router,
+        "save_voice_anchor",
+        json!({
+            "kind": "narrator_voice",
+            "content_rating": "general",
+            "excerpt": "GEN_MCP_ANCHOR: Mara counted every bolt twice before trusting an airlock.",
+            "pinned": true
+        }),
+    )
+    .await;
+    invoke_json(
+        &router,
+        "save_voice_anchor",
+        json!({
+            "kind": "intimacy_chemistry",
+            "character_id": mara_id,
+            "content_rating": "explicit",
+            "excerpt": "EXP_MCP_ANCHOR: His palm pressed warm beneath her ribs as the hatch sealed.",
+            "pinned": true
+        }),
+    )
+    .await;
+
+    let listed = invoke_json(&router, "list_voice_anchors", json!({})).await;
+    let anchors = listed["anchors"].as_array().unwrap();
+    assert_eq!(anchors.len(), 2);
+
+    invoke_json(
+        &router,
+        "plan_chapter",
+        json!({
+            "book_number": 1,
+            "chapter_number": 1,
+            "pov_character_id": mara_id,
+            "synopsis": "Smuggling run turns intimate behind closed bulkheads.",
+            "scenes": [
+                {
+                    "scene_order": 1,
+                    "summary": "Mara inspects the manifest.",
+                    "beat_structure": ["Check ledger"],
+                    "character_ids": [mara_id],
+                    "location_id": location_id,
+                    "content_rating": "general",
+                    "purpose": "Establish stakes"
+                },
+                {
+                    "scene_order": 2,
+                    "summary": "Mara and her partner drop pretense.",
+                    "beat_structure": ["Confess attraction"],
+                    "character_ids": [mara_id],
+                    "location_id": location_id,
+                    "content_rating": "explicit",
+                    "purpose": "Deliver explicit payoff"
+                }
+            ]
+        }),
+    )
+    .await;
+
+    let gen_prep_val = invoke_json(
+        &router,
+        "prepare_scene",
+        json!({
+            "book_number": 1,
+            "chapter_number": 1,
+            "scene_order": 1,
+            "character_ids": [mara_id],
+            "location_id": location_id
+        }),
+    )
+    .await;
+    let gen_prep: PrepareSceneOutput = serde_json::from_value(gen_prep_val).unwrap();
+    let gen_pkt = gen_prep.drafting_packet_v1.unwrap();
+    assert!(
+        gen_pkt
+            .voice
+            .exemplars
+            .iter()
+            .any(|e| e.item.text.contains("GEN_MCP_ANCHOR"))
+    );
+    assert!(
+        gen_pkt
+            .voice
+            .exemplars
+            .iter()
+            .all(|e| !e.item.text.contains("EXP_MCP_ANCHOR"))
+    );
+
+    let exp_prep_val = invoke_json(
+        &router,
+        "prepare_scene",
+        json!({
+            "book_number": 1,
+            "chapter_number": 1,
+            "scene_order": 2,
+            "character_ids": [mara_id],
+            "location_id": location_id
+        }),
+    )
+    .await;
+    let exp_prep: PrepareSceneOutput = serde_json::from_value(exp_prep_val).unwrap();
+    let exp_pkt = exp_prep.drafting_packet_v1.unwrap();
+    assert!(
+        exp_pkt
+            .voice
+            .exemplars
+            .iter()
+            .any(|e| e.item.text.contains("GEN_MCP_ANCHOR"))
+    );
+    assert!(
+        exp_pkt
+            .voice
+            .exemplars
+            .iter()
+            .any(|e| e.item.text.contains("EXP_MCP_ANCHOR"))
+    );
+}
