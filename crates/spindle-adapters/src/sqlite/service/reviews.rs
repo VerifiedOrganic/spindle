@@ -521,47 +521,15 @@ impl SqliteSpindleService {
             };
             // Target Reader persona: only invoked when there is a style
             // contract to judge against.
-            let genre_lenses = style_directive.target_reader_questions();
-            let genre_lens_block = if genre_lenses.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "\n\nGenre-specific checks for this book:\n- {}",
-                    genre_lenses.join("\n- ")
-                )
-            };
             let genre_request = ModelRequest {
                 route: "review".to_string(),
-                prompt: format!(
-                    "{FICTION_REVIEW_PROMPT_FRAME}\n\n\
-                             You are the TARGET READER of this book's declared genre, reviewing \
-                             round {round} of a scene draft. You are NOT a craft critic — you are \
-                             the reader this book is FOR, judging whether the scene delivers what \
-                             you came for.\n\n\
-                             This project's style contract:\n{genre_brief}\n\n\
-                             Author-declared tone: {}\n\
-                             Scene summary: {}\n\n\
-                             Full prose:\n{}\n\n\
-                             As the target reader, answer honestly:\n\
-                             - Did this scene deliver the genre experience the contract promises? \
-                             (comedy: did I laugh? thriller: was I gripped? romance: did I feel the \
-                             chemistry?)\n\
-                             - Is the narrator's voice the voice the contract asks for, or has it \
-                             drifted (e.g. into quiet literary introspection where it should be \
-                             sarcastic and funny)?\n\
-                             - Are the genre-critical characters present and doing their job?\n\
-                             - Does the ending make me want the next chapter the way this genre \
-                             demands (hook/cliffhanger/laugh), or close on a beat that's wrong for \
-                             the genre?\n\
-                             - Is the pacing what this genre's reader expects?{genre_lens_block}\n\n\
-                             Format your response as:\n\
-                             STRENGTHS:\n- one strength per line\n\n\
-                             CONCERNS:\n- one concern per line\n\n\
-                             A scene that is well-crafted but OFF-GENRE is a CONCERN, not a \
-                             strength. Be specific to THIS scene.",
-                    scene.tone.as_deref().unwrap_or("unspecified"),
-                    scene.summary,
-                    scene.full_text
+                prompt: build_target_reader_prompt(
+                    round,
+                    &genre_brief,
+                    style_directive,
+                    scene.tone.as_deref(),
+                    &scene.summary,
+                    &scene.full_text,
                 ),
                 rating: review_rating.clone(),
                 context: review_context.clone(),
@@ -667,4 +635,68 @@ impl SqliteSpindleService {
             })
         }
     }
+}
+
+pub(super) fn build_target_reader_prompt(
+    round: usize,
+    genre_brief: &str,
+    style_directive: &spindle_core::style::StyleDirective,
+    tone: Option<&str>,
+    summary: &str,
+    full_text: &str,
+) -> String {
+    let genre_lenses = style_directive.target_reader_questions();
+    let genre_lens_block = if genre_lenses.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nGenre-specific checks for this book:\n- {}",
+            genre_lenses.join("\n- ")
+        )
+    };
+    let intent = style_directive.intent();
+    let rubric_questions = if intent.wants_comedy {
+        "- Did this scene deliver the genre experience the contract promises? \
+         (comedy: did I laugh? thriller: was I gripped? romance: did I feel the chemistry?)\n\
+         - Is the narrator's voice the voice the contract asks for, or has it \
+         drifted (e.g. into quiet literary introspection where it should be \
+         sarcastic and funny)?\n\
+         - Are the genre-critical characters present and doing their job?\n\
+         - Does the ending make me want the next chapter the way this genre \
+         demands (hook/cliffhanger/laugh), or close on a beat that's wrong for \
+         the genre?\n\
+         - Is the pacing what this genre's reader expects?"
+            .to_string()
+    } else {
+        "- Did this scene deliver the genre experience the contract promises \
+         (e.g. tension, grit, progression payoff, system/mechanics clarity, thriller/sci-fi momentum, or explicit romance/chemistry per contract)?\n\
+         - Is the narrator's voice true to what the contract specifies, without drifting into an off-genre register?\n\
+         - Are the genre-critical characters present and active in their roles?\n\
+         - Does the ending deliver the beat this genre's reader expects (e.g. forward hook, turn, crisis, or intimate payoff)?\n\
+         - Is the pacing right for this genre's reader?\n\
+         - Do NOT grade dramatic, thriller, sci-fi, progression, or explicit scenes on a comedy joke quota unless the style contract explicitly asks for a primary comedy."
+            .to_string()
+    };
+
+    format!(
+        "{FICTION_REVIEW_PROMPT_FRAME}\n\n\
+         You are the TARGET READER of this book's declared genre, reviewing \
+         round {round} of a scene draft. You are NOT a craft critic — you are \
+         the reader this book is FOR, judging whether the scene delivers what \
+         you came for.\n\n\
+         This project's style contract:\n{genre_brief}\n\n\
+         Author-declared tone: {}\n\
+         Scene summary: {}\n\n\
+         Full prose:\n{}\n\n\
+         As the target reader, answer honestly:\n\
+         {rubric_questions}{genre_lens_block}\n\n\
+         Format your response as:\n\
+         STRENGTHS:\n- one strength per line\n\n\
+         CONCERNS:\n- one concern per line\n\n\
+         A scene that is well-crafted but OFF-GENRE is a CONCERN, not a \
+         strength. Be specific to THIS scene.",
+        tone.unwrap_or("unspecified"),
+        summary,
+        full_text
+    )
 }

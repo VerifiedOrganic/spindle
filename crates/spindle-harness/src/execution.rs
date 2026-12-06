@@ -1780,7 +1780,7 @@ fn build_decoupled_extraction_prompt(
             "  \"summary\": \"string (1-3 non-explicit factual sentences describing plot events and state changes)\",\n",
             "  \"tone\": \"optional string\",\n",
             "  \"character_states\": [{{\"character_id\": \"...\", \"changes\": {{\"status\": [\"...\"], \"notes\": [\"...\"]}}}}],\n",
-            "  \"canonical_facts\": [{{\"fact_type\": \"...\", \"key\": \"...\", \"value\": \"...\", \"context\": \"optional\"}}],\n",
+            "  \"canonical_facts\": [{{\"fact_type\": \"...\", \"key\": \"...\", \"value\": \"...\", \"scope\": \"invariant|evolving\", \"context\": \"optional\"}}],\n",
             "  \"relationship_updates\": [{{\"character_a_id\": \"...\", \"character_b_id\": \"...\", \"trust_delta\": 0, \"tension_delta\": 0, \"reason\": \"...\"}}],\n",
             "  \"beats\": [{{\"beat_type\": \"...\", \"summary\": \"...\"}}],\n",
             "  \"continuity_notes\": [\"optional notes\"]\n",
@@ -1791,6 +1791,7 @@ fn build_decoupled_extraction_prompt(
             "- Attribute every character_states entry and relationship_updates pair to the exact character_id matching that character's name in the roster above; never swap character IDs.\n",
             "- Use empty arrays [] instead of null when a list has no updates.\n",
             "- Keep `summary` factual and non-explicit so downstream non-explicit chapter overviews stay safe.\n",
+            "- For canonical_facts, set \"scope\": \"evolving\" on any changing counter, balance, inventory count, rank, injury, location, timer, or live status; reserve \"invariant\" strictly for permanent immutable world rules or backstory facts.\n",
             "- Keep each entry concise so the full JSON fits comfortably in one response, and always include 1-4 concrete structural beats for the scene.\n\n",
             "Accepted scene prose:\n{}\n"
         ),
@@ -2718,9 +2719,13 @@ fn assemble_decoupled_prose_prompt(
             tail.excerpt.trim()
         );
     }
-    if !state.editorial_directives.is_empty() {
+    let active_directives = crate::operator::active_directives_for_chapter(
+        &state.editorial_directives,
+        chapter.chapter_number,
+    );
+    if !active_directives.is_empty() {
         out.push_str("- Mandatory editorial directives (MUST satisfy on-page):\n");
-        for dir in &state.editorial_directives {
+        for dir in &active_directives {
             let trimmed = dir.trim();
             if !trimmed.is_empty() {
                 let _ = writeln!(out, "  - {trimmed}");
@@ -2997,6 +3002,13 @@ fn assemble_decoupled_prose_prompt(
         out.push('\n');
     }
 
+    let truncated_scene_ids: std::collections::BTreeSet<&str> = scene_context
+        .novel
+        .recent_chapter_prose
+        .iter()
+        .filter(|excerpt| excerpt.truncated)
+        .map(|excerpt| excerpt.scene_id.as_str())
+        .collect();
     let memory_scenes: Vec<spindle_core::drafting::AcceptedSceneMemoryInputV1> = scene_context
         .novel
         .recent_chapter_prose
@@ -3026,13 +3038,19 @@ fn assemble_decoupled_prose_prompt(
                 recent_scene_limit: spindle_core::drafting::DEFAULT_RECENT_MEMORY_SCENES,
             },
         );
-        if !ed_mem.recent_openings.is_empty()
+        let valid_openings: Vec<_> = ed_mem
+            .recent_openings
+            .iter()
+            .filter(|item| !truncated_scene_ids.contains(item.proposition_id.as_str()))
+            .take(3)
+            .collect();
+        if !valid_openings.is_empty()
             || !ed_mem.recent_endings.is_empty()
             || !ed_mem.recurring_images.is_empty()
             || !ed_mem.repeated_phrases.is_empty()
         {
             out.push_str("## AVOID REPEATING (RECENT PROSE MEMORY)\n");
-            for item in ed_mem.recent_openings.iter().take(3) {
+            for item in valid_openings {
                 let _ = writeln!(out, "- Recent opening (vary entry): {}", item.text);
             }
             for item in ed_mem.recent_endings.iter().take(3) {
@@ -3130,7 +3148,11 @@ fn assemble_host_scene_prompt(
     scene_writer_skill: &str,
     research_section: String,
 ) -> Result<String> {
-    let directives = render_directives(&state.editorial_directives);
+    let active_directives = crate::operator::active_directives_for_chapter(
+        &state.editorial_directives,
+        chapter.chapter_number,
+    );
+    let directives = render_directives(&active_directives);
     let threads_section = format_threads_to_advance(
         &scene_context.novel.active_threads,
         &scene_context.novel.narrative_promises_due,
@@ -3187,7 +3209,7 @@ fn assemble_host_scene_prompt(
             "  \"summary\": \"string\",\n",
             "  \"tone\": \"optional string\",\n",
             "  \"character_states\": [{{\"character_id\": \"...\", \"summary\": \"...\"}}],\n",
-            "  \"canonical_facts\": [{{\"fact_type\": \"...\", \"key\": \"...\", \"value\": \"...\", \"context\": \"optional\"}}],\n",
+            "  \"canonical_facts\": [{{\"fact_type\": \"...\", \"key\": \"...\", \"value\": \"...\", \"scope\": \"invariant|evolving\", \"context\": \"optional\"}}],\n",
             "  \"relationship_updates\": [{{\"character_a_id\": \"...\", \"character_b_id\": \"...\", \"trust_delta\": 0, \"tension_delta\": 0, \"reason\": \"...\"}}],\n",
             "  \"beats\": [{{\"beat_type\": \"...\", \"summary\": \"...\"}}],\n",
             "  \"continuity_notes\": [\"optional notes\"]\n",
@@ -3259,7 +3281,11 @@ fn build_scene_mcp_pull_prompt(
     active_threads: &[ActiveThreadSummary],
     promises_due: &[NarrativePromiseDueSummary],
 ) -> Result<String> {
-    let directives = render_directives(&state.editorial_directives);
+    let active_directives = crate::operator::active_directives_for_chapter(
+        &state.editorial_directives,
+        chapter.chapter_number,
+    );
+    let directives = render_directives(&active_directives);
     let threads_section = format_threads_to_advance(active_threads, promises_due)
         .map(|block| format!("{block}\n\n"))
         .unwrap_or_default();
@@ -3314,7 +3340,7 @@ fn build_scene_mcp_pull_prompt(
             "  \"summary\": \"string\",\n",
             "  \"tone\": \"optional string\",\n",
             "  \"character_states\": [{{\"character_id\": \"...\", \"summary\": \"...\"}}],\n",
-            "  \"canonical_facts\": [{{\"fact_type\": \"...\", \"key\": \"...\", \"value\": \"...\", \"context\": \"optional\"}}],\n",
+            "  \"canonical_facts\": [{{\"fact_type\": \"...\", \"key\": \"...\", \"value\": \"...\", \"scope\": \"invariant|evolving\", \"context\": \"optional\"}}],\n",
             "  \"relationship_updates\": [{{\"character_a_id\": \"...\", \"character_b_id\": \"...\", \"trust_delta\": 0, \"tension_delta\": 0, \"reason\": \"...\"}}],\n",
             "  \"beats\": [{{\"beat_type\": \"...\", \"summary\": \"...\"}}],\n",
             "  \"continuity_notes\": [\"optional notes\"]\n",
@@ -3437,7 +3463,11 @@ async fn build_summary_prompt(
         }));
     }
 
-    let directives = render_directives(&state.editorial_directives);
+    let active_directives = crate::operator::active_directives_for_chapter(
+        &state.editorial_directives,
+        chapter.chapter_number,
+    );
+    let directives = render_directives(&active_directives);
     let scene_packages_json = serde_json::to_string_pretty(&scene_packages)?;
 
     Ok(format!(
@@ -5331,5 +5361,63 @@ mod tests {
         );
         assert!(directors_section.contains("physically unbolt Syndicate Locker Six"));
         assert!(!prompt.contains("## EDITORIAL DIRECTIVES"));
+    }
+
+    #[test]
+    fn decoupled_directors_card_scopes_checkpoint_directives_and_ignores_truncated_openings() {
+        use spindle_core::models::ChapterProseExcerpt;
+
+        let mut state = sample_state();
+        state.editorial_directives = vec![
+            "Keep ledger weights exact.".to_string(),
+            "[After Ch 1] Hold three-cell balance in Ch 2.".to_string(),
+            "[After Ch 2] auto-approved under auto_advisory: 0 blocking findings".to_string(),
+            "[After Ch 3] Fen enters Ch 4 with zero cells.".to_string(),
+        ];
+
+        let mut ch4 = sample_chapter();
+        ch4.chapter_number = 4;
+        let mut sc4 = sample_scene();
+        sc4.scene_order = 1;
+
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        envelope
+            .novel
+            .recent_chapter_prose
+            .push(ChapterProseExcerpt {
+                scene_id: "scene:truncated".to_string(),
+                chapter_number: 3,
+                scene_order: 1,
+                prose: "mid-scene fragment after tail trim.\n\nHe sealed the airlock bolt."
+                    .to_string(),
+                elided_reason: None,
+                truncated: true,
+            });
+        envelope
+            .novel
+            .recent_chapter_prose
+            .push(ChapterProseExcerpt {
+                scene_id: "scene:full".to_string(),
+                chapter_number: 3,
+                scene_order: 2,
+                prose: "Rain hammered the salvage crane.\n\nKira cut the beacon.".to_string(),
+                elided_reason: None,
+                truncated: false,
+            });
+
+        let prompt = assemble_decoupled_prose_prompt(&state, &ch4, &sc4, &envelope, None, "")
+            .expect("ch4 prompt builds");
+        assert!(prompt.contains("Keep ledger weights exact."));
+        assert!(prompt.contains("Fen enters Ch 4 with zero cells."));
+        assert!(!prompt.contains("Hold three-cell balance in Ch 2."));
+        assert!(!prompt.contains("auto-approved under auto_advisory"));
+
+        assert!(!prompt.contains("- Recent opening (vary entry): mid-scene fragment"));
+        assert!(prompt.contains("- Recent opening (vary entry): Rain hammered the salvage crane."));
+        assert!(prompt.contains("- Recent ending (vary exit): He sealed the airlock bolt."));
+
+        let extract_prompt = build_decoupled_extraction_prompt(1, 4, &sc4, "prose", &[], None);
+        assert!(extract_prompt.contains("\"scope\": \"invariant|evolving\""));
+        assert!(extract_prompt.contains("set \"scope\": \"evolving\""));
     }
 }

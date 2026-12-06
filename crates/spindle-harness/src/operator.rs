@@ -194,7 +194,8 @@ pub fn review_checkpoint(
     }
 
     checkpoint.status = CheckpointStatus::Reviewed;
-    let added_directives = append_directives(&mut state.editorial_directives, directives);
+    let added_directives =
+        append_checkpoint_directives(&mut state.editorial_directives, end_chapter, directives);
     state.save(state_path)?;
 
     Ok(format!(
@@ -399,17 +400,82 @@ pub fn redraft_scene_block(
     ))
 }
 
-fn append_directives(existing: &mut Vec<String>, directives: &[String]) -> usize {
+/// Parse an optional leading `[After Ch N] ` checkpoint tag from a stored
+/// editorial directive, returning `(Some(chapter_end), body)` or `(None, body)`
+/// for untagged run-level directives.
+pub fn parse_checkpoint_directive(directive: &str) -> (Option<i32>, &str) {
+    let trimmed = directive.trim();
+    if let Some(rest) = trimmed.strip_prefix("[After Ch ")
+        && let Some((num_str, body)) = rest.split_once(']')
+        && let Ok(chapter_num) = num_str.trim().parse::<i32>()
+    {
+        return (Some(chapter_num), body.trim());
+    }
+    (None, trimmed)
+}
+
+fn format_checkpoint_directive(end_chapter: i32, directive: &str) -> String {
+    let (_, body) = parse_checkpoint_directive(directive);
+    format!("[After Ch {end_chapter}] {body}")
+}
+
+fn is_auto_approval_bookkeeping_directive(body: &str) -> bool {
+    body.trim()
+        .to_ascii_lowercase()
+        .starts_with("auto-approved under ")
+}
+
+/// Filter run `editorial_directives` for `current_chapter`:
+/// - Untaggged run-level directives persist for every chapter (excluding auto-approval bookkeeping).
+/// - Checkpoint-tagged directives (`[After Ch N] ...`) apply only from the most recent checkpoint
+///   before `current_chapter` (`N == max(M | M < current_chapter)`), preventing stale earlier-checkpoint
+///   constraints (and `auto-approved under ...` bookkeeping lines) from colliding with newer chapters.
+pub fn active_directives_for_chapter(
+    all_directives: &[String],
+    current_chapter: i32,
+) -> Vec<String> {
+    let latest_checkpoint_end = all_directives
+        .iter()
+        .filter_map(|d| parse_checkpoint_directive(d).0)
+        .filter(|&after_ch| after_ch < current_chapter)
+        .max();
+
+    let mut active = Vec::new();
+    for directive in all_directives {
+        let (after_ch, body) = parse_checkpoint_directive(directive);
+        if body.is_empty() || is_auto_approval_bookkeeping_directive(body) {
+            continue;
+        }
+        let include = match after_ch {
+            None => true,
+            Some(ch) => Some(ch) == latest_checkpoint_end,
+        };
+        if include {
+            active.push(body.to_string());
+        }
+    }
+    active
+}
+
+fn append_checkpoint_directives(
+    existing: &mut Vec<String>,
+    end_chapter: i32,
+    directives: &[String],
+) -> usize {
     let mut added = 0;
     for directive in directives {
-        let trimmed = directive.trim();
-        if trimmed.is_empty() {
+        let (_, body) = parse_checkpoint_directive(directive);
+        if body.is_empty() {
             continue;
         }
-        if existing.iter().any(|existing| existing == trimmed) {
+        let formatted = format_checkpoint_directive(end_chapter, body);
+        if existing
+            .iter()
+            .any(|item| parse_checkpoint_directive(item).1 == body || item == &formatted)
+        {
             continue;
         }
-        existing.push(trimmed.to_string());
+        existing.push(formatted);
         added += 1;
     }
     added
@@ -712,5 +778,38 @@ mod tests {
             .expect("redraft with absent artifact");
         assert!(message.contains("Reset scene 1.1"));
         assert_eq!(state.chapters[0].scenes[0].phase, ScenePhase::Pending);
+    }
+
+    #[test]
+    fn active_directives_for_chapter_scopes_checkpoints_and_strips_auto_approval() {
+        let directives = vec![
+            "Run-level: keep telemetry consistent".to_string(),
+            "[After Ch 1] Show three charged cells in Ch 2".to_string(),
+            "[After Ch 2] auto-approved under auto_advisory: 0 blocking findings".to_string(),
+            "[After Ch 3] Zero cells left until the reactor heist".to_string(),
+        ];
+
+        assert_eq!(
+            active_directives_for_chapter(&directives, 1),
+            vec!["Run-level: keep telemetry consistent"]
+        );
+        assert_eq!(
+            active_directives_for_chapter(&directives, 2),
+            vec![
+                "Run-level: keep telemetry consistent",
+                "Show three charged cells in Ch 2",
+            ]
+        );
+        assert_eq!(
+            active_directives_for_chapter(&directives, 3),
+            vec!["Run-level: keep telemetry consistent"]
+        );
+        assert_eq!(
+            active_directives_for_chapter(&directives, 4),
+            vec![
+                "Run-level: keep telemetry consistent",
+                "Zero cells left until the reactor heist",
+            ]
+        );
     }
 }

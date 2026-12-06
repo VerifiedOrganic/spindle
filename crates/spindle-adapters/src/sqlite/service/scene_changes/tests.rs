@@ -1362,3 +1362,194 @@ async fn relationship_child_materialization_isolates_later_parent_updates() {
     );
     assert_eq!(child_after_c.tension, 17);
 }
+
+#[tokio::test]
+async fn commit_scene_changes_auto_supersedes_evolving_facts_and_preserves_invariant_guard() {
+    use spindle_core::models::{
+        CanonicalFactEntry, CanonicalFactScope, CheckConsistencyInput, CommitSceneChangesInput,
+        ConsistencyScopeInput, ContentRating, SaveSceneDraftInput,
+    };
+
+    let (_tmp, svc) = fresh_service().await;
+    let proj = svc
+        .create_project(CreateProjectInput {
+            name: "evolving-supersede".into(),
+            project_type: "serial".into(),
+            genre: "litrpg".into(),
+            reader_contract: ReaderContract {
+                promise: "Tight resource accounting.".into(),
+                style_notes: Vec::new(),
+                boundaries: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let scene1 = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            chapter_id: None,
+            scene_order: 1,
+            full_text: "Fen counted three full power cells and titanium hull plating.".into(),
+            summary: "Scene 1".into(),
+            content_rating: ContentRating::General,
+            tone: None,
+            generation_id: None,
+            source_path: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    svc.create_chapter(spindle_core::models::CreateChapterInput {
+        project_id: proj.project_id.clone(),
+        book_id: None,
+        book_number: Some(1),
+        chapter_number: Some(2),
+        title: None,
+    })
+    .await
+    .unwrap();
+
+    let scene2 = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            chapter_id: None,
+            scene_order: 1,
+            full_text: "Fen drained all three cells down to zero.".into(),
+            summary: "Scene 2".into(),
+            content_rating: ContentRating::General,
+            tone: None,
+            generation_id: None,
+            source_path: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Commit evolving counter (decoupled extraction shape: subject_table = None)
+    // plus an invariant backstory fact.
+    let evolving_3 = CanonicalFactEntry {
+        fact_type: Some("inventory".into()),
+        key: Some("fen_power_cells".into()),
+        value: Some("3".into()),
+        subject_table: None,
+        subject_id: None,
+        predicate: None,
+        value_kind: None,
+        value_text: None,
+        value_number: None,
+        value_unit: None,
+        value_json: None,
+        aliases: Vec::new(),
+        scope: Some(CanonicalFactScope::Evolving),
+        valid_from: None,
+        valid_until: None,
+        context: None,
+        supersedes_fact_id: None,
+    };
+    let invariant_hull = CanonicalFactEntry {
+        fact_type: Some("world_rule".into()),
+        key: None,
+        value: None,
+        subject_table: Some("character".into()),
+        subject_id: Some("character:fen".into()),
+        predicate: Some("hull_alloy".into()),
+        value_kind: Some("string".into()),
+        value_text: Some("titanium".into()),
+        value_number: None,
+        value_unit: None,
+        value_json: None,
+        aliases: Vec::new(),
+        scope: Some(CanonicalFactScope::Invariant),
+        valid_from: None,
+        valid_until: None,
+        context: None,
+        supersedes_fact_id: None,
+    };
+    svc.commit_scene_changes(CommitSceneChangesInput {
+        project_id: proj.project_id.clone(),
+        scene_id: scene1.scene_id.clone(),
+        character_states: Vec::new(),
+        canonical_facts: vec![evolving_3.clone(), invariant_hull.clone()],
+        relationship_updates: Vec::new(),
+        accept_world_rule_risks: false,
+        accept_continuity_risks: false,
+        continuity_gate: None,
+    })
+    .await
+    .unwrap();
+
+    // Scene 2 updates fen_power_cells with scope = Evolving and no explicit
+    // supersedes_fact_id: must supersede Scene 1's evolving fact cleanly.
+    let mut evolving_0 = evolving_3;
+    evolving_0.value = Some("0".into());
+    evolving_0.context = Some("drained".into());
+    let sc2_out = svc
+        .commit_scene_changes(CommitSceneChangesInput {
+            project_id: proj.project_id.clone(),
+            scene_id: scene2.scene_id.clone(),
+            character_states: Vec::new(),
+            canonical_facts: vec![evolving_0],
+            relationship_updates: Vec::new(),
+            accept_world_rule_risks: false,
+            accept_continuity_risks: false,
+            continuity_gate: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sc2_out.canonical_facts.len(), 1);
+    assert!(
+        sc2_out.canonical_facts[0].superseded_fact_id.is_some(),
+        "prior evolving fact must be auto-superseded: {:?}",
+        sc2_out.canonical_facts[0]
+    );
+
+    let consistency = svc
+        .check_consistency(CheckConsistencyInput {
+            deep_scan_offset: None,
+            budget_tokens: None,
+            project_id: proj.project_id.clone(),
+            scope: ConsistencyScopeInput::full(),
+            checks: vec!["canonical_fact_consistency".to_string()],
+            severity_filter: Vec::new(),
+            deep_check: Some(false),
+            semantic_mode: None,
+            semantic_host_reports: Vec::new(),
+            subjects: Vec::new(),
+            format: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        consistency.issues.is_empty(),
+        "evolving updates must leave zero canonical_fact_consistency issues: {:?}",
+        consistency.issues
+    );
+
+    // An invariant fact must STILL fail the continuity gate even if an incoming
+    // contradictory update tries to tag itself scope = Evolving.
+    let mut conflicting_hull = invariant_hull;
+    conflicting_hull.value_text = Some("ceramic".into());
+    conflicting_hull.scope = Some(CanonicalFactScope::Evolving);
+    let err = svc
+        .commit_scene_changes(CommitSceneChangesInput {
+            project_id: proj.project_id.clone(),
+            scene_id: scene2.scene_id,
+            character_states: Vec::new(),
+            canonical_facts: vec![conflicting_hull],
+            relationship_updates: Vec::new(),
+            accept_world_rule_risks: false,
+            accept_continuity_risks: false,
+            continuity_gate: None,
+        })
+        .await;
+    assert!(
+        err.is_err(),
+        "contradicting an active invariant fact must still be blocked even if incoming scope is Evolving"
+    );
+}

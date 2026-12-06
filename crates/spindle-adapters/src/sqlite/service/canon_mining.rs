@@ -46,11 +46,26 @@ impl SqliteSpindleService {
         present.sort_by(|a, b| a.id.cmp(&b.id));
         let present_ids: Vec<String> = present.iter().map(|c| c.id.clone()).collect();
 
+        let pov_character_id = self
+            .repository
+            .list_chapter_plans_by_project(project_id)
+            .await?
+            .into_iter()
+            .find(|plan| {
+                plan.book_number == scene.book_number && plan.chapter_number == scene.chapter_number
+            })
+            .and_then(|plan| plan.pov_character_id);
+
         let mut digest = MineDigest {
             cast: present
                 .iter()
                 .take(CANON_MINE_DIGEST_CAP)
-                .map(|c| (c.id.clone(), c.name.clone()))
+                .map(|c| MineDigestCastEntry {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    role: c.role.clone(),
+                    is_pov: pov_character_id.as_deref() == Some(c.id.as_str()),
+                })
                 .collect(),
             ..MineDigest::default()
         };
@@ -132,15 +147,6 @@ impl SqliteSpindleService {
             .iter()
             .map(|c| (c.id.clone(), c.name.clone()))
             .collect();
-        let pov_character_id = self
-            .repository
-            .list_chapter_plans_by_project(project_id)
-            .await?
-            .into_iter()
-            .find(|plan| {
-                plan.book_number == scene.book_number && plan.chapter_number == scene.chapter_number
-            })
-            .and_then(|plan| plan.pov_character_id);
 
         for character in &present {
             let facts = self

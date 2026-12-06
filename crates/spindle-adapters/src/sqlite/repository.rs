@@ -1969,6 +1969,50 @@ impl CanonTransaction<'_> {
         Ok(())
     }
 
+    pub fn list_active_evolving_canonical_facts_for_key(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        subject_table: &str,
+        subject_id: Option<&str>,
+        predicate: &str,
+    ) -> Result<Vec<CanonicalFact>> {
+        let chain = resolve_branch_lineage_in_conn(&self.tx, Some(project_id), branch_id)?;
+        let subject_id = subject_id.map(str::trim).filter(|s| !s.is_empty());
+        let sql = format!(
+            "SELECT {CANONICAL_FACT_COLUMNS} FROM canonical_fact \
+             WHERE project_id = ?1 \
+               AND branch_id = ?2 \
+               AND superseded_by IS NULL \
+               AND scope = 'evolving' \
+               AND valid_from IS NULL \
+               AND valid_until IS NULL \
+               AND subject_table = ?3 \
+               AND ((?4 IS NULL AND (subject_id IS NULL OR subject_id = '')) OR subject_id = ?4) \
+               AND predicate = ?5 \
+             ORDER BY book_number, chapter_number, created_at"
+        );
+        let mut stmt = self.tx.prepare_cached(&sql)?;
+        for candidate_branch_id in &chain {
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![
+                        project_id,
+                        candidate_branch_id,
+                        subject_table,
+                        subject_id,
+                        predicate,
+                    ],
+                    |r| CanonicalFact::try_from(r),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+        }
+        Ok(Vec::new())
+    }
+
     pub fn link_secret_holder(&self, params: LinkSecretHolderParams) -> Result<KnowledgeFact> {
         let now = timestamp_to_micros(chrono::Utc::now());
         let tags_json = serde_json::to_string::<Vec<String>>(&Vec::new())?;
