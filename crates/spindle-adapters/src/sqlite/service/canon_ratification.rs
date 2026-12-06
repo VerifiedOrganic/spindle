@@ -800,13 +800,87 @@ impl SqliteSpindleService {
                     }
                 }
             }
-            "canonical_fact" | "quantity_change" => {
+            "canonical_fact" => {
                 if let Some(serde_json::Value::String(table)) = object.get("subject_table") {
                     let singular = canon_singularize_table(table);
                     object.insert(
                         "subject_table".to_string(),
                         serde_json::Value::String(singular),
                     );
+                }
+            }
+            "quantity_change" => {
+                if let Some(serde_json::Value::String(table)) = object.get("subject_table") {
+                    let singular = canon_singularize_table(table);
+                    object.insert(
+                        "subject_table".to_string(),
+                        serde_json::Value::String(singular),
+                    );
+                }
+                let missing_subject = matches!(
+                    object.get("subject_id"),
+                    None | Some(serde_json::Value::Null)
+                ) || object
+                    .get("subject_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.trim().is_empty());
+                if missing_subject {
+                    let char_id = object
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(cid) = char_id {
+                        object.insert(
+                            "subject_table".to_string(),
+                            serde_json::Value::String("character".to_string()),
+                        );
+                        object.insert("subject_id".to_string(), serde_json::Value::String(cid));
+                    } else if let Some(tid) = delta
+                        .target_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !object.contains_key("subject_table")
+                            && let Some((prefix, _)) = tid.split_once(':')
+                            && !prefix.trim().is_empty()
+                        {
+                            object.insert(
+                                "subject_table".to_string(),
+                                serde_json::Value::String(canon_singularize_table(prefix)),
+                            );
+                        }
+                        object.insert(
+                            "subject_id".to_string(),
+                            serde_json::Value::String(tid.to_string()),
+                        );
+                    }
+                }
+                if !object.contains_key("subject_table") {
+                    object.insert(
+                        "subject_table".to_string(),
+                        serde_json::Value::String("character".to_string()),
+                    );
+                }
+                if object.get("subject_table").and_then(|v| v.as_str()) == Some("character") {
+                    canon_prefix_payload_id(&mut object, "subject_id", "character");
+                }
+                let missing_state =
+                    matches!(object.get("state"), None | Some(serde_json::Value::Null));
+                if missing_state {
+                    let mut state_obj = serde_json::Map::new();
+                    for key in ["amount", "unit", "band", "change_reason"] {
+                        if let Some(val) = object.get(key)
+                            && !val.is_null()
+                        {
+                            state_obj.insert(key.to_string(), val.clone());
+                        }
+                    }
+                    if !state_obj.is_empty() {
+                        object.insert("state".to_string(), serde_json::Value::Object(state_obj));
+                    }
                 }
             }
             "character_state" | "knowledge_learned" => {

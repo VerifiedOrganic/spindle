@@ -2531,6 +2531,39 @@ async fn build_scene_prompt(
     })
 }
 
+fn previous_scene_in_state(
+    state: &HarnessState,
+    chapter_number: i32,
+    scene_order: i32,
+) -> Option<(i32, &crate::state::SceneState)> {
+    if scene_order > 1 {
+        state
+            .chapters
+            .iter()
+            .find(|ch| ch.chapter_number == chapter_number)
+            .and_then(|ch| {
+                ch.scenes
+                    .iter()
+                    .filter(|s| s.scene_order < scene_order)
+                    .max_by_key(|s| s.scene_order)
+                    .map(|s| (ch.chapter_number, s))
+            })
+    } else if chapter_number > 1 {
+        state
+            .chapters
+            .iter()
+            .find(|ch| ch.chapter_number == chapter_number - 1)
+            .and_then(|ch| {
+                ch.scenes
+                    .iter()
+                    .max_by_key(|s| s.scene_order)
+                    .map(|s| (ch.chapter_number, s))
+            })
+    } else {
+        None
+    }
+}
+
 fn assemble_decoupled_prose_prompt(
     state: &HarnessState,
     chapter: &crate::state::ChapterState,
@@ -2660,6 +2693,39 @@ fn assemble_decoupled_prose_prompt(
         }
     } else if !chapter.synopsis.trim().is_empty() {
         let _ = writeln!(out, "- Chapter synopsis: {}", chapter.synopsis.trim());
+    }
+    if let Some((prev_ch, prev_scene)) =
+        previous_scene_in_state(state, chapter.chapter_number, scene.scene_order)
+        && !prev_scene.location_id.trim().is_empty()
+        && prev_scene.location_id != scene.location_id
+    {
+        let _ = writeln!(
+            out,
+            "- Scene transition (MANDATORY): Previous scene (Ch {prev_ch} Sc {}) ended in a different location; bridge the physical exit/arrival into {} on-page rather than teleporting past the transition.",
+            prev_scene.scene_order,
+            scene_context.scene.location.name.trim()
+        );
+    }
+    if let Some(tail) = scene_context.novel.previous_scene_tail.as_ref()
+        && tail.elided_reason.is_some()
+        && !tail.excerpt.trim().is_empty()
+    {
+        let _ = writeln!(
+            out,
+            "- Prior scene ending state (Ch {} Sc {}): {} — honor every physical constraint left open there (locks, injuries, custody, timers).",
+            tail.chapter_number,
+            tail.scene_order,
+            tail.excerpt.trim()
+        );
+    }
+    if !state.editorial_directives.is_empty() {
+        out.push_str("- Mandatory editorial directives (MUST satisfy on-page):\n");
+        for dir in &state.editorial_directives {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                let _ = writeln!(out, "  - {trimmed}");
+            }
+        }
     }
 
     let mut friction = Vec::new();
@@ -2929,12 +2995,6 @@ fn assemble_decoupled_prose_prompt(
             out.push('\n');
         }
         out.push('\n');
-    }
-
-    if !state.editorial_directives.is_empty() {
-        out.push_str("## EDITORIAL DIRECTIVES\n");
-        out.push_str(&render_directives(&state.editorial_directives));
-        out.push_str("\n\n");
     }
 
     let memory_scenes: Vec<spindle_core::drafting::AcceptedSceneMemoryInputV1> = scene_context
@@ -5215,5 +5275,61 @@ mod tests {
         assert!(
             elided_prompt.contains("Summary: EXPLICIT_SUMMARY_ONLY should not populate memory.")
         );
+    }
+
+    #[test]
+    fn decoupled_directors_card_promotes_location_transition_elided_exit_and_directives() {
+        use spindle_core::models::PreviousSceneTail;
+
+        let mut state = sample_state();
+        state.editorial_directives = vec![
+            "Show how Nell and Ise physically unbolt Syndicate Locker Six before reaching Reactor Bay."
+                .to_string(),
+        ];
+
+        let mut ch1 = sample_chapter();
+        ch1.chapter_number = 1;
+        let mut ch1_sc2 = sample_scene();
+        ch1_sc2.scene_order = 2;
+        ch1_sc2.location_id = "location:locker".to_string();
+        ch1_sc2.content_rating = ContentRating::Explicit;
+        ch1.scenes = vec![ch1_sc2];
+
+        let mut ch2 = sample_chapter();
+        ch2.chapter_number = 2;
+        let mut ch2_sc1 = sample_scene();
+        ch2_sc1.scene_order = 1;
+        ch2_sc1.location_id = "location:vegas-strip".to_string();
+        ch2_sc1.content_rating = ContentRating::General;
+        ch2.scenes = vec![ch2_sc1.clone()];
+        state.chapters = vec![ch1, ch2.clone()];
+
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        envelope.novel.previous_scene_tail = Some(PreviousSceneTail {
+            scene_id: "scene:1.2".to_string(),
+            chapter_number: 1,
+            scene_order: 2,
+            excerpt: "Locker plate sealed from outside when auction opened.".to_string(),
+            elided_reason: Some("previous scene is explicit".to_string()),
+        });
+
+        let prompt = assemble_decoupled_prose_prompt(&state, &ch2, &ch2_sc1, &envelope, None, "")
+            .expect("transition prompt builds");
+
+        let style_pos = prompt
+            .find("## PROJECT STYLE & VOICE CONTRACT")
+            .expect("style section");
+        let directors_section = &prompt[..style_pos];
+        assert!(directors_section.contains(
+            "- Scene transition (MANDATORY): Previous scene (Ch 1 Sc 2) ended in a different location; bridge the physical exit/arrival into The Strip on-page"
+        ));
+        assert!(directors_section.contains(
+            "- Prior scene ending state (Ch 1 Sc 2): Locker plate sealed from outside when auction opened. — honor every physical constraint"
+        ));
+        assert!(
+            directors_section.contains("- Mandatory editorial directives (MUST satisfy on-page):")
+        );
+        assert!(directors_section.contains("physically unbolt Syndicate Locker Six"));
+        assert!(!prompt.contains("## EDITORIAL DIRECTIVES"));
     }
 }

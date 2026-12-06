@@ -188,18 +188,51 @@ impl SqliteSpindleService {
             }
         }
 
-        // Quantity-scheme name (first scheme's measure), if any is set.
-        let quantity_scheme_name = self
+        // All declared project quantity schemes (sorted by measure), with units & bands.
+        let mut raw_schemes = self
             .repository
             .list_project_quantity_schemes(project_id, &active_branch.id)
-            .await?
-            .first()
-            .map(|s| s.scheme.measure.clone());
+            .await?;
+        raw_schemes.sort_by(|a, b| a.scheme.measure.cmp(&b.scheme.measure));
+        let quantity_schemes: Vec<String> = raw_schemes
+            .iter()
+            .map(|record| {
+                let s = &record.scheme;
+                let mut details = Vec::new();
+                if !s.denominations.is_empty() {
+                    let units: Vec<&str> = s
+                        .denominations
+                        .iter()
+                        .map(|d| d.name.trim())
+                        .filter(|u| !u.is_empty())
+                        .collect();
+                    if !units.is_empty() {
+                        details.push(format!("units: {}", units.join(", ")));
+                    }
+                }
+                if !s.bands.is_empty() {
+                    let bands: Vec<&str> = s
+                        .bands
+                        .iter()
+                        .map(|b| b.name.trim())
+                        .filter(|b| !b.is_empty())
+                        .collect();
+                    if !bands.is_empty() {
+                        details.push(format!("bands: {}", bands.join(" < ")));
+                    }
+                }
+                if details.is_empty() {
+                    format!("`{}`", s.measure)
+                } else {
+                    format!("`{}` ({})", s.measure, details.join("; "))
+                }
+            })
+            .collect();
 
         Ok(build_mine_prompt(
             &scene.full_text,
             &build_mine_digest(&digest),
-            quantity_scheme_name.as_deref(),
+            &quantity_schemes,
         ))
     }
 

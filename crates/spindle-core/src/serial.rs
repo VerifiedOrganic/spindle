@@ -194,6 +194,10 @@ pub struct ReaderMemoryRecord {
     pub source_hash: String,
     pub chapters_read: Vec<String>,
     pub open_questions: Vec<String>,
+    /// Subset of strictly non-explicit plot, world, and tactical questions
+    /// cleared to surface into general-rated chapter active_threads.
+    #[serde(default)]
+    pub safe_open_questions: Vec<String>,
     pub rating: String,
     pub outcome: crate::models::ReaderSimChapterOutcome,
 }

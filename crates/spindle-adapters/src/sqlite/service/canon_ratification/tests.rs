@@ -867,6 +867,46 @@ mod ratify {
     }
 
     #[tokio::test]
+    async fn apply_legacy_flat_quantity_change_normalizes_and_commits_state() {
+        let (_tmp, svc) = fresh_service_local().await;
+        let (project, scene_id, _) = project_with_scene(&svc, "Ratify Flat Quantity").await;
+        let hero = make_character(&svc, &project.project_id, "Nell").await;
+        let bare_ulid = hero.strip_prefix("character:").unwrap_or(&hero).to_string();
+        let delta_id = stage(
+            &svc,
+            &project.project_id,
+            &scene_id,
+            "quantity_change",
+            None,
+            serde_json::json!({
+                "character_id": bare_ulid,
+                "measure": "wealth",
+                "amount": 3,
+                "unit": "credits",
+                "band": "poor",
+                "change_reason": "earned credits"
+            }),
+        )
+        .await;
+
+        let out = svc
+            .decide_canon_deltas(DecideCanonDeltasInput {
+                project_id: project.project_id.clone(),
+                decisions: vec![CanonDeltaDecisionInput {
+                    delta_id,
+                    action: "apply".to_string(),
+                    edit: None,
+                    note: None,
+                }],
+                decided_by: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.applied_count, 1);
+        assert_eq!(out.results[0].outcome, "applied");
+    }
+
+    #[tokio::test]
     async fn apply_entity_candidate_character_creates_character() {
         let (_tmp, svc) = fresh_service_local().await;
         let (project, scene_id, _) = project_with_scene(&svc, "Ratify Entity").await;

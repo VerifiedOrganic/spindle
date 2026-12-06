@@ -15,6 +15,17 @@ impl SqliteSpindleService {
         &self,
         input: spindle_core::models::ReaderSimChapterInput,
     ) -> Result<spindle_core::models::ReaderSimChapterOutcome> {
+        let (outcome, _) = self.reader_sim_chapter_with_safe_questions(input).await?;
+        Ok(outcome)
+    }
+
+    pub(crate) async fn reader_sim_chapter_with_safe_questions(
+        &self,
+        input: spindle_core::models::ReaderSimChapterInput,
+    ) -> Result<(
+        spindle_core::models::ReaderSimChapterOutcome,
+        Option<Vec<String>>,
+    )> {
         use crate::ai::{ModelRequest, RouteClearanceError};
         use spindle_core::models::ReaderSimChapterOutcome;
 
@@ -65,14 +76,17 @@ impl SqliteSpindleService {
             }
         }
         if prose_blocks.is_empty() {
-            return Ok(ReaderSimChapterOutcome {
-                open_questions: None,
-                status: "skipped".to_string(),
-                engagement: "skipped".to_string(),
-                notes: String::new(),
-                concerns: Vec::new(),
-                skip_reason: Some("no prose".to_string()),
-            });
+            return Ok((
+                ReaderSimChapterOutcome {
+                    open_questions: None,
+                    status: "skipped".to_string(),
+                    engagement: "skipped".to_string(),
+                    notes: String::new(),
+                    concerns: Vec::new(),
+                    skip_reason: Some("no prose".to_string()),
+                },
+                None,
+            ));
         }
 
         let contract = project.reader_contract.clone().into_core();
@@ -133,11 +147,11 @@ impl SqliteSpindleService {
                     {
                         Ok(response) => response,
                         Err(review_err) => {
-                            return Ok(reader_sim_skip_outcome(&review_err, "review"));
+                            return Ok((reader_sim_skip_outcome(&review_err, "review"), None));
                         }
                     }
                 } else {
-                    return Ok(reader_sim_skip_outcome(&err, "reader_sim"));
+                    return Ok((reader_sim_skip_outcome(&err, "reader_sim"), None));
                 }
             }
         };
@@ -148,22 +162,28 @@ impl SqliteSpindleService {
             .then(|| parse_reader_sim_output(&response.output))
             .flatten()
         {
-            Some(parsed) => Ok(ReaderSimChapterOutcome {
-                open_questions: parsed.open_questions,
-                status: "read".to_string(),
-                engagement: parsed.engagement,
-                notes: parsed.notes,
-                concerns: parsed.concerns,
-                skip_reason: None,
-            }),
-            None => Ok(ReaderSimChapterOutcome {
-                open_questions: None,
-                status: "unparsed".to_string(),
-                engagement: "unparsed".to_string(),
-                notes: input.prior_notes.clone(),
-                concerns: Vec::new(),
-                skip_reason: None,
-            }),
+            Some(parsed) => Ok((
+                ReaderSimChapterOutcome {
+                    open_questions: parsed.open_questions,
+                    status: "read".to_string(),
+                    engagement: parsed.engagement,
+                    notes: parsed.notes,
+                    concerns: parsed.concerns,
+                    skip_reason: None,
+                },
+                parsed.safe_plot_questions,
+            )),
+            None => Ok((
+                ReaderSimChapterOutcome {
+                    open_questions: None,
+                    status: "unparsed".to_string(),
+                    engagement: "unparsed".to_string(),
+                    notes: input.prior_notes.clone(),
+                    concerns: Vec::new(),
+                    skip_reason: None,
+                },
+                None,
+            )),
         }
     }
 }
