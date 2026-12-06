@@ -199,6 +199,69 @@ impl SqliteSpindleService {
             .await?
     }
 
+    pub(crate) async fn reader_question_threads(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        book: i32,
+        chapter: i32,
+        target_rating: Option<&str>,
+    ) -> Result<Vec<spindle_core::models::ActiveThreadSummary>> {
+        let project_id = project_id.to_string();
+        let branch_id = branch_id.to_string();
+        let target_explicit =
+            target_rating.is_some_and(|r| r.trim().eq_ignore_ascii_case("explicit"));
+        self.repository()
+            .pool()
+            .read(move |conn| {
+                Ok((|| -> Result<_> {
+                    let mut stmt = conn.prepare(
+                        "SELECT payload FROM reader_memory \
+                         WHERE project_id = ?1 AND branch_id = ?2 \
+                           AND (book_number < ?3 OR (book_number = ?3 AND chapter_number < ?4)) \
+                         ORDER BY book_number DESC, chapter_number DESC LIMIT 1",
+                    )?;
+                    let record = stmt
+                        .query_map(
+                            rusqlite::params![project_id, branch_id, book, chapter],
+                            |r| super::row::json::<ReaderMemoryRecord>(r, 0),
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                        .into_iter()
+                        .next();
+                    let Some(record) = record else {
+                        return Ok(Vec::new());
+                    };
+                    if record.rating.trim().eq_ignore_ascii_case("explicit") && !target_explicit {
+                        return Ok(Vec::new());
+                    }
+                    Ok(record
+                        .open_questions
+                        .into_iter()
+                        .map(|q| q.trim().to_string())
+                        .filter(|q| !q.is_empty())
+                        .take(6)
+                        .enumerate()
+                        .map(|(idx, q)| spindle_core::models::ActiveThreadSummary {
+                            id: format!("{}:q:{idx}", record.id),
+                            kind: "reader_question".into(),
+                            name: format!(
+                                "Unresolved reader question (Bk {} Ch {})",
+                                record.book_number, record.chapter_number
+                            ),
+                            statement: crate::format::truncate_to_bytes(&q, 240).into(),
+                            status: "open".into(),
+                            next_expectation: Some(
+                                "Keep this thread alive or pay it off cleanly — do not drop it."
+                                    .into(),
+                            ),
+                        })
+                        .collect())
+                })())
+            })
+            .await?
+    }
+
     pub async fn read_episode(&self, input: ReadEpisodeInput) -> Result<ReadEpisodeOutput> {
         let model_signature = reader_model_signature(self)?;
         let source = self

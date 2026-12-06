@@ -4964,4 +4964,424 @@ mod secret_knowledge_gating {
         assert!(drama_wealth.statement.contains(&format!("Mara ({mara})")));
         assert!(!drama_wealth.statement.contains("unchanged for"));
     }
+
+    #[tokio::test]
+    async fn reader_question_threads_surface_in_context_and_prepare_scene_with_explicit_gating() {
+        use spindle_core::models::{
+            ContentRating, ContextFormat, CreateChapterInput, CreateLocationInput,
+            GetSceneContextInput, PlanChapterInput, PlanChapterSceneInput, PrepareSceneInput,
+            ReaderSimChapterOutcome,
+        };
+        use spindle_core::serial::ReaderMemoryRecord;
+
+        let (_tmp, svc) = fresh_service().await;
+        let proj = svc
+            .create_project(CreateProjectInput {
+                name: "ReaderThreadCarryover".into(),
+                project_type: "serial".into(),
+                genre: "scifi".into(),
+                reader_contract: ReaderContract {
+                    promise: "Never drop an open reader mystery.".into(),
+                    style_notes: vec![],
+                    boundaries: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        let kael = seed_character(&svc, &proj.project_id, "Kael").await;
+        let loc = svc
+            .create_location(CreateLocationInput {
+                project_id: proj.project_id.clone(),
+                name: "Relay Dock".into(),
+                kind: "station".into(),
+                realm: None,
+                summary: "Cold mooring ring.".into(),
+                initial_state: Default::default(),
+            })
+            .await
+            .unwrap();
+
+        let branch = svc
+            .repository()
+            .get_active_branch(&proj.project_id)
+            .await
+            .unwrap();
+
+        svc.create_chapter(CreateChapterInput {
+            project_id: proj.project_id.clone(),
+            book_number: Some(1),
+            book_id: None,
+            chapter_number: Some(2),
+            title: Some("Aftershock".into()),
+        })
+        .await
+        .unwrap();
+        svc.plan_chapter(PlanChapterInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            pov_character_id: Some(kael.clone()),
+            synopsis: "Kael follows up on chapter 1.".into(),
+            target_theme_ids: vec![],
+            target_conflict_ids: vec![],
+            target_plot_line_ids: vec![],
+            scenes: vec![
+                PlanChapterSceneInput {
+                    scene_order: 1,
+                    summary: "General check-in at Relay Dock.".into(),
+                    beat_structure: vec!["Check sensors".into()],
+                    character_ids: vec![kael.clone()],
+                    location_id: Some(loc.location_id.clone()),
+                    content_rating: Some(ContentRating::General),
+                    purpose: "Investigate dock traces".into(),
+                    ..Default::default()
+                },
+                PlanChapterSceneInput {
+                    scene_order: 2,
+                    summary: "Private confrontational debrief.".into(),
+                    beat_structure: vec!["Confront suspect".into()],
+                    character_ids: vec![kael.clone()],
+                    location_id: Some(loc.location_id.clone()),
+                    content_rating: Some(ContentRating::Explicit),
+                    purpose: "Press explicit leverage".into(),
+                    ..Default::default()
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+        // Insert a general reader_memory row for chapter 1.
+        let general_record = ReaderMemoryRecord {
+            id: "reader_memory:gen_ch1".to_string(),
+            project_id: proj.project_id.clone(),
+            branch_id: branch.id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            source_hash: "hash-gen-1".to_string(),
+            chapters_read: vec!["1:1".to_string()],
+            open_questions: vec!["Who sabotaged the relay lock?".to_string()],
+            rating: "general".to_string(),
+            outcome: ReaderSimChapterOutcome {
+                open_questions: Some(vec!["Who sabotaged the relay lock?".to_string()]),
+                status: "read".to_string(),
+                engagement: "high".to_string(),
+                notes: "Hooked by the relay lock mystery.".to_string(),
+                concerns: vec![],
+                skip_reason: None,
+            },
+        };
+        let pid = proj.project_id.clone();
+        let bid = branch.id.clone();
+        let payload = serde_json::to_string(&general_record).unwrap();
+        svc.repository()
+            .pool()
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO reader_memory (id, project_id, branch_id, book_number, chapter_number, payload) \
+                     VALUES (?1, ?2, ?3, 1, 1, ?4)",
+                    rusqlite::params!["reader_memory:gen_ch1", pid, bid, payload],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let ctx_gen = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 2,
+                chapter_id: None,
+                scene_order: 1,
+                character_ids: vec![kael.clone()],
+                max_character_count: None,
+                location_id: loc.location_id.clone(),
+                format: Some(ContextFormat::Json),
+                budget_tokens: None,
+                token_budget: None,
+                sections: None,
+            })
+            .await
+            .unwrap();
+        assert!(ctx_gen.novel.active_threads.iter().any(|t| {
+            t.kind == "reader_question" && t.statement == "Who sabotaged the relay lock?"
+        }));
+
+        let prep_gen = svc
+            .prepare_scene(PrepareSceneInput {
+                project_id: proj.project_id.clone(),
+                branch_id: None,
+                scene_id: None,
+                chapter_id: None,
+                book_number: Some(1),
+                chapter_number: Some(2),
+                scene_order: Some(1),
+                character_ids: vec![kael.clone()],
+                location_id: Some(loc.location_id.clone()),
+                intent: None,
+                budget_tokens: None,
+                research_query: None,
+            })
+            .await
+            .unwrap();
+        let packet_gen = prep_gen.drafting_packet_v1.expect("drafting packet");
+        assert!(
+            packet_gen
+                .continuity
+                .open_threads
+                .iter()
+                .any(|t| t.text.contains("Who sabotaged the relay lock?"))
+        );
+
+        // Replace with an explicit reader_memory row for chapter 1 -> withheld on General, visible on Explicit.
+        let explicit_record = ReaderMemoryRecord {
+            id: "reader_memory:exp_ch1".to_string(),
+            project_id: proj.project_id.clone(),
+            branch_id: branch.id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            source_hash: "hash-exp-1".to_string(),
+            chapters_read: vec!["1:1".to_string()],
+            open_questions: vec![
+                "EXPLICIT_QUESTION_SECRET: Did Vesper keep the collar key?".into(),
+            ],
+            rating: "explicit".to_string(),
+            outcome: ReaderSimChapterOutcome {
+                open_questions: Some(vec![
+                    "EXPLICIT_QUESTION_SECRET: Did Vesper keep the collar key?".to_string(),
+                ]),
+                status: "read".to_string(),
+                engagement: "high".to_string(),
+                notes: "Explicit chapter 1 notes.".to_string(),
+                concerns: vec![],
+                skip_reason: None,
+            },
+        };
+        let pid2 = proj.project_id.clone();
+        let bid2 = branch.id.clone();
+        let payload2 = serde_json::to_string(&explicit_record).unwrap();
+        svc.repository()
+            .pool()
+            .write(move |conn| {
+                conn.execute(
+                    "DELETE FROM reader_memory WHERE project_id = ?1 AND branch_id = ?2",
+                    rusqlite::params![pid2, bid2],
+                )?;
+                conn.execute(
+                    "INSERT INTO reader_memory (id, project_id, branch_id, book_number, chapter_number, payload) \
+                     VALUES (?1, ?2, ?3, 1, 1, ?4)",
+                    rusqlite::params!["reader_memory:exp_ch1", pid2, bid2, payload2],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let ctx_gen_blocked = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 2,
+                chapter_id: None,
+                scene_order: 1,
+                character_ids: vec![kael.clone()],
+                max_character_count: None,
+                location_id: loc.location_id.clone(),
+                format: Some(ContextFormat::Json),
+                budget_tokens: None,
+                token_budget: None,
+                sections: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !ctx_gen_blocked
+                .novel
+                .active_threads
+                .iter()
+                .any(|t| t.statement.contains("EXPLICIT_QUESTION_SECRET")),
+            "explicit reader questions must never leak to General scenes"
+        );
+
+        let ctx_explicit_ok = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: proj.project_id,
+                book_number: 1,
+                chapter_number: 2,
+                chapter_id: None,
+                scene_order: 2,
+                character_ids: vec![kael],
+                max_character_count: None,
+                location_id: loc.location_id,
+                format: Some(ContextFormat::Json),
+                budget_tokens: None,
+                token_budget: None,
+                sections: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            ctx_explicit_ok
+                .novel
+                .active_threads
+                .iter()
+                .any(|t| t.statement.contains("EXPLICIT_QUESTION_SECRET")),
+            "explicit scene should see prior explicit reader questions"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_scene_populates_editorial_memory_for_cleared_scenes_only() {
+        use spindle_core::models::{
+            ContentRating, CreateLocationInput, PrepareSceneInput, SaveSceneDraftInput,
+        };
+
+        let (_tmp, svc) = fresh_service().await;
+        let proj = svc
+            .create_project(CreateProjectInput {
+                name: "EditorialMemoryPrepare".into(),
+                project_type: "webseries".into(),
+                genre: "scifi".into(),
+                reader_contract: ReaderContract {
+                    promise: "Fresh openings and zero repetitive cadence.".into(),
+                    style_notes: vec![],
+                    boundaries: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        let kael = seed_character(&svc, &proj.project_id, "Kael").await;
+        let loc = svc
+            .create_location(CreateLocationInput {
+                project_id: proj.project_id.clone(),
+                name: "Core Room".into(),
+                kind: "reactor".into(),
+                realm: None,
+                summary: "Humming plasma bay.".into(),
+                initial_state: Default::default(),
+            })
+            .await
+            .unwrap();
+
+        svc.save_scene_draft(SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: "Copper ozone lingered near Kael's throat at dusk.\n\nHe sealed the primary breaker.".into(),
+            summary: "Scene 1 breaker.".into(),
+            content_rating: ContentRating::General,
+            location_id: Some(loc.location_id.clone()),
+            authorship: spindle_core::models::DraftAuthorship::Assistant,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        svc.save_scene_draft(SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 2,
+            full_text:
+                "Copper ozone lingered inside as sirens howled.\n\nSparks rained over the hatch."
+                    .into(),
+            summary: "Scene 2 sirens.".into(),
+            content_rating: ContentRating::General,
+            location_id: Some(loc.location_id.clone()),
+            authorship: spindle_core::models::DraftAuthorship::Assistant,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Scene 3 is Explicit with a registered explicit receipt (via seed? wait: save_scene_draft requires generation_id for explicit sexual prose, or non-sexual explicit prose without sexual keywords!).
+        svc.save_scene_draft(SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 3,
+            full_text: "EXPLICIT_SECRET_OPENING burnt neon flashed.\n\nEXPLICIT_SECRET_ENDING shadows fell.".into(),
+            summary: "Explicit interlude.".into(),
+            content_rating: ContentRating::Explicit,
+            location_id: Some(loc.location_id.clone()),
+            authorship: spindle_core::models::DraftAuthorship::Assistant,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let prepared = svc
+            .prepare_scene(PrepareSceneInput {
+                project_id: proj.project_id.clone(),
+                branch_id: None,
+                scene_id: None,
+                chapter_id: None,
+                book_number: Some(1),
+                chapter_number: Some(1),
+                scene_order: Some(4),
+                character_ids: vec![kael],
+                location_id: Some(loc.location_id),
+                intent: None,
+                budget_tokens: None,
+                research_query: None,
+            })
+            .await
+            .unwrap();
+        let packet = prepared
+            .drafting_packet_v1
+            .expect("prepare_scene must populate drafting_packet_v1");
+        assert!(!packet.editorial_memory.recent_openings.is_empty());
+        assert!(!packet.editorial_memory.recent_endings.is_empty());
+        assert!(!packet.editorial_memory.pacing_history.is_empty());
+        assert!(
+            packet
+                .editorial_memory
+                .repeated_phrases
+                .iter()
+                .any(|p| p.text.contains("copper ozone lingered"))
+        );
+        for item in packet
+            .editorial_memory
+            .recent_openings
+            .iter()
+            .chain(packet.editorial_memory.recent_endings.iter())
+        {
+            assert!(!item.text.contains("EXPLICIT_SECRET"));
+        }
+
+        struct CharTokenizer;
+        impl crate::drafting::DraftTokenizer for CharTokenizer {
+            fn id(&self) -> &str {
+                "char-test"
+            }
+            fn version(&self) -> &str {
+                "1"
+            }
+            fn supports_model(&self, _: &str) -> bool {
+                true
+            }
+            fn count_text(&self, text: &str) -> std::result::Result<usize, String> {
+                Ok(text.chars().count())
+            }
+            fn count_messages(
+                &self,
+                messages: &crate::drafting::DraftMessages,
+            ) -> std::result::Result<usize, String> {
+                Ok(messages.system.chars().count() + messages.user.chars().count())
+            }
+        }
+
+        let assembled = crate::drafting::assemble_packet(
+            packet,
+            &crate::drafting::PacketBudget::scene_default("test-model".into(), 32_000),
+            Some(&CharTokenizer),
+        )
+        .expect("populated EditorialMemory must pass provenance & packet assembly");
+        assert!(assembled.messages.user.contains("- [recent opening]"));
+        assert!(assembled.messages.user.contains("- [repeated phrase]"));
+        assert!(assembled.messages.user.contains("copper ozone lingered"));
+        assert!(!assembled.messages.user.contains("EXPLICIT_SECRET"));
+    }
 }
