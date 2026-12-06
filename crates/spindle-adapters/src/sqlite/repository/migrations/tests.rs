@@ -420,3 +420,74 @@ async fn pre_v0051_database_upgrades_additively() {
         .unwrap();
     assert!(events.is_empty());
 }
+
+#[tokio::test]
+async fn pre_v0059_database_upgrades_additively() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("legacy58.db");
+    let _warm = SqlitePool::open(&tmp.path().join("warm58.db"))
+        .await
+        .unwrap();
+
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        crate::sqlite::migrations::runner()
+            .set_target(refinery::Target::Version(58))
+            .run(&mut conn)
+            .unwrap();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='voice_anchor'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 0, "voice_anchor must not exist before V0059");
+
+        let now = timestamp_to_micros(chrono::Utc::now());
+        conn.execute(
+            "INSERT INTO project (id, name, project_type, genre, reader_contract, \
+                 created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                "project:legacy58",
+                "Legacy58",
+                "novel",
+                "fantasy",
+                r#"{"promise":"p","style_notes":[],"boundaries":[]}"#,
+                now,
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bible_branch (id, project_id, name, status, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "bible_branch:legacy58",
+                "project:legacy58",
+                "main",
+                "active",
+                now
+            ],
+        )
+        .unwrap();
+    }
+
+    let pool = SqlitePool::open(&db_path).await.unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let repo = Repository::new(pool, data_dir);
+
+    let again = repo.get_project("project:legacy58").await.unwrap();
+    assert_eq!(again.name, "Legacy58");
+
+    let anchors = repo
+        .list_voice_anchors_by_project_and_branch(
+            "project:legacy58",
+            "bible_branch:legacy58",
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(anchors.is_empty());
+}

@@ -23,6 +23,11 @@ use `rollback_style_revision_patch` for that patch's supported recovery scope.
 An application rollback and a patch rollback have different scopes. Neither
 implicitly restores unrelated scene or branch history.
 
+Use `save_voice_anchor` and `list_voice_anchors` to manage pinned golden prose
+excerpts (`narrator_voice`, `character_dialogue`, `action_rhythm`,
+`intimacy_chemistry`, `system_voice`) and `anti_example` habits so drafting
+inherits curated voice samples directly (rating-gated on explicit scenes).
+
 <!-- tool: apply_style_profile -->
 <!-- tool: apply_style_revision_patch -->
 <!-- tool: archive_style_profile -->
@@ -36,7 +41,9 @@ implicitly restores unrelated scene or branch history.
 <!-- tool: list_style_profile_applications -->
 <!-- tool: list_style_profiles -->
 <!-- tool: list_style_revision_patch_audits -->
+<!-- tool: list_voice_anchors -->
 <!-- tool: plan_style_revision -->
 <!-- tool: refresh_style_profile -->
 <!-- tool: rollback_style_profile_application -->
 <!-- tool: rollback_style_revision_patch -->
+<!-- tool: save_voice_anchor -->

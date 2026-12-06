@@ -615,8 +615,8 @@ async fn commit_scene_concurrent_creates_with_expected_zero_only_one_wins() {
         first_result.as_ref().err().map(|error| error.to_string()),
         second_result.as_ref().err().map(|error| error.to_string())
     );
-    let error = if first_result.is_err() {
-        first_result.unwrap_err()
+    let error = if let Err(err) = first_result {
+        err
     } else {
         second_result.unwrap_err()
     };

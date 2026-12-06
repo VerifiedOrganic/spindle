@@ -5,6 +5,10 @@ use crate::subject_snapshot::{
     CharacterStateSummary as SnapshotCharacterStateSummary, SceneAppearanceSummary,
     VoiceProfileSummary,
 };
+pub use crate::voice::{
+    ListVoiceAnchorsInput, ListVoiceAnchorsOutput, SaveVoiceAnchorInput, SaveVoiceAnchorOutput,
+    VoiceAnchor, VoiceAnchorKind,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -2031,6 +2035,33 @@ pub struct SceneContextNovelLayer {
     /// preceding scene has no prose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_scene_tail: Option<PreviousSceneTail>,
+    /// Ordered prose momentum window from earlier scenes in the active chapter
+    /// (or the closing scene of the immediately preceding chapter at scene 1).
+    /// Cross-rating elision replaces explicit neighbour prose with a non-explicit
+    /// summary whenever the target scene is not provably explicit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_chapter_prose: Vec<ChapterProseExcerpt>,
+}
+
+/// Prose excerpt from an earlier scene in the current chapter (or the prior
+/// chapter's closing scene when starting a new chapter) used to preserve
+/// narrative voice cadence, pacing momentum, and local callbacks.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ChapterProseExcerpt {
+    /// Persisted identifier of the preceding scene.
+    pub scene_id: String,
+    /// Chapter number containing the preceding scene.
+    pub chapter_number: i32,
+    /// Order index of the preceding scene within its chapter.
+    pub scene_order: i32,
+    /// Actual prose excerpt, or a non-explicit scene summary when cross-rating elision applies.
+    pub prose: String,
+    /// Reason prose was replaced with a summary when cross-rating safety rules prohibit forwarding explicit text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elided_reason: Option<String>,
+    /// True when the excerpt was trimmed from the start of the scene to stay inside the chapter prose window.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Closing excerpt of the scene immediately preceding the one being drafted,

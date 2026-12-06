@@ -3583,7 +3583,7 @@ impl Repository {
                                 break;
                             }
                         }
-                        if !effective.is_some_and(|scenes| scenes.len() >= required) {
+                        if effective.is_none_or(|scenes| scenes.len() < required) {
                             return Ok(false);
                         }
                     }

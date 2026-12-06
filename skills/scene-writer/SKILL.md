@@ -14,14 +14,14 @@ Deliver on **this project's declared genre and reader contract** (`promise`, `st
 
 Honor the author's creative direction and style contract. Surface concrete canon or boundary conflicts; otherwise execute routine drafting, saving, and local fixes without asking permission.
 
-Before continuing an existing manuscript, locate the preceding scene with `list_chapter_scenes` and read a passage of its actual prose with `get_entity`, alongside supplied `voice_samples` and character voice profiles. Summaries preserve events; prose preserves cadence. Match diction, narrative distance, humor, interiority, and dialogue without copying sample phrases.
+Before continuing, read `novel.recent_chapter_prose`, `voice_samples`, and character voice profiles; pin exemplars/anti-examples via `save_voice_anchor` and `list_voice_anchors` (explicit anchors are rating-gated). Match cadence, distance, and dialogue without copying phrases.
 
 Save only manuscript prose in the draft text (no assistant prefaces, beat outlines, critique, or closing notes). Use headings or system blocks only when they belong to the book's format. A writing task is complete only when prose and required state updates are saved and verified by tool results.
 
 ## Step 1: Prepare Context
 
 1. Call `set_active_project` once per session to set the active project and branch.
-2. Call `prepare_scene` (`intent`: `"draft"`, `"revise"`, or `"continue"`, plus optional `scene_id`, `chapter_id`, `book_number`, `chapter_number`, `scene_order`, `character_ids`, `location_id`, `budget_tokens`) to assemble a bounded scene preparation packet in a single read (`writer_cursor`, `scene_purpose`, `hard_constraints`, `reader_contract`, `style_directive`, `compact_shelf_digest`, `voice_samples`, `scene_negatives`, `novel` and `scene` context, `existing_prose`, `drafting_packet_v1`, `coverage`, and freshness `dependency_tokens`).
+2. Call `prepare_scene` (`intent`: `"draft"`/`"revise"`/`"continue"`, target scene/placement, cast, `budget_tokens`) to assemble `writer_cursor`, `scene_purpose`, `hard_constraints`, `style_directive`, `compact_shelf_digest`, `voice_samples`, `scene_negatives`, `novel`/`scene` context, `existing_prose`, `drafting_packet_v1`, and `coverage`.
 3. Use `get_writer_state`, `get_chapter_briefing`, `get_scene_context`, `get_character_snapshot`, `find_scenes_referencing`, `list_chapter_scenes`, or `list_book_chapters` when inspecting individual slices outside `prepare_scene`.
 4. Before offloading to a server-side route, check `bible://config/routing` (`caller_should_send_brief`, `adapter_kind`) and load `get_reference(name="scene-writer/offloaded-generation")`.
 
@@ -55,7 +55,7 @@ Preflight with `commit_scene` (`dry_run: true`) using the payload you intend to 
    - **Hard shelves**: `contrast_not_x_but_y` (<=1/chapter), `emotion_cocktail` (0), `fishing_ending` (0).
    - **Soft shelves** (advisory; `said_bookism` is soft-only by default at <=2 non-`said` tags/chapter): `said_bookism`, `body_reactions`, `eye_department`, `gesture_rack`, `atmosphere_prefabs`, `naming_watchlist`, `rhythm_cadence`, `triadic_listing`, `solitary_fade`.
    - When a shelf hits, rewrite from the scene beat in 1–2 passes (never synonym-swap) and re-save.
-4. **Consistency & Review**: Run `check_consistency` (`canonical_fact_prose_drift`, `world_rule_semantic_drift`, `voice_drift`, `retcon_reachability`, `style_compliance`, `temporal_coherence`, `chronology`, `knowledge_timing`; with `deep_check: true`, inspect `audit_coverage` and `next_offset`). Use `run_dual_persona_review` for Craft Technician, Literary Critic, and Target Reader evaluation.
+4. **Consistency & Review**: Run `check_consistency` (canon, rules, voice, retcons, style, chronology, knowledge; with `deep_check: true`, inspect `audit_coverage` and `next_offset`). Use `run_dual_persona_review` for Craft, Critic, and Reader review.
 
 ## Step 6: Commit the Scene Atomically
 
@@ -95,6 +95,7 @@ Never read every reference before drafting; call `get_reference` only when neede
 <!-- tool: get_writer_state -->
 <!-- tool: list_book_chapters -->
 <!-- tool: list_chapter_scenes -->
+<!-- tool: list_voice_anchors -->
 <!-- tool: plan_chapter -->
 <!-- tool: prepare_scene -->
 <!-- tool: record_knowledge -->
@@ -103,6 +104,7 @@ Never read every reference before drafting; call `get_reference` only when neede
 <!-- tool: run_dual_persona_review -->
 <!-- tool: save_scene_draft -->
 <!-- tool: save_summary -->
+<!-- tool: save_voice_anchor -->
 <!-- tool: set_active_project -->
 <!-- tool: set_scene_clock -->
 <!-- tool: update_entity -->

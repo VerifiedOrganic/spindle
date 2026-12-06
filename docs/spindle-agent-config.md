@@ -968,3 +968,62 @@ transport binding. Routes without profiles retain the existing caller-verified
 counter contract (including responsibility for deployment window verification).
 Public legacy completions retain their existing transport. See [Ollama request options](https://github.com/ollama/ollama/blob/main/api/types.go)
 and [OpenAI compatibility limits](https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx).
+
+## Explicit offload via Venice
+
+To keep explicit prose routes strictly off default non-explicit backends while
+letting non-explicit routes stay on your primary model, declare a Venice agent
+(with `ratings = ["general", "teen", "mature", "explicit"]`) and bind every
+prose-bearing route (`draft`, `mine`, `review`, `reader_sim`, `line_edit`) for
+`rating = "explicit"`:
+
+```toml
+[[agents]]
+id = "venice-explicit"
+name = "Venice Explicit Prose"
+provider = "openai-compatible"
+endpoint = "https://api.venice.ai/api/v1"
+model = "venice-uncensored"
+api_key_env = "VENICE_API_KEY"
+max_context = 32768
+ratings = ["general", "teen", "mature", "explicit"]
+quality_tier = "primary"
+capabilities = ["system_prompt"]
+extra_body = { venice_parameters = { include_venice_system_prompt = false } }
+
+[[routing]]
+route = "draft"
+agent = "venice-explicit"
+rating = "explicit"
+purpose = "explicit scene drafting"
+
+[[routing]]
+route = "mine"
+agent = "venice-explicit"
+rating = "explicit"
+purpose = "explicit canon mining"
+
+[[routing]]
+route = "review"
+agent = "venice-explicit"
+rating = "explicit"
+purpose = "explicit scene review"
+
+[[routing]]
+route = "reader_sim"
+agent = "venice-explicit"
+rating = "explicit"
+purpose = "explicit reader simulation"
+
+[[routing]]
+route = "line_edit"
+agent = "venice-explicit"
+rating = "explicit"
+purpose = "explicit line editing"
+```
+
+Spindle enforces rating clearance fail-closed at route resolution: explicit
+voice anchors (`VoiceAnchor`), recent chapter prose (`recent_chapter_prose`), and
+offloaded generation receipts never cross to non-explicit or unrated targets,
+replacing explicit neighbor prose with summaries whenever `target_rating` is not
+explicit.

@@ -2,14 +2,14 @@
   "version": 1,
   "compatibility": {
     "default": {
-      "tools": 46,
-      "input_bytes": 64534,
-      "full_bytes": 137312
+      "tools": 48,
+      "input_bytes": 67455,
+      "full_bytes": 147267
     },
     "full": {
-      "tools": 177,
-      "input_bytes": 180624,
-      "full_bytes": 385725
+      "tools": 179,
+      "input_bytes": 183545,
+      "full_bytes": 395680
     },
     "new-book": {
       "tools": 15,
@@ -42,14 +42,14 @@
       "full_bytes": 10080
     },
     "style": {
-      "tools": 42,
-      "input_bytes": 37652,
-      "full_bytes": 103963
+      "tools": 44,
+      "input_bytes": 40573,
+      "full_bytes": 113918
     },
     "workflow-authoring": {
-      "tools": 78,
-      "input_bytes": 97831,
-      "full_bytes": 212785
+      "tools": 80,
+      "input_bytes": 100752,
+      "full_bytes": 222740
     },
     "workflow-import": {
       "tools": 21,
@@ -57,9 +57,9 @@
       "full_bytes": 33983
     },
     "workflow-write": {
-      "tools": 46,
-      "input_bytes": 64534,
-      "full_bytes": 137312
+      "tools": 48,
+      "input_bytes": 67455,
+      "full_bytes": 147267
     },
     "worldbuilding": {
       "tools": 52,

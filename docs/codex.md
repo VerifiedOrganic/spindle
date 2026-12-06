@@ -77,13 +77,14 @@ startup_timeout_sec = 30
 tool_timeout_sec = 180
 
 [mcp_servers.spindle.env]
-SPINDLE_TOOL_PROFILE = "authoring"
+SPINDLE_TOOL_PROFILE = "workflow-write"
 # If your previous client set these, use the SAME paths:
 # SPINDLE_DATA_DIR = "/absolute/path/to/existing/spindle-data"
 # SPINDLE_CONFIG = "/absolute/path/to/existing/config.toml"
 ```
 
-The `authoring` profile covers the ordinary writing loop, including character
+The `workflow-write` profile covers the ordinary writing loop (use
+`workflow-authoring` for supervised multi-chapter runs), including character
 snapshots, knowledge updates, scene clocks, and the writer's saved position.
 Remove `SPINDLE_TOOL_PROFILE` when doing specialist imports or other work that
 requires the full toolbox.
@@ -94,7 +95,7 @@ open one book, and avoid duplicating the project-scoped entry above:
 
 ```sh
 codex mcp add spindle \
-  --env SPINDLE_TOOL_PROFILE=authoring \
+  --env SPINDLE_TOOL_PROFILE=workflow-write \
   --env SPINDLE_DATA_DIR=/absolute/path/to/existing/spindle-data \
   -- /absolute/path/to/spindle-mcp
 ```

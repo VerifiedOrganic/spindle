@@ -807,6 +807,13 @@ review_by = "R"
 reason = "Current public API; declared by an owning skill or reference."
 
 [[tools]]
+name = "list_voice_anchors"
+classification = "retained"
+owner = "editor, scene-writer"
+review_by = "R"
+reason = "Current public API; declared by an owning skill or reference."
+
+[[tools]]
 name = "merge_branch"
 classification = "retained"
 owner = "revision-manager"
@@ -1111,6 +1118,13 @@ reason = "Current public API; declared by an owning skill or reference."
 name = "save_summary"
 classification = "retained"
 owner = "bible-librarian, editor, revision-manager, scene-writer"
+review_by = "R"
+reason = "Current public API; declared by an owning skill or reference."
+
+[[tools]]
+name = "save_voice_anchor"
+classification = "retained"
+owner = "editor, scene-writer"
 review_by = "R"
 reason = "Current public API; declared by an owning skill or reference."
 

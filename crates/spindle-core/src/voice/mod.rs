@@ -1,5 +1,10 @@
+pub mod anchors;
 pub mod drift;
 
+pub use anchors::{
+    ListVoiceAnchorsInput, ListVoiceAnchorsOutput, SaveVoiceAnchorInput, SaveVoiceAnchorOutput,
+    VoiceAnchor, VoiceAnchorKind,
+};
 pub use drift::VoiceDriftCharacter;
 pub use drift::attributed_dialogue_ranges;
 pub use drift::attributed_dialogue_ranges_for_aliases;

@@ -4242,4 +4242,454 @@ mod secret_knowledge_gating {
             "an ordinary knowledge_learned entry writes a knowledge_fact row: {rows:?}"
         );
     }
+
+    #[tokio::test]
+    async fn recent_chapter_prose_accumulates_trims_and_elides_explicit_across_ratings() {
+        use spindle_core::models::{
+            ContentRating, ContextFormat, CreateLocationInput, GetSceneContextInput,
+            PlanChapterInput, PlanChapterSceneInput, SaveSceneDraftInput, SaveVoiceAnchorInput,
+            VoiceAnchorKind, WorldStateInput,
+        };
+
+        let (_tmp, svc) = fresh_service().await;
+        let proj = svc
+            .create_project(CreateProjectInput {
+                name: "MomentumTest".into(),
+                project_type: "serial".into(),
+                genre: "scifi".into(),
+                reader_contract: ReaderContract {
+                    promise: "Banter and orbital heists.".into(),
+                    style_notes: vec![],
+                    boundaries: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        let kael = make_character(&svc, &proj.project_id, "Kael").await;
+        let loc = svc
+            .create_location(CreateLocationInput {
+                project_id: proj.project_id.clone(),
+                name: "Dock 9".into(),
+                kind: "station".into(),
+                realm: None,
+                summary: "Greasy orbital bay.".into(),
+                initial_state: WorldStateInput {
+                    controlling_faction: None,
+                    status: None,
+                    prosperity: None,
+                    stability: None,
+                    threat_level: None,
+                    sensory_details: vec![],
+                },
+            })
+            .await
+            .unwrap();
+
+        svc.plan_chapter(PlanChapterInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            pov_character_id: Some(kael.clone()),
+            synopsis: "Heist prep and aftermath".into(),
+            scenes: vec![
+                PlanChapterSceneInput {
+                    scene_order: 1,
+                    summary: "Kael meets Mara in the airlock.".into(),
+                    beat_structure: vec!["Banter".into()],
+                    character_ids: vec![kael.clone()],
+                    location_id: Some(loc.location_id.clone()),
+                    content_rating: Some(ContentRating::Explicit),
+                    purpose: "Establish sparks and heist stakes".into(),
+                    research_required: None,
+                    research_tags: vec![],
+                    explicit_query: None,
+                },
+                PlanChapterSceneInput {
+                    scene_order: 2,
+                    summary: "Kael bribes the quartermaster.".into(),
+                    beat_structure: vec!["Bribe".into()],
+                    character_ids: vec![kael.clone()],
+                    location_id: Some(loc.location_id.clone()),
+                    content_rating: Some(ContentRating::General),
+                    purpose: "Acquire docking clearance codes".into(),
+                    research_required: None,
+                    research_tags: vec![],
+                    explicit_query: None,
+                },
+                PlanChapterSceneInput {
+                    scene_order: 3,
+                    summary: "Alarm trips across Dock 9.".into(),
+                    beat_structure: vec!["Escape".into()],
+                    character_ids: vec![kael.clone()],
+                    location_id: Some(loc.location_id.clone()),
+                    content_rating: Some(ContentRating::Explicit),
+                    purpose: "Escape under lockdown".into(),
+                    research_required: None,
+                    research_tags: vec![],
+                    explicit_query: None,
+                },
+            ],
+            target_theme_ids: vec![],
+            target_conflict_ids: vec![],
+            target_plot_line_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+        let scene1_padding = "B".repeat(1_000);
+        svc.save_scene_draft(SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: format!(
+                "EXPLICIT_SCENE_1_HEAD {scene1_padding} EXPLICIT_SCENE_1_MARKER: heated collision against the bulkhead."
+            ),
+            summary: "Kael and Mara cross the line privately.".to_string(),
+            content_rating: ContentRating::Explicit,
+            location_id: Some(loc.location_id.clone()),
+            authorship: spindle_core::models::DraftAuthorship::Assistant,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let padding = "A".repeat(7_600);
+        svc.save_scene_draft(SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 2,
+            full_text: format!("GENERAL_SCENE_2_START {padding} GENERAL_SCENE_2_END"),
+            summary: "Kael extracts clearance codes from the quartermaster.".to_string(),
+            content_rating: ContentRating::General,
+            location_id: Some(loc.location_id.clone()),
+            authorship: spindle_core::models::DraftAuthorship::Assistant,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        svc.save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: proj.project_id.clone(),
+            kind: Some(VoiceAnchorKind::NarratorVoice),
+            content_rating: Some(ContentRating::General),
+            excerpt: Some("GEN_ANCHOR: Kael treated every airlock like a bad joke.".to_string()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        svc.save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: proj.project_id.clone(),
+            kind: Some(VoiceAnchorKind::IntimacyChemistry),
+            character_id: Some(kael.clone()),
+            content_rating: Some(ContentRating::Explicit),
+            excerpt: Some("EXP_ANCHOR: Pulse hammering against salt-warm skin.".to_string()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // General scene 2 must NOT receive explicit scene 1 prose OR explicit voice anchors.
+        let gen_ctx = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                chapter_id: None,
+                scene_order: 2,
+                character_ids: vec![kael.clone()],
+                max_character_count: None,
+                location_id: loc.location_id.clone(),
+                format: Some(ContextFormat::Markdown),
+                budget_tokens: Some(12_000),
+                token_budget: None,
+                sections: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(gen_ctx.novel.recent_chapter_prose.len(), 1);
+        assert!(
+            !gen_ctx.novel.recent_chapter_prose[0]
+                .prose
+                .contains("EXPLICIT_SCENE_1_MARKER")
+        );
+        assert!(
+            gen_ctx.novel.recent_chapter_prose[0]
+                .elided_reason
+                .is_some()
+        );
+        assert!(
+            gen_ctx
+                .voice_samples
+                .iter()
+                .any(|v| v.excerpt.contains("GEN_ANCHOR"))
+        );
+        assert!(
+            gen_ctx
+                .voice_samples
+                .iter()
+                .all(|v| !v.excerpt.contains("EXP_ANCHOR"))
+        );
+
+        // Explicit scene 3 receives chronological scenes 1 -> 2, prioritizes newest scene 2 within budget,
+        // and receives BOTH general AND explicit voice anchors.
+        let exp_ctx = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                chapter_id: None,
+                scene_order: 3,
+                character_ids: vec![kael.clone()],
+                max_character_count: None,
+                location_id: loc.location_id.clone(),
+                format: Some(ContextFormat::Markdown),
+                budget_tokens: Some(12_000),
+                token_budget: None,
+                sections: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(exp_ctx.novel.recent_chapter_prose.len(), 2);
+        assert_eq!(exp_ctx.novel.recent_chapter_prose[0].scene_order, 1);
+        assert_eq!(exp_ctx.novel.recent_chapter_prose[1].scene_order, 2);
+        assert!(
+            exp_ctx.novel.recent_chapter_prose[0].truncated,
+            "older scene 1 should be tail-trimmed to fit the chapter window"
+        );
+        assert!(
+            !exp_ctx.novel.recent_chapter_prose[0]
+                .prose
+                .contains("EXPLICIT_SCENE_1_HEAD"),
+            "trimmed scene 1 should keep its tail, dropping its head"
+        );
+        assert!(
+            exp_ctx.novel.recent_chapter_prose[0]
+                .prose
+                .contains("EXPLICIT_SCENE_1_MARKER")
+        );
+        assert!(
+            exp_ctx.novel.recent_chapter_prose[1]
+                .prose
+                .contains("GENERAL_SCENE_2_END")
+        );
+        assert!(
+            exp_ctx
+                .voice_samples
+                .iter()
+                .any(|v| v.excerpt.contains("GEN_ANCHOR"))
+        );
+        assert!(
+            exp_ctx
+                .voice_samples
+                .iter()
+                .any(|v| v.excerpt.contains("EXP_ANCHOR"))
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_scene_populates_full_drafting_packet_v1_and_assembles_narrative_markdown() {
+        use spindle_core::drafting::{NarrativePerson, NarrativeTense};
+        use spindle_core::models::{
+            ContentRating, CreateLocationInput, CreateWorldRuleInput, PlanChapterInput,
+            PlanChapterSceneInput, PrepareSceneInput, SaveSceneDraftInput, SaveVoiceAnchorInput,
+            VoiceAnchorKind, WorldStateInput,
+        };
+
+        let (_tmp, svc) = fresh_service().await;
+        let proj = svc
+            .create_project(CreateProjectInput {
+                name: "PacketPopulateTest".into(),
+                project_type: "serial".into(),
+                genre: "litrpg".into(),
+                reader_contract: ReaderContract {
+                    promise: "First person present tense progression with crisp banter.".into(),
+                    style_notes: vec!["Keep sensory detail immediate and unsentimental.".into()],
+                    boundaries: vec!["No fade-to-black cuts during combat".into()],
+                },
+            })
+            .await
+            .unwrap();
+        let kael = make_character(&svc, &proj.project_id, "Kael").await;
+        let loc = svc
+            .create_location(CreateLocationInput {
+                project_id: proj.project_id.clone(),
+                name: "Relay Vault".into(),
+                kind: "bunker".into(),
+                realm: None,
+                summary: "Cold reinforced conduit chamber.".into(),
+                initial_state: WorldStateInput {
+                    controlling_faction: None,
+                    status: None,
+                    prosperity: None,
+                    stability: None,
+                    threat_level: None,
+                    sensory_details: vec![],
+                },
+            })
+            .await
+            .unwrap();
+
+        svc.create_world_rule(CreateWorldRuleInput {
+            project_id: proj.project_id.clone(),
+            rule_name: "Conduit Heat Limit".into(),
+            rule_type: "hard_constraint".into(),
+            description: "Overloading a core burns the caster's dominant hand.".into(),
+            scan_pattern: None,
+            relevance_tags: vec!["magic".into()],
+            established_in: None,
+        })
+        .await
+        .unwrap();
+
+        svc.plan_chapter(PlanChapterInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            pov_character_id: Some(kael.clone()),
+            synopsis: "Kael raids the Relay Vault for an upgrade core.".into(),
+            target_theme_ids: vec![],
+            target_conflict_ids: vec![],
+            target_plot_line_ids: vec![],
+            scenes: vec![
+                PlanChapterSceneInput {
+                    scene_order: 1,
+                    summary: "Kael cracks the outer seal.".into(),
+                    beat_structure: vec!["Breach".into()],
+                    character_ids: vec![kael.clone()],
+                    location_id: Some(loc.location_id.clone()),
+                    content_rating: Some(ContentRating::General),
+                    purpose: "Enter the vault".into(),
+                    research_required: None,
+                    research_tags: vec![],
+                    explicit_query: None,
+                },
+                PlanChapterSceneInput {
+                    scene_order: 2,
+                    summary: "Kael claims the core before the alarm locks.".into(),
+                    beat_structure: vec!["Trigger defense".into(), "Seize core".into()],
+                    character_ids: vec![kael.clone()],
+                    location_id: Some(loc.location_id.clone()),
+                    content_rating: Some(ContentRating::General),
+                    purpose: "Claim the upgrade at cost".into(),
+                    research_required: None,
+                    research_tags: vec![],
+                    explicit_query: None,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+        svc.save_scene_draft(SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: "PRIOR_TAIL_MARKER: Kael kicked the rusted hatch shut.".to_string(),
+            summary: "Kael breached the vault outer hatch.".to_string(),
+            content_rating: ContentRating::General,
+            location_id: Some(loc.location_id.clone()),
+            authorship: spindle_core::models::DraftAuthorship::Assistant,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        svc.save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: proj.project_id.clone(),
+            kind: Some(VoiceAnchorKind::NarratorVoice),
+            content_rating: Some(ContentRating::General),
+            excerpt: Some(
+                "VOICE_ANCHOR_MARKER: Humor kept me alive long after common sense quit."
+                    .to_string(),
+            ),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let prepared = svc
+            .prepare_scene(PrepareSceneInput {
+                project_id: proj.project_id.clone(),
+                branch_id: None,
+                scene_id: None,
+                chapter_id: None,
+                book_number: Some(1),
+                chapter_number: Some(1),
+                scene_order: Some(2),
+                character_ids: vec![kael.clone()],
+                location_id: Some(loc.location_id.clone()),
+                intent: None,
+                budget_tokens: None,
+                research_query: None,
+            })
+            .await
+            .unwrap();
+
+        let packet = prepared
+            .drafting_packet_v1
+            .expect("prepare_scene must populate drafting_packet_v1");
+        assert_eq!(packet.scene_card.chapter.planned_scene_count, Some(2));
+        assert!(packet.scene_card.chapter.is_closer);
+        assert_eq!(packet.scene_card.pov.person, NarrativePerson::First);
+        assert_eq!(packet.scene_card.pov.tense, NarrativeTense::Present);
+        assert!(!packet.hard_constraints.is_empty());
+        assert!(!packet.continuity.character_states.is_empty());
+        assert!(
+            packet
+                .continuity
+                .prior_scene_tail
+                .as_ref()
+                .is_some_and(|t| t.text.contains("PRIOR_TAIL_MARKER"))
+        );
+        assert!(!packet.voice.rules.is_empty());
+        assert!(
+            packet
+                .voice
+                .exemplars
+                .iter()
+                .any(|e| e.item.text.contains("VOICE_ANCHOR_MARKER"))
+        );
+
+        struct CharTokenizer;
+        impl crate::drafting::DraftTokenizer for CharTokenizer {
+            fn id(&self) -> &str {
+                "char-test"
+            }
+            fn version(&self) -> &str {
+                "1"
+            }
+            fn supports_model(&self, _: &str) -> bool {
+                true
+            }
+            fn count_text(&self, text: &str) -> std::result::Result<usize, String> {
+                Ok(text.chars().count())
+            }
+            fn count_messages(
+                &self,
+                messages: &crate::drafting::DraftMessages,
+            ) -> std::result::Result<usize, String> {
+                Ok(messages.system.chars().count() + messages.user.chars().count())
+            }
+        }
+
+        let assembled = crate::drafting::assemble_packet(
+            packet,
+            &crate::drafting::PacketBudget::scene_default("test-model".into(), 32_000),
+            Some(&CharTokenizer),
+        )
+        .expect("populated DraftingPacketV1 must assemble cleanly");
+        let user = &assembled.messages.user;
+        assert!(user.contains("SCENE CARD"));
+        assert!(user.contains("HARD CONSTRAINTS"));
+        assert!(user.contains("CRAFT RUBRIC scene-craft-v2"));
+        assert!(user.contains("PRIOR_TAIL_MARKER"));
+        assert!(user.contains("VOICE_ANCHOR_MARKER"));
+        assert!(!user.contains("\"proposition_id\""));
+    }
 }

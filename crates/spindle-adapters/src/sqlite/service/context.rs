@@ -1449,6 +1449,7 @@ impl SqliteSpindleService {
         let want_economy_briefing = input.wants_novel_section("economy_briefing");
         let want_subjects = input.wants_novel_section("subjects");
         let want_previous_scene_tail = input.wants_novel_section("previous_scene_tail");
+        let want_recent_chapter_prose = input.wants_novel_section("recent_chapter_prose");
 
         let want_location = input.wants_scene_section("location");
         let want_world_state = input.wants_scene_section("world_state");
@@ -2191,128 +2192,165 @@ impl SqliteSpindleService {
             .await?,
         );
 
-        // Resolve the immediately preceding scene's closing prose so the drafting
-        // agent can hand off cleanly from its exit beat. Prefer the same-chapter
-        // predecessor (scene_order - 1); when the current scene is the chapter's
-        // first, reach back to the highest-order scene of the previous chapter in
-        // the same book. Book start (chapter 1, no earlier scene) yields None.
-        let previous_scene_tail = if want_previous_scene_tail {
-            let previous_scene = if input.scene_order > 1
-                && let Some(scene) = self
-                    .repository
-                    .find_scene_by_natural_key(
-                        &input.project_id,
-                        &active_branch.id,
-                        input.book_number,
-                        input.chapter_number,
-                        input.scene_order - 1,
-                    )
-                    .await?
-            {
-                Some(scene)
-            } else if input.chapter_number > 1 {
-                // First scene of a later chapter: pull the highest-order scene of
-                // the previous chapter in the same book (active branch).
-                self.repository
-                    .list_scenes_by_project_and_branch(&input.project_id, &active_branch.id)
-                    .await?
-                    .into_iter()
-                    .filter(|scene| {
-                        scene.book_number == input.book_number
-                            && scene.chapter_number == input.chapter_number - 1
-                    })
-                    .max_by_key(|scene| scene.scene_order)
-            } else {
-                None
-            };
+        let target_rating_str = self
+            .resolve_target_scene_rating(
+                &input.project_id,
+                &active_branch.id,
+                input.book_number,
+                input.chapter_number,
+                input.scene_order,
+            )
+            .await?;
+        let target_rating_enum = target_rating_str
+            .as_deref()
+            .and_then(parse_content_rating_str);
 
-            // Cross-rating elision. This context is assembled into a draft
-            // prompt that is dispatched to whichever route serves the TARGET
-            // scene's rating. Handing an explicit neighbour's prose to a
-            // general-rated target would therefore transmit explicit material
-            // to an agent the operator never cleared for it — routing the
-            // dispatch correctly is worthless if the payload smuggles the prose
-            // across anyway. So when the neighbour is explicit and the target is
-            // not, substitute the neighbour's (non-explicit) summary and say so.
-            //
-            // Fail closed on an unknown target rating: an undrafted, unplanned
-            // scene gives us nothing to prove clearance with, and guessing
-            // "probably fine" is exactly the wrong default for this invariant.
-            //
-            // The target rating is resolved ONLY when the neighbour is actually
-            // explicit. Resolving it eagerly would put a scene lookup plus a
-            // full chapter-plan scan on every scene-context call in every
-            // project, to answer a question that only matters for the rare
-            // explicit neighbour.
-            match previous_scene {
-                Some(scene) if scene.content_rating.trim().eq_ignore_ascii_case("explicit") => {
-                    let target_rating = self
-                        .resolve_target_scene_rating(
-                            &input.project_id,
-                            &active_branch.id,
-                            input.book_number,
-                            input.chapter_number,
-                            input.scene_order,
-                        )
-                        .await?;
-                    let target_is_explicit = target_rating
-                        .as_deref()
-                        .is_some_and(|rating| rating.eq_ignore_ascii_case("explicit"));
-                    if target_is_explicit {
-                        // Same clearance on both sides: the real prose goes over.
-                        crate::format::scene_closing_excerpt(&scene.full_text).map(|excerpt| {
-                            spindle_core::models::PreviousSceneTail {
-                                scene_id: scene.id,
-                                chapter_number: scene.chapter_number,
-                                scene_order: scene.scene_order,
-                                excerpt,
-                                elided_reason: None,
-                            }
+        // Resolve the immediately preceding scene's closing prose and the
+        // chapter-prose momentum window using the same fail-closed cross-rating
+        // elision boundary.
+        let resolved_branch_scenes = if want_previous_scene_tail || want_recent_chapter_prose {
+            Some(
+                self.repository
+                    .list_scenes_resolved_for_branch(&input.project_id, &active_branch.id)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let previous_scene_tail = if want_previous_scene_tail {
+            let previous_scene = resolved_branch_scenes.as_ref().and_then(|scenes| {
+                if input.scene_order > 1 {
+                    scenes
+                        .iter()
+                        .filter(|scene| {
+                            scene.book_number == input.book_number
+                                && scene.chapter_number == input.chapter_number
+                                && scene.scene_order < input.scene_order
                         })
-                    } else {
-                        let reason = match target_rating.as_deref() {
-                            Some(rating) => format!(
-                                "previous scene is explicit; this scene is rated {rating} and \
-                                 drafts on a route that may not be cleared for explicit content, \
-                                 so its closing prose is replaced by the scene summary"
-                            ),
-                            None => "previous scene is explicit and this scene has no planned \
-                                     content rating, so its closing prose is replaced by the \
-                                     scene summary until the rating is known"
-                                .to_string(),
-                        };
-                        // The summary is authored at a non-explicit register and
-                        // is what preserves the hand-off; an empty one degrades
-                        // to no tail rather than falling back to the prose.
-                        let summary = scene.summary.trim();
-                        if summary.is_empty() {
-                            None
-                        } else {
+                        .max_by_key(|scene| scene.scene_order)
+                        .cloned()
+                } else if input.chapter_number > 1 {
+                    scenes
+                        .iter()
+                        .filter(|scene| {
+                            scene.book_number == input.book_number
+                                && scene.chapter_number == input.chapter_number - 1
+                        })
+                        .max_by_key(|scene| scene.scene_order)
+                        .cloned()
+                } else {
+                    None
+                }
+            });
+
+            match previous_scene {
+                Some(scene) => {
+                    match cross_rating_prose_disposition(&scene, target_rating_str.as_deref()) {
+                        CrossRatingProse::Elided { summary, reason } => {
                             Some(spindle_core::models::PreviousSceneTail {
                                 scene_id: scene.id,
                                 chapter_number: scene.chapter_number,
                                 scene_order: scene.scene_order,
-                                excerpt: summary.to_string(),
+                                excerpt: summary,
                                 elided_reason: Some(reason),
                             })
                         }
-                    }
-                }
-                Some(scene) => {
-                    crate::format::scene_closing_excerpt(&scene.full_text).map(|excerpt| {
-                        spindle_core::models::PreviousSceneTail {
-                            scene_id: scene.id,
-                            chapter_number: scene.chapter_number,
-                            scene_order: scene.scene_order,
-                            excerpt,
-                            elided_reason: None,
+                        CrossRatingProse::Withheld => None,
+                        CrossRatingProse::Allowed => {
+                            crate::format::scene_closing_excerpt(&scene.full_text).map(|excerpt| {
+                                spindle_core::models::PreviousSceneTail {
+                                    scene_id: scene.id,
+                                    chapter_number: scene.chapter_number,
+                                    scene_order: scene.scene_order,
+                                    excerpt,
+                                    elided_reason: None,
+                                }
+                            })
                         }
-                    })
+                    }
                 }
                 None => None,
             }
         } else {
             None
+        };
+
+        let recent_chapter_prose = if want_recent_chapter_prose {
+            let (candidates, mut remaining_chars) = match resolved_branch_scenes.as_ref() {
+                Some(scenes) if input.scene_order > 1 => {
+                    let mut list: Vec<&crate::sqlite::records::Scene> = scenes
+                        .iter()
+                        .filter(|scene| {
+                            scene.book_number == input.book_number
+                                && scene.chapter_number == input.chapter_number
+                                && scene.scene_order < input.scene_order
+                        })
+                        .collect();
+                    list.sort_by_key(|scene| scene.scene_order);
+                    (list, crate::format::CHAPTER_PROSE_SO_FAR_CHARS)
+                }
+                Some(scenes) if input.chapter_number > 1 => {
+                    let last = scenes
+                        .iter()
+                        .filter(|scene| {
+                            scene.book_number == input.book_number
+                                && scene.chapter_number == input.chapter_number - 1
+                        })
+                        .max_by_key(|scene| scene.scene_order);
+                    (
+                        last.into_iter().collect(),
+                        crate::format::PRIOR_CHAPTER_HANDOFF_CHARS,
+                    )
+                }
+                _ => (Vec::new(), 0),
+            };
+            let mut excerpts = Vec::new();
+            for scene in candidates.into_iter().rev() {
+                if remaining_chars == 0 {
+                    break;
+                }
+                match cross_rating_prose_disposition(scene, target_rating_str.as_deref()) {
+                    CrossRatingProse::Elided { summary, reason } => {
+                        let used = summary.chars().count();
+                        let (prose, truncated) = if used > remaining_chars {
+                            (truncate_chars(&summary, remaining_chars), true)
+                        } else {
+                            (summary, false)
+                        };
+                        remaining_chars = remaining_chars.saturating_sub(prose.chars().count());
+                        excerpts.push(spindle_core::models::ChapterProseExcerpt {
+                            scene_id: scene.id.clone(),
+                            chapter_number: scene.chapter_number,
+                            scene_order: scene.scene_order,
+                            prose,
+                            elided_reason: Some(reason),
+                            truncated,
+                        });
+                    }
+                    CrossRatingProse::Withheld => {}
+                    CrossRatingProse::Allowed => {
+                        if let Some((prose, truncated)) = crate::format::scene_tail_paragraph_safe(
+                            &scene.full_text,
+                            remaining_chars,
+                        ) {
+                            remaining_chars = remaining_chars.saturating_sub(prose.chars().count());
+                            excerpts.push(spindle_core::models::ChapterProseExcerpt {
+                                scene_id: scene.id.clone(),
+                                chapter_number: scene.chapter_number,
+                                scene_order: scene.scene_order,
+                                prose,
+                                elided_reason: None,
+                                truncated,
+                            });
+                        }
+                    }
+                }
+            }
+            excerpts.reverse();
+            excerpts
+        } else {
+            Vec::new()
         };
 
         let mut novel_layer = SceneContextNovelLayer {
@@ -2369,6 +2407,7 @@ impl SqliteSpindleService {
             economy_briefing,
             active_threads,
             previous_scene_tail,
+            recent_chapter_prose,
         };
 
         let mut scene_layer = SceneContextSceneLayer {
@@ -2609,7 +2648,7 @@ impl SqliteSpindleService {
             .as_ref()
             .map(|directive| directive.style_rules.as_slice())
             .unwrap_or(&[]);
-        let (compact_shelf_digest, voice_samples, scene_negatives) = self
+        let (compact_shelf_digest, mut voice_samples, mut scene_negatives) = self
             .assemble_fiction_writing_packet(
                 &input.project_id,
                 novel_layer.active_style_profile_id.as_deref(),
@@ -2617,6 +2656,55 @@ impl SqliteSpindleService {
                 style_rules,
             )
             .await;
+        let (positive_anchors, anti_anchors) = self
+            .select_voice_anchors_for_scene(
+                &input.project_id,
+                &active_branch.id,
+                &input.character_ids,
+                target_rating_enum.as_ref(),
+                !novel_layer.system_overlays.is_empty(),
+            )
+            .await?;
+        if !positive_anchors.is_empty() || !anti_anchors.is_empty() {
+            let mut anchor_samples =
+                Vec::with_capacity(positive_anchors.len() + voice_samples.len());
+            for anchor in &positive_anchors {
+                let speaker = anchor_speaker_label(anchor, &scene_layer.characters);
+                anchor_samples.push(spindle_core::style::antislop::VoiceSample {
+                    speaker,
+                    excerpt: anchor.excerpt.clone(),
+                    source: format!("voice_anchor:{}", anchor.id),
+                });
+            }
+            anchor_samples.extend(voice_samples);
+            voice_samples = anchor_samples;
+
+            let mut anchor_negatives =
+                Vec::with_capacity(anti_anchors.len() + scene_negatives.len());
+            for anchor in anti_anchors {
+                let note = match anchor
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                {
+                    Some(note) => {
+                        format!("{note} (avoid: {})", truncate_chars(&anchor.excerpt, 120))
+                    }
+                    None => format!(
+                        "Avoid repeating this prose cadence/habit: {}",
+                        truncate_chars(&anchor.excerpt, 140)
+                    ),
+                };
+                anchor_negatives.push(spindle_core::style::antislop::SceneNegative {
+                    shelf_id: None,
+                    note,
+                    source: format!("voice_anchor:{}", anchor.id),
+                });
+            }
+            anchor_negatives.extend(scene_negatives);
+            scene_negatives = anchor_negatives;
+        }
 
         Ok(SceneContextWithCoverage {
             output: SceneContextOutput {
@@ -2633,6 +2721,7 @@ impl SqliteSpindleService {
                 voice_samples,
                 scene_negatives,
             },
+            selected_voice_anchors: positive_anchors,
             bundle_estimated_tokens: budget_report.estimated_tokens,
             hard_constraint_tokens: non_truncatable_cost,
             truncated_section_ids: budget_report.truncated_section_ids,
@@ -3446,6 +3535,7 @@ impl SqliteSpindleService {
         }
 
         let mut unavailable_passes = scene_context_with_cov.unavailable_passes;
+        let selected_voice_anchors = scene_context_with_cov.selected_voice_anchors;
         let mut scene_context = scene_context_with_cov.output;
         let untruncated_section_tokens = scene_context_section_token_map(&scene_context);
 
@@ -3555,6 +3645,10 @@ impl SqliteSpindleService {
             &dependency_tokens,
             &scene_purpose,
             &scene_context,
+            chapter_plan.as_ref(),
+            &reader_contract,
+            style_directive.as_ref(),
+            &selected_voice_anchors,
             &research,
         ) {
             Ok(packet) => Some(packet),
@@ -3747,6 +3841,7 @@ impl SqliteSpindleService {
             "system_overlays",
             "active_threads",
             "previous_scene_tail",
+            "recent_chapter_prose",
             "subjects",
             "agency_check",
             "relationships",
@@ -3866,6 +3961,7 @@ impl SqliteSpindleService {
             "economy_briefing",
             "active_threads",
             "previous_scene_tail",
+            "recent_chapter_prose",
             "location",
             "world_state",
             "characters",
@@ -4420,6 +4516,7 @@ impl SqliteSpindleService {
 
 pub(crate) struct SceneContextWithCoverage {
     pub output: spindle_core::models::SceneContextOutput,
+    pub selected_voice_anchors: Vec<spindle_core::models::VoiceAnchor>,
     pub bundle_estimated_tokens: usize,
     pub hard_constraint_tokens: usize,
     pub truncated_section_ids: Vec<String>,
@@ -4507,6 +4604,80 @@ fn scene_context_section_token_map(
         .collect()
 }
 
+fn parse_content_rating_str(raw: &str) -> Option<spindle_core::models::ContentRating> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "general" => Some(spindle_core::models::ContentRating::General),
+        "teen" => Some(spindle_core::models::ContentRating::Teen),
+        "mature" => Some(spindle_core::models::ContentRating::Mature),
+        "explicit" => Some(spindle_core::models::ContentRating::Explicit),
+        _ => None,
+    }
+}
+
+enum CrossRatingProse {
+    Allowed,
+    Elided { summary: String, reason: String },
+    Withheld,
+}
+
+fn cross_rating_prose_disposition(
+    scene: &crate::sqlite::records::Scene,
+    target_rating: Option<&str>,
+) -> CrossRatingProse {
+    if !scene.content_rating.trim().eq_ignore_ascii_case("explicit") {
+        return CrossRatingProse::Allowed;
+    }
+    let target_is_explicit =
+        target_rating.is_some_and(|rating| rating.trim().eq_ignore_ascii_case("explicit"));
+    if target_is_explicit {
+        return CrossRatingProse::Allowed;
+    }
+    let reason = match target_rating {
+        Some(rating) => format!(
+            "previous scene is explicit; this scene is rated {rating} and \
+             drafts on a route that may not be cleared for explicit content, \
+             so its closing prose is replaced by the scene summary"
+        ),
+        None => "previous scene is explicit and this scene has no planned \
+                 content rating, so its closing prose is replaced by the \
+                 scene summary until the rating is known"
+            .to_string(),
+    };
+    let summary = scene.summary.trim();
+    if summary.is_empty() {
+        CrossRatingProse::Withheld
+    } else {
+        CrossRatingProse::Elided {
+            summary: summary.to_string(),
+            reason,
+        }
+    }
+}
+
+fn anchor_speaker_label(
+    anchor: &spindle_core::models::VoiceAnchor,
+    scene_characters: &[spindle_core::models::CharacterStateSummary],
+) -> String {
+    if let Some(character_id) = anchor.character_id.as_deref()
+        && let Some(character) = scene_characters
+            .iter()
+            .find(|c| c.character_id == character_id)
+    {
+        return character.name.clone();
+    }
+    match anchor.kind {
+        spindle_core::models::VoiceAnchorKind::NarratorVoice => "Narrator".to_string(),
+        spindle_core::models::VoiceAnchorKind::CharacterDialogue => anchor
+            .character_id
+            .clone()
+            .unwrap_or_else(|| "Dialogue".to_string()),
+        spindle_core::models::VoiceAnchorKind::ActionRhythm => "Action Rhythm".to_string(),
+        spindle_core::models::VoiceAnchorKind::IntimacyChemistry => "Chemistry".to_string(),
+        spindle_core::models::VoiceAnchorKind::SystemVoice => "System".to_string(),
+        spindle_core::models::VoiceAnchorKind::AntiExample => "Avoid".to_string(),
+    }
+}
+
 fn normalize_scene_type(tone: Option<&str>) -> Option<String> {
     let normalized = tone?.trim().to_lowercase().replace('_', "-");
     match normalized.as_str() {
@@ -4515,6 +4686,198 @@ fn normalize_scene_type(tone: Option<&str>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn infer_pov_person_and_tense(
+    style_directive: Option<&spindle_core::style::StyleDirective>,
+    reader_contract: &spindle_core::models::ReaderContract,
+) -> (
+    spindle_core::drafting::NarrativePerson,
+    spindle_core::drafting::NarrativeTense,
+) {
+    use spindle_core::drafting::{NarrativePerson, NarrativeTense};
+
+    let mut haystack = String::new();
+    haystack.push_str(&reader_contract.promise);
+    for note in &reader_contract.style_notes {
+        haystack.push(' ');
+        haystack.push_str(note);
+    }
+    if let Some(dir) = style_directive {
+        haystack.push(' ');
+        haystack.push_str(&dir.promise);
+        for note in &dir.style_notes {
+            haystack.push(' ');
+            haystack.push_str(note);
+        }
+        for rule in &dir.style_rules {
+            haystack.push(' ');
+            haystack.push_str(&rule.description);
+        }
+        if let Some(voice) = &dir.narrator_voice {
+            for note in &voice.notes {
+                haystack.push(' ');
+                haystack.push_str(note);
+            }
+        }
+    }
+    let lower = haystack.to_ascii_lowercase();
+    let person = if lower.contains("first person")
+        || lower.contains("first-person")
+        || lower.contains("1st person")
+    {
+        NarrativePerson::First
+    } else {
+        NarrativePerson::Third
+    };
+    let tense = if lower.contains("present tense") || lower.contains("present-tense") {
+        NarrativeTense::Present
+    } else {
+        NarrativeTense::Past
+    };
+    (person, tense)
+}
+
+fn format_emotional_state(state: &std::collections::BTreeMap<String, serde_json::Value>) -> String {
+    if state.is_empty() {
+        return "focused".to_string();
+    }
+    let mut parts = Vec::new();
+    for (k, v) in state {
+        let rendered_val = match v {
+            serde_json::Value::String(s) => s.trim().to_string(),
+            other => other.to_string(),
+        };
+        if !rendered_val.is_empty() {
+            parts.push(format!("{}: {rendered_val}", k.trim()));
+        }
+    }
+    if parts.is_empty() {
+        "focused".to_string()
+    } else {
+        truncate_chars(&parts.join(", "), 120)
+    }
+}
+
+fn map_constraint_kind(id: &str, statement: &str) -> spindle_core::drafting::ConstraintKind {
+    use spindle_core::drafting::ConstraintKind;
+    let combined = format!(
+        "{} {}",
+        id.to_ascii_lowercase(),
+        statement.to_ascii_lowercase()
+    );
+    if combined.contains("style directive")
+        || combined.contains("author lock")
+        || combined.contains("boundary")
+    {
+        ConstraintKind::AuthorLock
+    } else if combined.contains("knowledge") || combined.contains("secret") {
+        ConstraintKind::Knowledge
+    } else if combined.contains("clock") || combined.contains("chronolog") {
+        ConstraintKind::Time
+    } else if combined.contains("location") {
+        ConstraintKind::Location
+    } else {
+        ConstraintKind::Canon
+    }
+}
+
+fn format_canonical_fact_item(
+    fact: &spindle_core::models::CanonicalFactReadModel,
+) -> Option<String> {
+    let val = if let Some(text) = fact
+        .value_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        text.to_string()
+    } else if let Some(num) = fact.value_number {
+        match fact
+            .value_unit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(unit) => format!("{num} {unit}"),
+            None => num.to_string(),
+        }
+    } else if let Some(json_val) = fact.value_json.as_ref() {
+        json_val.to_string()
+    } else {
+        return None;
+    };
+    let subject = fact
+        .subject_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("{}:{id}", fact.subject_table))
+        .unwrap_or_else(|| fact.subject_table.clone());
+    Some(truncate_chars(
+        &format!(
+            "{} -> {} = {} (scope: {})",
+            subject,
+            fact.predicate.trim(),
+            val,
+            fact.scope.trim()
+        ),
+        200,
+    ))
+}
+
+fn format_prior_scene_tail_text(
+    context: &spindle_core::models::SceneContextOutput,
+) -> Option<String> {
+    if !context.novel.recent_chapter_prose.is_empty() {
+        let mut blocks = Vec::new();
+        for excerpt in &context.novel.recent_chapter_prose {
+            let body = excerpt.prose.trim();
+            if body.is_empty() {
+                continue;
+            }
+            if let Some(reason) = excerpt
+                .elided_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                blocks.push(format!(
+                    "### Ch {}.{}\n[prose withheld — {}]\nSummary: {body}",
+                    excerpt.chapter_number, excerpt.scene_order, reason
+                ));
+            } else if excerpt.truncated {
+                blocks.push(format!(
+                    "### Ch {}.{} (continued)\n…{body}",
+                    excerpt.chapter_number, excerpt.scene_order
+                ));
+            } else {
+                blocks.push(format!(
+                    "### Ch {}.{}\n{body}",
+                    excerpt.chapter_number, excerpt.scene_order
+                ));
+            }
+        }
+        let combined = blocks.join("\n\n");
+        return crate::format::scene_tail_paragraph_safe(&combined, 4_800).map(|(text, _)| text);
+    }
+
+    context.novel.previous_scene_tail.as_ref().and_then(|tail| {
+        let body = tail.excerpt.trim();
+        if body.is_empty() {
+            return None;
+        }
+        let raw = match tail
+            .elided_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            Some(reason) => format!("[prose withheld — {reason}]\nSummary: {body}"),
+            None => body.to_string(),
+        };
+        crate::format::scene_tail_paragraph_safe(&raw, 4_800).map(|(text, _)| text)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4528,12 +4891,17 @@ fn build_drafting_packet_v1_for_prepare_scene(
     dependencies: &spindle_core::models::ScenePreparationDependencies,
     purpose: &spindle_core::models::PrepareScenePurpose,
     context: &spindle_core::models::SceneContextOutput,
-    _research: &[spindle_core::models::PrepareSceneResearchItem],
+    chapter_plan: Option<&crate::sqlite::records::ChapterPlan>,
+    reader_contract: &spindle_core::models::ReaderContract,
+    style_directive: Option<&spindle_core::style::StyleDirective>,
+    selected_voice_anchors: &[spindle_core::models::VoiceAnchor],
+    research: &[spindle_core::models::PrepareSceneResearchItem],
 ) -> std::result::Result<spindle_core::drafting::DraftingPacketV1, String> {
     use spindle_core::drafting::{
-        CraftRubric, DraftingPacketV1, EditorialMemory, EmotionShift, NarrativePerson,
-        NarrativeTense, PacketChapter, PacketContinuity, PacketLocation, PacketParticipant,
-        PacketPov, PacketSource, PacketVoice, SceneCardV1, TargetWords, ValueShift,
+        ApprovedExemplar, CraftRubric, DraftingPacketV1, EditorialMemory, EmotionShift,
+        PacketChapter, PacketConstraint, PacketContinuity, PacketItem, PacketLocation,
+        PacketParticipant, PacketPov, PacketSource, PacketVoice, SceneCardV1, TargetWords,
+        ValueShift,
     };
 
     let pov_character = if let Some(pov_id) = purpose.pov_character_id.as_deref() {
@@ -4571,8 +4939,6 @@ fn build_drafting_packet_v1_for_prepare_scene(
     };
 
     let mut source_versions = vec![plan_source.clone(), canon_source.clone()];
-    source_versions.sort();
-    source_versions.dedup();
 
     let raw_goal = purpose
         .scene_summary
@@ -4602,11 +4968,331 @@ fn build_drafting_packet_v1_for_prepare_scene(
         })
         .collect();
 
-    let entry_emotion = if pov_char.emotional_state.is_empty() {
-        "focused".to_string()
-    } else {
-        serde_json::to_string(&pov_char.emotional_state).unwrap_or_else(|_| "focused".to_string())
+    let (person, tense) = infer_pov_person_and_tense(style_directive, reader_contract);
+    let entry_emotion = format_emotional_state(&pov_char.emotional_state);
+
+    let scene_index = placement.scene_order.unwrap_or(1).max(1) as u32;
+    let planned_scene_count = chapter_plan
+        .map(|plan| plan.scenes.len() as u32)
+        .filter(|&count| count > 0);
+    let is_closer = planned_scene_count.is_some_and(|count| scene_index >= count);
+
+    let story_clock = context
+        .novel
+        .timeline_briefing
+        .last()
+        .map(|ev| truncate_chars(&format!("{}: {}", ev.title.trim(), ev.summary.trim()), 120))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_default();
+
+    let mut seen_constraint_ids = std::collections::BTreeSet::new();
+    let mut hard_constraints = Vec::new();
+    for hc in &context.hard_constraints {
+        let id = hc.id.trim();
+        let statement = hc.statement.trim();
+        if id.is_empty() || statement.is_empty() || !seen_constraint_ids.insert(id.to_string()) {
+            continue;
+        }
+        hard_constraints.push(PacketConstraint {
+            id: id.to_string(),
+            kind: map_constraint_kind(id, statement),
+            statement: statement.to_string(),
+            source: canon_source.clone(),
+            scope: "scene".to_string(),
+        });
+    }
+
+    let character_states = context
+        .scene
+        .characters
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ch)| {
+            let mut bits = vec![format!("{} ({})", ch.name.trim(), ch.role.trim())];
+            if !ch.summary.trim().is_empty() {
+                bits.push(truncate_chars(ch.summary.trim(), 120));
+            }
+            if !ch.emotional_state.is_empty() {
+                bits.push(format!(
+                    "emotion: {}",
+                    format_emotional_state(&ch.emotional_state)
+                ));
+            }
+            if !ch.goals.is_empty() {
+                bits.push(format!(
+                    "goals: {}",
+                    truncate_chars(&ch.goals.join("; "), 90)
+                ));
+            }
+            if !ch.status.is_empty() {
+                bits.push(format!(
+                    "status: {}",
+                    truncate_chars(&ch.status.join("; "), 90)
+                ));
+            }
+            let text = bits.join(" | ");
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(PacketItem {
+                source: canon_source.clone(),
+                proposition_id: format!("cs:{idx}:{}", ch.character_id),
+                text,
+                relevance: 900,
+                recency: 100,
+            })
+        })
+        .collect();
+
+    let knowledge_boundaries = context
+        .novel
+        .future_knowledge_briefing
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, fk)| {
+            let summary = fk.knowledge_summary.trim();
+            if summary.is_empty() {
+                return None;
+            }
+            Some(PacketItem {
+                source: canon_source.clone(),
+                proposition_id: format!("kb:{idx}:{}", fk.character_id),
+                text: truncate_chars(
+                    &format!(
+                        "{} MUST NOT know or imply yet (learned later at Bk {} Ch {}): {}",
+                        fk.character_id,
+                        fk.learned_at.book_number,
+                        fk.learned_at.chapter_number,
+                        summary
+                    ),
+                    220,
+                ),
+                relevance: 950,
+                recency: 100,
+            })
+        })
+        .collect();
+
+    let mut facts = Vec::new();
+    for (idx, fact) in context.canonical_facts.iter().take(24).enumerate() {
+        if let Some(text) = format_canonical_fact_item(fact) {
+            facts.push(PacketItem {
+                source: canon_source.clone(),
+                proposition_id: format!("fact:{idx}:{}", fact.canonical_fact_id),
+                text,
+                relevance: 750,
+                recency: 100,
+            });
+        }
+    }
+    for (idx, item) in context.novel.knowledge_briefing.iter().take(16).enumerate() {
+        let fact_text = item.fact.trim();
+        if fact_text.is_empty() {
+            continue;
+        }
+        facts.push(PacketItem {
+            source: canon_source.clone(),
+            proposition_id: format!("know:{idx}:{}", item.character_id),
+            text: truncate_chars(
+                &format!("{} knows ({}): {fact_text}", item.character_id, item.scope),
+                200,
+            ),
+            relevance: 700,
+            recency: 100,
+        });
+    }
+
+    let open_threads = purpose
+        .active_threads
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, thread)| {
+            let statement = thread.statement.trim();
+            let name = thread.name.trim();
+            if statement.is_empty() && name.is_empty() {
+                return None;
+            }
+            Some(PacketItem {
+                source: plan_source.clone(),
+                proposition_id: format!("thread:{idx}:{}", thread.id),
+                text: truncate_chars(&format!("[{}] {}: {}", thread.kind, name, statement), 200),
+                relevance: 850,
+                recency: 100,
+            })
+        })
+        .collect();
+
+    let prior_scene_tail = format_prior_scene_tail_text(context).map(|text| PacketItem {
+        source: canon_source.clone(),
+        proposition_id: "prior-scene-tail".to_string(),
+        text,
+        relevance: 950,
+        recency: 200,
+    });
+
+    let story_so_far = purpose
+        .chapter_synopsis
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|syn| {
+            vec![PacketItem {
+                source: plan_source.clone(),
+                proposition_id: "chapter-synopsis".to_string(),
+                text: truncate_chars(syn, 400),
+                relevance: 650,
+                recency: 100,
+            }]
+        })
+        .unwrap_or_default();
+
+    let mut voice_rules = Vec::new();
+    let mut push_voice_rule = |id: String, text: String, relevance: u32| {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            voice_rules.push(PacketItem {
+                source: canon_source.clone(),
+                proposition_id: id,
+                text: trimmed.to_string(),
+                relevance,
+                recency: 100,
+            });
+        }
     };
+
+    if let Some(dir) = style_directive {
+        if !dir.promise.trim().is_empty() {
+            push_voice_rule(
+                "voice:promise".to_string(),
+                format!(
+                    "Reader promise ({}): {}",
+                    dir.genre.trim(),
+                    dir.promise.trim()
+                ),
+                920,
+            );
+        }
+        for (idx, note) in dir.style_notes.iter().enumerate() {
+            push_voice_rule(format!("voice:style-note:{idx}"), note.clone(), 900);
+        }
+        for (idx, boundary) in dir.boundaries.iter().enumerate() {
+            push_voice_rule(
+                format!("voice:boundary:{idx}"),
+                format!("Boundary: {}", boundary.trim()),
+                910,
+            );
+        }
+        if let Some(nv) = &dir.narrator_voice {
+            let mut parts = Vec::new();
+            if let Some(v) = nv
+                .emotional_register
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(format!("emotional register={v}"));
+            }
+            if let Some(v) = nv
+                .comedy_density
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(format!("comedy={v}"));
+            }
+            if let Some(v) = nv.pacing_feel.as_deref().filter(|s| !s.trim().is_empty()) {
+                parts.push(format!("pacing={v}"));
+            }
+            if let Some(v) = nv
+                .interiority_ratio
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(format!("interiority={v}"));
+            }
+            if let Some(v) = nv
+                .chapter_ending_style
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(format!("chapter ending={v}"));
+            }
+            if !parts.is_empty() {
+                push_voice_rule(
+                    "voice:narrator".to_string(),
+                    format!("Narrator voice: {}", parts.join("; ")),
+                    930,
+                );
+            }
+            for (idx, note) in nv.notes.iter().enumerate() {
+                push_voice_rule(format!("voice:narrator-note:{idx}"), note.clone(), 900);
+            }
+        }
+    } else if !reader_contract.promise.trim().is_empty() {
+        push_voice_rule(
+            "voice:promise".to_string(),
+            format!("Reader promise: {}", reader_contract.promise.trim()),
+            920,
+        );
+        for (idx, note) in reader_contract.style_notes.iter().enumerate() {
+            push_voice_rule(format!("voice:contract-note:{idx}"), note.clone(), 900);
+        }
+    }
+    for (idx, neg) in context.scene_negatives.iter().take(8).enumerate() {
+        let note = neg.note.trim();
+        if !note.is_empty() {
+            push_voice_rule(format!("voice:neg:{idx}"), format!("Avoid: {note}"), 850);
+        }
+    }
+
+    let mut exemplars = Vec::new();
+    for (idx, anchor) in selected_voice_anchors.iter().enumerate() {
+        let excerpt = anchor.excerpt.trim();
+        if anchor.id.trim().is_empty()
+            || anchor.branch_id.trim().is_empty()
+            || anchor.source_sha256.trim().is_empty()
+            || excerpt.is_empty()
+        {
+            continue;
+        }
+        let anchor_source = PacketSource {
+            branch_id: anchor.branch_id.clone(),
+            source_id: format!("voice_anchor:{}", anchor.id),
+            revision_hash: anchor.source_sha256.clone(),
+        };
+        source_versions.push(anchor_source.clone());
+        let speaker = anchor_speaker_label(anchor, &context.scene.characters);
+        exemplars.push(ApprovedExemplar {
+            item: PacketItem {
+                source: anchor_source,
+                proposition_id: format!("anchor:{idx}:{}", anchor.id),
+                text: excerpt.to_string(),
+                relevance: if anchor.pinned { 950 } else { 800 },
+                recency: 100,
+            },
+            speaker_id: Some(speaker),
+            approved_revision_hash: anchor.source_sha256.clone(),
+        });
+    }
+
+    let research_evidence = research
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let summary = item.summary.trim();
+            if summary.is_empty() {
+                return None;
+            }
+            Some(PacketItem {
+                source: canon_source.clone(),
+                proposition_id: format!("research:{idx}:{}", item.id),
+                text: format!("[{}] {summary}", item.kind.trim()),
+                relevance: 650,
+                recency: 100,
+            })
+        })
+        .collect();
+
+    source_versions.sort();
+    source_versions.dedup();
 
     Ok(DraftingPacketV1 {
         schema_version: "drafting_packet_v1".to_string(),
@@ -4624,8 +5310,8 @@ fn build_drafting_packet_v1_for_prepare_scene(
             pov: PacketPov {
                 character_id: pov_char.character_id.clone(),
                 display_name: pov_char.name.clone(),
-                person: NarrativePerson::Third,
-                tense: NarrativeTense::Past,
+                person,
+                tense,
                 source: canon_source,
             },
             goal: goal.clone(),
@@ -4644,9 +5330,9 @@ fn build_drafting_packet_v1_for_prepare_scene(
             chapter: PacketChapter {
                 book_number: placement.book_number.max(1) as u32,
                 number: placement.chapter_number.max(1) as u32,
-                scene_index: placement.scene_order.unwrap_or(1).max(1) as u32,
-                planned_scene_count: None,
-                is_closer: false,
+                scene_index,
+                planned_scene_count,
+                is_closer,
             },
             target_words: TargetWords {
                 min: 800,
@@ -4657,7 +5343,7 @@ fn build_drafting_packet_v1_for_prepare_scene(
                 id: context.scene.location.location_id.clone(),
                 name: context.scene.location.name.clone(),
             },
-            story_clock: String::new(),
+            story_clock,
             rating: purpose.content_rating.clone(),
             tone: target_scene.and_then(|scene| scene.tone.clone()),
             scene_type: normalize_scene_type(target_scene.and_then(|scene| scene.tone.as_deref())),
@@ -4675,15 +5361,25 @@ fn build_drafting_packet_v1_for_prepare_scene(
                 .collect(),
             prohibited_outcomes: Vec::new(),
         },
-        hard_constraints: Vec::new(),
-        continuity: PacketContinuity::default(),
-        voice: PacketVoice::default(),
+        hard_constraints,
+        continuity: PacketContinuity {
+            character_states,
+            knowledge_boundaries,
+            facts,
+            prior_scene_tail,
+            story_so_far,
+            open_threads,
+        },
+        voice: PacketVoice {
+            rules: voice_rules,
+            exemplars,
+        },
         editorial_memory: EditorialMemory::default(),
         craft_rubric: CraftRubric {
             version: crate::drafting::RUBRIC_VERSION.to_string(),
-            text: String::new(),
+            text: crate::drafting::CRAFT_RUBRIC.to_string(),
         },
-        research_evidence: Vec::new(),
+        research_evidence,
         assembly: None,
     })
 }
