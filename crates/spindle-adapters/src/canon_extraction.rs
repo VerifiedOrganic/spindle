@@ -160,23 +160,26 @@ pub(crate) async fn extract_shadow_claims(
             ..Default::default()
         }),
     };
-    let response = tokio::time::timeout(Duration::from_secs(60), router.complete(&request))
-        .await
-        .map_err(|_| failure(ExtractionFailureCode::Timeout, true))?
-        .map_err(|error| {
-            let code = match error.downcast_ref::<RouteClearanceError>() {
-                Some(RouteClearanceError::NoRoute { .. }) => ExtractionFailureCode::NoRoute,
-                Some(RouteClearanceError::RatingNotCovered { .. }) => {
-                    ExtractionFailureCode::UnclearedRating
-                }
-                _ if error.is::<ExtractionTimedOut>() => ExtractionFailureCode::Timeout,
-                _ if error.is::<UnsupportedExtractionAdapter>() => {
-                    ExtractionFailureCode::UnsupportedBackend
-                }
-                _ => ExtractionFailureCode::Provider,
-            };
-            failure(code, true)
-        })?;
+    let response = tokio::time::timeout(
+        Duration::from_secs(60),
+        router.complete_bounded(&request, 2000),
+    )
+    .await
+    .map_err(|_| failure(ExtractionFailureCode::Timeout, true))?
+    .map_err(|error| {
+        let code = match error.downcast_ref::<RouteClearanceError>() {
+            Some(RouteClearanceError::NoRoute { .. }) => ExtractionFailureCode::NoRoute,
+            Some(RouteClearanceError::RatingNotCovered { .. }) => {
+                ExtractionFailureCode::UnclearedRating
+            }
+            _ if error.is::<ExtractionTimedOut>() => ExtractionFailureCode::Timeout,
+            _ if error.is::<UnsupportedExtractionAdapter>() => {
+                ExtractionFailureCode::UnsupportedBackend
+            }
+            _ => ExtractionFailureCode::Provider,
+        };
+        failure(code, true)
+    })?;
     if response.truncated {
         return Err(failure(ExtractionFailureCode::Truncated, true));
     }

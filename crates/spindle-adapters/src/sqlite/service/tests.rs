@@ -4051,3 +4051,157 @@ async fn relationship_details_edit_materializes_on_the_active_child_branch() {
     );
     assert_eq!(main_row.dynamics, vec!["main-branch dynamic".to_string()]);
 }
+
+#[tokio::test]
+async fn list_chapter_scenes_and_list_book_chapters_populate_has_canonical_facts() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, scene1_id, _) = project_with_scene(&svc, "Spine Facts").await;
+    let _scene2 = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            chapter_id: None,
+            scene_order: 2,
+            full_text: "Second scene with an empty ledger.".to_string(),
+            summary: "second scene".to_string(),
+            content_rating: spindle_core::models::ContentRating::General,
+            tone: None,
+            generation_id: None,
+            source_path: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let scene3 = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            chapter_id: None,
+            scene_order: 3,
+            full_text: "Third scene whose old fact gets superseded.".to_string(),
+            summary: "third scene".to_string(),
+            content_rating: spindle_core::models::ContentRating::General,
+            tone: None,
+            generation_id: None,
+            source_path: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    svc.register_canonical_fact(RegisterCanonicalFactInput {
+        project_id: project.project_id.clone(),
+        scene_id: Some(scene1_id.clone()),
+        book_number: 1,
+        chapter_number: 1,
+        fact_type: None,
+        key: None,
+        value: None,
+        context: None,
+        subject_table: Some("project".to_string()),
+        subject_id: Some(project.project_id.clone()),
+        predicate: Some("rank_threshold".to_string()),
+        value_kind: Some("string".to_string()),
+        value_text: Some("3 receipts".to_string()),
+        value_number: None,
+        value_unit: None,
+        value_json: None,
+        aliases: Vec::new(),
+        scope: Some(CanonicalFactScope::Invariant),
+        valid_from: None,
+        valid_until: None,
+        legacy_untyped: None,
+        supersedes_fact_id: None,
+        secrecy: None,
+    })
+    .await
+    .unwrap();
+
+    let old_fact = svc
+        .register_canonical_fact(RegisterCanonicalFactInput {
+            project_id: project.project_id.clone(),
+            scene_id: Some(scene3.scene_id.clone()),
+            book_number: 1,
+            chapter_number: 1,
+            fact_type: None,
+            key: None,
+            value: None,
+            context: None,
+            subject_table: Some("project".to_string()),
+            subject_id: Some(project.project_id.clone()),
+            predicate: Some("temporary_code".to_string()),
+            value_kind: Some("string".to_string()),
+            value_text: Some("alpha".to_string()),
+            value_number: None,
+            value_unit: None,
+            value_json: None,
+            aliases: Vec::new(),
+            scope: Some(CanonicalFactScope::Invariant),
+            valid_from: None,
+            valid_until: None,
+            legacy_untyped: None,
+            supersedes_fact_id: None,
+            secrecy: None,
+        })
+        .await
+        .unwrap();
+
+    svc.register_canonical_fact(RegisterCanonicalFactInput {
+        project_id: project.project_id.clone(),
+        scene_id: Some(scene1_id.clone()),
+        book_number: 1,
+        chapter_number: 1,
+        fact_type: None,
+        key: None,
+        value: None,
+        context: None,
+        subject_table: Some("project".to_string()),
+        subject_id: Some(project.project_id.clone()),
+        predicate: Some("temporary_code".to_string()),
+        value_kind: Some("string".to_string()),
+        value_text: Some("beta".to_string()),
+        value_number: None,
+        value_unit: None,
+        value_json: None,
+        aliases: Vec::new(),
+        scope: Some(CanonicalFactScope::Invariant),
+        valid_from: None,
+        valid_until: None,
+        legacy_untyped: None,
+        supersedes_fact_id: Some(old_fact.canonical_fact_id),
+        secrecy: None,
+    })
+    .await
+    .unwrap();
+
+    let chapter_scenes = svc
+        .list_chapter_scenes(ListChapterScenesInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            chapter_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(chapter_scenes.scenes.len(), 3);
+    assert!(chapter_scenes.scenes[0].has_canonical_facts);
+    assert!(!chapter_scenes.scenes[1].has_canonical_facts);
+    assert!(!chapter_scenes.scenes[2].has_canonical_facts);
+
+    let book_chapters = svc
+        .list_book_chapters(ListBookChaptersInput {
+            project_id: project.project_id,
+            book_number: 1,
+            book_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(book_chapters.chapters.len(), 1);
+    let ch_scenes = &book_chapters.chapters[0].scenes;
+    assert_eq!(ch_scenes.len(), 3);
+    assert!(ch_scenes[0].has_canonical_facts);
+    assert!(!ch_scenes[1].has_canonical_facts);
+    assert!(!ch_scenes[2].has_canonical_facts);
+}

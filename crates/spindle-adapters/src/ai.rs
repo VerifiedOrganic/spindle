@@ -1482,11 +1482,6 @@ impl ModelRouter {
         let start = std::time::Instant::now();
         let mut resolved_route =
             self.resolve_route_for_telemetry(&request.route, request.rating.as_deref());
-        if request.route == "extract"
-            && let Some(route) = &mut resolved_route
-        {
-            route.max_tokens = Some(route.max_tokens.unwrap_or(2000).min(2000));
-        }
         if let Some(limit) = max_tokens_override
             && let Some(route) = &mut resolved_route
         {
@@ -1571,13 +1566,10 @@ impl ModelRouter {
         if let Some(limit) = max_tokens_override {
             bounded_route.max_tokens = Some(bounded_route.max_tokens.unwrap_or(limit).min(limit));
         }
-        if request.route == "extract" {
+        if request.route == "extract" && route.adapter_kind != "http" {
             // Shadow extraction has no tool authority. Agentic/CLI routes must
             // not gain access to a project's write tools through this pass.
-            if route.adapter_kind != "http" {
-                return Err(anyhow::Error::new(UnsupportedExtractionAdapter));
-            }
-            bounded_route.max_tokens = Some(route.max_tokens.unwrap_or(2000).min(2000));
+            return Err(anyhow::Error::new(UnsupportedExtractionAdapter));
         }
         let route = &bounded_route;
 
@@ -2061,7 +2053,7 @@ impl ModelRouter {
                 { "role": "system", "content": system_prompt },
                 { "role": "user", "content": original_prompt },
                 { "role": "assistant", "content": prior_output },
-                { "role": "user", "content": "Continue exactly where you left off. Do not repeat any prior text." }
+                { "role": "user", "content": "Continue seamlessly from the exact end of your previous message. Do NOT repeat any prior words or sentences; include a leading space or paragraph break if starting a new word or paragraph." }
             ],
             "max_tokens": route.max_tokens,
             "temperature": route.temperature,
@@ -7727,5 +7719,76 @@ agent = "reviewer"
             err.to_string().contains("dispatch log read lock"),
             "record must name the poisoned lock, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn extract_route_honors_configured_max_tokens_unless_explicitly_bounded() {
+        let (endpoint, captured, _server) = spawn_http_capture_server(vec![
+            (
+                200,
+                serde_json::json!({
+                    "choices": [{"message": {"content": "{\"summary\":\"ok\"}"}, "finish_reason": "stop"}]
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                serde_json::json!({
+                    "choices": [{"message": {"content": "{\"summary\":\"bounded\"}"}, "finish_reason": "stop"}]
+                })
+                .to_string(),
+            ),
+        ]);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let config_path = temp.path().join("spindle.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "extractor"
+name = "Extractor HTTP"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "test-model"
+ratings = ["general", "explicit"]
+
+[[routing]]
+route = "extract"
+agent = "extractor"
+max_tokens = 4096
+temperature = 0.2
+"#
+            ),
+        )
+        .expect("write config");
+        let router = ModelRouter::local_only();
+        router
+            .configure(Some(&config_path.display().to_string()))
+            .expect("configure router");
+
+        let req = ModelRequest {
+            route: "extract".to_string(),
+            prompt: "Extract structured deltas.".to_string(),
+            rating: Some("explicit".to_string()),
+            context: None,
+        };
+        router.complete(&req).await.expect("unbounded extract");
+        router
+            .complete_bounded(&req, 2000)
+            .await
+            .expect("bounded extract");
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first: serde_json::Value =
+            serde_json::from_str(&requests[0]).expect("first request json");
+        let second: serde_json::Value =
+            serde_json::from_str(&requests[1]).expect("second request json");
+        assert_eq!(first["max_tokens"], 4096);
+        assert_eq!(second["max_tokens"], 2000);
     }
 }
