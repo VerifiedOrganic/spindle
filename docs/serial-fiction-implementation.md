@@ -1,5 +1,10 @@
 # Serial fiction implementation
 
+> **Status:** Completed historical implementation ledger (recorded at feature
+> milestone completion; test counts below are point-in-time historical snapshots).
+> Later series/editorial additions (cumulative `open_questions` /
+> `safe_open_questions`, live `EditorialMemory`) build on this baseline.
+
 This specification covers long-running serial fiction. It preserves existing MCP contracts, local SQLite ownership, rating clearance, canon ratification, and resumable host/agent authoring.
 
 ## Scope and decisions

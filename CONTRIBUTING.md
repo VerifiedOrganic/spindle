@@ -12,12 +12,35 @@ rustup component add rustfmt clippy
 
 ## Validation
 
-Before opening a change, run the same checks as CI:
+Before opening a change, run the full CI check suite (`.github/workflows/ci.yml`):
 
 ```bash
 cargo fmt --all -- --check
+cargo test --workspace -- --skip authoring_supervisor_integration_flow
+cargo build -p spindle-mcp
+python3 -m unittest discover -s tools -p 'test_*.py'
+python3 tools/profile_snapshot_probe.py
+python3 evals/anti_slop.py self-test
+python3 evals/anti_slop.py drift
+python3 evals/anti_slop.py report
+python3 evals/prose_judge.py self-test
+python3 evals/plan_judge.py self-test
+python3 evals/continuity_recall.py self-test
+python3 evals/continuity_recall.py
+python3 evals/continuity_recall.py held-out
+node crates/spindle-mcp/tests/console_antislop_timeline.cjs
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+```
+
+Equivalent `Makefile` shortcuts exist for common Rust checks (`make check`,
+`make fmt`, `make fmt-check`, `make lint`, `make test`, `make validate`,
+`make release`). When you intentionally update tool catalogs, skill manifests, or
+schema lints, regenerate snapshots explicitly with:
+
+```bash
+SPINDLE_UPDATE_SNAPSHOTS=1 cargo test -p spindle-mcp tools_list_matches_snapshots_for_every_profile
+SPINDLE_UPDATE_SKILL_SNAPSHOT=1 cargo test -p spindle-mcp metadata_matches_snapshot
+SPINDLE_UPDATE_SCHEMA_INVENTORY=1 cargo test -p spindle-mcp tool_schema_lint
 ```
 
 For focused architecture-boundary feedback while editing crate ownership or
@@ -43,9 +66,14 @@ cargo build --release -p spindle-mcp
 ./target/release/spindle-mcp
 ```
 
-Set `SPINDLE_DATA_DIR` to choose the local SQLite data directory. Optional model
-agent routing is configured with `SPINDLE_CONFIG` or a `spindle.toml` file; see
-`docs/spindle-agent-config.md`.
+By default Spindle resolves the nearest project-local `.spindle/` workspace
+(`.spindle/spindle.db` and `.spindle/config.toml`), falling back to a platform
+data directory unless overridden by `--data-dir` / `SPINDLE_DATA_DIR` or
+`--config` / `SPINDLE_CONFIG` (see `docs/project-local-workspaces.md` and
+`docs/spindle-agent-config.md`). Operator maintenance utilities (`configure-agents`,
+`test-agent`, `init-grok-skills`, `rebuild-search-index`,
+`backfill-scene-source-offsets`, `operator-delete-scene`) are CLI subcommands on
+`spindle-mcp`, not model-facing MCP tools.
 
 ## Change Guidelines
 

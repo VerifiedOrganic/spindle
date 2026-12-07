@@ -1,6 +1,18 @@
 # Local Markdown Style Profiles
 
-Status: implemented
+Status: implemented (MVP and subsequent versioning, drift checking, revision
+planning, patch evaluation/rollback, and style learning are shipped on `main`;
+earlier data-model sketches and rollout checklists below are retained as
+historical design reference — see [`spindle-architecture.md`](spindle-architecture.md)
+and `crates/spindle-core/src/style/profile.rs` for the current structs).
+
+> **Relationship to Golden Voice Anchors (V0059):** Style profiles capture
+> high-level quantitative metrics and abstract `do`/`avoid` guidance (without
+> persisting long source excerpts). To give drafting concrete, rating-cleared
+> on-voice exemplars and anti-examples, pair an active style profile with curated
+> branch-scoped `VoiceAnchor` entries (`save_voice_anchor` / `list_voice_anchors`),
+> and note `StyleDirective::scan` checks (`fade_to_black_drift`, `litrpg_stat_wall`,
+> `deflating_chapter_ending`) during `commit_scene`.
 
 ## Summary
 
@@ -385,10 +397,14 @@ Avoid:
 
 ### `StyleProfileCard`
 
-Add a public DTO in `spindle-core/src/models.rs` or a new
-`spindle-core/src/style/profile.rs` module re-exported from core.
+`StyleProfileCard` lives in `crates/spindle-core/src/style/profile.rs` and is
+re-exported from core (alongside migrations `V0011`–`V0016` adding
+`style_profile_application`, `active_style_profile_id`, `archived_at`,
+versioning/fingerprint columns, `style_revision_patch_audit`, and
+`style_edit_candidate`).
 
-Proposed shape:
+Original MVP proposal shape (superseded in code by full `StyleProfileCard`,
+`StyleSourceRef`, and `StyleProfileSourcePolicy` fields):
 
 ```rust
 pub struct StyleProfileCard {
@@ -664,16 +680,18 @@ pub struct ApplyStyleProfileOutput {
 }
 ```
 
-MVP should support `Merge`. `ReplaceGeneratedStyleNotes` can be implemented
-once generated notes are tagged well enough to avoid overwriting user-authored
-style notes.
+Both `Merge` and `ReplaceGeneratedStyleNotes` are implemented (`apply_style_profile`
+also supports `force` and `dry_run`, and `CreateStyleProfileFromMarkdownInput`
+supports `source_sample_word_budget`, `metrics_only`, and `force_apply`).
 
 ## Resource Surface
 
-Add resources:
+Implemented resources:
 
 - `bible://projects/{id}/style-profiles`
 - `bible://projects/{id}/style-profiles/{profile_id}`
+- `bible://projects/{id}/style-profile-applications`
+- `bible://projects/{id}/style-revision-patch-audits`
 
 The list resource should omit bulky model receipts and source refs beyond a
 small summary. The detail resource can return the full card.
@@ -688,8 +706,7 @@ Rules:
 2. Follow symlinks only after canonicalizing and checking the final target.
 3. By default, allow files under the project workspace root and the repository
    data directory.
-4. Optionally allow additional roots from config later:
-   `style_corpus_roots = ["/path/to/corpus"]`.
+4. *(Design note — unimplemented config key)* Additional external corpus root config arrays (`style_corpus_roots`) are not implemented; place local Markdown corpora under the project workspace or data directory roots.
 5. Reject device files, sockets, FIFOs, and files larger than
    `max_bytes_per_file`.
 6. Reject non-UTF-8 files in MVP.
@@ -891,7 +908,10 @@ Add small files under `testdata/style/`:
 
 Keep fixtures original and purpose-built for the test suite.
 
-## Rollout Plan
+## Historical Design Notes: Original Rollout Plan & MVP Checklist
+
+*(Retained from the initial implementation spec; Phases 1–4 plus revision
+planning, patch evaluation/rollback, and style learning have shipped.)*
 
 ### Phase 1: Profile MVP
 
@@ -1034,7 +1054,11 @@ Every patch application writes a metadata-only audit row to the database. Spindl
   4. **Audit Update**: Updates the audit row's `rollback_status` to `"rolled_back"` and records `rolled_back_at`.
   5. **Cache Invalidation**: Invalidates the style-sensitive validator caches (`StyleCompliance` and `WorldRuleSemanticDrift`).
 
-## Open Questions
+## Historical Open Questions (Resolved)
+
+*(From the initial design spec: `ReplaceGeneratedStyleNotes`, audit logging,
+style comparison, and drift/patch evaluation are all implemented; extra external
+config roots remain deferred.)*
 
 1. Should style profiles be project-wide only in the MVP, or branch-scoped from
    day one?

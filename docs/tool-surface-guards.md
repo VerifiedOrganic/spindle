@@ -19,12 +19,17 @@ existing strict-client tests and all `tools/list` snapshots.
   catalog. String fields named `mode`, `status`, `action`, or ending in `_policy`
   without enums are review candidates, not proof that those fields should have
   closed vocabularies.
-- `quality/closed-fields.json` explicitly identifies the closed authoring mode
-  and policy fields (`authoring_execute_next`, `authoring_prepare_run`, and
-  `authoring_start_run`); missing schema fields or enums fail `tool_schema_lint`
-   immediately, and `closed_set_enum_values_round_trip_through_parsers` verifies
-  that every advertised enum value and compatibility alias round-trips through
-  `parse_arguments` and `serde_json`.
+- `crates/spindle-mcp/src/tools/quality/closed-fields.json` explicitly identifies
+  the closed enum fields (`prepare_scene` `/properties/intent`,
+  `authoring_execute_next`, `authoring_prepare_run`, and `authoring_start_run`
+  including `/properties/draft_mode`); missing schema fields or enums fail
+  `tool_schema_lint` immediately, and `closed_set_enum_values_round_trip_through_parsers`
+  verifies that every advertised enum value and compatibility alias round-trips
+  through `parse_arguments` and `serde_json`.
+- `skill_load_budgets` (in `crates/spindle-mcp/src/tools/quality/tests.rs`): enforces
+  the token/byte caps and content rules for `skills/spindle/SKILL.md` (4 KB),
+  `skills/scene-writer/SKILL.md` (10 KB), every other skill/reference (12 KB), and
+  all `references/*.md` craft docs (12 KB).
 - `profile_token_budgets`: checks explicit current profile ceilings. Synthetic
   tests independently reject oversized inputs, descriptions and outputs. The
   strict canonical helper has no exemption path and rejects per-tool discovery
@@ -45,23 +50,22 @@ on mismatch. The live probe also asserts unknown startup profiles are rejected b
 access; direct unknown-profile routers fail closed.
 
 The current long-form catalogs are not lint-clean and do not meet canonical size
-targets. `quality/legacy-schema-inventory.json` is a generated diagnostic
-inventory of their findings, not a waiver accepted by the strict canonical
-helper. Normal tests compare it exactly, so new, moved, or removed findings need
-review. No active canonical profiles or clean-catalog claim are introduced here.
-The inventory is owned by P4, must be reviewed during R rollout and retired by
-R+1 with the compatibility catalogs. Do not copy its findings into canonical
-exemptions. Canonical profile registration must run the strict helper and target
-budget checks when those profiles ship.
+targets. `crates/spindle-mcp/src/tools/quality/legacy-schema-inventory.json` is
+a generated diagnostic inventory of their findings, not a waiver accepted by the
+strict canonical helper. Normal tests compare it exactly, so new, moved, or
+removed findings need review. Even after R+1 removed the legacy profiles, the
+generated catalogs continue to retain `legacy-schema-inventory.json` under
+`tool_schema_lint` until canonical schema cleanup completes. Do not copy its
+findings into canonical exemptions.
 
-After an intentional compatibility schema change, regenerate with
+After an intentional schema change, regenerate with
 `SPINDLE_UPDATE_SCHEMA_INVENTORY=1 cargo test -p spindle-mcp tool_schema_lint`,
 inspect the pointer/rule diff, and rerun without the update setting. This does
 not update discovery snapshots or authorize a budget increase. Intentional
 public surface changes still require same-PR snapshot updates and a changelog.
-The target caps are not claims of implemented reduction. Generated transitional
-profiles now have measured compatibility ceilings; canonical descriptions/enums,
-narrowed skill cores and compact discovery remain upcoming P4 work.
+Generated profiles carry measured compatibility ceilings in
+`tools/profile-budgets.json`, while stricter canonical byte ceilings are tracked
+separately.
 
 Generated discovery now applies an explicit output-schema policy for large
 results; full contracts remain optional resources/references. Compatibility

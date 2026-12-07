@@ -1,7 +1,7 @@
 # Model-assisted semantic continuity — 0.4 design
 
-**Status:** design only. No implementation, migration, route, or tool change is part of this document.
-**Baseline:** `main` at the 0.3.0 release. The deterministic lane is the reliable production path; this document specifies the additive 0.4 semantic lane that the 0.3.0 release notes reserve for model-assisted continuity.
+**Status:** Implemented (P0–P4 landed; lane ships **off by default** after blind `held-out-4` failed the `+8` activation gate — historical design & measurement record; see [`spindle-architecture.md`](spindle-architecture.md) and [`tool-profiles.md`](tool-profiles.md)).
+**Design Baseline:** `main` at the 0.3.0 release (`V0058__semantic_continuity_cache.sql` shipped in 0.4.0).
 
 **Problem.** Blind held-out-3 recall is 26/56 localized with the deterministic lanes.
 The weakest families are secret paraphrase (0/8), timeline/elapsed time (3/8),
@@ -668,7 +668,11 @@ is undefined (`null`, zero denominator) and evidence-anchor validity is vacuous
 default**.
 
 Cost: the provider exposes no configured price, so only token and latency
-inputs are reported. Held-out-4 was not accessed.
+inputs are reported. *(Later measurement note: blind `held-out-4` was evaluated
+once after P4 in `evals/results/continuity_recall_held_out_4.json`: `30/56` as
+frozen / `29/55` errata-corrected deterministic detection with `+1` localized
+semantic lift, failing the `+8` activation threshold so the lane remains off by
+default.)*
 
 ### 4.2.2 P4 fix: compact judge, verifier, and evidence gates
 
@@ -776,9 +780,10 @@ limitation rather than weakening the gate.
 | **P4** | Five-set evaluation integration after the corpus is already frozen: evaluator mode, cost/latency report, PR body tables; docs update and `CHANGELOG` under 0.4 | P0, P2, P3 | All activation gates measured; h4 measured once at final head; no h4-guided tuning and no corpus edits; no-route host round-trip passes |
 | **P5** | User-controlled activation: config/docs only, default remains off; optionally remove shadow-only reporting limits | P4 + user sign-off | No default behavior change without explicit user decision |
 
-Migration: P3 needs the semantic cache table; the next migration number is
-V0057 at the time of this design (V0056 is the current maximum). P0/P1/P2 need no
-migration. P4 should not add schema.
+Migration: P3 uses the semantic cache table shipped as
+`V0058__semantic_continuity_cache.sql` (design-time estimate was `V0057`, which
+was subsequently assigned to `V0057__calendar_leap_rule.sql`). P0/P1/P2 needed no
+migration. P4 added no schema.
 
 Implementation sequencing keeps the deterministic lane and the released behavior
 untouched until P3 is behind an off-by-default flag. P0 freezes held-out-4 before

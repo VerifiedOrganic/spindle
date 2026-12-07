@@ -7,12 +7,14 @@ cleanup direction.
 
 ## Architecture status
 
-The implementation has a service layer rooted in
-`crates/spindle-adapters/src/sqlite/service.rs`, with source-file bridge logic
-in `crates/spindle-adapters/src/sqlite/source_bridge.rs`. Validator work is
-partially present in code paths such as `check_consistency`. The full
-validator surface is still in progress and is not yet fully reflected in
-write-tool DTOs like `SaveSceneDraftOutput` and `ReviseSceneOutput`.
+The implementation has a modularized service layer under
+`crates/spindle-adapters/src/sqlite/service/` (rooted in `service.rs`), with
+source-file bridge logic in `crates/spindle-adapters/src/sqlite/source_bridge.rs`.
+Deterministic and cached validators surface directly on write-tool outputs
+(`SaveSceneDraftOutput`, `ReviseSceneOutput`, `CommitSceneOutput`, etc.,
+including `temporal_findings`, `world_rule_hits`, `voice_drift`,
+`retcon_findings`, `style_warnings`, and `anti_slop`) as well as
+`check_consistency`.
 
 For new contributors, start with `docs/spindle-architecture.md` for the current
 repo shape.
@@ -135,84 +137,63 @@ the model significantly.
   relations, with `future_knowledge` reserved for time-displaced knowledge.
   `canonical_fact.secret` / `concealment_note` and `knowledge_fact.secret_of_fact_id`
   (V0023) add the circle-of-trust secret gate.
-- Editorial-loop records (V0024–V0031) add canon-delta and plan-amendment
-  staging queues, authoring-run mining/verify-revise/checkpoint/replan policy
-  columns, the append-only authoring-run event journal, and style-learning
-  edit candidates. See the migration ledger in `docs/spindle-architecture.md`.
+- `canon_delta`, `plan_amendment`, `authoring_run_event`, and style-learning
+  records (`V0024`–`V0031`).
+- Receipts, aliases, deep-check cache, model-call attribution, serial-episode
+  releases, reader memory, editorial queue, anti-slop suppressions, and branch
+  idempotency (`V0032`–`V0048`, skipping intentional gap `V0046`).
+- Initial planning staging/apply/generation, append-only canon event store &
+  cutover state, layered derived memory, embedding generations, calendar leap
+  rules, semantic continuity cache, Golden Voice Anchors, and authoring run
+  `draft_mode` (`V0049`–`V0060`; 58 SQL files total skipping `V0035` and
+  `V0046`). See the migration ledger in `docs/spindle-architecture.md`.
 
 Typed contracts remain preferred over loose JSON blobs, even when the model has
 expanded beyond the original v0.1 set.
 
 ## MCP surface
 
-The current MCP surface is broader than the original 9-tool contract. The tools
-currently exposed by the default server profile fall into these groups.
+Spindle's tool catalog registers **188 tools** total across three disposition classes
+(`tools/tool-dispositions.toml`):
 
-- session and project catalog: `list_projects`, `set_active_project`
-- project structure: `create_project`, `create_book`, `create_chapter`
-- branches and revision: `create_branch`, `switch_branch`,
-  `create_save_point`, `restore_save_point`, `diff_branches`, `merge_branch`,
-  `revise_scene`, `generate_alternatives`, `compare_alternatives`,
-  `select_alternative`, `list_revision_markers`, `resolve_revision_marker`,
-  `list_scene_versions`, `restore_scene_version`
-- world and entities: `create_character`, `create_location`,
-  `create_faction`, `create_religion`, `create_economy`, `create_term`,
-  `batch_create_terms`, `create_relationship`, `create_world_rule`,
-  `update_world_rule`, `set_character_voice_profile`,
-  `batch_set_character_voice_profiles`, `update_entity`, `archive_entity`
-- plot and arc tracking: `create_plot_line`, `create_conflict`,
-  `create_theme`, `create_motif`, `batch_create_motifs`,
-  `create_narrative_promise`, `batch_create_narrative_promises`,
-  `update_promise_status`, `create_character_arc`, `create_future_knowledge`,
-  `create_timeline_event`, `create_temporal_intervention`,
-  `create_system_overlay`
-- pacing and planning: `create_pacing_config`, `create_pacing_curve`,
-  `set_arc_pacing_constraints`, `plan_chapter`, `annotate_scene_beats`,
-  `save_summary`, `set_book_outline`, `set_chapter_outline`
-- analysis and search: `check_consistency`, `search_bible`,
-  `find_scenes_referencing`, `rebuild_search_index`,
-  `run_dual_persona_review`
-- canonical facts: `register_canonical_fact`,
-  `extract_canonical_facts_from_scene`, `migrate_canonical_fact`
-- model config and generation: `configure_agents`, `list_agents`, `test_agent`,
-  `continue_generation`, `research_query`
-- export and preflight: `export_epub`, `preflight_book_export`, `export_bible`
-- drafting loop: `get_scene_context`, `get_chapter_briefing`,
-  `save_scene_draft`, `move_scene`, `delete_scene`, `operator_delete_scene`,
-  `commit_scene_changes`, `commit_character_state`, `update_relationship`
-- authoring supervisor: `authoring_prepare_run`, `authoring_start_run`,
-  `authoring_status`, `authoring_execute_next`, `authoring_save_scene_draft`,
-  `authoring_record_checkpoint_audit`, `authoring_review_checkpoint`,
-  `authoring_resolve_block`, `authoring_cancel_run`
-- editorial loop (canon mining, living outline, reader artifacts):
-  `mine_scene_canon`, `list_canon_deltas`, `decide_canon_deltas`,
-  `replan_chapter`, `list_plan_amendments`, `decide_plan_amendments`,
-  `compile_manuscript`, `export_recap`, `export_series_bible`
-- writer state and lookup: `get_writer_state`, `get_entity`, `find_entity`,
-  `get_character_snapshot`, `list_chapter_scenes`, `list_book_chapters`,
-  `record_note`, `update_writer_position`
-- source bridging: `backfill_scene_source_offsets`, `pull_chapter_from_file`,
-  `push_chapter_to_file`
-- import and knowledge: `import_manuscript`, `import_status`,
-  `import_extract_entities`, `import_consolidate_entities`,
-  `import_analyze_character`, `import_extract_world`,
-  `import_analyze_narrative`, `import_compute_final_state`,
-  `import_hydrate_bible`, `import_apply_review_decisions`,
-  `record_knowledge`
+- **12 generated MCP profiles** (`skills/profiles.toml`), switchable live via
+  `use_profile` and inspectable with `spindle-mcp profiles`. Unset
+  `SPINDLE_TOOL_PROFILE` starts **`workflow-write` (48 tools)**; **`full`
+  (179 tools)** exposes all 174 retained plus 5 skill-declared compatibility
+  tools. Legacy profiles (`minimal`, `write`, `import`, `authoring`,
+  `legacy-all`) were removed in `0.4.0`.
+- **6 CLI-only `OPERATOR_ONLY_TOOLS`** (`init_grok_skills`, `configure_agents`,
+  `test_agent`, `rebuild_search_index`, `backfill_scene_source_offsets`,
+  `operator_delete_scene`) are omitted from every model profile and denied on
+  MCP transports; invoke them as `spindle-mcp` CLI subcommands instead.
+- **3 unowned compatibility tools** (`archive_entity`, `delete_scene`,
+  `set_narrator_voice`) stay out of `full` in favor of canonical replacements.
+
+Key families across the 179 model-facing tools (see `docs/tool-profiles.md` and
+`docs/tool-migration-r.md` for full profile breakdowns):
+
+- session & profile routing: `list_projects`, `set_active_project`, `use_profile`, `list_skills`, `get_skill`, `get_reference`
+- new-book planning & outlines: `planning_begin`, `planning_advance`, `planning_status`, `planning_decide`, `plan_chapter`, `set_book_outline`, `set_chapter_outline`, `create_pacing_*`, `set_arc_pacing_constraints`
+- world, characters & quantities/time: `create_*`, `update_*` (`character`, `location`, `conflict`, `character_arc`, `world_rule`, `relationship`, `promise_status`), typed batch ops (`create_terms`, `create_motifs`, `create_narrative_promises`, `set_character_voice_profiles`), calendars/clocks (`set_project_calendar`, `set_scene_clock`, `set_timeline_event_clock`, `set_character_birth`), quantities (`set_project_quantity_scheme`, `commit_quantity_state`, `scan_scene_prices`, `derive_quantity_scheme_from_system_overlay`)
+- drafting, voice anchors & atomic commits: `prepare_scene`, `commit_scene` (with `prose_path`), `save_voice_anchor`, `list_voice_anchors`, `continue_generation`, `revise_generation`, plus legacy `get_scene_context`, `get_chapter_briefing`, `save_scene_draft`, `commit_scene_changes`, `annotate_scene_beats`, `save_summary`
+- autonomous supervisor & staging: 9 `authoring_*` tools (`draft_mode = "decoupled_prose"` supported), canon mining (`mine_scene_canon`, `list_canon_deltas`, `decide_canon_deltas`), living outline (`replan_chapter`, `list_plan_amendments`, `decide_plan_amendments`)
+- serial releases, style profiles & research: `get_series_status`, `prepare_episode_release`, `release_episode`, `get_episode_release`, `read_episode`, `get_editorial_queue`, `decide_editorial_item`, `get_model_usage`; 13 style-profile/patch tools; 9 `research_*` tools
+- continuity, branches, import & export: `check_consistency` (detached deep jobs + `semantic_mode`), `prepare_semantic_continuity`, `run_dual_persona_review` (detached jobs), `search_bible`, `create_branch`/`switch_branch`/`diff_branches`/`merge_branch`/`create_save_point`/`restore_save_point`, `list_changes`/`undo_change`, `import_*`, `export_*`, `compile_manuscript`, `export_recap`, `export_series_bible`
 
 ## Resource URIs and skill loading
 
 Resource naming still follows the original ID-based direction, but the resource
 surface is broader now.
 
-- `bible://skills/{skill-name}` is used for embedded root skills.
-- `bible://references/{reference-name}` is used for embedded craft references.
+- `bible://skills/{skill-name}` is used for embedded root skills (`list_skills` / `get_skill`).
+- `bible://references/{reference-name}` is used for embedded craft/nested references (`get_reference`).
+- `bible://contracts/tools/v1` and `bible://contracts/tools/v1/{name}` expose omitted large response schemas.
 - `bible://system/model-routes` exposes the configured model adapter routes.
 - `bible://config/agents` exposes sanitized configured agent state.
-- `bible://config/routing` exposes configured route assignments.
-- `bible://projects/{project_id}/...` is used for project-scoped resources.
-- Nested project resource paths are supported, including paths such as
-  `pacing/overview` and `imports/{session_id}/structure`.
+- `bible://config/routing` exposes configured route assignments (including `reasoning_effort`).
+- `bible://{table}:{id}` resolves supported record entities directly.
+- `bible://projects/{project_id}/continuity/health` exposes open findings, cache rows, branch lineage, and duplicate canonical fact diagnostics.
+- `bible://projects/{project_id}/...` is used for project-scoped resources (including `pacing/overview`, `imports/{session_id}/structure`, `research*`, `style-profiles*`, and `style-profile-applications`).
 
 Initialize instructions still steer the client toward the main setup and
 drafting skills, while the broader skill set remains readable as resources.
@@ -243,13 +224,15 @@ The remaining architecture work is not to re-prove the product. It is to finish
 reconciling the code and docs around the adapter split and any remaining stale
 assumptions.
 
-The highest-value next structural tasks are:
+The highest-value ongoing maintenance focus is keeping documentation, skill
+prompts, and eval suites synchronized with shipped service behavior:
 
-1. finish documenting the five-crate workspace and the current public MCP
-   surface
-2. deepen the optional HTTP and SSE read surface only if real multi-client use
-   emerges
-3. keep new skill and reference docs aligned with shipped tool behavior
+1. Keep `docs/tool-profiles.md`, `tools/profile-budgets.json`, and embedded
+   `skills/` aligned whenever tool contracts evolve.
+2. Expand real-world evaluation coverage across serial fiction, continuity
+   recall, and decoupled explicit drafting.
+3. Preserve strict crate ownership (`spindle-core` transport-free; `spindle-harness`
+   coupled only to `spindle-core`).
 
 ## Review checklist
 

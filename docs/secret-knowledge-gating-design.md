@@ -1,7 +1,10 @@
 # Secret knowledge gating — circle-of-trust design
 
 **Status:** IMPLEMENTED (NOW + NEXT-5/6) — the circle-of-trust gate has landed on
-`feat/automated`; `spindle-architecture.md` describes the current shipped behavior and is the
+`main` (originally developed on `feat/automated`; `deep_secret_behavioral_leak_issues`
+now lives in `sqlite/service/validators.rs`, and deterministic `secret_leak` covers
+dialogue, narration, reported speech, written disclosures, and collective actors);
+[`spindle-architecture.md`](spindle-architecture.md) describes current shipped behavior and is the
 source of truth. What shipped, per §4's roadmap:
 - **NOW (1–4):** DONE. Migration `V0023` (`canonical_fact.secret` / `concealment_note`,
   `knowledge_fact.secret_of_fact_id` + index); `SecrecyScope` on `register_canonical_fact`; the

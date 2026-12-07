@@ -1,7 +1,9 @@
 # Continuity & timing — design & roadmap
 
-**Status:** design draft (no implementation yet). Reconciled against a deep code audit;
-every code reference below was verified on branch `feat/automated`.
+**Status:** Implemented (historical design spec — items across NOW/NEXT/LATER
+landed on `main`, including `V0017`, `V0018`, `V0019`, and `V0057`; `chronology`
+runs inside `consistency.rs` rather than a 6th `PhaseFourCacheId`. See
+[`spindle-architecture.md`](spindle-architecture.md) for canonical shipped behavior).
 **Mandate:** keep the story world in sync and protect against drift across **hundreds of
 chapters and multiple books**, with in-world **timing/chronology** coherence as the top
 priority.

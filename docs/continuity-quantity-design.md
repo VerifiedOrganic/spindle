@@ -1,7 +1,11 @@
 # Continuity & quantity (money · progression) — design & roadmap
 
-**Status:** the **entire roadmap (NOW + NEXT + LATER) is implemented and green** on branch
-`feat/automated` (~28 new tests; `cargo clippy -D warnings` clean; full workspace suite passing).
+**Status:** the **entire roadmap (NOW + NEXT + LATER) is implemented and green** on
+`main` (originally developed on `feat/automated`).
+*(Note: while the body sketches `QuantityDrift` as a 7th `PhaseFourCacheId`,
+the shipped validator registry has 5 `PhaseFourCacheId` variants and runs both
+`chronology` and `quantity_drift` directly inside `consistency.rs` — **the code
+is canonical.**)*
 Every tiered item below is shipped:
 - **1.1–1.3** — economy-canon surfacing; the `QuantityState`/`QuantityScheme` model + **migration
   V0020**; the `set_project_quantity_scheme` / `commit_quantity_state` tools.

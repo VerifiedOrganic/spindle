@@ -50,8 +50,9 @@ The workspace has five active crates with clear ownership boundaries.
 Spindle uses a pragmatic hexagonal split. The dependency direction should be:
 
 ```text
-spindle-mcp / spindle-harness -> spindle-adapters -> spindle-core
-spindle-adapters -> spindle-skills
+spindle-mcp     -> spindle-adapters, spindle-core, spindle-harness, spindle-skills
+spindle-harness -> spindle-core
+spindle-adapters -> spindle-core, spindle-skills
 ```
 
 `spindle-core` owns public DTOs, domain value types, context-bundle contracts,
@@ -88,18 +89,21 @@ Current audit findings:
   including markdown rendering and standards insertion. That presentation
   assembly now lives behind `SqliteSpindleService`; MCP only invokes the
   service and serializes the result.
-- MCP still owns session defaulting, tool schema sanitization, lock scoping,
-  and Grok skill-file installation. Those are transport/client-adapter
-  concerns and should stay out of core unless they become reusable public
-  contracts. Input and output tool schemas are scrubbed of schemars'
+- MCP owns session defaulting, runtime `use_profile` switching, tool schema
+  sanitization, lock scoping, HTTP `/mcp` + `/console`, and CLI operator
+  subcommands (`configure-agents`, `test-agent`, `init-grok-skills`,
+  `rebuild-search-index`, `backfill-scene-source-offsets`,
+  `operator-delete-scene`, which are denied on model MCP transports via
+  `OPERATOR_ONLY_TOOLS`). Input and output tool schemas are scrubbed of schemars'
   non-standard numeric `format` annotations (`uint`, `int32`, `float`, …) at
   the generation seam so strict JSON-Schema clients do not warn per field.
   Finalized schema lint, structural validation and transport discovery-byte
   guards are described in `docs/tool-surface-guards.md`. Generated profiles
-  omit explicitly selected large output schemas; full typed response schemas
-  remain available through the v1 routes in `docs/tool-response-contracts.md`.
+  omit explicitly selected large output schemas (`REFERENCED_OUTPUTS`, 23 tools);
+  full typed response schemas remain available through the v1 routes in
+  `docs/tool-response-contracts.md`.
 
-The service layer currently lives under:
+The service layer lives under:
 
 - `crates/spindle-adapters/src/sqlite/service.rs`
 - `crates/spindle-adapters/src/sqlite/project_resources.rs`
@@ -107,17 +111,20 @@ The service layer currently lives under:
 - `crates/spindle-adapters/src/format.rs`
 
 `service.rs` retains the service type, shared state, and helpers. Cohesive
-`impl SqliteSpindleService` blocks live under `sqlite/service/`: `context.rs`,
-`consistency.rs`, `validators.rs`, `generation.rs`, `branches.rs`, `branch_snapshots.rs`,
-`canon_mining.rs`, `canon_ratification.rs`, `plan_amendments.rs`, `replan.rs`,
-`export.rs`, `reader_sim.rs`, `imports.rs`, and `import_hydration.rs`, alongside
-entity, scene, research, and resource modules. Family tests live in each
-family's `tests.rs` (audit tests are grouped under `consistency/`);
-`service/tests.rs` holds shared fixtures. Supporting
-modules keep cohesive adapter concerns out of that file: `project_resources.rs`
-owns `read_project_resource` pagination envelopes and record-to-JSON resource
-projection helpers; `source_bridge.rs` owns external source lookups; and
-`format.rs` owns pure presentation formatting shared by service methods.
+`impl SqliteSpindleService` blocks live under `sqlite/service/`: `branches.rs`,
+`branch_snapshots.rs`, `canon_events.rs`, `canon_mining.rs`, `canon_policy.rs`,
+`canon_ratification.rs`, `consistency.rs`, `consistency_jobs.rs`, `context.rs`,
+`drafting/`, `editorial.rs`, `embedding_generations.rs`, `export.rs`,
+`generation.rs`, `history.rs`, `imports.rs`, `import_hydration.rs`, `memory.rs`,
+`packet_generation.rs`, `plan_amendments.rs`, `planning/`, `reader_sim.rs`,
+`replan.rs`, `research.rs`, `reviews.rs`, `scene_changes.rs`, `scene_commit/`,
+`scenes.rs`, `semantic_continuity.rs`, `semantic_judge.rs`, `validators.rs`, and
+`voice_anchors.rs`. Family tests live in each family's `tests.rs`; `service/tests.rs`
+holds shared fixtures. Supporting modules keep cohesive adapter concerns out of
+that file: `project_resources.rs` owns `read_project_resource` pagination envelopes
+and record-to-JSON resource projection helpers; `source_bridge.rs` owns external
+source lookups; and `format.rs` owns pure presentation formatting shared by
+service methods.
 
 Architecture-sensitive boundaries are enforced by
 `crates/spindle-core/tests/architecture_boundaries.rs`. The guard test checks
@@ -137,12 +144,16 @@ cargo test -p spindle-core --test architecture_boundaries
 
 It is also covered by the normal workspace test command.
 
-## Validator architecture (in progress)
+## Validator & detached job architecture
 
-Continuity behavior is centered in service-layer checks and consistency
-tooling. Validator-oriented plumbing exists in adapter services, but do not
-assume the full target validator DTO and output surface is available on every
-write tool response yet.
+Continuity and craft validation run deterministically across write-tool outputs
+(`temporal_findings`, `world_rule_hits`, `voice_drift`, `retcon_findings`,
+`style_warnings`, and `anti_slop` on `SaveSceneDraftOutput`, `ReviseSceneOutput`,
+`CommitSceneOutput`, etc.) and branch-wide scans (`check_consistency`,
+`run_dual_persona_review`). Heavy model-backed calls (`check_consistency` with
+`deep_check: true` and `run_dual_persona_review`) run as detached start-or-join
+background jobs returning `status: "in_progress"` with a `job_id` so clients can
+re-poll cleanly without hitting transport timeouts.
 
 SQLite Phase-4 validator cache rows live in `validator_finding`. Cache hits are
 keyed by branch, scene, `validator_id`, `scene_text_hash`, and a validator
@@ -160,11 +171,17 @@ duplicate active canonical-fact keys for operational checks.
 The normal write path keeps generation, persistence, and validation separate
 but connected:
 
-1. Client calls scene-writing tools (`save_scene_draft`, `revise_scene`,
-   `commit_scene_changes`).
-2. Services persist branch-local scene updates through repository methods.
+1. Client prepares context (`prepare_scene` — including `drafting_packet_v1`,
+   up to 8,000 chars of rating-gated `recent_chapter_prose`, and curated
+   Golden Voice Anchors from `save_voice_anchor` / `list_voice_anchors`, V0059)
+   and writes atomically with `commit_scene` (accepting inline `full_text` or a
+   workspace-relative UTF-8 `prose_path`, V0053) — or drives step-by-step
+   scene-writing tools (`save_scene_draft`, `revise_scene`, `commit_scene_changes`).
+2. Services persist branch-local scene updates (including auto-superseding
+   older active `canonical_facts` where `scope = "evolving"`) through repository
+   methods.
 3. Services derive warnings, diffs, and consistency-related results.
-4. Tool responses return scene IDs and currently shipped response fields from
+4. Tool responses return scene IDs and typed DTOs from
    `crates/spindle-core/src/models.rs`.
 
 `check_consistency` remains the broad audit surface for branch-scoped
@@ -242,12 +259,21 @@ required continuity package); `mode: "agent"` opts into full route offload.
 Every automated pass has a host fallback, so a project that configures no routes
 behaves as pure hybrid.
 
-Four of the loop's steps beyond the classic draft/commit/annotate/summary spine
-are **opt-in per run**, each defaulting to off so a run that opts into nothing is
-byte-identical to the pre-evolution flow:
+Beyond `legacy_json`, `authoring_start_run` accepts `draft_mode = "decoupled_prose"`
+(V0060), splitting Pass-1 pure UTF-8 creative drafting (`## DIRECTOR'S CARD` +
+narrative packet + Genre Craft Engines / `StyleIntent`) on `draft` from Pass-2
+structured extraction across rating-cleared `["extract", "mine", "draft"]`
+(plus decoupled raw-UTF-8 revise loops). `[After Ch N]` checkpoint directives
+deduplicate per checkpoint and strip bookkeeping lines, while auto checkpoints
+guard against accepting partial in-progress dual-persona reviews.
+
+Five run knobs beyond the classic draft/commit/annotate/summary spine are
+**opt-in per run**, each defaulting to off/legacy so a run that opts into nothing
+preserves pre-evolution defaults:
 
 | Run knob (`authoring_start_run`) | Default | Enabled behavior |
 | --- | --- | --- |
+| `draft_mode` | `legacy_json` | `decoupled_prose` splits Pass-1 UTF-8 prose (`draft` + `## DIRECTOR'S CARD`) from Pass-2 structured extraction (`extract` \| `mine` \| `draft`). |
 | `mining_policy` | `disabled` | `propose_all` inserts a `mine canon` step between commit and annotate; each committed scene is mined into staged canon deltas (§ staging below). |
 | `max_revise_attempts` | `0` | `1` or `2` inserts a deterministic `verify scene` step after each draft; a finding ≥ `warning` sends the scene back to the same draft route (or the host, in hybrid) as a bounded `revise` before commit. |
 | `checkpoint_policy` | `manual` | `auto_advisory` / `auto_strict` let the harness self-clear a checkpoint in-process on a severity threshold instead of blocking on `await_checkpoint_review`. |
@@ -283,8 +309,8 @@ Every model pass that carries scene prose is dispatched through **one** gate,
 resolution and additionally verifies the resolved agent's declared `ratings`
 cover the scene's content rating (normalized compare) before any prose leaves the
 process. No call site resolves a prose-bearing route directly. The prose-bearing
-set is the `PROSE_BEARING_ROUTES` constant — `{draft, mine, extract, line_edit,
-reader_sim, review}`. When a route cannot serve a rating the pass **skips
+set is the `PROSE_BEARING_ROUTES` constant (7 routes) — `{draft, mine, extract,
+line_edit, reader_sim, review, continuity_semantic}`. When a route cannot serve a rating the pass **skips
 honestly** (a `pass_skipped` journal event + an honest status/finding), falls back
 to the host, or degrades per the pass's ladder — it is never silently downgraded
 to an uncleared model, and Spindle never rewrites explicit prose to make it
@@ -348,7 +374,7 @@ Its projection round-trips through the existing package converter without adding
 claims or an independent audit. It makes no model call and applies no canon.
 The legacy authoring default remains unchanged; independent extraction is opt-in.
 
-`spindle_core::canon::events` and `spindle_core::canon::reducer` define the
+`spindle_core::canon` (re-exporting internal `events` and `reducer` modules) defines the
 append-only canon event schema (`CanonClaimRecordV1`, `CanonDecisionV1`,
 `CanonEventV1`, `CanonSourceMapEntryV1`, `CanonSavepointCheckpointV1`) and pure
 deterministic reducers (`state_at`, batch precondition/conservation validation,
@@ -360,7 +386,7 @@ append-only store and rebuildable projections (`canon_projection_state`,
 
 ## Canon policy and per-project cutover
 
-`spindle_core::canon::policy` is the pure, versioned v1 ratification policy. It
+`spindle_core::canon::CanonDecisionV1` / policy evaluation (exported from `spindle_core::canon`) is the pure, versioned v1 ratification policy. It
 verifies every claim's UTF-8 evidence spans against the exact accepted revision
 hash/bytes, rejects ambiguous entities and error-level contradictions against
 ratified canon, and only auto-ratifies direct present narration with package and
@@ -397,7 +423,7 @@ evidence-verified claim or operator ratification corroborates them.
 
 ## Shared claim-vs-canon validation
 
-`spindle_core::canon::claim_validation` is the shared validator contract for
+`spindle_core::canon` (`claim_validation` re-exports) provides the shared validator contract for
 claims checked against ratified facts, knowledge edges, world rules and secret
 circles. The lexical prefilter remains the first inexpensive retrieval hint and
 is never treated as contradiction proof. Deterministic lanes then compare
@@ -525,7 +551,7 @@ share one lifecycle:
   `chapter_plan.plan_revision` so the outline keeps recoverable history.
 
 Both staging classes are strictly **propose-only** — nothing auto-applies.
-Authoring runs accept only `mining_policy = "stage_only" | "off"` (any
+Authoring runs accept only `mining_policy = "disabled" | "propose_all"` (any
 `auto_accept` value is rejected at input validation), and plan amendments
 likewise have **no** auto-accept policy. Both class vocabularies are **one-way
 doors** fixed by their ADRs (0001, 0003) — renames/reshapes strand staged rows
@@ -545,7 +571,7 @@ non-goals: `docs/secret-knowledge-gating-design.md`.
 Three enforcement surfaces:
 
 - **Context gate.** A single `SecretVisibility` resolver (`format.rs`, called by
-  the assemblers in `service.rs`) enforces one rule per scene: if no circle member
+  the assemblers in `sqlite/service/context.rs`) enforces one rule per scene: if no circle member
   is present the fact is **withheld** from every context carrier (hard
   constraints, subject snapshots, knowledge briefing, semantic recall, digest
   open-threads); if a circle member is present it renders in a non-truncatable
@@ -659,10 +685,13 @@ explicit-cleared. Provenance across the domain is modeled by the
 `spindle_core::provenance::Provenance` vocabulary (scene / chapter / book / file /
 asserted-by-author / imported / derived), which records where a value came from.
 
-## Canonical fact model in practice
+## Canonical fact lifecycle (`invariant`, `evolving`, `conditional`)
 
-Canonical facts are active architecture work. Treat the canonical-fact
-validator flow as transitional rather than final.
+Canonical facts declare `scope: "invariant" | "evolving" | "conditional"`.
+Mutable (`evolving`) state automatically supersedes prior active values for
+the same key on `commit_scene` / `commit_scene_changes`, and active evolving keys
+from `get_chapter_briefing` guide autonomous Pass-2 extraction. See the cutover
+and claim-validation sections above for the append-only canon event store.
 
 - Any schema/tool change that affects facts must update docs and tests in the
   same change.
@@ -677,21 +706,13 @@ reuses the same workspace `artifacts/` write as `compile_manuscript`
 (canonicalize + `starts_with` confinement).
 
 A single resolver (`reader_withheld_secret_values` in
-`crates/spindle-adapters/src/sqlite/service.rs`) enforces the reader-secret rule
+`crates/spindle-adapters/src/sqlite/service/export.rs`) enforces the reader-secret rule
 for both tools, and is deliberately stricter than the scene-context circle gate:
 a `secret` canonical fact is only surfaced once a linked `knowledge_fact` reveal
 row is `reader_visible` with a dated `learned_at` at or before the cursor. The
 standing circle-of-trust holder row a secret declaration writes (learned_at
 NULL) is dramatic irony, not a reader reveal, so it does not lift the veil.
 Operator-facing lookup/recap flows live in the `bible-librarian` skill.
-
-The read-only operator console v1 (evolution §3.7) is served at `/console` when
-HTTP mode is on (`SPINDLE_HTTP_ADDR`): a single embedded HTML page (no build
-step, no external requests) that reads run status, the compiled manuscript, and
-the staged canon-delta / plan-amendment ratify queues through localhost-only
-`GET /console/api/*` service reads, and follows a run's event journal live over
-the existing `/events?topic=run:<id>` SSE. It never mutates (I5); ratification
-stays in the `decide_*` tools. Actions and the thread board are v2.
 
 ## Quantity & economy continuity
 
@@ -771,12 +792,15 @@ skill documents both alongside the rest of the check catalog.
 ## Migration ledger
 
 SQLite migrations are the source of truth for the schema
-(`crates/spindle-adapters/migrations/`, applied in order; every column added by
-the evolution work is nullable or defaulted so pre-upgrade databases and runs
-resume unchanged). The continuity and editorial-loop migrations:
+(`crates/spindle-adapters/migrations/`, currently **58 SQL files** spanning
+`V0001`–`V0060`, applied in strict numeric order via Refinery with `abort_missing`;
+two historical numbers are intentionally absent: `V0035` and `V0046`). See
+`crates/spindle-adapters/migrations/README.md`. Key continuity, editorial, and
+authoring migrations:
 
 | Migration | Adds |
 | --- | --- |
+| V0001–V0019 | Core story bible, authoring runs (`V0007`), style profiles (`V0011`–`V0016`), story time (`V0017`), book digest (`V0018`), scene intensity (`V0019`) |
 | V0020 | `project_quantity_scheme` + append-only `quantity_state` (money/progression bands) |
 | V0021 | `scene.location_id` (spatial + temporal grounding) |
 | V0022 | narrative-convergence audit fields (plot-line connected ids, conflict `escalation_demonstrated`, pacing-curve `intensity_points`) |
@@ -789,14 +813,23 @@ resume unchanged). The continuity and editorial-loop migrations:
 | V0029 | `plan_amendment` staging queue + `chapter_plan.plan_revision` (ADR 0003) |
 | V0030 | authoring-run `replan_policy` + per-chapter `replan_status`/`replan_detail` |
 | V0031 | style-learning-from-edits (`project.style_learning` + edit candidates) |
+| V0032–V0040 | Import/alias/world/deep-check cache & operational infrastructure (intentionally skips `V0035`; `V0039` deep-check cache) |
 | V0041 | `model_call` telemetry ledger (`get_model_usage`) |
+| V0042–V0045 | Serial-episode releases, reader memory, editorial queue, and `anti_slop_suppression` (`V0045`) |
 | V0047 | `model_call` attribution columns (`scene_id`, `run_id`, `route`, `prompt_template_id`, `prompt_version`, `context_packet_hash`, `temperature`, `top_p`, `max_tokens`) |
-| V0048 | branch-scoped canon uniqueness, per-scene relationship delta ledger, and fact replacement links (renumbered from unshipped V0046 so V0047 databases upgrade in order) |
+| V0048 | branch-scoped canon uniqueness, per-scene relationship delta ledger, and fact replacement links (renumbered from unshipped `V0046` so `V0047` databases upgrade in order) |
 | V0049 | initial-planning sessions/proposals and operation receipt foundation (ADR 0004) |
 | V0050 | planning apply attempts, operation audit/output fields and deferred semantic-index refresh queue |
 | V0051 | append-only canon event store (`canon_claim`, `canon_decision`, `canon_event`, `canon_source_map`, rebuildable `canon_projection_state`, `canon_projection_checkpoint`) |
 | V0052 | planning route-generation attempt ledger (`planning_generation_attempt`) with prompt/schema hashes, usage receipts, JSON-pointer findings and host-fallback envelopes |
+| V0053 | `scene_commit_receipts` atomic `commit_scene` idempotency and prose-source receipts |
+| V0054 | `canon_cutover_state` per-project cutover tracking (`legacy` \| `dual_write` \| `shadow_read` \| `canon_read`) |
+| V0055 | `memory_summary`, `memory_summary_dependency`, and `memory_recompute_job` layered derived memory |
 | V0056 | provider/dimension-aware embedding index generations: variable-length `search_embedding`, generation registry, per-project active/previous state, legacy 64-dimension preservation |
+| V0057 | optional calendar leap-year rule (`calendar_leap_rule`) |
+| V0058 | `semantic_continuity_cache` validated judge report cache for experimental semantic continuity lane |
+| V0059 | `voice_anchors` branch-scoped Golden Voice Anchor Bank (`save_voice_anchor`, `list_voice_anchors`) |
+| V0060 | `authoring_run.draft_mode` supporting `legacy_json` and `decoupled_prose` |
 
 ## Where to make changes
 
@@ -873,7 +906,7 @@ Run this sequence when you start a new implementation task.
   product locks, writing-packet digest, Phase 3 critic / revise loop).
   Scanner + rewrite-from-beats contracts: `spindle-core` `style/antislop/`.
 
-## Initial planning foundation (Phases A–C)
+## Initial planning engine (Phases A–F shipped)
 
 Core `planning` contracts define closed operations with typed existing/proposal
 references, `PlanningArtifactV1` envelopes, structured schedules (`promise_events`,
@@ -881,7 +914,11 @@ references, `PlanningArtifactV1` envelopes, structured schedules (`promise_event
 session/call budget receipts. V0049 adds pre-project sessions, proposals and the
 operation ledger; V0050 adds apply attempt history, operation audit/output fields
 and a deferred search-index queue; V0052 adds `planning_generation_attempt` for
-durable route-generation attempts and `retry_key` idempotency.
+durable route-generation attempts and `retry_key` idempotency. All six planning
+phases (**A–F**) have landed, exposing the `planning_begin`, `planning_advance`,
+`planning_status`, and `planning_decide` MCP entry tools alongside the `new-book`
+skill/profile and `evals/plan_judge.py`. Staged proposals can be rebased (`action=rebase`)
+against presentation-only edits, and chapter manifests satisfy the scene level cleanly.
 `sqlite/service/planning/apply.rs` translates the allowlist through existing
 service methods, and `sqlite/service/planning/generate.rs` drives bounded
 generation across `plan` (`contract`, `cast_world`, `series_arc`) and `outline`
@@ -896,8 +933,6 @@ Missing routes, stubs, rejected outputs and exhausted budgets return honest
 outcomes (`needs_route`, `model_output_rejected`, `budget_exhausted`) with a
 `PlanningHostRequest` fallback; host and labeled `fixture` submissions run
 through the same staging validator and all output lands only as staged proposals.
-No MCP planning entry tools are exposed yet, and application success is never
-drafting readiness.
 
 Human acceptance preflights the complete selected dependency closure in a
 rollback-only application transaction, then commits one domain operation and
@@ -918,9 +953,8 @@ other branches. Active-run projection refresh remains a later integration step.
 unit of work. Planning-used repository transactions nest through savepoints.
 Other writes wait on the application gate; cancellation rolls back before that
 gate is released. Semantic embedding work runs after commit, from a durable
-queue, and pending refresh counts remain visible if indexing fails.
-
-All gates remain human. Delegation activation, route generation, manifest/run
-validation and agent entry arrive in subsequent phases. See
-[ADR 0004](adr/0004-initial-planning-ratification.md); existing canon-delta and
-plan-amendment classes and human ratification policies remain unchanged.
+queue, and pending refresh counts remain visible if indexing fails. See
+[ADR 0004](adr/0004-initial-planning-ratification.md) and
+[`docs/planning-engine-design.md`](planning-engine-design.md); existing
+canon-delta and plan-amendment classes and human ratification policies remain
+unchanged.

@@ -22,18 +22,18 @@ fail closed. Select a generated workflow or specialist profile with
 
 | Profile | Enabled work | Tools | Input bytes | Input tokens | Full bytes | Full tokens |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| workflow-write | Scene-writer core + craft/packet/research refs + setup | 46 | 64,412 | 16,103 | 136,272 | 34,068 |
-| workflow-authoring | Scene-writer (all refs) + authoring-supervisor + setup | 78 | 97,709 | 24,428 | 211,741 | 52,936 |
+| workflow-write | Scene-writer core + craft/packet/research refs + setup (incl. voice anchors) | 48 | 67,455 | 16,864 | 147,267 | 36,817 |
+| workflow-authoring | Scene-writer (all refs) + authoring-supervisor + setup | 80 | 100,957 | 25,240 | 222,945 | 55,737 |
 | workflow-import | Manuscript importer and source sync | 21 | 15,052 | 3,763 | 33,983 | 8,496 |
-| revision | Branch/revision/history workflow | 35 | 27,210 | 6,803 | 78,362 | 19,591 |
+| revision | Branch/revision/history workflow | 35 | 27,332 | 6,833 | 79,398 | 19,850 |
 | worldbuilding | Worldbuilder + character creator | 52 | 55,981 | 13,996 | 105,911 | 26,478 |
 | planning | Plot architect | 40 | 37,606 | 9,402 | 83,122 | 20,781 |
 | new-book | New-book entry: planning sessions, human gates and handoff | 15 | 22,528 | 5,632 | 29,348 | 7,337 |
 | research | Researcher | 16 | 8,118 | 2,030 | 21,075 | 5,269 |
-| style | Editor core + style reference | 42 | 37,530 | 9,383 | 102,927 | 25,732 |
-| release | Editor + bible librarian | 64 | 51,014 | 12,754 | 110,586 | 27,647 |
+| style | Editor core + style reference (incl. voice anchors) | 44 | 40,573 | 10,144 | 113,918 | 28,480 |
+| release | Editor + bible librarian | 64 | 51,136 | 12,784 | 111,622 | 27,906 |
 | setup | New-book setup reference | 10 | 4,696 | 1,174 | 10,080 | 2,520 |
-| full | Every model-facing skill and reference unit | 177 | 180,502 | 45,126 | 384,681 | 96,171 |
+| full | Every model-facing skill and reference unit | 179 | 183,750 | 45,938 | 395,885 | 98,972 |
 
 Token counts are the same stable proxy used by the profile probe:
 `ceil(bytes / 4)`, not a host tokenizer measurement.
@@ -65,10 +65,12 @@ exposes every tool those units declare: the union of every generated workflow an
 specialist profile plus the `continuity-editor` and `canon-steward` units that no
 smaller profile enables. Use it when one session must expose every workflow at
 once, without switching profiles during the session. It is the
-largest catalog: 177 tools, 180,502 input bytes (about 45,126 proxy tokens) and
-384,681 full bytes (about 96,171 proxy tokens). Prefer the smallest profile that
+largest catalog: 179 tools, 183,750 input bytes (about 45,938 proxy tokens) and
+395,885 full bytes (about 98,972 proxy tokens). Prefer the smallest profile that
 covers the current work; unset still starts `workflow-write`, and `full` is
 opt-in. Operator-only commands stay excluded exactly as in every model profile.
+`workflow-write`, `workflow-authoring`, `style`, and `full` also include
+`save_voice_anchor` and `list_voice_anchors` (V0059).
 
 Every generated profile includes the shared entry core (`spindle`, 7 entry tools).
 Large context/analysis output schemas load optionally through versioned
@@ -93,10 +95,10 @@ operator authentication.
 transitive skill dependencies, includes each reference's owning core, rejects
 unknown units, duplicate definitions/units, cycles and reserved profile names,
 and emits sorted/deduplicated static allowlists. Registry/operator checks remain
-in MCP alignment tests, preserving the packaging crate's boundaries. Generated
-skill/reference metadata reports enabled profile membership. Reading a skill
-never adds tools to a profile; only the enabled units listed by the catalog are
-supported workflows until loader coverage messages ship.
+in MCP alignment tests, preserving the packaging crate's boundaries. Generated skill/reference metadata reports enabled profile membership. Reading a skill
+never adds tools to a profile; when an active profile does not cover a requested
+skill or reference, `get_skill` and `get_reference` report structured
+`missing_capabilities` and `required_profile` loader messages.
 
 `tools/generated-profiles.json` is a checked compiler-output snapshot, not a
 second editable composition file. Regenerate it and embedded skill metadata with
@@ -126,11 +128,11 @@ read-only host-request surface, and `check_consistency.semantic_host_reports`
 accepts validated host reports. The evaluator is:
 
 ```sh
-ai run OLLAMA_API_KEY -- python3 evals/continuity_recall.py run \
+OLLAMA_API_KEY="your-key" python3 evals/continuity_recall.py run \
   --semantic shadow --agent-config /path/to/agents.toml --binary target/debug/spindle-mcp
 ```
 
-Use `run`, `held-out`, `held-out-2`, or `held-out-3` as the set subcommand.
+Use `run`, `held-out`, `held-out-2`, `held-out-3`, or `held-out-4` as the set subcommand.
 The command reports deterministic-only vs semantic-on recall, semantic warning
 precision, control warnings by check type, evidence validity, repair/cache/call
 rates, p95 prompt/output tokens and latency, and token totals per scene/chapter.
