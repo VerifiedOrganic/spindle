@@ -1157,8 +1157,27 @@ impl ModelRouter {
         })?;
         let mut result = match route_for_call.adapter_kind.as_str() {
             "http" => {
-                self.run_http(&runtime, &route_for_call, rating_str, user_prompt)
+                let injected_json_mode = !route_for_call.extra_body.contains_key("response_format");
+                if injected_json_mode {
+                    route_for_call.extra_body.insert(
+                        "response_format".to_string(),
+                        serde_json::json!({"type": "json_object"}),
+                    );
+                }
+                match self
+                    .run_http(&runtime, &route_for_call, rating_str, user_prompt)
                     .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(err)
+                        if injected_json_mode && is_unsupported_response_format_error(&err) =>
+                    {
+                        route_for_call.extra_body.remove("response_format");
+                        self.run_http(&runtime, &route_for_call, rating_str, user_prompt)
+                            .await
+                    }
+                    Err(err) => Err(err),
+                }
             }
             "cli" => {
                 let combined = format!("{system_prompt}\n\n{user_prompt}");
@@ -2407,6 +2426,17 @@ fn http_completion_error(
     } else {
         anyhow::anyhow!("HTTP {status} from {endpoint}: {error_body}")
     }
+}
+
+fn is_unsupported_response_format_error(err: &anyhow::Error) -> bool {
+    if err.downcast_ref::<ContentPolicyRefusal>().is_some() {
+        return false;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    (msg.contains("http 400") || msg.contains("http 422"))
+        && (msg.contains("response_format")
+            || msg.contains("json_object")
+            || msg.contains("unsupported parameter"))
 }
 
 /// Rating-gated dispatch chokepoint (evolution §4 rule 2). Wraps

@@ -45,6 +45,17 @@ impl PlanningLevel {
         ]
     }
 
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Contract => "contract",
+            Self::CastWorld => "cast_world",
+            Self::SeriesArc => "series_arc",
+            Self::Book => "book",
+            Self::Chapter => "chapter",
+            Self::Scene => "scene",
+        }
+    }
+
     pub const fn route_task(self) -> &'static str {
         match self {
             Self::Contract | Self::CastWorld | Self::SeriesArc => "plan",
@@ -226,6 +237,115 @@ impl PlanningArtifactV1 {
         serde_json::to_value(schemars::schema_for!(PlanningArtifactV1))
             .expect("PlanningArtifactV1 schema serializes")
     }
+
+    /// Return a JSON Schema for `PlanningArtifactV1` scoped to `allowed_ops`,
+    /// pruning any `$defs` unreachable from the filtered operations.
+    pub fn schema_for_operations(allowed_ops: &[&str]) -> serde_json::Value {
+        Self::schema_for_level_operations(allowed_ops, true)
+    }
+
+    /// Return a JSON Schema for `PlanningArtifactV1` scoped to `allowed_ops`
+    /// and optionally including `schedule`, pruning unreachable `$defs`.
+    pub fn schema_for_level_operations(
+        allowed_ops: &[&str],
+        include_schedule: bool,
+    ) -> serde_json::Value {
+        let mut root = Self::canonical_json_schema();
+        if let Some(defs) = root.get_mut("$defs").and_then(Value::as_object_mut)
+            && let Some(op_def) = defs
+                .get_mut("PlanningOperation")
+                .and_then(Value::as_object_mut)
+        {
+            for key in ["oneOf", "anyOf"] {
+                if let Some(variants) = op_def.get_mut(key).and_then(Value::as_array_mut) {
+                    variants.retain(|variant| {
+                        variant_operation_name(variant)
+                            .is_some_and(|name| allowed_ops.contains(&name))
+                    });
+                }
+            }
+        }
+        if !include_schedule {
+            if let Some(props) = root.get_mut("properties").and_then(Value::as_object_mut) {
+                props.remove("schedule");
+            }
+            if let Some(req) = root.get_mut("required").and_then(Value::as_array_mut) {
+                req.retain(|v| v.as_str() != Some("schedule"));
+            }
+        }
+        prune_unused_schema_defs(&mut root);
+        root
+    }
+}
+
+fn variant_operation_name(variant: &Value) -> Option<&str> {
+    let op_prop = variant.get("properties")?.get("operation")?;
+    if let Some(name) = op_prop.get("const").and_then(Value::as_str) {
+        return Some(name);
+    }
+    let enum_vals = op_prop.get("enum").and_then(Value::as_array)?;
+    if enum_vals.len() == 1 {
+        enum_vals[0].as_str()
+    } else {
+        None
+    }
+}
+
+fn collect_schema_def_refs(value: &Value, skip_defs: bool, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(def_name) = map
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+            {
+                out.push(def_name.to_string());
+            }
+            for (k, v) in map {
+                if skip_defs && k == "$defs" {
+                    continue;
+                }
+                collect_schema_def_refs(v, false, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_schema_def_refs(item, false, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prune_unused_schema_defs(root: &mut Value) {
+    let mut initial = Vec::new();
+    collect_schema_def_refs(root, true, &mut initial);
+
+    let mut keep = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    for name in initial {
+        if keep.insert(name.clone()) {
+            queue.push_back(name);
+        }
+    }
+
+    if let Some(defs) = root.get("$defs").and_then(Value::as_object) {
+        while let Some(name) = queue.pop_front() {
+            if let Some(def_val) = defs.get(&name) {
+                let mut refs = Vec::new();
+                collect_schema_def_refs(def_val, false, &mut refs);
+                for dep in refs {
+                    if keep.insert(dep.clone()) {
+                        queue.push_back(dep);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(defs_mut) = root.get_mut("$defs").and_then(Value::as_object_mut) {
+        defs_mut.retain(|k, _| keep.contains(k));
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -291,11 +411,11 @@ pub struct PlanningBudget {
 impl Default for PlanningBudget {
     fn default() -> Self {
         Self {
-            max_model_calls: 12,
-            max_input_tokens: 48_000,
-            max_output_tokens: 24_000,
-            max_total_tokens: 72_000,
-            max_output_tokens_per_call: 2_000,
+            max_model_calls: 24,
+            max_input_tokens: 200_000,
+            max_output_tokens: 80_000,
+            max_total_tokens: 280_000,
+            max_output_tokens_per_call: 8_192,
             max_cost_usd: None,
             input_cost_per_million_usd: None,
             output_cost_per_million_usd: None,
@@ -735,6 +855,7 @@ pub struct PlanningCreateCharacterInput {
     pub name: String,
     pub summary: String,
     pub role: String,
+    #[serde(default)]
     pub realm: Option<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -742,6 +863,7 @@ pub struct PlanningCreateCharacterInput {
     pub voice_profile: PlanningCharacterVoiceProfileData,
     #[serde(default)]
     pub emotional_profile: PlanningCharacterEmotionalProfileData,
+    #[serde(default)]
     pub initial_state: Option<PlanningCharacterStatePatch>,
 }
 
@@ -751,6 +873,7 @@ pub struct PlanningCreateLocationInput {
     pub name: String,
     #[serde(default, alias = "type")]
     pub kind: String,
+    #[serde(default)]
     pub realm: Option<String>,
     pub summary: String,
     #[serde(default)]
@@ -767,6 +890,7 @@ pub struct PlanningCreateWorldRuleInput {
     pub scan_pattern: Option<String>,
     #[serde(default)]
     pub relevance_tags: Vec<String>,
+    #[serde(default)]
     pub established_in: Option<PlanningEstablishedIn>,
 }
 
@@ -788,6 +912,7 @@ pub struct PlanningCreatePlotLineInput {
     pub name: String,
     pub plot_type: String,
     pub summary: String,
+    #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
     pub convergence_points: Vec<PlanningStoryPlacement>,
@@ -805,6 +930,7 @@ pub struct PlanningCreateConflictInput {
     pub stakes: String,
     #[serde(default)]
     pub escalation_stages: Vec<String>,
+    #[serde(default)]
     pub expected_total_cycles: Option<i32>,
     #[serde(default)]
     pub try_fail_cycles: Vec<PlanningTryFailCycleStep>,
@@ -817,7 +943,9 @@ pub struct PlanningCreateConflictInput {
 pub struct PlanningCreateThemeInput {
     pub theme_statement: String,
     pub thesis_antithesis: String,
+    #[serde(default)]
     pub introduction_point: Option<PlanningStoryPlacement>,
+    #[serde(default)]
     pub resolution_point: Option<PlanningStoryPlacement>,
 }
 
@@ -826,6 +954,7 @@ pub struct PlanningCreateThemeInput {
 pub struct PlanningCreateMotifInput {
     pub name: String,
     pub description: String,
+    #[serde(default)]
     pub max_uses_per_chapter: Option<i32>,
     #[serde(default)]
     pub connected_theme_ids: Vec<PlanningRef>,
@@ -837,6 +966,7 @@ pub struct PlanningCreateNarrativePromiseInput {
     pub promise_type: String,
     pub description: String,
     pub planted_at: PlanningStoryPlacement,
+    #[serde(default)]
     pub planned_payoff: Option<PlanningStoryPlacement>,
     #[serde(default)]
     pub notes: Vec<String>,
@@ -880,24 +1010,33 @@ pub struct PlanningCreatePacingCurveInput {
 pub struct PlanningSetArcPacingConstraintsInput {
     pub character_arc_id: PlanningRef,
     pub per_book_budget: BTreeMap<String, f64>,
+    #[serde(default)]
     pub max_progress_per_chapter: Option<f64>,
+    #[serde(default)]
     pub milestone_spacing: Option<i32>,
+    #[serde(default)]
     pub sprint_allowance: Option<i32>,
+    #[serde(default)]
     pub regression_budget: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanningCreateBookInput {
+    #[serde(default)]
     pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanningCreateChapterInput {
+    #[serde(default)]
     pub book_number: Option<i32>,
+    #[serde(default)]
     pub book_id: Option<PlanningRef>,
+    #[serde(default)]
     pub chapter_number: Option<i32>,
+    #[serde(default)]
     pub title: Option<String>,
 }
 
@@ -937,6 +1076,7 @@ pub struct PlanningSetChapterOutlineInput {
 pub struct PlanningPlanChapterInput {
     pub book_number: i32,
     pub chapter_number: i32,
+    #[serde(default)]
     pub pov_character_id: Option<PlanningRef>,
     pub synopsis: String,
     #[serde(default)]
@@ -995,10 +1135,15 @@ pub struct PlanningCharacterVoiceProfileData {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PlanningWorldStateInput {
+    #[serde(default)]
     pub controlling_faction: Option<PlanningRef>,
+    #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
     pub prosperity: Option<String>,
+    #[serde(default)]
     pub stability: Option<String>,
+    #[serde(default)]
     pub threat_level: Option<String>,
     #[serde(default)]
     pub sensory_details: Vec<String>,
@@ -1009,6 +1154,7 @@ pub struct PlanningWorldStateInput {
 pub struct PlanningChapterOutlineBeat {
     pub order: i32,
     pub summary: String,
+    #[serde(default)]
     pub scene_id: Option<PlanningRef>,
     pub status: String,
 }
@@ -1106,9 +1252,13 @@ pub struct PlanningReaderContract {
 pub struct PlanningCharacterStatePatch {
     #[serde(default)]
     pub emotional_state: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
     pub goals: Option<Vec<String>>,
+    #[serde(default)]
     pub status: Option<Vec<String>>,
+    #[serde(default)]
     pub notes: Option<Vec<String>>,
+    #[serde(default)]
     pub source_summary: Option<String>,
 }
 
@@ -1123,13 +1273,16 @@ pub struct PlanningCharacterEmotionalProfileData {
     pub triggers: Vec<String>,
     #[serde(default)]
     pub defense_mechanisms: Vec<String>,
+    #[serde(default)]
     pub flex_range: Option<PlanningFlexRange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanningFlexRange {
+    #[serde(default)]
     pub low: Option<String>,
+    #[serde(default)]
     pub high: Option<String>,
 }
 
@@ -1138,6 +1291,7 @@ pub struct PlanningFlexRange {
 pub struct PlanningEstablishedIn {
     pub book_number: i32,
     pub chapter_number: i32,
+    #[serde(default)]
     pub note: Option<String>,
 }
 
@@ -1146,7 +1300,9 @@ pub struct PlanningEstablishedIn {
 pub struct PlanningStoryPlacement {
     pub book_number: i32,
     pub chapter_number: i32,
+    #[serde(default)]
     pub scene_order: Option<i32>,
+    #[serde(default)]
     pub note: Option<String>,
 }
 
@@ -1181,6 +1337,7 @@ impl PlanningStoryPlacement {
 #[serde(deny_unknown_fields)]
 pub struct PlanningCharacterArcMilestone {
     pub label: String,
+    #[serde(default)]
     pub placement: Option<PlanningStoryPlacement>,
     pub description: String,
     #[serde(default)]
@@ -1193,8 +1350,11 @@ pub struct PlanningCharacterArcMilestone {
 #[serde(deny_unknown_fields)]
 pub struct PlanningStatedConsequence {
     pub description: String,
+    #[serde(default)]
     pub stated_at: Option<PlanningStoryPlacement>,
+    #[serde(default)]
     pub must_demonstrate_by: Option<String>,
+    #[serde(default)]
     pub delivered: bool,
 }
 
@@ -1204,7 +1364,9 @@ pub struct PlanningTryFailCycleStep {
     pub attempt_order: i32,
     pub label: String,
     pub outcome: String,
+    #[serde(default)]
     pub cost: Option<String>,
+    #[serde(default)]
     pub revelation: Option<String>,
 }
 
@@ -1656,7 +1818,7 @@ pub struct PlanningAdvanceInput {
     /// Highest content rating the generated plan may request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating_ceiling: Option<ContentRating>,
-    /// Token and call ceiling for this call.
+    /// Session-wide token and call ceiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<PlanningBudget>,
     /// Host-authored artifact payload used by the stage_host_artifact action.
@@ -2266,6 +2428,138 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(decide.action, PlanningDecideAction::PrepareAuthoringRun);
+    }
+
+    #[test]
+    fn planning_level_as_str_matches_serde_names() {
+        for level in PlanningLevel::all() {
+            let serde_name = serde_json::to_value(level).unwrap();
+            assert_eq!(serde_name.as_str(), Some(level.as_str()));
+        }
+    }
+
+    #[test]
+    fn schema_for_operations_filters_variants_and_prunes_unreachable_defs() {
+        let full = serde_json::to_string(&PlanningArtifactV1::canonical_json_schema()).unwrap();
+        let cast_ops = [
+            "create_character",
+            "create_location",
+            "create_world_rule",
+            "create_relationship",
+        ];
+        let scoped = PlanningArtifactV1::schema_for_operations(&cast_ops);
+        let variants = scoped
+            .pointer("/$defs/PlanningOperation/oneOf")
+            .and_then(Value::as_array)
+            .expect("scoped PlanningOperation must expose oneOf variants");
+        assert_eq!(variants.len(), 4);
+
+        let defs = scoped
+            .get("$defs")
+            .and_then(Value::as_object)
+            .expect("$defs must exist");
+        // Verify no dangling #/$defs/... references remain after pruning.
+        let mut refs = Vec::new();
+        collect_schema_def_refs(&scoped, false, &mut refs);
+        for name in refs {
+            assert!(
+                defs.contains_key(&name),
+                "dangling schema ref '#/$defs/{name}' after pruning"
+            );
+        }
+        assert!(
+            !defs.contains_key("PlanningCreatePacingCurveInput"),
+            "unreachable SeriesArc defs must be pruned from CastWorld schema"
+        );
+        let scoped_str = serde_json::to_string(&scoped).unwrap();
+        assert!(
+            scoped_str.len() < full.len() / 2 && scoped_str.len() < 12_000,
+            "CastWorld scoped schema must be dramatically smaller than canonical ({} vs {})",
+            scoped_str.len(),
+            full.len()
+        );
+    }
+
+    #[test]
+    fn compact_cast_world_omits_optional_nulls_while_rejecting_unknown_fields() {
+        let compact = json!({
+            "schema_version": 1,
+            "level": "cast_world",
+            "rationale": "Core cast and world.",
+            "operations": [
+                {
+                    "output_ref": "cast:kieran",
+                    "operation": {
+                        "operation": "create_character",
+                        "input": {
+                            "name": "Kieran",
+                            "summary": "Displaced archivist",
+                            "role": "protagonist"
+                        }
+                    }
+                },
+                {
+                    "output_ref": "loc:haven",
+                    "operation": {
+                        "operation": "create_location",
+                        "input": {
+                            "name": "Haven",
+                            "kind": "outpost",
+                            "summary": "Border relay station"
+                        }
+                    }
+                },
+                {
+                    "output_ref": "rule:fold",
+                    "operation": {
+                        "operation": "create_world_rule",
+                        "input": {
+                            "rule_name": "Fold sickness",
+                            "rule_type": "physics",
+                            "description": "Jumps fracture short-term recall"
+                        }
+                    }
+                }
+            ]
+        });
+        assert!(
+            serde_json::from_value::<PlanningArtifactV1>(compact.clone()).is_ok(),
+            "compact CastWorld omitting optional nulls must deserialize"
+        );
+
+        let mut with_unknown = compact;
+        with_unknown["operations"][0]["operation"]["input"]["appearance"] = json!("tall");
+        assert!(
+            serde_json::from_value::<PlanningArtifactV1>(with_unknown).is_err(),
+            "deny_unknown_fields must still reject invented character fields"
+        );
+    }
+
+    #[test]
+    fn schema_for_level_operations_omits_schedule_when_excluded() {
+        let cast_ops = [
+            "create_character",
+            "create_location",
+            "create_world_rule",
+            "create_relationship",
+        ];
+        let without_sched = PlanningArtifactV1::schema_for_level_operations(&cast_ops, false);
+        assert!(
+            without_sched.pointer("/properties/schedule").is_none(),
+            "schedule property should be omitted when include_schedule=false"
+        );
+        let defs = without_sched
+            .get("$defs")
+            .and_then(Value::as_object)
+            .expect("$defs present");
+        assert!(!defs.contains_key("PlanningSchedule"));
+        assert!(!defs.contains_key("PlannedPov"));
+        assert!(!defs.contains_key("PlannedPromiseEvent"));
+        assert!(!defs.contains_key("PlannedIntensity"));
+
+        let with_sched = PlanningArtifactV1::schema_for_level_operations(&cast_ops, true);
+        assert!(with_sched.pointer("/properties/schedule").is_some());
+        assert!(with_sched.pointer("/$defs/PlanningSchedule").is_some());
     }
 }
 
