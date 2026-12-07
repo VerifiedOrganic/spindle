@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.3 — 2026-12-07
+
+### Fixed
+
+- **Planning budgets & session ceiling semantics (#132):** Raised
+  `PlanningBudget::default()` (`24` model calls, `200,000` input tokens,
+  `80,000` output tokens, `280,000` total tokens, `8,192` output tokens per
+  call) so multi-step planning sessions and reasoning-capable models have
+  headroom without immediate retries. Preserved the persisted
+  `session.budget` when Call 1 exhausts its budget so callers do not lose the
+  active ceiling on retry, clarified session-wide budget error messages and
+  repair guidance, and updated the `planning_advance.budget` tool schema
+  description across profile snapshots.
+- **Level-scoped planning schemas & prompt fidelity (#132):** Added
+  `PlanningLevel::as_str()` and
+  `PlanningArtifactV1::schema_for_level_operations` so routed planning calls
+  receive compact, level-scoped JSON schemas instead of the full multi-level
+  schema dump — pruning `/schedule` on `contract` and `cast_world` and
+  pruning unfulfillable `controlling_faction` fields when no `faction:`
+  reference exists in `scope_digest`. Switched planning prompts and findings
+  to `snake_case` level names, added verified per-level `example_shape`
+  scaffolds, `[0.0, 1.0]` normalized float rules, and `per_book_budget`
+  guidance, and added `#[serde(default)]` to optional planning operation DTO
+  fields while preserving `#[serde(deny_unknown_fields)]`.
+- **OpenAI JSON mode, extraction hardening & multi-error JSON repair (#132):**
+  Enabled `response_format: {"type": "json_object"}` in
+  `ModelRouter::complete_planning` when not overridden by `extra_body`, with
+  automatic single-retry fallback on HTTP `400`/`422` parameter-unsupported
+  errors. Hardened `extract_json_object_str` against `<think>...</think>`
+  blocks, fenced JSON, trailing commas outside strings, and partial
+  inner-object salvage on truncated output. Upgraded `diagnose_parse_failures`
+  to surface multiple operations with exact inner `serde` errors and targeted
+  flattening/`PlanningRef`/misplaced-field hints, and added explicit
+  `output_truncated` findings with compact truncation repair prompts.
+
 ## 0.4.2 — 2026-12-06
 
 ### Added
