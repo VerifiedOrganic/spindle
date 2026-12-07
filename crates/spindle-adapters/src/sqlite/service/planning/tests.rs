@@ -8036,3 +8036,803 @@ async fn incomplete_child_chapter_plan_overrides_a_complete_ancestor() {
         "the nearest child plan shadows the complete ancestor even when incomplete"
     );
 }
+
+#[tokio::test]
+async fn level_examples_all_deserialize_and_cast_world_prompt_uses_snake_case_and_scoped_schema() {
+    for level in PlanningLevel::all() {
+        for attached in [false, true] {
+            let example = generate::level_json_example(level, attached);
+            let artifact: PlanningArtifactV1 = serde_json::from_str(example).unwrap_or_else(|e| {
+                panic!("level_json_example({level:?}, attached={attached}) failed to deserialize: {e}\n{example}")
+            });
+            assert_eq!(artifact.level, level);
+            assert_eq!(artifact.schema_version, 1);
+            let allowed = generate::allowed_operations_for_level(level, attached);
+            for item in &artifact.operations {
+                let op_val = serde_json::to_value(&item.operation).unwrap();
+                let op_name = op_val
+                    .get("operation")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap();
+                assert!(
+                    allowed.contains(&op_name),
+                    "example operation '{op_name}' not allowed for ({level:?}, attached={attached})"
+                );
+            }
+        }
+    }
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Surveyor crew stranded on a shifting orbital relay.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let res = svc
+        .planning_advance_entry(PlanningAdvanceInput {
+            session_id: s.id.clone(),
+            project_id: None,
+            branch_id: None,
+            action: PlanningAdvanceAction::Generate,
+            level: Some(PlanningLevel::CastWorld),
+            parents: None,
+            target_range: None,
+            allow_review_backend: Some(false),
+            rating_ceiling: None,
+            budget: None,
+            host_artifact: None,
+            retry_key: Some("cast-world-prompt-check".into()),
+            policy: None,
+            policy_actor: None,
+            policy_note: None,
+            mining_policy: None,
+            checkpoint_policy: None,
+            include_payloads: None,
+        })
+        .await
+        .unwrap();
+    let host_req = res
+        .advance
+        .expect("advance summary")
+        .host_request
+        .expect("host request when local route disallowed");
+    assert!(
+        host_req.system_prompt.contains("level: \"cast_world\""),
+        "system prompt must specify snake_case level cast_world: {}",
+        host_req.system_prompt
+    );
+    assert!(
+        !host_req.system_prompt.contains("CastWorld"),
+        "system prompt must never tell models to emit PascalCase 'CastWorld'"
+    );
+    assert!(host_req.user_prompt.contains("level: cast_world"));
+    assert!(host_req.user_prompt.contains("example_shape:\n"));
+    let variants = host_req
+        .artifact_schema
+        .pointer("/$defs/PlanningOperation/oneOf")
+        .and_then(serde_json::Value::as_array)
+        .expect("CastWorld schema variants");
+    assert_eq!(variants.len(), 4);
+    let schema_bytes = serde_json::to_string(&host_req.artifact_schema)
+        .unwrap()
+        .len();
+    assert!(
+        schema_bytes < 12_000,
+        "level-scoped CastWorld schema must stay compact, got {schema_bytes} bytes"
+    );
+}
+
+#[test]
+fn extract_json_object_str_handles_thinking_fences_prose_and_truncation() {
+    let valid = r#"{"schema_version":1,"level":"cast_world","rationale":"ok","operations":[]}"#;
+
+    let with_think = format!("<think>\nMaybe use CastWorld...\n</think>\n{valid}");
+    assert_eq!(generate::extract_json_object_str(&with_think), valid);
+
+    let with_upper_think_and_fence = format!(
+        "<THINK>{{\"draft\":1}}</THINK>\nHere is the plan:\n```json\n{valid}\n```\nHope this helps!"
+    );
+    assert_eq!(
+        generate::extract_json_object_str(&with_upper_think_and_fence),
+        valid
+    );
+
+    let implicit_think_prefix = format!("Reasoning without opening tag...\n</think>\n{valid}");
+    assert_eq!(
+        generate::extract_json_object_str(&implicit_think_prefix),
+        valid
+    );
+
+    let tag_inside_json_string = r#"{"schema_version":1,"level":"contract","rationale":"Mentions </think> safely","operations":[]}"#;
+    assert_eq!(
+        generate::extract_json_object_str(tag_inside_json_string),
+        tag_inside_json_string
+    );
+
+    let prose_and_bare = format!("Sure, generating JSON now:\n{valid}\nDone.");
+    assert_eq!(generate::extract_json_object_str(&prose_and_bare), valid);
+
+    let truncated_with_closed_inner = r#"{"schema_version":1,"level":"cast_world","operations":[{"output_ref":"cast:1","operation":{"operation":"create_character","input":{"name":"Kieran","summary":"Surveyor","role":"protagonist"}}},{"output_ref":"cast:2","operation":{"operation":"create_character","input":{"name":"Tamsin"#;
+    let extracted_trunc = generate::extract_json_object_str(truncated_with_closed_inner);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(extracted_trunc).is_err(),
+        "truncated top-level JSON must not salvage an inner object: got {extracted_trunc}"
+    );
+}
+
+#[test]
+fn diagnose_parse_failures_reports_all_operation_errors_with_exact_inner_details() {
+    use serde_json::json;
+
+    let broken = json!({
+        "schema_version": 1,
+        "level": "CastWorld",
+        "notes": "unexpected top-level field",
+        "rationale": "Test multiple operation diagnostics.",
+        "operations": [
+            {
+                "output_ref": "cast:1",
+                "operation": {
+                    "operation": "create_character",
+                    "input": {
+                        "name": "Kieran",
+                        "summary": "Surveyor",
+                        "role": "protagonist",
+                        "appearance": "tall"
+                    }
+                }
+            },
+            {
+                "output_ref": "cast:2",
+                "operation": "create_character",
+                "input": {
+                    "name": "Tamsin",
+                    "summary": "Quartermaster",
+                    "role": "ally"
+                }
+            },
+            {
+                "output_ref": "rel:1",
+                "operation": {
+                    "operation": "create_relationship",
+                    "input": {
+                        "character_a_id": "cast:1",
+                        "character_b_id": {"kind": "proposal_ref", "value": "cast:2"},
+                        "relationship_type": "allies",
+                        "initial_trust": 50,
+                        "initial_tension": 20
+                    }
+                }
+            },
+            {
+                "output_ref": "conflict:1",
+                "operation": {
+                    "operation": "create_conflict",
+                    "input": {
+                        "name": "Blockade",
+                        "conflict_type": "external",
+                        "stakes": "Ship loss"
+                    }
+                },
+                "stated_consequences": []
+            }
+        ]
+    });
+
+    let findings =
+        generate::diagnose_parse_failures(Some(&broken), PlanningLevel::CastWorld, "top-level err");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == "unknown_field" && f.path == "/notes"),
+        "expected unknown_field for /notes: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == "invalid_level" && f.repair_hint.contains("cast_world")),
+        "expected invalid_level hinting cast_world: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.path == "/operations/0/operation" && f.actual.contains("appearance")),
+        "expected exact inner field name 'appearance' on op 0: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.path == "/operations/1" && f.repair_hint.contains("Nest")),
+        "expected flattening hint on op 1: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.path == "/operations/2/operation" && f.repair_hint.contains("proposal_ref")),
+        "expected proposal_ref hint on op 2: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.path == "/operations/3" && f.repair_hint.contains("move it inside")),
+        "expected misplaced-input-field hint on op 3: {findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn truncated_model_output_triggers_output_truncated_finding_and_compact_repair() {
+    use serde_json::json;
+
+    let truncated_payload = r#"{"schema_version":1,"level":"cast_world","rationale":"Core cast","operations":[{"output_ref":"cast:ada","operation":{"operation":"create_character","input":{"name":"Ada","summary":"Seeker","role":"lead"}}},{"output_ref":"cast:bram"#;
+    let compact_valid = json!({
+        "schema_version": 1,
+        "level": "cast_world",
+        "rationale": "Core cast and setting.",
+        "operations": [
+            {
+                "output_ref": "cast:ada",
+                "operation": {
+                    "operation": "create_character",
+                    "input": {"name": "Ada", "summary": "Seeker", "role": "protagonist"}
+                }
+            }
+        ]
+    });
+
+    let (endpoint, captured_reqs, handle) = spawn_planning_http_server(vec![
+        (
+            200,
+            json!({
+                "choices": [{"finish_reason": "length", "message": {"content": truncated_payload}}],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 2000}
+            }),
+        ),
+        (
+            200,
+            json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": compact_valid.to_string()}}],
+                "usage": {"prompt_tokens": 450, "completion_tokens": 250}
+            }),
+        ),
+    ]);
+
+    let (_tmp, svc) = service_with_toml(&format!(
+        r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "trunc-agent"
+name = "Trunc Test Agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "glm-test"
+ratings = ["general", "teen", "mature"]
+
+[[routing]]
+route = "plan"
+agent = "trunc-agent"
+max_tokens = 4096
+"#
+    ))
+    .await;
+
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Stranded archivist.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+
+    let report = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::CastWorld),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("trunc-repair-test".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.outcome, PlanningSessionOutcome::Staged);
+    let receipt = report.generation_receipt.expect("generation receipt");
+    assert!(receipt.repaired);
+    assert_eq!(receipt.attempts_used, 2);
+
+    let reqs = captured_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let req_1: serde_json::Value = serde_json::from_str(&reqs[0]).unwrap();
+    assert_eq!(
+        req_1.get("max_tokens").and_then(serde_json::Value::as_u64),
+        Some(4096),
+        "default planning budget must not clamp route max_tokens=4096 down to 2000"
+    );
+    assert!(
+        reqs[1].contains("output_truncated") && reqs[1].contains("omitted because it truncated"),
+        "repair prompt must surface output_truncated and omit partial cut JSON: {}",
+        reqs[1]
+    );
+    assert_eq!(handle.join().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn budget_exhausted_preserves_prior_session_budget_and_explains_session_wide_cap() {
+    use serde_json::json;
+
+    let contract_json = json!({
+        "schema_version": 1,
+        "level": "contract",
+        "rationale": "Contract ok.",
+        "operations": [{
+            "output_ref": "contract:project",
+            "operation": {
+                "operation": "create_project",
+                "input": {
+                    "name": "Displaced",
+                    "project_type": "novel",
+                    "genre": "sci-fi",
+                    "reader_contract": {"promise": "Survival against orbital politics."}
+                }
+            }
+        }]
+    });
+    let cast_json = json!({
+        "schema_version": 1,
+        "level": "cast_world",
+        "rationale": "Cast ok.",
+        "operations": [{
+            "output_ref": "cast:kieran",
+            "operation": {
+                "operation": "create_character",
+                "input": {"name": "Kieran", "summary": "Surveyor", "role": "protagonist"}
+            }
+        }]
+    });
+
+    let (endpoint, _captured, handle) = spawn_planning_http_server(vec![
+        (
+            200,
+            json!({"choices": [{"message": {"content": contract_json.to_string()}}], "usage": {"prompt_tokens": 120, "completion_tokens": 90}}),
+        ),
+        (
+            200,
+            json!({"choices": [{"message": {"content": cast_json.to_string()}}], "usage": {"prompt_tokens": 150, "completion_tokens": 90}}),
+        ),
+    ]);
+
+    let (_tmp, svc) = service_with_toml(&format!(
+        r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "budget-agent"
+name = "Budget Test Agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "glm-test"
+ratings = ["general", "teen", "mature"]
+
+[[routing]]
+route = "plan"
+agent = "budget-agent"
+max_tokens = 4096
+"#
+    ))
+    .await;
+
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Budget preservation test.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let initial_calls = s.budget.max_model_calls;
+    assert_eq!(initial_calls, 24);
+    assert_eq!(s.budget.max_output_tokens_per_call, 8_192);
+
+    let first = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::Contract),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("call-1".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(first.usage.model_calls, 1);
+
+    // Passing max_model_calls=1 when 1 call is already spent fails immediately and must NOT overwrite session.budget.
+    let exhausted = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::CastWorld),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: Some(PlanningBudget {
+                max_model_calls: 1,
+                ..PlanningBudget::default()
+            }),
+            host_submission: None,
+            retry_key: Some("call-2-too-low-budget".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(exhausted.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert_eq!(exhausted.budget.max_model_calls, initial_calls);
+    assert!(
+        exhausted
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("session-wide"),
+        "BudgetExhausted message must explain session-wide semantics: {:?}",
+        exhausted.message
+    );
+    let persisted = svc.get_planning_session(&s.id).await.unwrap();
+    assert_eq!(persisted.budget.max_model_calls, initial_calls);
+
+    // Omitting `budget` on the retry now succeeds immediately using the preserved session ceiling.
+    let second = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::CastWorld),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("call-2-omitted-budget".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(handle.join().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn root_prompts_omit_schedule_schema_and_series_arc_includes_it() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Schedule scoping test.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+
+    for root_level in [PlanningLevel::Contract, PlanningLevel::CastWorld] {
+        let out = svc
+            .planning_advance_entry(PlanningAdvanceInput {
+                session_id: s.id.clone(),
+                project_id: None,
+                branch_id: None,
+                action: PlanningAdvanceAction::Generate,
+                level: Some(root_level),
+                parents: None,
+                target_range: None,
+                allow_review_backend: Some(false),
+                rating_ceiling: None,
+                budget: None,
+                host_artifact: None,
+                retry_key: Some(format!("root-scope-{}", root_level.as_str())),
+                policy: None,
+                policy_actor: None,
+                policy_note: None,
+                mining_policy: None,
+                checkpoint_policy: None,
+                include_payloads: None,
+            })
+            .await
+            .unwrap();
+        let req = out.advance.unwrap().host_request.unwrap();
+        assert!(
+            req.system_prompt.contains("Omit `schedule`"),
+            "root prompt for {root_level:?} must tell models to omit schedule"
+        );
+        assert!(
+            req.artifact_schema
+                .pointer("/$defs/PlanningSchedule")
+                .is_none(),
+            "root schema for {root_level:?} must prune PlanningSchedule"
+        );
+        assert!(
+            req.system_prompt
+                .contains("omit optional fields/sub-objects"),
+            "root prompt for {root_level:?} must encourage concise optional-field omission"
+        );
+        if root_level == PlanningLevel::CastWorld {
+            assert!(
+                req.artifact_schema
+                    .pointer("/$defs/PlanningWorldStateInput/properties/controlling_faction")
+                    .is_none(),
+                "unattached CastWorld schema must omit controlling_faction when no factions exist"
+            );
+            assert!(
+                req.system_prompt.contains("omit `controlling_faction`"),
+                "CastWorld prompt must warn against inventing controlling_faction"
+            );
+        }
+    }
+
+    let arc_out = svc
+        .planning_advance_entry(PlanningAdvanceInput {
+            session_id: s.id.clone(),
+            project_id: None,
+            branch_id: None,
+            action: PlanningAdvanceAction::Generate,
+            level: Some(PlanningLevel::SeriesArc),
+            parents: None,
+            target_range: None,
+            allow_review_backend: Some(false),
+            rating_ceiling: None,
+            budget: None,
+            host_artifact: None,
+            retry_key: Some("series-arc-scope".into()),
+            policy: None,
+            policy_actor: None,
+            policy_note: None,
+            mining_policy: None,
+            checkpoint_policy: None,
+            include_payloads: None,
+        })
+        .await
+        .unwrap();
+    let arc_req = arc_out.advance.unwrap().host_request.unwrap();
+    assert!(
+        arc_req.system_prompt.contains("[0.0, 1.0]"),
+        "series_arc prompt must specify normalized float range"
+    );
+    assert!(
+        arc_req
+            .artifact_schema
+            .pointer("/$defs/PlanningSchedule")
+            .is_some(),
+        "series_arc schema must retain PlanningSchedule"
+    );
+}
+
+#[tokio::test]
+async fn strip_trailing_commas_recovers_trailing_comma_json_on_first_attempt() {
+    use serde_json::json;
+    use std::borrow::Cow;
+
+    let clean = r#"{"a":"keep, } inside string","b":[1,2]}"#;
+    assert!(matches!(
+        generate::strip_trailing_commas_outside_strings(clean),
+        Cow::Borrowed(_)
+    ));
+
+    let with_trailing = "{\n  \"a\": \"keep, } inside string\",\n  \"b\": [1, 2, ],\n}";
+    let cleaned = generate::strip_trailing_commas_outside_strings(with_trailing);
+    assert!(matches!(cleaned, Cow::Owned(_)));
+    let parsed: serde_json::Value = serde_json::from_str(&cleaned).unwrap();
+    assert_eq!(parsed["a"], "keep, } inside string");
+    assert_eq!(parsed["b"], json!([1, 2]));
+
+    let payload_with_trailing_commas = r#"{
+        "schema_version": 1,
+        "level": "cast_world",
+        "rationale": "Core cast, cleanly parsed.",
+        "operations": [
+            {
+                "output_ref": "cast:kieran",
+                "operation": {
+                    "operation": "create_character",
+                    "input": {
+                        "name": "Kieran",
+                        "summary": "Surveyor",
+                        "role": "protagonist",
+                    }
+                },
+            },
+        ],
+    }"#;
+
+    let (endpoint, _captured, handle) = spawn_planning_http_server(vec![(
+        200,
+        json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": payload_with_trailing_commas}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 90}
+        }),
+    )]);
+
+    let (_tmp, svc) = service_with_toml(&format!(
+        r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "comma-agent"
+name = "Comma Test Agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "glm-test"
+ratings = ["general", "teen", "mature"]
+
+[[routing]]
+route = "plan"
+agent = "comma-agent"
+max_tokens = 4096
+"#
+    ))
+    .await;
+
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Trailing comma tolerance test.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let res = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::CastWorld),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("trailing-comma-stage".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.outcome, PlanningSessionOutcome::Staged);
+    let receipt = res.generation_receipt.unwrap();
+    assert_eq!(receipt.attempts_used, 1);
+    assert!(!receipt.repaired);
+    assert_eq!(handle.join().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn planning_http_sends_json_object_response_format_and_falls_back_on_400() {
+    use serde_json::json;
+
+    let valid_contract = json!({
+        "schema_version": 1,
+        "level": "contract",
+        "rationale": "Valid contract.",
+        "operations": [{
+            "output_ref": "contract:project",
+            "operation": {
+                "operation": "create_project",
+                "input": {
+                    "name": "Displaced",
+                    "project_type": "novel",
+                    "genre": "sci-fi",
+                    "reader_contract": {"promise": "Survival against orbital politics."}
+                }
+            }
+        }]
+    });
+
+    // Request 1 succeeds with response_format=json_object.
+    // Requests 2 & 3 verify 400 fallback: first request gets HTTP 400 on response_format, retry omits it and succeeds!
+    let (endpoint, captured_reqs, handle) = spawn_planning_http_server(vec![
+        (
+            200,
+            json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": valid_contract.to_string()}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 90}
+            }),
+        ),
+        (
+            400,
+            json!({"error": {"message": "response_format json_object is not supported by this backend"}}),
+        ),
+        (
+            200,
+            json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": valid_contract.to_string()}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 90}
+            }),
+        ),
+    ]);
+
+    let (_tmp, svc) = service_with_toml(&format!(
+        r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "rf-agent"
+name = "RF Test Agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "glm-test"
+ratings = ["general", "teen", "mature"]
+
+[[routing]]
+route = "plan"
+agent = "rf-agent"
+max_tokens = 4096
+"#
+    ))
+    .await;
+
+    let s1 = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "JSON mode enabled test.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let res1 = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s1.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::Contract),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("rf-default".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res1.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(res1.generation_receipt.unwrap().attempts_used, 1);
+
+    let s2 = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "JSON mode 400 fallback test.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let res2 = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s2.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::Contract),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("rf-fallback".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res2.outcome, PlanningSessionOutcome::Staged);
+    let receipt2 = res2.generation_receipt.unwrap();
+    assert_eq!(receipt2.attempts_used, 1);
+    assert!(!receipt2.repaired);
+
+    let reqs = captured_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let r0: serde_json::Value = serde_json::from_str(&reqs[0]).unwrap();
+    let r1: serde_json::Value = serde_json::from_str(&reqs[1]).unwrap();
+    let r2: serde_json::Value = serde_json::from_str(&reqs[2]).unwrap();
+    assert_eq!(r0["response_format"], json!({"type": "json_object"}));
+    assert_eq!(r1["response_format"], json!({"type": "json_object"}));
+    assert!(r2.get("response_format").is_none());
+    assert_eq!(handle.join().unwrap(), 3);
+}

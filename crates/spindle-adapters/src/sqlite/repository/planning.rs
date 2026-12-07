@@ -953,6 +953,18 @@ fn collect_ref_findings(
         Value::Object(m) if m.get("kind").and_then(Value::as_str) == Some("proposal_ref") => {
             let key = m.get("value").and_then(Value::as_str).unwrap_or("");
             if key.is_empty() || !available.contains_key(key) {
+                let mut repair_hint = format!(
+                    "Reference an output_ref declared in an accepted/staged parent proposal or an earlier operation in this artifact (available: {:?}).",
+                    available.keys().collect::<Vec<_>>()
+                );
+                if (path.starts_with("/schedule") || path.ends_with("/controlling_faction"))
+                    && let Some(exp) = expected
+                    && !available.values().any(|t| *t == exp)
+                {
+                    repair_hint.push_str(&format!(
+                        " No '{exp}' records exist at this planning level yet; omit this optional field/entry until a later level."
+                    ));
+                }
                 findings.push(PlanningFinding {
                     code: "unresolved_proposal_ref".to_string(),
                     severity: PlanningFindingSeverity::Blocking,
@@ -960,14 +972,22 @@ fn collect_ref_findings(
                     related_refs: vec![key.to_string()],
                     expected: expected.unwrap_or("valid proposal_ref").to_string(),
                     actual: format!("proposal_ref:{key}"),
-                    repair_hint: format!(
-                        "Reference an output_ref declared in an accepted/staged parent proposal or an earlier operation in this artifact (available: {:?}).",
-                        available.keys().collect::<Vec<_>>()
-                    ),
+                    repair_hint,
                 });
             } else if let Some(exp) = expected
                 && available.get(key) != Some(&exp)
             {
+                let mut repair_hint = format!(
+                    "Proposal reference '{key}' produces a '{}' record, but '{exp}' is required at {path}.",
+                    available.get(key).copied().unwrap_or("unknown")
+                );
+                if (path.starts_with("/schedule") || path.ends_with("/controlling_faction"))
+                    && !available.values().any(|t| *t == exp)
+                {
+                    repair_hint.push_str(&format!(
+                        " No '{exp}' records exist at this planning level yet; omit this optional field/entry until a later level."
+                    ));
+                }
                 findings.push(PlanningFinding {
                     code: "wrong_proposal_ref_type".to_string(),
                     severity: PlanningFindingSeverity::Blocking,
@@ -975,10 +995,7 @@ fn collect_ref_findings(
                     related_refs: vec![key.to_string()],
                     expected: exp.to_string(),
                     actual: available.get(key).copied().unwrap_or("unknown").to_string(),
-                    repair_hint: format!(
-                        "Proposal reference '{key}' produces a '{}' record, but '{exp}' is required at {path}.",
-                        available.get(key).copied().unwrap_or("unknown")
-                    ),
+                    repair_hint,
                 });
             }
         }
@@ -2044,7 +2061,7 @@ fn validate_stage_input_in_conn_excluding(
                 severity: PlanningFindingSeverity::Blocking,
                 path: format!("{item_path}/operation"),
                 related_refs: vec![item.output_ref.clone()],
-                expected: format!("valid operation for level {:?}", input.level),
+                expected: format!("valid operation for level '{}'", input.level.as_str()),
                 actual: msg,
                 repair_hint: "Emit only operations permitted at this planning level/scope, and keep reached_at/established_in_scene_id/scene_id null and delivered=false.".to_string(),
             });
@@ -2385,7 +2402,9 @@ fn validate_stage_input_in_conn_excluding(
                                         "{in_book}/{} milestones in book {book_no}",
                                         placements.len()
                                     ),
-                                    repair_hint: "Increase per_book_budget or move milestones to another book.".to_string(),
+                                    repair_hint: format!(
+                                        "Increase per_book_budget['{book_no}'] to at least the book's milestone share (1.0 if all milestones are in book {book_no}), move milestones to another book, or omit set_arc_pacing_constraints."
+                                    ),
                                 });
                             }
                         }
@@ -3411,14 +3430,14 @@ fn check_budget_in_conn(
     }
     if usage.model_calls.saturating_add(1) > budget.max_model_calls {
         return Err(format!(
-            "call ceiling reached ({}/{} model calls used)",
-            usage.model_calls, budget.max_model_calls
+            "call ceiling reached ({}/{} session-wide model calls used; PlanningBudget caps apply across the whole session — raise max_model_calls above {} or omit budget to keep the current session ceiling)",
+            usage.model_calls, budget.max_model_calls, usage.model_calls
         ));
     }
     let next_input = usage.input_tokens.saturating_add(estimated_input_tokens);
     if next_input > budget.max_input_tokens {
         return Err(format!(
-            "input token ceiling exceeded (need {}, max {})",
+            "session-wide input token ceiling exceeded (need {}, max {})",
             next_input, budget.max_input_tokens
         ));
     }
@@ -3426,7 +3445,7 @@ fn check_budget_in_conn(
     let next_output = usage.output_tokens.saturating_add(reserved_output);
     if next_output > budget.max_output_tokens {
         return Err(format!(
-            "output token ceiling cannot cover max_output_tokens_per_call (used {} + reserve {} > max {})",
+            "session-wide output token ceiling cannot cover max_output_tokens_per_call (used {} + reserve {} > max {})",
             usage.output_tokens, reserved_output, budget.max_output_tokens
         ));
     }
@@ -3434,7 +3453,7 @@ fn check_budget_in_conn(
     let next_total = usage.total_tokens.saturating_add(reserved_total);
     if next_total > budget.max_total_tokens {
         return Err(format!(
-            "total token ceiling cannot cover call (used {} + input {} + reserve {} > max {})",
+            "session-wide total token ceiling cannot cover call (used {} + input {} + reserve {} > max {})",
             usage.total_tokens, estimated_input_tokens, reserved_output, budget.max_total_tokens
         ));
     }

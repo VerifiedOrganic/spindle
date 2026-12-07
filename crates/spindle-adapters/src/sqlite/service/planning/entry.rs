@@ -654,10 +654,10 @@ impl SqliteSpindleService {
                 "The attempt needs an author decision before acceptance. Review the proposal and author_questions, then decide or regenerate.".to_string()
             }
             PlanningSessionOutcome::ModelOutputRejected => {
-                "The model output was rejected after the single allowed repair. Call planning_advance with action=repair_last_proposal and a new retry_key after adjusting the route or budget.".to_string()
+                "The model output was rejected after the single allowed repair. Retry with action=repair_last_proposal and a new retry_key (after adjusting the route/budget), or stage directly via host_request with action=stage_host_artifact.".to_string()
             }
             PlanningSessionOutcome::BudgetExhausted => {
-                "The planning budget is exhausted. Raise the session budget explicitly, then retry with a new retry_key.".to_string()
+                "The planning session budget is exhausted (caps apply across the whole session, not one call). Raise the session budget above current usage or omit budget to keep the stored ceiling, then retry with a new retry_key.".to_string()
             }
         };
         let session = self.get_planning_session(&session.id).await?;
