@@ -231,6 +231,43 @@ scene/keyword (broad checks must name the planted evidence and never count as
 type-present). The gap is the target for upcoming detector work, not a release
 gate. This mode leaves the baseline and first held-out corpus untouched.
 
+## Held-out-3 corpus
+
+`evals/continuity_held_out_3.py` is a third independently authored blind corpus
+(2 manuscripts, 56 planted contradictions) runnable via:
+
+```sh
+python3 evals/continuity_recall.py held-out-3
+```
+
+## Held-out-4 corpus
+
+`evals/continuity_held_out_4.py` (+ `evals/continuity_held_out_4_ground_truth.py`
+and `evals/continuity_held_out_4_errata.json`) adds a fourth blind 2-manuscript,
+16-chapter-per-manuscript benchmark (`56` frozen / `55` scored plants after one
+voicemail-before-death errata exclusion) with results recorded in
+`evals/results/continuity_recall_held_out_4.json` (`30/56` as frozen / `29/55`
+errata-corrected deterministic detection, `+1` localized semantic-on lift):
+
+```sh
+python3 evals/continuity_recall.py held-out-4
+```
+
+## Semantic continuity & candidate snapshots (`--semantic`, `semantic_eval.py`)
+
+`continuity_recall.py` accepts `--semantic off|shadow|on --agent-config PATH`
+(and `semantic_eval.py` drives `on` vs `shadow` passes across public corpora):
+
+```sh
+python3 evals/continuity_recall.py run --semantic shadow --agent-config /path/to/agents.toml --binary target/debug/spindle-mcp
+python3 evals/continuity_recall.py verify-accepted-prose --accepted-artifacts-dir /tmp/spindle-g/artifacts/artifacts --output /tmp/verify.json
+python3 evals/semantic_candidate_snapshots.py --binary target/debug/spindle-mcp
+```
+
+See [`evals/semantic_candidates/README.md`](semantic_candidates/README.md) for
+the 8 deterministic public candidate-selection snapshots (`baseline`, `held-out-72`,
+`held-out-2`, `held-out-3` × `control`/`planted`).
+
 ## Run
 
 ```sh
@@ -255,8 +292,10 @@ An explicit `--binary /path/to/spindle-mcp` or `--no-build` deliberately bypasse
 the build for a chosen artifact; freshness is then the caller's responsibility.
 The default uses Cargo's reported executable path, honoring build configuration
 without falling back to an old conventional path. `--no-build` honors
-`CARGO_TARGET_DIR`. CI runs `self-test` and the deterministic benchmark
-on every pull request.
+`CARGO_TARGET_DIR`. CI runs `self-test`, `continuity_recall.py`, and
+`continuity_recall.py held-out` (plus `anti_slop.py self-test|drift|report`,
+`prose_judge.py self-test`, `plan_judge.py self-test`, `profile_snapshot_probe.py`,
+`test_*.py`, and `console_antislop_timeline.cjs`) on every pull request.
 
 ---
 
@@ -265,7 +304,7 @@ on every pull request.
 `evals/prose_judge.py` (+ fixtures under `evals/prose_judge/`) evaluates pairwise
 prose quality across a fixed suite of 30 scene briefs (`PJ01`–`PJ30` in
 `evals/prose_judge/briefs.json`). The 30 briefs span six synthetic projects and
-six genres (`fantasy`, `comic fantasy`, `science fiction`, `noir mystery`,
+seven genres (`fantasy`, `comic fantasy`, `science fiction`, `noir mystery`,
 `political intrigue`, `progression fantasy`, `gothic horror`), three POV modes
 (`first_person`, `third_limited`, `close_third`), and five scene types (six
 briefs each: `action`, `dialogue-heavy`, `quiet-interior`, `reveal`,
@@ -396,6 +435,22 @@ python3 evals/prose_judge.py calibrate \
 `calibrate` reports raw agreement, non-tie directional agreement, Cohen's kappa
 between each judge (and panel consensus) and the human rater, the 3×3 confusion
 matrix, and candidate/tie preference drift relative to human labels.
+
+### Offline critic-quality replay (`evals/critic_quality.py`)
+
+`evals/critic_quality.py replay` replays the `critique_v1` critic, prior-draft
+revision, and internal acceptance judge over saved `PlainTextDraftArtifactV1`
+initial drafts from an earlier G loop run (without redrafting or running the
+full 3-family judge panel):
+
+```sh
+python3 evals/critic_quality.py replay \
+  --candidates /path/to/candidates_loop.json \
+  --config /path/to/agents.toml \
+  --db /path/to/eval.db \
+  --binary /path/to/spindle-tokenizer \
+  --out evals/results/drafting_critic_quality.json
+```
 
 ## What this kit does and does not establish
 

@@ -21,7 +21,7 @@ You build settings, institutions, and systems that shape conflict and constrain 
 ## Step 1: Audit Existing World Canon
 
 1. Call `set_active_project` once per session so subsequent calls inherit the active project and branch.
-2. Read `bible://world/overview`, `bible://locations`, `bible://factions`, `bible://rules`, and `bible://terms`.
+2. Read `bible://projects/{project_id}/locations`, `bible://projects/{project_id}/factions`, `bible://projects/{project_id}/world-rules`, and `bible://projects/{project_id}/terms`.
 3. Call `find_entity` and `get_entity` before creating rules, factions, or locations to avoid duplicate canon.
 4. Call `find_scenes_referencing` before and after major world changes to spot existing prose affected by the rule or setting.
 

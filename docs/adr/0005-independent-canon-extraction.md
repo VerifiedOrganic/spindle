@@ -1,6 +1,6 @@
 # ADR 0005: independent evidence-bound canon claims
 
-Status: proposed implementation, shadow contracts + append-only event store/reducers + calibrated policy/cutover + shared claim validators + layered memory (canon-memory PRs B–G).
+Status: Accepted & Implemented (PRs B–H landed on `main`, adding shadow extraction contracts, append-only event store/reducers, calibrated policy/cutover, shared claim validators, layered memory, and embedding index generations `V0056`; legacy cutover remains opt-in per project).
 
 ## Decision
 
@@ -59,10 +59,11 @@ loss. Neither agreement nor confidence overrides prior canon.
 
 No canonical facts, character state, knowledge, relationships, promises or events
 are written by extraction or comparison. Shadow reports must not be converted
-into unattended legacy write authority. PR C adds the append-only canon event
-store (`V0051`) and pure deterministic reducers (`spindle_core::canon::events`,
-`spindle_core::canon::reducer`), while legacy backfill, compatibility shadow
-reads, author ratification cutover and policy calibration remain later PRs.
+into unattended legacy write authority. PR C added the append-only canon event
+store (`V0051`) and pure deterministic reducers (`spindle_core::canon` exports),
+while PRs D–H subsequently landed legacy backfill, compatibility shadow reads,
+opt-in per-project cutover (`V0054`), policy calibration, claim validation,
+layered memory (`V0055`), and embedding index generations (`V0056`).
 Deaths, secret disclosures and promise payoffs never auto-ratify in v1.
 
 PR E adds the pure, versioned `spindle_core::canon::policy` evaluator and its

@@ -1,358 +1,190 @@
 # Spindle
 
-**Writing with GPT-6 Astra in Codex?** Follow the [Codex setup guide](docs/codex.md).
-It connects your existing book, installs the `$spindle` skill, and keeps Codex as
-the writer. Host drafting needs no Spindle API key.
+**A local-first story bible and autonomous authoring engine for long-form fiction.**
 
-For most authors, start with the generated `workflow-write` profile:
+Spindle gives your AI writing assistant persistent memory across characters, world rules, plot threads, and prose — so chapter 32 still remembers what happened in chapter 3, who holds the cursed sword, what facts changed along the way, and which promises to the reader are overdue.
 
-```bash
-SPINDLE_TOOL_PROFILE=workflow-write spindle-mcp
-```
+Everything lives in a project-local `.spindle/` workspace backed by SQLite on your machine. Manuscript, canon, revisions, and style anchors stay local; configured external model providers receive only the context needed for the calls you authorize through fail-closed content-rating gates.
 
-For planning and supervised multi-chapter runs, use `workflow-authoring` and load
-the `authoring-supervisor` skill. This smaller tool set covers planning, drafting,
-continuity, checkpoint review, recovery, and manuscript export. Run
-`spindle-mcp profiles` to list every generated workflow and specialist profile;
-see [profile selection](docs/tool-profiles.md) for details.
+**Using Codex?** Follow the [Codex setup guide](docs/codex.md) to connect your workspace, install the `$spindle` skill, and configure your preferred host model. Host drafting requires no external Spindle API key.
 
-To reach every model-facing workflow from one server, start with `full`:
-
-```bash
-SPINDLE_TOOL_PROFILE=full spindle-mcp
-```
-
-`full` exposes 177 model-facing tools: every tool declared by a model-facing
-skill or reference unit, including the union of every generated profile plus the
-continuity and canon units no smaller profile enables. It costs
-substantially more context: 177,847 input bytes (about 44,462 proxy tokens) and
-380,002 full bytes (about 95,001 proxy tokens) per connection.
-
-To switch a running server without reconnecting, call `use_profile` with
-`{"profile":"full"}`. It returns the new tool list and the server emits
-`notifications/tools/list_changed`, so capable clients refresh discovery. The
-switch is session-scoped and not persisted; out-of-profile calls stay denied,
-unknown names are rejected, and secondary proxies cannot expand beyond their
-primary. Prefer a smaller profile unless one session must cover everything.
-Unset still starts `workflow-write`; operator-only commands remain CLI-only.
-
-The legacy `authoring`, `write`, `minimal`, `import`, and `legacy-all` profile
-names were removed in 0.4.0. Select a generated workflow or specialist profile;
-unset defaults to `workflow-write`. Host AI prose should declare
-`authorship: "assistant"`; optional style learning uses subsequent human edits.
-
-**A story bible that keeps your novel consistent across hundreds of pages.**
-
-Spindle is a local-first writing companion for long-form fiction. It gives your
-AI writing assistant a persistent memory of your characters, world, plot
-threads, and prose — so the scene you draft in chapter 32 still knows what
-happened in chapter 3, who's holding the cursed sword, and which promises to
-the reader haven't paid off yet.
-
-The database and console run on your machine. Manuscript, canon and revisions
-are stored locally; configured model providers receive the context needed for
-the calls you make.
+---
 
 ## The problem Spindle solves
 
-Long manuscripts fall apart. A character's eye color drifts. A subplot you
-seeded in chapter 4 quietly evaporates. The magic system contradicts itself
-in act three. You revise a scene and lose the version you actually preferred.
-Your AI co-writer, however capable, only sees the window of text you paste in
-— it has no idea your protagonist's mother died eighty pages ago.
+Long manuscripts fall apart when an AI co-writer can only see a sliding window of pasted text:
 
-Spindle is the layer underneath your AI writing tool that fixes this. It
-holds the story bible, hands the model exactly the context it needs for the
-scene you're drafting, tracks what's already canon, and lets you branch and
-revise without losing earlier work.
+- A character's eye color or inventory count drifts across chapters.
+- Subplots seeded in chapter 4 quietly vanish by act three.
+- Revised drafts overwrite the version you actually liked.
+- Explicit or mature scenes collide with host safety filters or leak explicit material into general-rating prompts.
 
-## What you get
+Spindle sits underneath your AI client as the structured memory, deterministic continuity checker, branching revision ledger, and rating-cleared model router for novels and ongoing serial fiction.
 
-- **A story bible that remembers.** Characters, locations, factions, world
-  rules, relationships, timelines, themes, motifs, narrative promises — all
-  stored, queryable, and automatically surfaced when relevant.
-- **A drafting loop that hands your AI the right context.** Before each
-  scene, Spindle assembles a writing packet: the characters present, the
-  locations involved, the world rules that apply, the pacing directives, the
-  promises due to pay off, and recent chapter summaries.
-- **Branching and save points.** Try an alternate version of a chapter
-  without losing the original. Compare drafts. Restore earlier scene
-  versions. Branch the whole manuscript to explore "what if" rewrites.
-- **Continuity and consistency checks.** Catch contradictions before they
-  become rewrites. Run dual-persona editorial reviews. Search the bible for
-  every scene that references a given character, item, or rule.
-- **Import an existing manuscript.** Already have a draft? Spindle can
-  ingest it, extract characters and world canon, and pick up where you left
-  off.
-- **EPUB export.** Ship the finished book.
-
-## Long-running series
-
-The local `/console` brings together episodes, editorial work, thread history,
-manuscript reading and canon/plan decisions. Use `SPINDLE_HTTP_ADDR=127.0.0.1:8937`
-to serve it, then open `http://127.0.0.1:8937/console`.
-
-- `get_series_status` shows the contiguous release cursor and draft backlog.
-- `prepare_episode_release` → `release_episode` records a local immutable
-  chapter snapshot. Corrections append revisions; nothing is posted externally.
-- `read_episode` retains reader memory across runs and books, invalidating
-  outdated readings after manuscript, contract or model changes.
-- `get_editorial_queue` → `decide_editorial_item` turns reader concerns into
-  reviewed revision requests. Accepted work enters drafting guidance.
-- `get_model_usage` reports provider tokens, elapsed time and unknown usage.
-  Deep consistency checks expose explicit `audit_coverage` and paging.
-
-See [the implementation ledger](docs/serial-fiction-implementation.md) and
-[the comparison kit](evals/README.md). The **plot-architect** skill describes
-planning at series, arc and episode horizons.
-
-## Who it's for
-
-Fiction writers — especially novelists and serial authors — who use AI
-writing tools (Codex, Claude Code, Claude Desktop, or any MCP-aware client) and have
-hit the wall where the AI can't hold the whole story in its head. Spindle is
-the missing memory.
-
-LitRPG, progression fantasy, and other long-running serial fiction benefit
-the most, but Spindle is genre-agnostic.
+---
 
 ## Quickstart
 
-You'll need [Rust](https://rustup.rs/) installed.
+### 1. Install `spindle-mcp` (and optionally `spindle-harness`)
 
-1. **Clone and build Spindle:**
-   ```bash
-   git clone https://github.com/VerifiedOrganic/spindle
-   cd spindle
-   cargo build --release -p spindle-mcp
-   ```
+Download prebuilt release archives from [GitHub Releases](https://github.com/VerifiedOrganic/spindle/releases/latest) (Linux x86_64, macOS arm64/x86_64, Windows x86_64), or build from source with [Rust](https://rustup.rs/):
 
-2. **Initialize a local book workspace:**
-   Create a new folder for your book project, initialize a git repository, and run Spindle workspace initialization:
-   ```bash
-   mkdir my-book && cd my-book
-   git init
-   /path/to/spindle/target/release/spindle-mcp init
-   ```
-   This creates a project-local `.spindle/` folder with `config.toml`, `artifacts/`, and runtime directories; the server creates the SQLite database on first use. It also installs the Spindle entry skill globally for Codex in `~/.agents/skills/spindle/`.
+```bash
+git clone https://github.com/VerifiedOrganic/spindle
+cd spindle
+cargo build --release -p spindle-mcp -p spindle-harness
+```
 
-3. **Configure your MCP Client:**
-   For **Codex**, `init` has already installed the global skill. For an existing
-   book, use `/path/to/spindle/target/release/spindle-mcp init-codex` to install
-   it without creating a workspace. Add the server to `.codex/config.toml` as
-   shown in the [Codex guide](docs/codex.md), select GPT-6 Astra, and use `$spindle`.
+Binaries are written to `target/release/spindle-mcp` and `target/release/spindle-harness`.
 
-   Other MCP-capable clients can point at the same binary and book folder.
-   For **Claude Code**:
-   ```json
-   {
-     "mcpServers": {
-       "spindle": {
-         "command": "/path/to/spindle/target/release/spindle-mcp",
-         "cwd": "/path/to/my-book"
-       }
-     }
-   }
-   ```
+### 2. Initialize a book workspace
 
-4. **Start writing:**
-   Connect/use Spindle MCP from that folder with `SPINDLE_TOOL_PROFILE=workflow-write`
-   (or `workflow-authoring` for supervised runs), then start designing or writing.
-   Load the `authoring-supervisor` skill for the multi-chapter loop.
+Create a folder for your book, initialize Git (recommended for prose files and `prose_path` tracking), and initialize `.spindle/`:
 
-By default, Spindle resolves to the project-local `.spindle/` directory (climbing up parents to find it). A platform-global data directory is used as a fallback only when no `.spindle/` workspace exists. You can still set `SPINDLE_DATA_DIR` and `SPINDLE_CONFIG` to override this behavior.
+```bash
+mkdir my-book && cd my-book
+git init
+/path/to/spindle-mcp init
+```
 
+`spindle-mcp init` creates a project-local `.spindle/` directory (`config.toml`, `artifacts/`, `runtime/`, and `.spindle/.gitignore`; the SQLite database is created on first run) and installs the host-neutral `$spindle` entry skill globally for Codex (`~/.agents/skills/spindle/`).
+
+By default, Spindle walks upward from the working directory to find `.spindle/`, falling back to a platform data directory (`~/.local/share/spindle` on Linux, `~/Library/Application Support/spindle` on macOS) when none exists. Override at any time with `--data-dir` / `SPINDLE_DATA_DIR` and `--config` / `SPINDLE_CONFIG`. See [project-local workspaces](docs/project-local-workspaces.md).
+
+### 3. Connect your MCP client
+
+- **Codex:** See the [Codex setup guide](docs/codex.md). For an existing book without creating `.spindle/`, run `spindle-mcp init-codex`.
+- **Claude Code / generic stdio MCP (`.mcp.json`):**
+  ```json
+  {
+    "mcpServers": {
+      "spindle": {
+        "command": "/path/to/spindle-mcp",
+        "cwd": "/path/to/my-book",
+        "env": {
+          "SPINDLE_TOOL_PROFILE": "workflow-write"
+        }
+      }
+    }
+  }
+  ```
+- **Grok TUI:** Run the operator CLI command `spindle-mcp init-grok-skills` to install `~/.grok/skills/` adapters (`spindle` plus 9 core specialist workflows).
+- **HTTP mode + `/console`:** Set `SPINDLE_HTTP_ADDR=127.0.0.1:8787` to serve Streamable HTTP MCP at `/mcp`, run event streams at `/events`, health at `/health`, routing inspection at `/model-routes`, and the embedded operator console at `http://127.0.0.1:8787/console`. Non-loopback binds refuse to start unless `SPINDLE_HTTP_ALLOW_NONLOOPBACK=1`.
+
+---
+
+## Tool profiles & runtime switching
+
+MCP clients pay context budget per exposed tool schema. Spindle ships **12 generated profiles** (run `spindle-mcp profiles` to inspect enabled units and capabilities; see [tool profiles](docs/tool-profiles.md) for the full byte/token table):
+
+| Profile | Tools | Input bytes (~tok) | Purpose |
+|---|---:|---:|---|
+| `workflow-write` *(default)* | 48 | 67,455 (~16,864) | Interactive scene drafting, voice anchors, research packs, and new-book setup |
+| `workflow-authoring` | 80 | 100,957 (~25,240) | Scene writing plus autonomous supervisor orchestration and checkpoints |
+| `new-book` | 15 | 22,528 (~5,632) | Host-neutral premise-to-plan ratification gates |
+| `full` | 179 | 183,750 (~45,938) | Every model-facing skill & reference unit on one server (395,885 full bytes / ~98,972 proxy tokens) |
+
+Start with a focused profile (`SPINDLE_TOOL_PROFILE` unset defaults to `workflow-write`) and switch on demand without reconnecting by calling `use_profile` (for example `{"profile":"workflow-authoring"}` or `{"profile":"full"}`). `use_profile` is session-scoped, returns the updated tool list, and emits `notifications/tools/list_changed`.
+
+- The legacy pre-0.4.0 profiles (`authoring`, `write`, `minimal`, `import`, `legacy-all`) were removed in `0.4.0`.
+- Six operator maintenance commands (`configure-agents`, `test-agent`, `init-grok-skills`, `rebuild-search-index`, `backfill-scene-source-offsets`, `operator-delete-scene`) are CLI-only subcommands on `spindle-mcp` and are denied on model MCP transports.
+
+---
+
+## What you get
+
+### Story bible, evolving canon & branching
+- **Persistent canon:** Characters, locations, factions, religions, economies, terms, relationships, timelines, world rules, plot lines, themes, motifs, and narrative promises.
+- **Evolving `canonical_facts`:** Facts declare `scope: "invariant" | "evolving" | "conditional"` — mutable state (fuel counts, injuries, alliances, locations) automatically supersedes prior values on commit instead of colliding with earlier chapters.
+- **Branching and save points:** Explore alternate timelines or "what if" rewrites, compare versions, inspect diffs, and undo changes without losing prior drafts.
+- **Workspace prose commits (`commit_scene`):** Save long scenes cleanly from a workspace-relative UTF-8 file via `prose_path` (or inline `full_text`), atomically committing drafts, state deltas, beats, and optional chapter summaries.
+- **Manuscript import & EPUB export:** Ingest existing drafts with reviewable extraction and export finished books to EPUB.
+
+### Craft, voice anchors & genre engines
+- **Golden Voice Anchor Bank (V0059):** Save curated `narrator_voice`, `character_dialogue`, `action_rhythm`, `intimacy_chemistry`, `system_voice`, and `anti_example` excerpts (`save_voice_anchor` / `list_voice_anchors`) and inject up to 8,000 characters of rating-gated recent chapter prose into scene packets without voice drift or stylistic mimicry.
+- **Genre Craft Engines (`StyleIntent`) & Anti-Slop:** Tailored craft signals and deterministic checks across progression fantasy, LitRPG, sci-fi, explicit fiction, and webseries, including the 12-shelf anti-slop scanner (`save_scene_draft`) and rating-gated `StyleDirective::scan` signals (`fade_to_black_drift`, `litrpg_stat_wall`, `deflating_chapter_ending`) on `commit_scene`.
+- **LitRPG system UI blocks:** Pandoc-style fenced divs (`::: system-box`) or backtick code fences (` ```system-box`, `system-notification`, `system-pull`, `system-quest`, or `system`) render as styled XHTML `div` blocks in exported EPUBs.
+- **Dual-persona review & detached background checks:** Both `check_consistency` (`deep_check: true`) and `run_dual_persona_review` run as detached start-or-join background jobs (`status: "in_progress"` with `job_id`), applying genre-aware Target Reader lenses and preventing client timeouts.
+
+### Autonomous authoring supervisor & decoupled drafting (`0.4.2`)
+Once chapters are planned, the `authoring-supervisor` skill drives a SQLite-persisted loop (**draft → verify → revise → commit → mine → annotate → summarize → replan → checkpoint**) that resumes cleanly after any interruption:
+- **`draft_mode = "decoupled_prose"` (V0060):** Splits creative prose from bookkeeping — Pass 1 sends a `## DIRECTOR'S CARD` for pure UTF-8 prose generation on `draft` (with continuation stitching and hidden-reasoning guards), and Pass 2 runs structured extraction across rating-cleared `["extract", "mine", "draft"]` routes.
+- **In-run verification & revise:** Bounded `max_revise_attempts` (`0`–`2`) bounces continuity and craft warnings back to the drafter while scene context is hot.
+- **Canon mining & ratification:** `mining_policy = "propose_all"` stages evidence-quoted canon deltas (matching present cast with aliases and normalized quantities) for explicit review via `canon-steward`.
+- **Self-clearing checkpoints & living outline:** `checkpoint_policy` (`manual`, `auto_advisory`, `auto_strict`) coordinates deep consistency checks, sampled dual-persona reviews, cumulative `reader_memory` / rating-safe `open_questions`, and `[After Ch N]` `editorial_directives`; `replan_policy = "propose_all"` stages plan amendments when drafted reality diverges.
+
+See [authoring supervisor](docs/authoring-supervisor.md) and [agent configuration](docs/spindle-agent-config.md).
+
+### Fail-closed rating clearance & multi-model routing
+Bind specific routes (`draft`, `extract`, `mine`, `review`, `reader_sim`, `line_edit`, `replan`, `plan`, `outline`, `research`, `embedding`, `import_*`, `style_*`, `continuity_semantic`) to OpenAI-compatible HTTP providers (such as Venice AI for uncensored explicit drafting), local Ollama/llama.cpp endpoints, Anthropic, OpenRouter, or Grok CLI via `.spindle/config.toml` / `spindle.toml`:
+- **Strict rating gate:** All 7 `PROSE_BEARING_ROUTES` (`draft`, `mine`, `extract`, `line_edit`, `reader_sim`, `review`, `continuity_semantic`) enforce declared `ratings` (`general`, `teen`, `mature`, `explicit`). An `explicit` scene never reaches an uncleared model — routes fail closed instead of leaking prose, and explicit-capable prompts avoid cross-rating leakage back into general context.
+- **Per-route tuning:** Configure `reasoning_effort`, `extra_body` (e.g., provider-specific `disable_thinking` or sampling flags — values are never logged), `temperature`, `max_tokens`, and token-calibrated prompt budgets per route.
+
+### Long-running serial fiction & operator console
+In HTTP mode (`SPINDLE_HTTP_ADDR=127.0.0.1:8787`), `/console` serves a 7-pane workspace (`Series`, `Editorial`, `Threads`, `Runs`, `Manuscript`, `Canon queue`, `Plan queue`) driven live by run event streams (`GET /events`) and read-only `GET /console/api/*` endpoints, executing author ratification and release actions through guarded `POST /mcp` sessions:
+- `get_series_status`, `prepare_episode_release`, `release_episode` — local immutable chapter snapshots and revision tracking (nothing is published externally).
+- `read_episode` — cumulative reader simulation across runs and books with automatic invalidation on manuscript/contract/model edits.
+- `get_editorial_queue`, `decide_editorial_item` — turn reader concerns into reviewed revision directives.
+- `get_model_usage` — provider token, timing, and truncation accounting.
+
+---
 
 ## A first session
 
-A typical first session against a fresh Spindle install looks like this.
-Each step is a single instruction to your AI client — it makes the
-underlying tool calls for you.
+Each step is a short prompt to your MCP-connected AI assistant:
 
-1. **Create the project.** Spindle sets up the story bible and returns a
-   project id that becomes the default for the rest of the session.
-2. **Create a book and a chapter** you want to draft into.
-3. **Seed any canon you already know** — characters, locations, factions,
-   world rules. Spindle ships with `worldbuilder` and `character-creator`
-   skills that walk your AI through this conversationally.
-4. **Plan the chapter.** Sketch the scenes. Spindle returns scene slots you
-   can fill in any order.
-5. **Get scene context.** For the scene you want to draft, Spindle assembles
-   the writing packet: characters present, locations, relevant world rules,
-   pacing directives, narrative promises due, recent summaries.
-6. **Draft the prose** in your AI client using that context.
-7. **Save the draft.** Spindle stores the scene and returns an id you can
-   reference later.
-8. **Commit what the scene establishes** — character state updates,
-   canonical facts, relationship changes. This is what keeps chapter 32
-   consistent with chapter 3.
-9. **Annotate beats and save a chapter summary** so the next scene's
-   context stays tight.
+1. **Create the project** (sets up the story bible, Book 1, Chapter 1, and reader contract).
+2. **Design & plan** using `new-book`, `character-creator`, `worldbuilder`, and `plot-architect` (`planning_begin` / `planning_advance` / `planning_decide` stage premises, arcs, and chapter scene manifests).
+3. **Optionally seed voice anchors** with `save_voice_anchor` so scenes match your prose rhythm and avoid stylistic drift.
+4. **Prepare scene context** (`prepare_scene`) to assemble characters present, location/exit state, evolving facts, overdue promises, style directives, and recent prose.
+5. **Draft & commit atomically** — write prose into a workspace file and pass `prose_path` to `commit_scene` (with `authorship: "assistant"` for host AI prose, or a generation receipt for offloaded explicit routes), recording state updates, beats, and summaries in one transaction — or launch an autonomous `authoring-supervisor` run across a stretch of chapters.
 
-Drive that loop across chapters and Spindle keeps the story bible
-consistent.
+---
 
-## The authoring supervisor
+## Embedded skills (14)
 
-Once you've planned a stretch of chapters, the `authoring-supervisor` skill can
-run the whole editorial loop for you — one bounded step at a time, with the run
-state persisted in SQLite so it resumes cleanly after any interruption. The full
-spine is **draft → verify → revise → commit → mine → annotate → summarize →
-replan → checkpoint**, and everything past the classic draft/commit loop is
-opt-in per run, off by default:
+Spindle ships 14 domain skills accessible via `list_skills` / `get_skill` / `get_reference` and `bible://skills/*`:
 
-- **Canon mining** (`mining_policy`) turns each committed scene's prose into
-  *proposed* canon deltas — evidence-quoted, per-class change proposals you
-  ratify as a reviewed diff instead of hand-authoring bookkeeping. The
-  `canon-steward` skill runs that ratify queue.
-- **In-run verify/revise** (`max_revise_attempts`) runs deterministic
-  scene-scoped continuity checks right after a draft and bounces warnings back to
-  the drafter while the context is hot, instead of letting them pile up as
-  checkpoint debt.
-- **Self-clearing checkpoints** (`checkpoint_policy`) let the supervisor run the
-  deep consistency check, sampled dual-persona reviews, and a cumulative reader
-  simulation, then clear a clean checkpoint unattended — or block with the full
-  report otherwise. `manual` stays the default.
-- **A living outline** (`replan_policy`) compares what actually got drafted
-  against the not-yet-drafted chapters' plans and stages plan amendments you
-  ratify — the outline chases the story, never the reverse.
+- `spindle` — host-neutral entry skill for project recovery, profile switching, and workflow routing
+- `new-book` — premise-to-plan ratification workflow before drafting starts
+- `bible-librarian` — story bible search, resource lookup, and spoiler-bounded exports
+- `authoring-supervisor` — autonomous multi-chapter drafting, verification, checkpoints, and living outlines
+- `scene-writer` — context packet assembly, decoupled/offloaded drafting, voice anchors, and scene commits
+- `character-creator` — character sheets, psychology, voice profiles, initial states, relationships, and arcs
+- `worldbuilder` — realms, locations, factions, religions, economies, quantities, calendars, world rules, and terms
+- `plot-architect` — plot lines, conflicts, themes, motifs, promises, pacing curves, and scene outlines
+- `continuity-editor` — deterministic consistency checks, fact lifecycle, and surgical continuity fixes
+- `canon-steward` — staged canon-delta and plan-amendment ratification queues
+- `editor` — developmental edits, dual-persona reviews, style profiles, and pre-publish EPUB checks
+- `revision-manager` — branches, Loom alternatives, save points, diffs, undo, and style learning
+- `researcher` — project-local research library, provenance, and normalized tag matching
+- `manuscript-importer` — multi-pass ingestion of existing prose with entity extraction
 
-Every model pass that touches your prose is dispatched through a single
-rating-clearance gate: a scene's prose is never sent to a model whose configured
-agent hasn't declared that scene's content rating — it skips honestly instead.
-Nothing machine-derived reaches your bible without an explicit ratification step.
+See [docs/README.md](docs/README.md) for the full documentation map, [docs/tool-profiles.md](docs/tool-profiles.md) for profile & tool counts (`spindle-mcp profiles`), and [docs/spindle-architecture.md](docs/spindle-architecture.md) for crate and data architecture.
 
-**Operator console.** In HTTP mode (`SPINDLE_HTTP_ADDR`), Spindle serves a
-single embedded page at `/console` for series releases, editorial work, thread
-history, run status, the compiled manuscript, and staged ratify queues. It follows
-a run's event journal live. Author decisions use the same guarded MCP tools as
-other clients; the `GET /console/api/*` endpoints remain read-only.
+---
 
-See [`docs/authoring-supervisor.md`](docs/authoring-supervisor.md) for the full
-flow.
+## Architecture & Contributing
 
-## Embedded skills
+Spindle is a 5-crate Rust workspace (`edition = "2024"`, SQLite persistence via `rusqlite` + `refinery` + `sqlite-vec`):
 
-Spindle ships writing skills your AI client can load directly:
+- `spindle-core` — pure domain types, validators, craft scanners, and DTOs
+- `spindle-skills` — compile-time embedded skills and generated MCP profiles
+- `spindle-adapters` — SQLite repositories, services, model routing, tokenization, and FTS/vector search
+- `spindle-harness` — resumable authoring-supervisor state machine, artifacts, and batch CLI
+- `spindle-mcp` — stdio/HTTP MCP server, operator CLI subcommands, and `/console`
 
-- `spindle` — Codex entry skill for project recovery, workflow selection, and host writing
-- `bible-librarian` — search and lookup across the story bible
-- `authoring-supervisor` — coordinate interactive drafting and checkpoint runs
-- `scene-writer` — draft prose with the right context
-- `researcher` — gather, summarize, and tag factual research ([docs/research-subsystem.md](docs/research-subsystem.md))
-- `character-creator` — build out a character
-- `worldbuilder` — develop locations, factions, rules, lore
-- `plot-architect` — structure, pacing, conflicts, narrative promises
-- `continuity-editor` — catch contradictions
-- `canon-steward` — ratify the canon deltas and plan amendments mined from drafted scenes
-- `revision-manager` — branch, compare, and revise
-- `editor` — developmental and line edits
-- `manuscript-importer` — ingest an existing draft
-
-For Codex users, `spindle-mcp init` and `spindle-mcp init-codex` install the
-`spindle` entry skill globally into `~/.agents/skills/spindle/`.
-`init-codex --target-dir /path/to/book` opts into project scope instead.
-The entry loads all specialist workflows from MCP on demand, keeping the
-skill-discovery list small.
-
-For Grok users, `init_grok_skills` installs the full skill set into
-`~/.grok/skills/`.
-
-## Features at a glance
-
-Spindle's MCP surface gives your AI client tools for:
-
-- **Project structure** — projects, books, chapters, scenes
-- **World and canon** — characters, locations, factions, religions,
-  economies, terms, relationships, world rules, voice profiles
-- **Plot tracking** — plot lines, conflicts, themes, motifs, narrative
-  promises, character arcs, timelines, temporal interventions
-- **Pacing and planning** — pacing configs and curves, arc constraints,
-  chapter and book outlines
-- **Drafting loop** — scene context assembly, draft persistence, scene
-  beats, summaries, commits
-- **Revision and branching** — branches, save points, scene versions,
-  alternatives, diffs, merges
-- **Analysis** — consistency checks, bible search, dual-persona editorial
-  review, canonical fact extraction
-- **Authoring supervisor** — resumable multi-chapter drafting runs with opt-in
-  canon mining, in-run verify/revise, self-clearing checkpoints, and a living
-  outline, plus a staged canon-delta / plan-amendment ratification flow
-- **Import** — full manuscript ingestion with entity extraction and bible
-  hydration
-- **Export** — EPUB output, bible export, preflight checks
-
-See [`docs/spindle-architecture.md`](docs/spindle-architecture.md) for the
-full tool reference.
-
-### LitRPG system blocks
-
-EPUB export recognizes system UI blocks in scene prose. Use either a
-pandoc-style fenced div or a backtick code fence whose info string names a
-system class (`system-box`, `system-notification`, `system-pull`,
-`system-quest`, or plain `system` as an alias for `system-box`):
-
-```text
-::: system-box                ```system-box
-STAGE CRED EARNED: +2.        STAGE CRED EARNED: +2.
-:::                           ```
-```
-
-Both render as styled XHTML `div` elements in exported EPUB files.
-
-## Going further
-
-- **Interactive Drafting Loop.** The `authoring-supervisor` skill drives an interactive, chat-native drafting run using SQLite-persisted states, automated checkpoints, and user feedback reviews. See [`docs/authoring-supervisor.md`](docs/authoring-supervisor.md).
-- **Batch drafting.** `spindle-harness` is an operator-driven tool for
-  unattended batch drafting with checkpointed editorial review and resumable
-  artifacts. See [`docs/spindle-harness-usage.md`](docs/spindle-harness-usage.md).
-- **Custom model routing.** Bind specific tasks (drafting, editing,
-  embeddings) to different models through `spindle.toml`. The embedding
-  route can use an OpenAI-compatible embedding model for higher-quality
-  Bible search. See [`docs/spindle-agent-config.md`](docs/spindle-agent-config.md).
-- **HTTP mode.** For multi-client or networked setups, run with
-  `SPINDLE_HTTP_ADDR=127.0.0.1:8787` to expose the streamable HTTP MCP
-  transport at `/mcp`, a run event stream at `/events`, and the read-only
-  operator console at `/console`. Currently experimental.
-
-## Under the hood
-
-Spindle is a single Rust binary that speaks the
-[Model Context Protocol](https://modelcontextprotocol.io/) over stdio (or
-optionally HTTP) to your AI client. All state lives in a local SQLite
-database. The workspace is split into:
-
-- `spindle-core` — shared models, contracts, public DTOs
-- `spindle-adapters` — SQLite persistence, repositories, services, model
-  routing, search and embeddings
-- `spindle-skills` — build-time embedding of repo-local skills
-- `spindle-mcp` — the MCP server, tools, and resources
-- `spindle-harness` — operator-driven batch drafting
-
-The architectural brief lives at
-[`docs/spindle-implementation-brief.md`](docs/spindle-implementation-brief.md).
-See [`docs/README.md`](docs/README.md) for the full docs map.
-
-## Build and contribute
+Common developer commands (see [CONTRIBUTING.md](CONTRIBUTING.md) and [`Makefile`](Makefile)):
 
 ```bash
-cargo fmt --all
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+make fmt-check
+make lint
+cargo test --workspace -- --skip authoring_supervisor_integration_flow
+python3 tools/profile_snapshot_probe.py
 ```
 
-Wall-clock performance regressions are gated out of the default suite. Run
-them explicitly when needed:
+Build the server binary used by the repository `.mcp.json` (`target/release/spindle-mcp`):
 
 ```bash
-cargo test -p spindle-core --features perf
-cargo test -p spindle-adapters --features perf
-```
-
-Build and run the MCP server binary (the repository `.mcp.json` points at
-`target/release/spindle-mcp` so MCP clients answer `initialize` immediately without blocking on compilation or the Cargo lock):
-
-```bash
-cargo build --release -p spindle-mcp
-./target/release/spindle-mcp
+cargo build --release -p spindle-mcp -p spindle-harness
 ```

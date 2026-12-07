@@ -1,6 +1,9 @@
 # Canon extraction, typed events, and layered memory
 
-Status: proposed Wave 2 / P2 design. **No implementation is included.**
+Status: **Implemented** (PRs A–H landed on `main`, including `V0051`, `V0054`,
+`V0055`, `V0056`; legacy cutover remains opt-in per project — historical design
+spec; see [`spindle-architecture.md`](spindle-architecture.md) and
+[`adr/0005-independent-canon-extraction.md`](adr/0005-independent-canon-extraction.md)).
 
 ## Scope and evidence
 
@@ -342,7 +345,7 @@ rating clearance for prose-bearing inputs, with secrets excluded from logs.
 
 ## 6. PR-sized delivery and acceptance
 
-These are future implementation PRs; this PR changes only this document. Preserve
+*(Historical delivery roadmap — PRs A–H have landed on `main`; legacy cutover remains opt-in per project.)* Preserve
 existing defaults until each cutover passes its gate. Coordinate public DTO seams
 with S/P1/P3/P4; do not combine their refactors with migrations.
 

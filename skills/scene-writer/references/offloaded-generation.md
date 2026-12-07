@@ -10,7 +10,9 @@ Load this reference when drafting `explicit` sexual prose, checking `bible://con
 2. **Check route configuration**: Read `bible://config/routing` to confirm a `draft` rule with `rating: "explicit"` exists, and inspect `list_agents` to verify an agent declares `ratings` covering `"explicit"`. If no explicit route is configured when the author expects offload, surface that configuration gap instead of silently falling back to a default model.
 3. **Generate via server route**: Call `continue_generation` with `route: "draft"` and `rating: "explicit"`. Keep the returned `generation_id` receipt; for continuations, the receipt tracks accumulated text (`prior_output + output`).
 4. **Revise explicit prose**: For continuity, voice, or style edits inside explicit prose, call `revise_generation` with the source `generation_id` and edit instructions; it routes through the explicit-cleared draft agent and returns a new `generation_id`.
-5. **Save with receipt**: Pass the `generation_id` to `save_scene_draft`; Spindle persists the server-held generated text as the scene's `full_text`.
+5. **Commit or save with receipt**: Pass the `generation_receipt` / `generation_id` to `commit_scene` (with inline `full_text` or workspace-relative `prose_path`) for atomic scene + continuity writes, or to compatibility `save_scene_draft`; Spindle validates the cleared server receipt and records `agent:<id>` provenance.
+
+For OpenAI-compatible and Venice AI explicit-offload configuration (rating gates across all prose-bearing routes, `extra_body`, `disable_thinking`, `max_tokens`, and `decoupled_prose`), see `docs/spindle-agent-config.md`.
 
 ## 2. Prompt Strategy: Brief vs. Packed (`caller_should_send_brief`)
 
@@ -24,6 +26,7 @@ Every routing rule in `bible://config/routing` exposes `caller_should_send_brief
   - The model cannot fetch Bible state itself.
   - **Pre-pack** all required context in the prompt: chapter briefing, character snapshots and voice profiles, prior scene text or summaries, applicable world rules, and scene intent.
 
+<!-- tool: commit_scene -->
 <!-- tool: continue_generation -->
 <!-- tool: list_agents -->
 <!-- tool: revise_generation -->

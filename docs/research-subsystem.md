@@ -37,8 +37,8 @@ id = "explicit-research"
 name = "Explicit/adult factual research model"
 provider = "grok-cli"
 endpoint = "grok"
-model = "grok-build"
-ratings = ["safe", "mature", "explicit"]
+model = "example-grok-model"
+ratings = ["general", "teen", "mature", "explicit"]
 agent_profile = "spindle-researcher"
 
 [[routing]]
@@ -71,11 +71,23 @@ Below are practical research queries for a historical fiction project set in 197
   - **Note:** "Showgirl entertainment in the 1970s transitioned to include both topless show performances and family-friendly spectacles, separated by strict venue/gaming room zoning."
   - **Claim:** "Topless showgirl revues in 1970s Las Vegas were restricted by municipal zoning to adult-only theater spaces." (tags: `explicit`, `adult`)
 
-## Subsystem Tools
+## Subsystem Tools (9) & Resources
 
-1. **`research_query`**: routes prompts to `route = "research"`, parses structured JSON summaries/sources/notes/claims, validates explicit boundaries, and durably persists findings.
-2. **`research_ingest_report`**: takes a text-based research report, parses it via the model, and creates structured SQLite records.
-3. **`research_plan_for_scene`**: inspects a scene, compares its required tags against the SQLite library, suggests query strings, and determines if drafting should block with `await_research`.
+1. **`research_add_source`**: register a factual source record (title, author, publisher, URL, bibliographic notes, tags).
+2. **`research_add_note`**: store curated factual notes linked to sources and tags.
+3. **`research_add_claim`**: record structured claims with provenance and confidence (`verified` | `unverified`, etc.).
+4. **`research_search`**: splits multi-word queries into lowercase alphanumeric terms (treating `-` and `_` as word separators and stripping internal apostrophes so `supply-lines`, `supply_lines`, and `supply lines` match identically), searches across source `title`, `author`, `publisher`, note text, claim text, and tags, and ranks results by distinct matched terms; optional tag filters match normalized tags.
+5. **`research_query`**: dispatches prompts to `route = "research"`, parses structured JSON sources/notes/claims **fail-closed** (malformed/unparseable output fails cleanly with zero DB writes rather than storing partial junk), enforces `source_policy` (`require_sources` vs `allow_unsourced_leads`), and enforces explicit boundaries.
+6. **`research_ingest_report`**: parses an operator-supplied text report into structured SQLite sources/notes/claims.
+7. **`research_plan_for_scene`**: compares scene `research_tags` against the library (`missing_tags` currently uses case-folded exact tag equality) and indicates whether drafting blocks with `await_research`.
+8. **`research_pack_for_scene`**: gathers normalized-tag-matched sources, notes, and claims into a scene research pack.
+9. **`research_usage_for_scene`**: inspects which research claims and sources were surfaced for a scene.
+
+Read-only MCP resources: `bible://projects/{project_id}/research`,
+`bible://projects/{project_id}/research/tags`,
+`bible://projects/{project_id}/research/usage`,
+`bible://projects/{project_id}/research/usage/{scene_id}`, and
+`bible://projects/{project_id}/research-log/{offset}/{limit}`.
 
 Every `research_query` prompt includes a mandatory fiction-research safety
 frame: the request is factual research for a fictional book project, intended

@@ -1,7 +1,11 @@
 # Drafting packets and critique-driven revision (P1)
 
-Status: staged implementation. Legacy remains the public default; release
-gates have not passed. See the implementation status sections below.
+Status: staged implementation (PRs 1–9 landed for `DraftingPacketV1` / opt-in
+`critique_v1`; `EditorialPolicy::Legacy` remains the public default; release
+gates have not passed. For autonomous authoring runs, `draft_mode = "decoupled_prose"`
+(`V0060`) and `VoiceAnchor` (`V0059`) also ship alongside P1 — see
+[`authoring-supervisor.md`](authoring-supervisor.md)). See the implementation
+status sections below.
 
 ## Evidence baseline and scope
 
@@ -380,7 +384,7 @@ judge selection cannot serve as evidence that its own decisions generalize.
 
 ## PR-sized implementation sequence and gates
 
-No implementation is included here. Each step lands independently behind the
+Each step below was designed to land independently behind the
 new opt-in policy. The shared release gate **G** is: frozen 30-brief suite across
 five scene types, at least three generation seeds, same model/settings across
 conditions; report tie-half candidate win rate with 95% bootstrap CI and outright

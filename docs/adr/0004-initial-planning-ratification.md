@@ -1,6 +1,6 @@
 # ADR 0004: initial planning is a separate ratification family
 
-Status: accepted for Phases A–E (contracts, staging, human-ratified apply, bounded route generation, validator/run integration, and the four MCP entry tools).
+Status: accepted for Phases A–F (contracts, staging, human-ratified apply, bounded route generation, validator/run integration, the four MCP entry tools, and evaluation harness).
 
 Initial planning may begin before a project exists. Store premise and intent
 hash in `planning_session`, generated operations in `planning_proposal`, and
@@ -25,11 +25,12 @@ Delegated application must be a second audited transition after staging, using
 output, passing validation, or selecting this profile in a prompt grants no
 permission. Holds and unresolved author decisions must block automation.
 
-Phase B enables human acceptance through the service-level apply path. There
-are still no MCP planning entry tools or creative model dispatches. All gates
-remain human; policy activation/delegation is not shipped by this foundation.
-The staging repository's decide method remains reject/supersede-only, so callers
-cannot bypass service preflight or the atomic operation boundary.
+Phase B enabled human acceptance through the service-level apply path (and
+Phases C–F subsequently added route generation, validation, the four MCP entry
+tools `planning_begin`/`advance`/`status`/`decide`, and `evals/plan_judge.py`
+as described below). The staging repository's decide method remains
+reject/supersede-only, so callers cannot bypass service preflight or the atomic
+operation boundary.
 
 The selected dependency closure first executes existing service paths in a
 rollback-only SQLite transaction. Valid input then applies sequentially, one

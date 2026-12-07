@@ -1,9 +1,11 @@
 # Tool surface and skill alignment (Wave 2 / P4)
 
-Status: accepted; implementation in progress. Baseline: `origin/main` at
+Status: **Implemented** (Phases 1–9 including R+1 landed; historical design spec —
+`#L...` line anchors in the body reflect pre-split layout; see
+[`tool-profiles.md`](tool-profiles.md), [`tool-migration-r.md`](tool-migration-r.md),
+and [`tool-surface-guards.md`](tool-surface-guards.md) for current figures).
+Original baseline: `origin/main` at
 `419f40be7378d8919ac89d28139496d06b7db935`, measured 2026-11-08.
-The measurements below are the original design baseline. Current implementation
-changes are tracked in the implementation checkpoints at the end.
 
 ## Decision and scope
 

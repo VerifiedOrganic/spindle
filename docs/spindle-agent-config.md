@@ -1,31 +1,31 @@
 # Spindle agent configuration
 
 This document describes the shipped model-agent configuration system. It covers
-how Spindle loads `spindle.toml`, how configured agents map onto the existing
-model routes, and which MCP tools and resources let you inspect or reload that
-state at runtime.
+how Spindle resolves `.spindle/config.toml` / `spindle.toml`, how configured
+agents map onto Spindle's model routes and rating gates, CLI operator
+commands (`configure-agents`, `test-agent`, `init-grok-skills`), and read-only
+MCP inspection (`list_agents` and `bible://config/*` resources).
 
 <!-- prettier-ignore -->
 > [!IMPORTANT]
-> This implementation configures the existing route-based model runtime. It
-> does not implement the older handoff pipeline concepts such as
-> `create_handoff`, `dispatch_handoff`, `submit_handoff_result`,
-> `merge_handoff`, or `compute_content_boundaries`.
+> This implementation configures the route-based model runtime. It does not use
+> legacy handoff concepts such as `create_handoff`, `dispatch_handoff`,
+> `submit_handoff_result`, `merge_handoff`, or `compute_content_boundaries`.
 
 ## What this system does
 
-Spindle already uses logical model routes such as `draft`, `review`,
-`import_extract`, `import_synthesize`, and `import_validate`. The new config
-system lets you replace the default local route bindings with named external or
-local HTTP agents without changing the rest of the service layer.
+Spindle uses logical model routes (`draft`, `extract`, `mine`, `review`,
+`reader_sim`, `line_edit`, `replan`, `plan`, `outline`, `research`,
+`embedding`, `import_*`, `style_*`, `continuity_semantic`) to separate model
+capabilities and content-rating boundaries cleanly without changing service
+logic.
 
-The current implementation lets you:
+The configuration system lets you:
 
-- define named agents in `spindle.toml`
-- assign shipped route names to those agents
-- reload the config at runtime with MCP
-- inspect sanitized agent and route state through MCP resources
-- test a configured agent through the same route machinery the server uses
+- define named agents (`[[agents]]`) and routes (`[[routing]]`) in `.spindle/config.toml` or `spindle.toml`
+- validate configs and test agents from the operator CLI (`spindle-mcp configure-agents`, `spindle-mcp test-agent`)
+- inspect sanitized agent and route state via `list_agents` and `bible://config/*` MCP resources
+- route explicit content strictly through fail-closed rating gates (for example Venice AI)
 
 When no config file exists, Spindle keeps the existing built-in local route
 defaults.
@@ -54,29 +54,42 @@ If none of those files exist, Spindle starts with the default built-in routes.
 
 ## Config shape
 
-The shipped parser currently supports `[[agents]]`, `[[routing]]`, optional
-`[health_check]` and `[deep_check]` tables, and an optional `[anti_slop]`
-overlay.
+Top-level settings support `route_import_to_explicit` (boolean, default
+`false`), `[[agents]]`, `[[routing]]`, optional `[health_check]` and
+`[deep_check]` tables, and an optional `[anti_slop]` overlay.
+
+> **Valid content ratings:** `KNOWN_RATINGS` is strictly `["general", "teen", "mature", "explicit"]` (ASCII lowercase). Never use `"safe"` — unknown ratings trigger a load-time lint warning and fail clearance for `general` and `teen` scenes.
 
 ```toml
+route_import_to_explicit = false
+
+[health_check]
+enabled = false      # default: false
+timeout_ms = 1500    # default: 1500 ms
+
+[deep_check]
+timeout_ms = 300000  # default: 300000 ms (5 min)
+
 [[agents]]
 id = "local-http"
 name = "Local HTTP model"
 provider = "openai-compatible"
 endpoint = "http://localhost:11434/v1"
-model = "mistral"
+model = "example-local-model"
 api_key_env = "OPENAI_API_KEY"
 max_context = 32000
-ratings = ["safe", "mature", "explicit"]
+ratings = ["general", "teen", "mature", "explicit"]
 quality_tier = "primary"
 capabilities = ["system_prompt"]
-notes = "Local or proxy OpenAI-compatible endpoint"
+notes = "Example local or proxy OpenAI-compatible endpoint"
 
 [[routing]]
 route = "draft"
 agent = "local-http"
 purpose = "scene drafting and alternative synthesis"
 system_prompt = "You are a fiction drafting agent."
+temperature = 0.8
+max_tokens = 8192
 
 [[routing]]
 route = "review"
@@ -115,6 +128,16 @@ soften = []
 promote_to_hard = []
 experimental_structural = false
 ```
+
+### Additional `[[routing]]` sampling & fallback fields
+
+In addition to `route`, `agent`, `rating`, `purpose`, `system_prompt`,
+`reasoning_effort`, and `extra_body`, any `[[routing]]` entry accepts:
+
+- `fallback` — optional backup agent ID (`[[agents]].id`)
+- `max_tokens` — max output tokens for completions on this route
+- `temperature` — sampling temperature (`0.0..=2.0`)
+- `top_p`, `seed`, `stop` (string array) — standard sampling controls
 
 `[anti_slop]` is a project overlay on the fiction shelf pack, not a new
 scanner. `disable` skips a shelf, `soften` keeps a hard shelf advisory, and
@@ -211,31 +234,39 @@ timeout_ms = 300000
 
 ## Route names
 
-The current runtime understands these route names:
+Spindle dispatches across **17 shipped routes** (9 built-in default entries plus
+8 specialized routes):
 
-- `draft`
-- `review`
-- `extract` (independent shadow extraction)
-- `research`
-- `embedding`
-- `import_extract`
-- `import_synthesize`
-- `import_validate`
-- `style_analyze`
-- `style_revise`
+- **7 `PROSE_BEARING_ROUTES` (strictly rating-gated):**
+  - `draft` — scene drafting, continuations, `draft_mode = "decoupled_prose"` Pass 1
+  - `extract` — independent shadow canon extraction & decoupled Pass-2 structured extraction
+  - `mine` — post-commit canon-delta mining (falls back to `review`)
+  - `line_edit` — targeted scene line editing
+  - `reader_sim` — cumulative reader simulation / `read_episode` (falls back to `review`)
+  - `review` — dual-persona reviews & model-backed deep consistency passes
+  - `continuity_semantic` — experimental semantic continuity judge
+- **2 `IMPORT_ROUTES` (exempt from rating gate; opt-in `route_import_to_explicit`):**
+  - `import_extract`, `import_synthesize`
+- **8 non-prose / setup / utility routes:**
+  - `import_validate`, `research`, `embedding`, `style_analyze`, `style_revise`,
+    `replan` (falls back to `review`), `plan`, `outline` (`plan`/`outline` fall back to `review` when allowed)
 
-`embedding` stays local by default, but it now switches through the same config
-path when you bind that route to an HTTP agent. Spindle uses the configured
-agent's OpenAI-compatible `POST /embeddings` endpoint for search indexing and
-query vectors, and it falls back to `token-hash-v1` when no `embedding` route
-is configured.
+For **`draft_mode = "decoupled_prose"`**, Pass-2 structured extraction resolves
+the first active non-local rating-cleared route in `["extract", "mine", "draft"]`.
+
+`embedding` stays local by default, but switches through the same config path
+when bound to an HTTP agent. Spindle uses the configured agent's
+OpenAI-compatible `POST /embeddings` endpoint for search indexing and query
+vectors, and falls back to `token-hash-v1` when no `embedding` route is
+configured.
 
 ## Independent extraction route (shadow integration)
 
-The optional `extract` route serves P2's implementation of P1's accepted-text
-Rust port. It receives exact accepted prose and bounded preceding ratified
-context in a fresh analysis call. Existing authoring tools keep their current
-behavior; this route does not activate a cutover or apply claims to canon.
+The optional `extract` route serves independent canonical fact extraction from
+accepted scene prose (and decoupled Pass-2 structured extraction). In
+independent shadow extraction mode it receives exact accepted prose and bounded
+preceding ratified context in a fresh analysis call without activating a canon
+cutover or writing unratified claims.
 
 Bind it to an HTTP agent whose declared ratings cover the scene:
 
@@ -243,22 +274,14 @@ Bind it to an HTTP agent whose declared ratings cover the scene:
 [[routing]]
 route = "extract"
 agent = "analysis-agent"
-max_tokens = 2000
+max_tokens = 4096
 ```
 
-V1 refuses agentic/CLI backends for this pass, caps configured output at 2,000
-tokens, makes one HTTP attempt, and bounds model work inside a 60-second response
-wait. Missing/uncleared routes, budget failures, timeouts, malformed/truncated
-reports and incomplete coverage stay explicit. The input byte guard is not a
-verified tokenizer or a measured cost guarantee. Host fallback uses the same
-claim/evidence schema and retains the original accepted prose and receipt.
-
-The Rust `IndependentCanonExtractor` takes a local cache directory. Frozen task
-IDs and request hashes prevent changed-input retries and repeated successful
-calls across restart. Successful reports are immutable; unknown coverage remains
-visible in their typed audit. An unresolved lock after a process crash reports
-recovery-needed and cannot be treated as completed extraction. Preserve the
-accepted artifact and verify no process owns the task before operator recovery.
+Independent shadow extraction refuses agentic/CLI backends, runs within a
+bounded HTTP response timeout, and records incomplete coverage or timeouts
+explicitly without losing accepted prose receipts. The Rust
+`IndependentCanonExtractor` takes a local cache directory and uses frozen task
+IDs and request hashes to keep reports immutable and restart-safe.
 
 ## Per-rating routing (explicit content offload)
 
@@ -273,15 +296,15 @@ id = "default-draft"
 name = "Default drafting model"
 provider = "openai-compatible"
 endpoint = "http://localhost:11434/v1"
-model = "mistral"
+model = "example-general-model"
 
 [[agents]]
 id = "uncensored"
 name = "Explicit-capable model"
 provider = "openai-compatible"
 endpoint = "http://localhost:11435/v1"
-model = "uncensored-large"
-ratings = ["safe", "mature", "explicit"]
+model = "example-uncensored-model"
+ratings = ["general", "teen", "mature", "explicit"]
 
 [[routing]]
 route = "draft"
@@ -311,29 +334,25 @@ Resolution order at request time:
    `rating` field).
 3. If neither exists for the requested route, the request errors.
 
-Scene drafting, continuations, research, and dual-persona review all forward
-their content rating to the router. That means explicit scenes can offload both
-drafting and review to explicit-capable backends while general review stays on
-the default reviewer.
+All prose-bearing paths forward their content rating to the router and verify
+the resolved agent declares that rating (fail closed):
 
-Server-side request paths that honor `rating` today:
-
-- `complete_generation` / scene drafting receipts.
-- `complete_continuation` (used by the public `continue_generation` MCP tool;
-  pass `rating: "explicit"` on `ContinueGenerationInput` to land continuations
-  on the explicit-capable agent).
-- `revise_generation`, which preserves the source receipt's rating.
-- `research_query`, which passes its optional `rating` to the `research` route.
-- `run_dual_persona_review`, which passes the saved scene `content_rating` to
-  the `review` route.
-- Any future request paths that flow through `ModelRouter::complete` and pass
-  `rating` on `ModelRequest`.
+- `complete_generation` / scene drafting receipts (`draft`)
+- `complete_continuation` (`continue_generation`, passing `rating: "explicit"` when explicit)
+- `revise_generation` and decoupled revise passes (preserving source receipt rating)
+- decoupled Pass-2 extraction (`extract` / `mine` / `draft`) & independent extraction (`extract`)
+- `mine_scene_canon` (`mine` / `review`)
+- `line_edit`
+- `reader_sim` / `read_episode` (`reader_sim` / `review`)
+- `run_dual_persona_review` & deep `check_consistency(deep_check: true)` tiers (`review`)
+- `prepare_semantic_continuity` / semantic continuity judge (`continuity_semantic`)
+- `research_query` (strict explicit override on `research`)
 
 Validation rules enforced by the loader:
 
-- An unknown rating value is rejected at config load time.
-- Two rules with the same `(route, rating)` pair are rejected.
-- Two default rules (both with no `rating`) for the same route are rejected.
+- An unknown rating value emits a load-time lint warning and fails clearance for `KNOWN_RATINGS` (`general`, `teen`, `mature`, `explicit`).
+- Distinct agents on the same `(route, rating)` pair are rejected; duplicate `(route, rating, agent)` triples emit a non-fatal lint warning.
+- Two conflicting default rules (with no `rating`) for the same route are rejected.
 
 Inspect the loaded rules through the `bible://config/routing` resource. The
 `rating` and `system_prompt` fields are surfaced on each rule when configured.
@@ -429,7 +448,7 @@ opt-in: a deliberately configured import chair is never overridden unless you se
 the flag. If no explicit-cleared agent is configured, import falls back to its
 default chair.
 
-As a nudge, `configure_agents` emits an advisory warning when an import route's
+As a nudge, `spindle-mcp configure-agents` emits an advisory warning when an import route's
 agent does **not** declare the `explicit` rating while another configured agent
 does — a heuristic sign that you work with explicit content somewhere but your
 import chair is not cleared for it. It is advisory, not an error: import routes
@@ -460,8 +479,8 @@ id = "explicit-research"
 name = "Explicit/adult factual research model"
 provider = "grok-cli"
 endpoint = "grok"
-model = "grok-build"
-ratings = ["safe", "mature", "explicit"]
+model = "example-grok-model"
+ratings = ["general", "teen", "mature", "explicit"]
 agent_profile = "spindle-researcher"
 
 [[routing]]
@@ -480,21 +499,26 @@ explicit research should never silently use the unrated research route.
 
 ## Startup behavior
 
-At startup, `spindle-mcp` now:
+At startup, `spindle-mcp`:
 
 1. resolves the config path
-2. loads `spindle.toml` if it exists
-3. validates agent IDs and route assignments
+2. loads `.spindle/config.toml` or `spindle.toml` if it exists
+3. validates agent IDs, ratings, and route assignments
 4. resolves API keys from `api_key_env`
-5. updates the in-memory `ModelRouter`
+5. populates the in-memory `ModelRouter`
 
-If config loading fails, startup fails with a configuration error. If the file
-is absent, Spindle falls back to the shipped local routes.
+If config loading fails, `spindle-mcp` logs a `tracing::error!` diagnostic,
+falls back to local stubs, and surfaces `config_error` on HTTP `/health` and
+`/events`. Always run `spindle-mcp configure-agents` after editing TOML configs
+and **restart** `spindle-mcp` for changes to take effect. If the config file
+is absent, Spindle uses the shipped local route stubs.
 
 ## Runtime behavior
 
-Configured generation routes use an OpenAI-compatible `POST /chat/completions`
-request. Spindle sends:
+Configured HTTP routes use OpenAI-compatible `POST /chat/completions` requests
+(`anthropic` uses `x-api-key` + `anthropic-version: 2023-06-01`, and
+`openrouter` adds `X-Title: Spindle`; unauthenticated localhost endpoints omit
+auth headers when `api_key_env` is unset). Spindle sends:
 
 - the configured model name
 - `system_prompt` as the system message when the routing rule sets it
@@ -505,13 +529,17 @@ request. Spindle sends:
 change request construction by itself; the actual field that controls the chat
 system message is `[[routing]].system_prompt`.
 
-For `route = "draft"` requests with `rating = "explicit"`, Spindle also appends
-a built-in explicit-rating drafting directive to the system message. The
-directive tells the external drafting model to keep requested adult sexual
-material on page, avoid fade-to-black/euphemized handling, and preserve consent,
-adult age, continuity, character voice, and story tone. Use
-`[[routing]].system_prompt` for project-specific taste and voice; the built-in
-directive is the default floor.
+For `rating = "explicit"` requests, Spindle also appends safety/craft floors to
+the system message:
+
+- On `route = "draft"`, Spindle appends the explicit-rating drafting directive
+  instructing the cleared model to keep requested adult sexual material on page,
+  avoid fade-to-black/euphemized handling, and preserve consent, adult age,
+  continuity, voice, and tone.
+- On the other six `PROSE_BEARING_ROUTES` (`mine`, `extract`, `line_edit`,
+  `reader_sim`, `review`, `continuity_semantic`), Spindle appends
+  `EXPLICIT_ANALYSIS_SYSTEM_APPENDIX` so explicit analytical passes stay clinical
+  and faithful to on-page text without spurious refusals.
 
 ## Grok CLI provider (`provider = "grok-cli"`)
 
@@ -543,8 +571,8 @@ pre-packed mega-prompt over the wire.
    }
    ```
 
-3. Recommended: run `init_grok_skills` so the
-   `bible://skills/scene-writer` (and friends) are installed as `~/.grok/skills/`
+3. Recommended: run the operator CLI command `spindle-mcp init-grok-skills` so the
+   `bible://skills/scene-writer` (and core specialist workflows) are installed as `~/.grok/skills/`
    adapters — grok's autoloader picks them up when the prompt looks
    spindle-flavored.
 
@@ -559,8 +587,8 @@ provider = "grok-cli"
 endpoint = "grok"
 # `model` is forwarded to grok via --model; leave it as your preferred grok
 # variant. The string is opaque to spindle.
-model = "grok-4"
-ratings = ["safe", "mature", "explicit"]
+model = "example-grok-model"
+ratings = ["general", "teen", "mature", "explicit"]
 # Grok-specific knobs (all optional; defaults shown in brackets):
 effort = "high"                           # → --effort  [unset]
 max_turns = 250                           # → --max-turns  [200]
@@ -742,41 +770,27 @@ minutes, and `0` disables the periodic refresh. Each heartbeat emits tracing
 logs summarizing checked/unhealthy agents and logs reachability transitions
 when a configured agent changes status.
 
-## MCP tools
+## CLI operator commands vs. MCP inspection (`list_agents`)
 
-The following tools are now implemented.
+`configure-agents`, `test-agent`, and `init-grok-skills` are **CLI-only**
+operator commands (`OPERATOR_ONLY_TOOLS` are hidden and denied on stdio/HTTP
+model transports). Config edits require restarting `spindle-mcp`.
 
-### `configure_agents`
+```bash
+# Validate .spindle/config.toml / spindle.toml and report advisories
+spindle-mcp configure-agents --json
 
-Reload the config file into the runtime router.
+# Send one smoke prompt through an agent or route (uses the server's routing/rating gate)
+spindle-mcp test-agent --agent local-http --route draft --rating general \
+  --prompt "Confirm you are reachable in one sentence."
 
-Input:
-
-```json
-{
-  "config_path": "/absolute/path/to/spindle.toml"
-}
+# Install Grok TUI skill adapters into ~/.grok/skills/
+spindle-mcp init-grok-skills
 ```
 
-If `config_path` is omitted, Spindle uses the normal config resolution order.
-
-### `list_agents`
-
-Return the sanitized configured agent list, including route assignments and
-status such as `active` or `missing_api_key`.
-
-### `test_agent`
-
-Run a short prompt through a configured agent using one of its assigned routes.
-
-Input:
-
-```json
-{
-  "agent_id": "local-http",
-  "test_prompt": "Write two short lines that confirm the model is reachable."
-}
-```
+On model-facing MCP transports, `list_agents` returns the sanitized configured
+agent list, route assignments, and key-resolution status (`active`,
+`missing_api_key`, etc.) without exposing secrets.
 
 ## MCP resources
 
@@ -816,7 +830,7 @@ The loader currently enforces these rules:
 
 - every agent must have a unique `id`
 - every agent must define `endpoint` and `model`
-- every routing rule must define a unique `route`
+- every routing rule must have a distinct `(route, rating)` when targeting different agents (duplicate `(route, rating, agent)` triples emit a non-fatal lint warning)
 - every routing rule must reference a known `agent`
 - every `fallback`, if present, must reference a known `agent`
 - `effort`, when set, must be one of `low | medium | high | xhigh | max`
@@ -870,14 +884,19 @@ The `style_analyze` and `style_revise` routes handle processing of user-provided
    - **External routing** (e.g., routing `style_analyze` to an external API provider like OpenAI or Anthropic): Chunks of the source corpus (up to `source_sample_word_budget`) will be sent over the network.
    - **Local routing**: To keep the corpus completely offline, route `style_analyze` to a locally running model provider (e.g., llama.cpp or Ollama on localhost) or use the local fallback.
 
-## Next steps
+## Environment variables reference
 
-Natural follow-up work, if you want to continue from here, is:
-
-1. add provider-specific diagnostics for embedding routes
-2. add MCP or SSE notifications for health-state transitions
-3. add per-route timeout, temperature, and token controls
-4. add persisted audit or status snapshots if runtime history becomes useful
+| Variable | Purpose |
+|---|---|
+| `SPINDLE_TOOL_PROFILE` | Startup profile name (`workflow-write` default when unset; see `spindle-mcp profiles`) |
+| `SPINDLE_DATA_DIR` | Override workspace/data directory (same as `--data-dir`) |
+| `SPINDLE_CONFIG` | Override TOML config path (same as `--config`) |
+| `SPINDLE_HTTP_ADDR` | Bind HTTP listener for `/mcp`, `/console`, `/events`, `/health`, `/model-routes` |
+| `SPINDLE_HTTP_ALLOW_NONLOOPBACK` | Set `"1"` to permit non-loopback `SPINDLE_HTTP_ADDR` binds |
+| `SPINDLE_HEALTH_CHECK_INTERVAL_MS` | Agent health heartbeat interval in ms (default `600000`; `0` disables) |
+| `SPINDLE_MODEL_CLI_COMMAND` | Legacy fallback binary for `provider = "cli"` agents without `endpoint` |
+| `SPINDLE_SLOW_TOOL_MS` | Slow-tool logging threshold in ms (default `1000`) |
+| `SPINDLE_PERF_LOG` | Set `"1"` to log elapsed time for every MCP tool call |
 
 ## Verified token counting for internal packet drafts
 
@@ -921,7 +940,7 @@ Spindle never downloads model files implicitly. After configuring the cleared
 
 ```sh
 cargo build -p spindle-adapters --bin spindle-tokenizer
-ai run OLLAMA_API_KEY -- target/debug/spindle-tokenizer calibrate spindle.toml usage.db draft general
+OLLAMA_API_KEY="your-key" target/debug/spindle-tokenizer calibrate spindle.toml usage.db draft general
 target/debug/spindle-tokenizer count spindle.toml draft general messages.json
 ```
 
@@ -969,13 +988,14 @@ counter contract (including responsibility for deployment window verification).
 Public legacy completions retain their existing transport. See [Ollama request options](https://github.com/ollama/ollama/blob/main/api/types.go)
 and [OpenAI compatibility limits](https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx).
 
-## Explicit offload via Venice
+## Explicit offload via Venice AI
 
-To keep explicit prose routes strictly off default non-explicit backends while
-letting non-explicit routes stay on your primary model, declare a Venice agent
-(with `ratings = ["general", "teen", "mature", "explicit"]`) and bind every
-prose-bearing route (`draft`, `mine`, `review`, `reader_sim`, `line_edit`) for
-`rating = "explicit"`:
+To keep explicit prose strictly off default non-explicit backends while letting
+non-explicit routes stay on your primary model, declare a Venice agent (with
+`ratings = ["general", "teen", "mature", "explicit"]`) and bind all seven
+`PROSE_BEARING_ROUTES` (`draft`, `mine`, `extract`, `line_edit`, `reader_sim`,
+`review`, `continuity_semantic`) for `rating = "explicit"` (model names below
+are illustrative — use your current Venice model IDs):
 
 ```toml
 [[agents]]
@@ -983,7 +1003,7 @@ id = "venice-explicit"
 name = "Venice Explicit Prose"
 provider = "openai-compatible"
 endpoint = "https://api.venice.ai/api/v1"
-model = "venice-uncensored"
+model = "example-venice-prose-model"
 api_key_env = "VENICE_API_KEY"
 max_context = 32768
 ratings = ["general", "teen", "mature", "explicit"]
@@ -995,31 +1015,55 @@ extra_body = { venice_parameters = { include_venice_system_prompt = false } }
 route = "draft"
 agent = "venice-explicit"
 rating = "explicit"
+max_tokens = 8192
 purpose = "explicit scene drafting"
+
+[[routing]]
+route = "extract"
+agent = "venice-explicit"
+rating = "explicit"
+max_tokens = 4096
+extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }
+purpose = "explicit structured extraction"
 
 [[routing]]
 route = "mine"
 agent = "venice-explicit"
 rating = "explicit"
+max_tokens = 4096
+extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }
 purpose = "explicit canon mining"
 
 [[routing]]
 route = "review"
 agent = "venice-explicit"
 rating = "explicit"
+max_tokens = 4096
+extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }
 purpose = "explicit scene review"
 
 [[routing]]
 route = "reader_sim"
 agent = "venice-explicit"
 rating = "explicit"
+max_tokens = 4096
+extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }
 purpose = "explicit reader simulation"
 
 [[routing]]
 route = "line_edit"
 agent = "venice-explicit"
 rating = "explicit"
+max_tokens = 8192
 purpose = "explicit line editing"
+
+[[routing]]
+route = "continuity_semantic"
+agent = "venice-explicit"
+rating = "explicit"
+max_tokens = 4096
+extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }
+purpose = "explicit semantic continuity evaluation"
 ```
 
 Spindle enforces rating clearance fail-closed at route resolution: explicit
@@ -1041,18 +1085,14 @@ autonomous drafting into two passes:
    non-explicit agents and failing closed when none clears), then extracts
    structured continuity changes while preserving Pass-1 prose across retries.
 
-Operators may optionally declare a dedicated explicit `route = "extract"` rule
-bound to `venice-explicit` (`rating = "explicit"`), or rely on fallback to explicit
-`mine` / `draft`.
-
 ### Venice Thinking Models & Output Budgets
 
-Venice reasoning/thinking models (such as `deepseek-v4-1-flash-1017-uncensored` and
-`glm-5-3-flash-uncensored`) count hidden reasoning tokens against `max_tokens`.
-If `max_tokens` is too small, a draft call can hit the cap before emitting visible
-prose, or a structured extraction call can truncate mid-JSON:
+Venice reasoning/thinking models count hidden reasoning tokens against
+`max_tokens`. If `max_tokens` is too small, a draft call can hit the cap before
+emitting visible prose, or a structured extraction call can truncate mid-JSON:
 
 - Set `max_tokens = 8192` (or higher) on prose-generation routes (`draft`, `line_edit`).
 - On structured JSON routes (`extract`, `mine`, `review`, `reader_sim`, `plan`,
-  `style_analyze`), set `max_tokens = 4096` and disable hidden thinking in Venice:
+  `style_analyze`, `continuity_semantic`), set `max_tokens = 4096` and disable
+  hidden thinking in Venice:
   `extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }`.

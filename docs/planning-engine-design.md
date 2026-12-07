@@ -1,12 +1,14 @@
 # Planning engine: staged intent to draftable manifests
 
-Status: **proposed design only** (Wave 2 / P3). No runtime behavior changes in
-this PR. Baseline: `origin/main` at
+Status: **Implemented** (Wave 2 / P3 Phases A–F landed on `main`, including `V0049`,
+`V0050`, `V0052`, `planning_begin`/`advance`/`status`/`decide`, `new-book`
+skill/profile, and `evals/plan_judge.py`; historical design spec). Baseline at
+authoring time: `origin/main` at
 `419f40be7378d8919ac89d28139496d06b7db935` (2026-11-08).
-All source citations below are `file:line` on that commit, with pinned GitHub
-links so the concurrent adapter split cannot move the evidence underneath this
-review. Statements about the proposed engine are requirements, not claims that
-it already exists. Estimates and release thresholds are proposed budgets.
+Pinned GitHub links below preserve that pre-split evidence baseline; see
+[`spindle-architecture.md`](spindle-architecture.md) and
+[`adr/0004-initial-planning-ratification.md`](adr/0004-initial-planning-ratification.md)
+for current shipped behavior.
 
 ## 1. Problem and code evidence
 

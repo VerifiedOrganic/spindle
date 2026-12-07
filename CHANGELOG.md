@@ -1,9 +1,36 @@
 # Changelog
 
-## 0.4.2 — 2026-11-13
+## 0.4.2 — 2026-12-06
 
 ### Added
 
+- **Golden Voice Anchor Bank (V0059):** `save_voice_anchor` and
+  `list_voice_anchors` persist branch-scoped prose exemplars across six anchor
+  kinds (`narrator_voice`, `character_dialogue`, `action_rhythm`,
+  `intimacy_chemistry`, `system_voice`, `anti_example`). Context assembly
+  prepends rating-cleared anchors into `voice_samples` and `scene_negatives`,
+  includes up to 8,000 characters of rating-gated `recent_chapter_prose`, and
+  adds narrative-first `drafting_packet_v1` output on `prepare_scene`.
+- **Two-pass decoupled autonomous drafting (V0060):** `authoring_start_run`
+  accepts `draft_mode = "decoupled_prose"` (alongside default
+  `"legacy_json"`), issuing a `## DIRECTOR'S CARD` prompt for pure UTF-8
+  prose on the `draft` route in Pass 1 and extracting structured canon/metadata
+  on the first cleared route in `["extract", "mine", "draft"]` in Pass 2, with
+  decoupled raw-UTF-8 revise loops.
+- **Genre Craft Engines (`StyleIntent`) & rating-gated drift checks:** Craft
+  directives and Target Reader lenses specialize for progression fantasy,
+  LitRPG, sci-fi, explicit fiction, and webseries; `StyleDirective::scan` adds
+  `fade_to_black_drift`, `litrpg_stat_wall`, and `deflating_chapter_ending`
+  signals gated appropriately by scene rating.
+- **Evolving canonical facts (`scope: "invariant" | "evolving" | "conditional"`):**
+  Mutable canonical facts automatically supersede older active facts for the
+  same key on `commit_scene` / `commit_scene_changes`; active evolving keys from
+  scene briefings guide Pass-2 extraction and commit updates.
+- **Cumulative series reader memory & live editorial memory:** `ReaderMemoryRecord`
+  tracks `open_questions` and sanitized `safe_open_questions` so unresolved
+  hooks can cross explicit-to-general rating boundaries without leaking explicit
+  details; live rating-gated `EditorialMemory` carries recent editorial context
+  into autonomous runs.
 - Per-route reasoning effort for OpenAI-compatible HTTP agents. A
   `[[routing]]` entry may set `reasoning_effort` (`none|low|medium|high|max`)
   and override the agent-level default, so one agent can draft at high effort
@@ -17,6 +44,29 @@
 
 ### Fixed
 
+- **Autonomous prose & extraction reliability:** Added `stitch_prose_fragments`
+  / continuation recovery, retry/fail-fast handling for empty responses
+  exhausted by hidden reasoning tokens, Pass-2 extraction continuation loops,
+  one-shot JSON repair retries that preserve Pass-1 prose, truthful
+  `has_canonical_facts` reporting, clause-scoped negation in explicit/style
+  intent parsing (including narrowed `wants_comedy` matching), named cast and
+  location rosters on scene artifacts, mandatory location transitions with
+  elided exit state, and returning-location sensory variation cues.
+- **Multi-chapter coherence & checkpoint hardening:** `[After Ch N]`
+  checkpoint-scoped `editorial_directives` deduplicate per checkpoint, strip
+  internal `auto-approved under ...` bookkeeping text from prompts, and guard
+  `run_auto_checkpoint` against accepting partial in-progress dual-persona
+  reviews (`sampled_review_in_progress`).
+- **Canon miner cast & quantity normalization:** `canon_mine` matches present
+  cast across full names, aliases, unique first/last name tokens (`>= 3` chars),
+  chapter POV, and planned scene cast; normalizes unambiguous cast placeholders
+  and multi-scheme legacy quantity deltas; and avoids duplicate entity creation
+  placeholders.
+- **Documentation & embedded skill fixes:** Overhauled `README.md`, `docs/`,
+  `CHANGELOG.md`, `CONTRIBUTING.md`, `CLAUDE.md`, `SECURITY.md`, and
+  `evals/README.md`, and fixed stale URIs/guidance in `skills/worldbuilder`,
+  `skills/plot-architect`, `skills/scene-writer/references/drafting-packets.md`,
+  and `skills/scene-writer/references/offloaded-generation.md`.
 - **`run_dual_persona_review` reports the current review, not the previous
   one.** After a scene revision the next call used to return `status: "stale"`,
   the old review id, and empty rounds while the new review job was still
@@ -101,8 +151,14 @@
 
 ### Upgrade notes
 
-- No new database migrations since 0.4.1. Back up `.spindle/` before upgrading,
-  as usual.
+- **Back up `.spindle/` before upgrading:** Migrations **V0059** (`voice_anchors`)
+  and **V0060** (`authoring_run_draft_mode`) run automatically on first start.
+- `full` now exposes **179 tools** (`workflow-write`: 48, `workflow-authoring`:
+  80, `style`: 44) following the addition of `save_voice_anchor` and
+  `list_voice_anchors`.
+- `authoring_start_run` defaults `draft_mode` to `"legacy_json"`; pass
+  `draft_mode: "decoupled_prose"` to enable two-pass director-card drafting
+  (recommended for Venice AI and other OpenAI-compatible uncensored routes).
 - `reasoning_effort` and `extra_body` are optional. Set them on an HTTP agent
   for an agent-wide default, or on a `[[routing]]` entry to override that route:
 

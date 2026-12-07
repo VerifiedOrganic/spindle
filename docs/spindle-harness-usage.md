@@ -1,8 +1,19 @@
 # Spindle Harness — Usage Guide
 
-This guide walks through every step of using `spindle-harness` to automate
-multi-chapter writing with editorial checkpoints. All examples use real command
-syntax and copy-pasteable JSON.
+This guide documents the `spindle-harness` CLI and harness state/seed format
+for multi-chapter writing with editorial checkpoints.
+
+> [!IMPORTANT]
+> **Use Authoring Supervisor for live MCP runs.** The primary way to drive
+> autonomous multi-chapter drafting (including `draft_mode = "decoupled_prose"`
+> and Venice explicit offload) is the MCP-native supervisor (`authoring_prepare_run`,
+> `authoring_start_run`, `authoring_execute_next`, `authoring_status`) described in
+> [`authoring-supervisor.md`](authoring-supervisor.md), which executes the harness
+> engine in-process inside `spindle-mcp`. Standalone `spindle-harness` CLI
+> `--execute-one` calls `test_agent` over external MCP, which `spindle-mcp` now
+> denies on external model transports (`OPERATOR_ONLY_TOOLS`); use the CLI for
+> seed validation, state inspection, offline checkpoint review, and verification
+> (`init`, `status`, `verify`, `review-checkpoint`, `resolve-scene-block`).
 
 ## Prerequisites
 
@@ -283,10 +294,13 @@ Save as `~/ledger-batch-2.seed.json`:
 | `range.end_chapter` | Yes | Last chapter to write |
 | `checkpoint_interval` | Yes | Run editorial review every N completed chapters |
 | `editorial_directives` | No | Standing instructions applied to every scene prompt |
+| `draft_mode` | No | `"legacy_json"` (default) or `"decoupled_prose"` (two-pass director-card drafting) |
 | `mining_policy` | No | Canon-mining policy (`disabled` or `propose_all`; omit or `disabled` to disable) |
 | `max_revise_attempts` | No | Bounded in-run verify/revise budget (`0`, `1`, or `2`; omit or `0` to disable) |
 | `checkpoint_policy` | No | Checkpoint review policy (`manual`, `auto_advisory`, or `auto_strict`; omit or `manual` for manual review) |
 | `replan_policy` | No | Living-outline replan policy (`disabled` or `propose_all`; omit or `disabled` to disable) |
+| `editorial` | No | Opt-in `EditorialRunConfig` for `critique_v1` controller runs |
+| `editorial_controller_path` | No | Path to host submission / controller payload when driving hybrid `critique_v1` |
 | `chapters[].chapter_number` | Yes | Must be contiguous within range, no gaps |
 | `chapters[].synopsis` | Yes | Must match the persisted `plan_chapter` synopsis if one exists |
 | `chapters[].pov_character_id` | No | POV character for the chapter |
@@ -296,6 +310,9 @@ Save as `~/ledger-batch-2.seed.json`:
 | `chapters[].scenes[].content_rating` | Yes | `general`, `teen`, `mature`, or `explicit` |
 | `chapters[].scenes[].tone` | No | Target tone (e.g. `tense`, `grim`, `hopeful`) |
 | `chapters[].scenes[].source_path` | No | Optional reference to source manuscript file |
+| `chapters[].scenes[].research_required` | No | Whether pre-draft research verification is required (`bool`) |
+| `chapters[].scenes[].research_tags` | No | Topic tags checked against the project research library |
+| `chapters[].scenes[].explicit_query` | No | Opt-in query hint when dispatching adult/explicit factual research |
 
 ---
 
@@ -316,7 +333,9 @@ cargo run -p spindle-harness -- init \
 
 ### With a Custom Data Directory
 
-If your Spindle data lives somewhere other than `~/.local/share/spindle`:
+When no `.spindle/` workspace exists in the current directory or ancestors,
+Spindle falls back to `~/.local/share/spindle` on Linux or
+`~/Library/Application Support/spindle` on macOS. To target a specific store:
 
 ```bash
 cargo run -p spindle-harness -- init \
@@ -393,52 +412,39 @@ registry; tokenless internal requests either use the startup profile or the
 secondary's declared profile. (External harnesses still connect via
 `--server-url`.)
 
-### Console (read-only operator console v1)
+### Operator Console (`/console` v2)
 
-When Spindle runs in HTTP mode, a read-only operator console is served at
-`/console` on the same listener. It is a single embedded HTML page (no build
-step, no external requests — nothing leaves localhost) and needs nothing beyond
-a browser.
+When Spindle runs in HTTP mode, an embedded operator console is served at
+`/console` on the same listener. It is a single embedded HTML page (`console.html`,
+zero build steps, zero external network dependencies — nothing leaves localhost)
+designed in [`../DESIGN.md`](../DESIGN.md).
 
 **Enable it** by starting the server with `SPINDLE_HTTP_ADDR` set to a localhost
-address, then open the console:
+address (non-loopback binds refuse unless `SPINDLE_HTTP_ALLOW_NONLOOPBACK=1`),
+then open `/console`:
 
 ```bash
 cargo build --release -p spindle-mcp
-SPINDLE_HTTP_ADDR=127.0.0.1:4321 ./target/release/spindle-mcp
+SPINDLE_HTTP_ADDR=127.0.0.1:8787 ./target/release/spindle-mcp
 # then browse to:
-open http://127.0.0.1:4321/console
+open http://127.0.0.1:8787/console
 ```
 
-**What v1 shows** (four panes):
+**Seven panes in Console v2:**
 
-- **Runs** — pick a project → the latest authoring run's chapter/scene/phase grid
-  (mine / verify / revise statuses, checkpoint states), plus a **live timeline**
-  that streams the run's event journal over SSE (`/events?topic=run:<id>`),
-  resuming automatically on reconnect and rendering any event kind — including
-  ones added in later phases — generically. Host-saved drafts show an
-  `anti_slop` summary (hard/soft counts and shelf IDs, no excerpts).
-- **Manuscript** — pick a project + book number → the compiled Markdown rendered
-  in a reading pane (via `compile_manuscript`; undrafted scenes are flagged).
-- **Canon queue** — the `staged` canon deltas awaiting ratification (class, scene
-  ref, confidence, evidence quote, payload). Read-only.
-- **Plan queue** — the `staged` plan amendments awaiting ratification (class,
-  target chapter, rationale, payload). Read-only.
+- **Series** — contiguous episode release cursor, draft backlog, `prepare_episode_release`, and immutable local `release_episode` actions.
+- **Editorial** — reader-simulation concerns queue (`get_editorial_queue`) and ratification (`decide_editorial_item`).
+- **Threads** — narrative promises × chapters, character arcs, plot lines, and motif density.
+- **Runs** — active authoring run chapter/scene/phase grid (`mine` / `verify` / `revise` / checkpoint status) plus a **live SSE timeline** streaming `/events?topic=run:<id>` (including `anti_slop` ID/count badges on saved drafts).
+- **Manuscript** — compiled book reading pane (`compile_manuscript`; undrafted scenes flagged).
+- **Canon queue** — `staged` canon deltas with evidence quotes and guarded `decide_canon_deltas` ratification.
+- **Plan queue** — `staged` living-outline plan amendments with rationale and guarded `decide_plan_amendments` ratification.
 
-**Read-only + security posture.** The console never mutates anything. Its data
-comes from localhost-only `GET /console/api/*` endpoints that call the service
-layer thinly (the browser cannot practically speak the `/mcp` streamable-HTTP
-transport's session handshake with zero dependencies, so these GET reads are the
-sanctioned fallback). It is localhost-bound and unauthenticated — the same trust
-context as your own terminal. Ratify staged deltas/amendments with
-`decide_canon_deltas` / `decide_plan_amendments` from that terminal; console
-actions arrive in v2.
-
-**v2 roadmap.** Actions (ratify/reject deltas and amendments, resolve blocked
-checkpoints) via the `POST /mcp` transport, the thread board (promises ×
-chapters, arcs, plot lines, motif density — deferred until a promise/arc list
-surface exists), and the SvelteKit packaging decision (the v1 single-file page
-is the owner-flagged interim choice).
+**Security & transport posture.** Read views query localhost-only `GET /console/api/*`
+endpoints (strictly read-only). State-changing operator decisions execute through
+the guarded Streamable HTTP `POST /mcp` transport using the same tool validation
+and rating boundaries as MCP clients. The server enforces localhost binding by
+default and checks browser origins on HTTP endpoints.
 
 ---
 
@@ -516,16 +522,20 @@ cargo run -p spindle-harness -- resume \
 
 ### What Happens Per Step
 
-The harness determines the next action automatically based on state:
+The harness state machine determines the next action automatically based on state:
 
 | State | Next Action | What It Does |
 |---|---|---|
-| Scene is `pending` | `DraftScene` | Calls `get_chapter_briefing` + `get_scene_context`, sends prompt to draft model, parses JSON output, calls `save_scene_draft` |
-| Scene is `draft_saved` | `CommitSceneChanges` | Calls `commit_scene_changes` with character states, facts, relationships from the artifact |
-| Scene is `changes_committed` | `AnnotateSceneBeats` | Calls `annotate_scene_beats` with beats from the artifact |
-| All scenes `beats_annotated` | `SaveChapterSummary` | Generates a summary prompt, sends to model, calls `save_summary` |
-| N chapters completed | `RunCheckpoint` | Runs `check_consistency`, samples scenes for later dual-persona review, reads pacing/promises, creates save point |
-| Checkpoint pending review | `AwaitCheckpointReview` | Refuses to continue until you review the checkpoint |
+| Research incomplete | `AwaitResearch` | Waits for scene `research_tags` / required sources before drafting |
+| Scene is `pending` | `DraftScene` | Assembles context/director card, drafts prose (`legacy_json` or two-pass `decoupled_prose`), saves scene draft |
+| `max_revise_attempts > 0` | `VerifyScene` / `ReviseScene` | Runs deterministic `SCENE_VERIFY_CHECKS` and bounces findings back to the drafter (up to 2 attempts) |
+| Scene is `draft_saved` | `CommitSceneChanges` | Applies state, evolving fact superseding, and relationship deltas |
+| `mining_policy = "propose_all"` | `MineScene` | Mines committed prose into staged canon deltas |
+| Scene is `changes_committed` | `AnnotateSceneBeats` | Persists structural beats from the scene artifact |
+| All scenes `beats_annotated` | `SaveChapterSummary` | Generates and persists chapter summary |
+| `replan_policy = "propose_all"` | `ReplanChapter` | Compares chapter reality against future plans and stages amendments |
+| N chapters completed | `RunCheckpoint` | Runs consistency audit, sampled dual-persona reviews, reader simulation (`auto_*`), and creates save point |
+| Checkpoint pending review | `AwaitCheckpointReview` | Pauses in `manual` mode (or on `auto_*` findings) until reviewed |
 
 ### Expected Output
 
@@ -646,7 +656,10 @@ The report contains:
 Run `check_consistency` with `deep_check: true` for the checkpoint range and
 record it with `authoring_record_checkpoint_audit` when using the MCP authoring
 supervisor. Run `run_dual_persona_review` with `rounds: 2` for each
-`sampled_scene_ids` entry, fix local findings before approval, then approve the
+`sampled_scene_ids` entry — both `check_consistency(deep_check=true)` and
+`run_dual_persona_review` run as detached start-or-join background jobs returning
+`status: "in_progress"` until complete (re-call with the same inputs to collect
+the finished result). Fix local findings before approval, then approve the
 checkpoint and optionally add new directives. Use `authoring_save_scene_draft`
 for host-written revisions so revised prose carries character states, canonical
 facts, relationship updates, beats, and continuity notes into the commit step:
@@ -862,11 +875,12 @@ spindle-harness verify --state STATE_PATH [--writeback] [transport flags]
 Determine next action and optionally execute it.
 
 ```bash
-spindle-harness resume --state STATE_PATH [--writeback] [--execute-one] [transport flags]
+spindle-harness resume --state STATE_PATH [--writeback] [--execute-one] [--host-submission PATH] [transport flags]
 ```
 
 - Without `--execute-one`: dry run showing the next action
-- With `--execute-one`: executes exactly one step, re-verifies, saves state
+- With `--execute-one`: executes step logic (`authoring_execute_next` in `spindle-mcp` is required for model-routed `--execute-one` steps because external `test_agent` MCP calls are CLI-restricted)
+- `--host-submission PATH`: supplies host draft/controller submission JSON when driving hybrid `critique_v1` runs
 - `--writeback`: allows state updates from reconciliation
 - Exit codes with `--execute-one`: `0` when a step executed and more work remains, `2` when the harness range is complete (`NextAction::Complete`), and `1` at checkpoints, blocks, or errors
 
@@ -996,10 +1010,12 @@ Options:
 2. Otherwise, delete the scene from Spindle and reset the scene phase in the
    state file to `pending` (requires hand-editing the state JSON)
 
-### Scene generation produces invalid JSON
+### Scene generation produces invalid JSON (or empty decoupled prose)
 
-The model output must be valid JSON matching the `GeneratedScenePackage`
-schema. If the model returns prose instead of JSON, or malformed JSON, the
-harness logs a `last_parse_error` in the scene artifact and fails. Check the
-artifact file to see the raw model output and the parse error. You may need to
-adjust your draft model's system prompt or use a more capable model.
+In `draft_mode = "legacy_json"`, model output must be valid JSON matching the
+`GeneratedScenePackage` schema. If a reasoning model wraps JSON in prose or
+truncates before valid output, check the artifact's `last_parse_error`, switch
+to `draft_mode = "decoupled_prose"` (which separates raw UTF-8 Pass-1 prose from
+Pass-2 extraction and includes a 1-shot JSON repair retry), and follow the
+`max_tokens` / `disable_thinking` tips in
+[`spindle-agent-config.md`](spindle-agent-config.md).

@@ -1,6 +1,6 @@
-# Writing with GPT-6 Astra in Codex
+# Writing with Codex
 
-Use GPT-6 Astra as the active model in the Codex app or CLI. Codex writes and
+Use your preferred writing model in the Codex app or CLI. Codex writes and
 revises the prose; Spindle supplies the story bible, context, validation, and
 persistent drafts. This host-writing path needs no OpenAI API key in Spindle.
 Spindle's optional internal model routes are separate from your Codex session.
@@ -29,7 +29,8 @@ Install the discoverable global skill (from any folder):
 
 Both `spindle-mcp init` and `spindle-mcp init-codex` install one `spindle` entry
 skill in `~/.agents/skills/spindle/`, available across book folders. It loads
-all twelve specialist workflows from the running MCP server as needed,
+all 13 specialist workflows (14 embedded skills total, including `new-book`)
+from the running MCP server as needed,
 including scene writing, authoring supervision, revision, canon stewardship,
 and research. One discovery entry keeps Spindle's startup footprint small.
 
@@ -67,7 +68,7 @@ settings. Replace the example paths with absolute paths. Project configuration
 is loaded for trusted projects; open/trust the book folder in Codex.
 
 ```toml
-model = "gpt-6-astra"
+# Optional: set your preferred Codex model and reasoning effort
 model_reasoning_effort = "high"
 
 [mcp_servers.spindle]
@@ -83,11 +84,18 @@ SPINDLE_TOOL_PROFILE = "workflow-write"
 # SPINDLE_CONFIG = "/absolute/path/to/existing/config.toml"
 ```
 
-The `workflow-write` profile covers the ordinary writing loop (use
-`workflow-authoring` for supervised multi-chapter runs), including character
-snapshots, knowledge updates, scene clocks, and the writer's saved position.
-Remove `SPINDLE_TOOL_PROFILE` when doing specialist imports or other work that
-requires the full toolbox.
+The `workflow-write` profile (48 tools — also the default when
+`SPINDLE_TOOL_PROFILE` is unset) covers the ordinary writing loop (use
+`workflow-authoring` with 80 tools for supervised multi-chapter runs), including
+voice anchors (`save_voice_anchor` / `list_voice_anchors`), character snapshots,
+knowledge updates, scene clocks, and the writer's saved position.
+
+When doing specialist imports, planning, or multi-workflow sessions, switch
+profiles live in the same MCP session without restarting by calling
+`use_profile` (for example `{"profile":"workflow-import"}` or
+`{"profile":"full"}` for all 179 model-facing tools), or set
+`SPINDLE_TOOL_PROFILE` explicitly to that profile name. Unsetting
+`SPINDLE_TOOL_PROFILE` starts `workflow-write`, not `full`.
 
 The native `codex mcp add` command is an alternative for registering a server in
 your user configuration. Bind its data path explicitly when it should always
@@ -102,12 +110,12 @@ codex mcp add spindle \
 
 Include `--env SPINDLE_CONFIG=...` as well if your existing setup uses it.
 
-Open the book folder in the Codex app, select **GPT-6 Astra**, and start a fresh
+Open the book folder in the Codex app, select your writing model, and start a fresh
 thread after changing MCP configuration. For the CLI:
 
 ```sh
 cd /absolute/path/to/my-book
-codex -m gpt-6-astra -c model_reasoning_effort=high
+codex -c model_reasoning_effort=high
 ```
 
 Use `/mcp` in the CLI to inspect the connection. If the skill has not appeared,
@@ -126,11 +134,13 @@ overrides before creating anything.
 
 ## Get the best writing from the workflow
 
-Give the book a concrete reader contract and a few accepted passages that show
+Give the book a concrete reader contract and a few accepted passages seeded via
+`save_voice_anchor` (or `list_voice_anchors` to inspect active anchors) that show
 the voice you want. Keep positive targets specific: narrative distance, humor,
 interiority, rhythm, dialogue, and what the reader should feel. The writing skill
-reads prior prose and available voice samples, then uses the scene's bounded
-context packet instead of loading an entire manuscript into every turn.
+uses `prepare_scene` / `get_scene_context` to assemble curated voice samples, up
+to 8,000 characters of rating-gated recent chapter prose, and a bounded context
+packet instead of loading an entire manuscript into every turn.
 
 Ask for a complete scene at a useful length and with a clear purpose. For example:
 “About 1,200 words, close third, past tense; she agrees to the bargain but hides
@@ -139,19 +149,27 @@ The updated craft guidance allows purposeful summary and quiet beats, keeps
 soft anti-slop findings advisory, and avoids forcing every paragraph through a
 stock bodily reaction.
 
-For multi-chapter runs, use `authoring-supervisor` in default **hybrid** mode.
-Codex responds to a host-draft step by writing the scene and saving it with
-`authoring_save_scene_draft`, including its continuity package. For standalone
-scenes it uses `save_scene_draft`. AI-written or AI-revised prose is always
-marked `authorship: "assistant"`.
+For standalone scenes, prefer writing long prose to a workspace-relative file
+and passing `prose_path` to `commit_scene` (which atomically saves the draft,
+state changes, beats, and optional chapter summary), or use legacy
+`save_scene_draft` + `commit_scene_changes`. For multi-chapter runs, use
+`authoring-supervisor` in default **hybrid** mode: Codex responds to a
+host-draft step by writing the scene and saving it with
+`authoring_save_scene_draft` (including its continuity package). AI-written or
+AI-revised prose is always marked `authorship: "assistant"`.
 
-Selecting Astra in Codex does **not** redirect `continue_generation`, internal
-reviews, reader simulation, or canon mining to Astra. Those use the agents in
-Spindle's configuration. Existing rating/receipt gates still apply. Inspect
-route availability before requesting those passes; empty local-stub results
-are not an independent model review. Ordinary host drafting can use
-deterministic consistency checks plus Codex's own editorial pass. Authoring
-runs retain their checkpoint requirements and must report unavailable coverage.
+Selecting your writing model in Codex does **not** redirect `continue_generation`,
+internal reviews, reader simulation, or canon mining to that host model. Those
+use the agents in Spindle's configuration (`spindle.toml` /
+`.spindle/config.toml`). Existing rating/receipt gates still apply — see
+[agent configuration](spindle-agent-config.md). Inspect route availability before
+requesting those passes; empty local-stub results are not an independent model
+review. Ordinary host drafting can use deterministic consistency checks plus
+Codex's own editorial pass. Note also that `check_consistency` (`deep_check: true`)
+and `run_dual_persona_review` run as detached start-or-join background jobs
+(`status: "in_progress"`) so long reviews do not hit `tool_timeout_sec = 180` —
+re-invoke the same call to collect the finished result. Authoring runs retain their
+checkpoint requirements and report unavailable coverage honestly.
 
 `high` reasoning is a starting configuration, not a measured prose-quality
 guarantee. Judge the result against your own accepted scenes. The existing
@@ -161,5 +179,3 @@ come from Codex because Spindle cannot see it.
 
 Setup follows the official [Codex MCP documentation](https://developers.openai.com/codex/mcp)
 and [skill discovery documentation](https://developers.openai.com/codex/skills).
-The writing guidance addresses the instruction-following, follow-through, and
-formatting behaviors described in [OpenAI's GPT-6 Astra guide](https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra.md#prompting-best-practices).

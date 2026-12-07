@@ -14,12 +14,13 @@ content-boundary, relationship, or author-intent decision.
 
 Unlike the traditional CLI-based `spindle-harness` which relies on external harness state files, the Authoring Supervisor persists run states directly in the SQLite database to facilitate robust resumes, state tracking, and integration with the MCP tool router.
 
-The tables defined in migration `V0007__authoring_runs.sql` are:
+The core tables defined in migration `V0007__authoring_runs.sql` (and extended across `V0010`, `V0025`–`V0030`, and `V0060`) are:
 
-1. **`authoring_run`**: Stores metadata for the overall multi-chapter drafting run, including the project, active branch, start/end chapters, checkpoint intervals, editorial directives, status, and timestamps.
+1. **`authoring_run`**: Stores metadata for the overall multi-chapter drafting run, including the project, active branch, start/end chapters, checkpoint intervals, policy flags (`mining_policy`, `max_revise_attempts`, `checkpoint_policy`, `replan_policy`, `draft_mode`), editorial directives, status, and timestamps.
 2. **`authoring_run_chapter`**: Tracks chapter-level progress, plans, synopses, POV character assignments, status, and summary artifacts.
-3. **`authoring_run_scene`**: Tracks scene-level progress, including the participating characters, location, content rating, phase (`pending`, `draft_saved`, `changes_committed`, `beats_annotated`), scene ID, and artifact paths.
-4. **`authoring_checkpoint`**: Tracks checkpoint ranges, statuses (`pending_review`, `reviewed`), and report artifact paths.
+3. **`authoring_run_scene`**: Tracks scene-level progress, including participating characters, location, content rating, phase (`pending`, `draft_saved`, `changes_committed`, `beats_annotated`, `redraft`), scene ID, verify/revise/mine tracking, and artifact paths.
+4. **`authoring_checkpoint`**: Tracks checkpoint ranges, statuses (`pending_review`, `reviewed`), auto-checkpoint verdicts, and report artifact paths.
+5. **`authoring_run_event`** (`V0027`): Append-only SSE observability journal recording transitions for `/events?topic=run:<id>`.
 
 ## MCP Tools Interface
 
@@ -27,14 +28,14 @@ The supervisor exposes 9 MCP tools through the `spindle-mcp` server:
 
 | Tool Name | Description | Key Input Fields | Key Output Fields |
 |---|---|---|---|
-| `authoring_prepare_run` | Verifies plans and resources are ready before drafting. | `project_id`, `book_number`, `start_chapter`, `end_chapter` | `ready_to_draft`, `missing_requirements` |
-| `authoring_start_run` | Initializes a new authoring run. | `project_id`, `book_number`, `start_chapter`, `end_chapter`, `checkpoint_interval`, `mining_policy` (optional; `disabled` default or `propose_all`), `max_revise_attempts` (optional; `0` default, `1` or `2` to enable in-run verify/revise), `checkpoint_policy` (optional; `manual` default, `auto_advisory` or `auto_strict` to self-clear checkpoints), `replan_policy` (optional; `disabled` default or `propose_all` to replan future plans after each chapter summary) | `run_id`, `status` |
-| `authoring_status` | Retrieves status and next actions of the active run. | `project_id`, `run_id` (optional) | `status`, `next_action`, `blocked_reason`, `chapters` |
+| `authoring_prepare_run` | Verifies plans and resources are ready before drafting. | `project_id`, `book_number`, `start_chapter`, `end_chapter` or `chapter_count`, optional `mining_policy`, `max_revise_attempts`, `checkpoint_policy`, `replan_policy` | `ready_to_draft`, `missing_requirements` |
+| `authoring_start_run` | Initializes a new authoring run. | `project_id`, `book_number`, `start_chapter`, `end_chapter` or `chapter_count`, `checkpoint_interval`, optional `mode` (`hybrid` default or `agent`), `draft_mode` (`legacy_json` default or `decoupled_prose`), `editorial_directives`, `mining_policy` (`disabled` \| `propose_all`), `max_revise_attempts` (`0`..`2`), `checkpoint_policy` (`manual` \| `auto_advisory` \| `auto_strict`), `replan_policy` (`disabled` \| `propose_all`) | `run_id`, `status` |
+| `authoring_status` | Retrieves status and next actions of the active run. | `project_id`, `run_id` (optional) | `status`, `next_action`, `blocked_reason`, `completed_chapter_count`, `total_chapter_count`, `checkpoint_state`, `checkpoint_reports`, `sampled_review_status`, `sampled_review_count`, `reader_sim_engagement`, `chapters` |
 | `authoring_execute_next` | Advances exactly one bounded drafting/commit/checkpoint action. Default mode is interactive/hybrid: non-explicit draft steps return host-draft instructions instead of calling the draft route. | `project_id`, `run_id`, `mode` (optional; use `"agent"` only for intentional full offload) | `run_id`, `executed_action`, `next_action`, `status` |
-| `authoring_save_scene_draft` | Saves host-drafted prose plus its required structured continuity package. Re-saving a scene in a chapter whose summary is already persisted invalidates that summary (row + artifact + `summary_saved`) so the pipeline regenerates it after the scene recommits. | `project_id`, `run_id`, scene placement, `full_text`, `summary`, `character_states`, `canonical_facts`, `relationship_updates`, `beats`, `continuity_notes` | `run_id`, `scene_id`, `scene_artifact_path`, `structured_update_count` |
+| `authoring_save_scene_draft` | Saves host-drafted prose plus its required structured continuity package. Re-saving a scene in a chapter whose summary is already persisted invalidates that summary (row + artifact + `summary_saved`) so the pipeline regenerates it after the scene recommits. | `project_id`, `run_id`, scene placement, `full_text`, `content_rating`, `authorship` (`"assistant"` for AI prose), `generation_id`, `summary`, `character_states`, `canonical_facts` (`scope`: `invariant` \| `evolving` \| `conditional`), `relationship_updates`, `beats`, `continuity_notes`, `knowledge_learned`, `research_*` | `run_id`, `scene_id`, `scene_artifact_path`, `structured_update_count` |
 | `authoring_record_checkpoint_audit` | Attaches the deep consistency result returned by a separate `check_consistency(deep_check=true)` call to a pending checkpoint. | `project_id`, `run_id`, `start_chapter`, `end_chapter`, `deep_consistency` | `run_id`, `status` |
-| `authoring_review_checkpoint` | Marks a checkpoint reviewed and appends directives to resume. | `project_id`, `run_id`, `start_chapter`, `end_chapter`, `directives` | `run_id`, `status` |
-| `authoring_resolve_block` | Clears a blocked scene after operator inspection and advances it to the next safe phase, or resets a poisoned scene to pending-draft with `target_phase: "redraft"`. Forward advances also apply to scenes in a run blocked at RUN level (reconcile findings) even when the scene itself carries no block; only a truly unblocked scene in an unblocked run is refused. | `project_id`, `run_id`, `chapter_number`, `scene_order`, `target_phase` | `run_id`, `status` |
+| `authoring_review_checkpoint` | Marks a checkpoint reviewed and appends `[After Ch N]` checkpoint-scoped directives to resume. | `project_id`, `run_id`, `start_chapter`, `end_chapter`, `directives` | `run_id`, `status` |
+| `authoring_resolve_block` | Clears a blocked scene after operator inspection and advances it to the next safe phase, or resets a poisoned scene to pending-draft with `target_phase: "redraft"`. Forward advances also apply to scenes in a run blocked at RUN level (reconcile findings) even when the scene itself carries no block; only a truly unblocked scene in an unblocked run is refused. | `project_id`, `run_id`, `chapter_number`, `scene_order`, `target_phase` (`pending`, `draft_saved`, `changes_committed`, `beats_annotated`, `redraft`) | `run_id`, `status` |
 | `authoring_cancel_run` | Pauses or cancels the active run without deleting progress. | `project_id`, `run_id` | `run_id`, `status` |
 
 Chapter plans are the source of truth for pre-draft scene requirements. Each
@@ -98,19 +99,24 @@ because the same `review` route serves the checkpoint's deep dual-persona pass.
 
 **Explicit-manual-fallback:** if a sampled scene's dual-persona review dispatch
 is rejected at the offload chokepoint because the `review` agent is not cleared
-for that scene's rating (e.g. a mid-run `configure_agents` change dropped
-explicit coverage), that scene is marked **pending-manual** and is dispatched
+for that scene's rating (for example after changing agent configuration and
+restarting the server), that scene is marked **pending-manual** and is dispatched
 nowhere else — its prose never reaches an uncleared model. The checkpoint then
 blocks listing exactly which scenes await manual review; the cleared scenes'
-reviews and the deep audit still completed and are recorded. `authoring_status`
-surfaces the outcome per checkpoint as `checkpoint_policy`, `auto_outcome`
-(`approved` | `blocked` | `manual`), and `pending_manual_scene_ids`. On approval
-the run journal emits `checkpoint_auto_approved` (start/end chapter, policy,
-finding counts); on a block it emits `checkpoint_blocked` (reason). A blocked
-auto-checkpoint stays `pending_review`, so the manual escape hatch
-(`authoring_review_checkpoint`) still clears it. There is no per-checkpoint
-model-cost ceiling in v1. Canon-steward ratification (`list_canon_deltas` /
-`decide_canon_deltas`) still happens between checkpoints regardless of policy.
+reviews and the deep audit still completed and are recorded. Checkpoint
+approval (both `authoring_review_checkpoint` and auto-approval) records
+`[After Ch N]` checkpoint-scoped `editorial_directives` deduplicated per
+checkpoint while stripping internal bookkeeping lines from downstream prompts.
+`authoring_status` surfaces the outcome per checkpoint as `checkpoint_policy`,
+`auto_outcome` (`approved` | `blocked` | `manual`), and `pending_manual_scene_ids`.
+Note that `run_auto_checkpoint` also guards against treating an `in_progress`
+1-round partial dual-persona review as complete (`sampled_review_in_progress`). On
+approval the run journal emits `checkpoint_auto_approved` (start/end chapter,
+policy, finding counts); on a block it emits `checkpoint_blocked` (reason). A
+blocked auto-checkpoint stays `pending_review`, so the manual escape hatch
+(`authoring_review_checkpoint`) still clears it. Canon-steward ratification
+(`list_canon_deltas` / `decide_canon_deltas`) still happens between checkpoints
+regardless of policy.
 
 ### Living outline (replan)
 
@@ -154,17 +160,51 @@ revert). A per-decision outcome (`applied` | `rejected` | `failed` |
 `not_reached`) is returned; a real write failure mid-batch stops honestly (earlier
 applies stay applied, the failing row stays staged).
 
-### Reader simulation
+### Decoupled prose drafting (`draft_mode = "decoupled_prose"`, V0060)
 
-Under an auto policy (only — v1 does not run reader-sim on the manual flow), the
+Passing `draft_mode: "decoupled_prose"` on `authoring_start_run` (default is
+`"legacy_json"`) separates creative writing from JSON extraction in automated/explicit
+runs:
+
+1. **Pass 1 (`draft` route):** Renders a `## DIRECTOR'S CARD` + narrative
+   drafting packet (`DraftingPacketV1`, mandatory location/exit transitions, and
+   curated Golden Voice Anchors from `save_voice_anchor` / `list_voice_anchors`)
+   and generates pure UTF-8 prose with fragment continuation stitching and
+   hidden-reasoning truncation detection.
+2. **Pass 2 (`["extract", "mine", "draft"]` ladder):** Dispatches to the first
+   active non-local route cleared for the scene's content rating to extract
+   structured continuity changes, evolving canonical facts
+   (`scope: "invariant" | "evolving" | "conditional"` — active evolving fact keys
+   from the briefing guide extraction and auto-supersede older active values on
+   commit), beats, and summaries, using a 1-shot JSON repair retry while preserving
+   Pass-1 prose across retries.
+3. **Decoupled revise loop:** When `max_revise_attempts > 0` finds warnings,
+   revisions receive raw prose + targeted findings rather than JSON wrappers.
+
+Host-written chapters can alternatively use `commit_scene` (with `prose_path`
+pointing at a workspace-relative UTF-8 file) or `authoring_save_scene_draft`
+while advancing the same run state.
+
+### Genre craft engines & reader simulation
+
+Spindle infers `StyleIntent` from the project's reader contract and chapter cues
+(progression fantasy, LitRPG, sci-fi, explicit fiction, webseries) to tailor
+dramatic fuel signals, `StyleDirective::scan` checks (including rating-gated
+`fade_to_black_drift`, `litrpg_stat_wall`, and `deflating_chapter_ending`), and
+Target Reader lenses in `run_dual_persona_review`.
+
+Under an auto policy (`auto_advisory` or `auto_strict`), the
 auto-checkpoint automation runs a **cumulative reader simulation** after the
 sampled dual-persona reviews and before the verdict. It reads the checkpoint
 range's chapters **in order, with memory**: a persona derived from the project's
 reader contract (promise + style notes + boundaries — "you are the reader this
 book promises…") reads each chapter's committed prose in spine order, reports its
 engagement (`high` | `steady` | `dipping`) and any craft concerns, and writes a
-self-contained set of cumulative notes that carry forward to the next chapter. So
-engagement drift ("chapter 13 retreads chapter 12") becomes visible.
+self-contained set of cumulative notes (plus rating-safe `open_questions` /
+`safe_open_questions` crossing explicit-to-general boundaries without leaking
+explicit details, alongside live rating-gated `EditorialMemory`) that carry
+forward to the next chapter. So engagement drift ("chapter 13 retreads chapter
+12") becomes visible.
 
 The reader's rolling memory lives in one `reader-sim-notes.json` per run (the run
 artifacts dir), carrying `updated_through_chapter`, the current `notes`, and a
@@ -216,14 +256,19 @@ graph TD
 ### Checkpoint Review Policy
 
 When a run reaches `await_checkpoint_review`, the supervisor should inspect the
-checkpoint report. If deep consistency is pending, run `check_consistency` for
-that chapter range with `deep_check: true`, then call
-`authoring_record_checkpoint_audit` with the returned structured payload. A deep
-call that returns `status: "in_progress"` is not a failure: call it again with
-the same project and scope to join or collect the job, and record only a
-`status: "complete"` payload. Then run any missing sampled dual-persona reviews
-with `rounds: 2`. The checkpoint cannot be closed until the deep audit is
-recorded and sampled reviews are current in the local database.
+checkpoint report. Both model-heavy checkpoint checks run as detached
+start-or-join background jobs:
+
+- Run `check_consistency` for the chapter range with `deep_check: true`, then
+  call `authoring_record_checkpoint_audit` with the returned structured payload.
+- Run any missing sampled `run_dual_persona_review` calls with `rounds: 2`.
+
+For either call, a response with `status: "in_progress"` (and `job_id`) is not a
+failure: re-call with the same project, scope, and inputs to join the running job
+or collect its finished result, and only treat or record a `status: "complete"`
+payload (checkpoint audits reject `in_progress` payloads). The checkpoint
+cannot be closed until the deep audit is recorded and sampled reviews are
+current in the local database.
 
 After the review:
 
@@ -258,8 +303,8 @@ the cached output forever. If you want to force a clean re-draft explicitly —
 e.g. after fixing agent config — call `authoring_resolve_block` with
 `target_phase: "redraft"`. That resets the scene to pending-draft (clearing the
 stored generation, deleting the stale scene artifact, and clearing verify state)
-so the next execute re-drafts it from scratch. The forward-advance phases
-(`draft_saved`, `changes_committed`, `beats_annotated`) are unchanged.
+so the next execute re-drafts it from scratch. The forward-advance phases (`pending`, `draft_saved`, `changes_committed`,
+`beats_annotated`) and reset phase (`redraft`) handle recovery cleanly.
 
 ### Draft Routing Semantics
 
@@ -282,21 +327,18 @@ asks for full offload.
 
 ### Explicit-content offload guarantee
 
-Every automated pass that carries scene prose — drafting, in-run revision,
-canon mining, and (once enabled) review/reader-sim automation — resolves its
-route through the single rating-gated chokepoint. A scene's prose is never
-dispatched to a model whose agent does not declare the scene's content rating.
-When a pass cannot serve a rating it **skips honestly** rather than downgrading:
-the mine step records `mine_status: "skipped"` naming the rating and emits a
-`pass_skipped` journal event; the run advances anyway (skips never block). The
-in-run verify step is deterministic (no model call), so it carries no leakage
-risk, and the journal carries ids/counts only — never prose. The checkpoint
-samples the last scene in the range, so an interleaved explicit scene is not
-routed to review by the default flow. This whole guarantee is pinned by an
-integration test that drives a `general` + `explicit` run whose `mine` route
-resolves only to a non-explicit agent and asserts, against a post-gate dispatch
-recorder, that no request containing the explicit scene's prose or brief ever
-reached the uncleared agent (evolution design §4).
+Every automated pass that carries scene prose — drafting, decoupled Pass-2
+extraction, in-run revision, canon mining, dual-persona review, and reader
+simulation — resolves its route through the single rating-gated chokepoint.
+A scene's prose is never dispatched to a model whose agent does not declare the
+scene's content rating. When a pass cannot serve a rating it **skips honestly**
+rather than downgrading: the mine step records `mine_status: "skipped"` naming
+the rating and emits a `pass_skipped` journal event; the run advances anyway
+(skips never block). The in-run verify step is deterministic (no model call), so
+it carries no leakage risk, and the journal carries ids/counts only — never
+prose. The checkpoint samples scenes safely, and an integration test pins this
+guarantee across mixed `general` + `explicit` runs so no request containing
+explicit prose or briefs ever reaches an uncleared agent (see [spindle-evolution-design.md](spindle-evolution-design.md)).
 
 The same rating-gated chokepoint now also covers the model-backed
 `check_consistency` deep tiers that carry scene prose — the intra-scene temporal
@@ -315,13 +357,12 @@ source of truth. A journaling error never fails a run step — it logs at `warn`
 and the run proceeds — so the journal is an honest-but-not-guaranteed-complete
 record.
 
-The kind vocabulary and payload shapes are a one-way door, fixed by
+The kind vocabulary and payload shapes are fixed by
 [ADR 0002](adr/0002-authoring-run-event-journal.md) (§D2 lists every kind and its
 payload keys). Payloads carry **ids, artifact paths, counts, and enums only —
 never prose, fact text, evidence, or model output** (ADR §D3.1), so the stream
 is safe to leave open on a shared screen. Consumers must ignore unknown kinds and
-unknown payload keys (additive-evolution rule, ADR §D3.2); the P3/P4 kinds in the
-ADR table are reserved and do not occur until those phases land.
+unknown payload keys (additive-evolution rule, ADR §D3.2).
 
 `scene_drafted` (host save) may include an additive `anti_slop` object:
 `hard_count`, `soft_count`, `hard_ids`, `soft_ids`. That is the scan summary
@@ -364,7 +405,7 @@ Product locks still apply: fiction-only; `said_bookism` stays soft unless
 `anti_slop.hard_count == 0`; rewrite-from-beats stays ≤1–2. Soft-on-save
 stays advisory even when a shelf is promoted. Chapter-scoped quotas roll
 across earlier scenes in the same chapter. Operator edits captured by
-style learning (V0031) may suppress kept excerpts as false positives.
+style learning (V0031 / V0045) may suppress kept excerpts as false positives.
 `experimental_structural` is off unless set. Scanner regression eval:
 `python3 evals/anti_slop.py self-test` (schema + drift) and
 `python3 evals/anti_slop.py regress`.
