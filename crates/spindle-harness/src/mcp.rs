@@ -39,8 +39,25 @@ pub enum TransportConfig {
     },
 }
 
+/// Why a client with model dispatch turned off refuses `test_agent`.
+pub const CLI_MODEL_STEP_UNAVAILABLE: &str = "this step needs a model call, which the standalone \
+spindle-harness CLI cannot make: spindle-mcp serves the operator-only test_agent tool only to its \
+own authoring supervisor. Draft, revise, and summarize through a supervisor run \
+(authoring_start_run, then authoring_execute_next); see the \"What the CLI can run\" section of \
+docs/spindle-harness-usage.md";
+
 pub struct McpHarnessClient {
     client: RunningService<RoleClient, ()>,
+    model_dispatch: bool,
+}
+
+/// Fail with [`CLI_MODEL_STEP_UNAVAILABLE`] when model dispatch is off.
+pub fn ensure_model_dispatch(allowed: bool) -> Result<()> {
+    if allowed {
+        Ok(())
+    } else {
+        anyhow::bail!(CLI_MODEL_STEP_UNAVAILABLE)
+    }
 }
 
 impl McpHarnessClient {
@@ -84,7 +101,24 @@ impl McpHarnessClient {
             }
         };
 
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            model_dispatch: true,
+        })
+    }
+
+    /// Refuse `test_agent` calls from this client instead of sending them.
+    ///
+    /// `spindle-mcp` denies the operator-only `test_agent` tool to every
+    /// external client and serves it only to its own authoring supervisor,
+    /// which connects with a server-issued internal token. The standalone
+    /// CLI therefore turns dispatch off, so a model step fails with
+    /// [`CLI_MODEL_STEP_UNAVAILABLE`] instead of `unknown tool: test_agent`.
+    /// Steps that make no model call (a draft whose package already exists,
+    /// the deterministic chapter-summary fallback) are unaffected.
+    pub fn without_model_dispatch(mut self) -> Self {
+        self.model_dispatch = false;
+        self
     }
 
     pub async fn project_snapshot(&self, state: &HarnessState) -> Result<ProjectSnapshot> {
@@ -337,6 +371,7 @@ impl McpHarnessClient {
     }
 
     pub async fn test_agent(&self, input: &TestAgentInput) -> Result<TestAgentOutput> {
+        ensure_model_dispatch(self.model_dispatch)?;
         self.call_tool("test_agent", input).await
     }
 
@@ -1022,5 +1057,22 @@ mod tests {
         )
         .expect_err("explicit extraction must fail closed when no route is cleared");
         assert!(err.to_string().contains("explicit"), "err: {err:#}");
+    }
+
+    #[test]
+    fn model_dispatch_guard_refuses_only_when_turned_off() {
+        assert!(ensure_model_dispatch(true).is_ok());
+        let err = ensure_model_dispatch(false).expect_err("CLI clients must refuse test_agent");
+        let message = err.to_string();
+        assert!(
+            message.contains("authoring_start_run"),
+            "message: {message}"
+        );
+        assert!(message.contains("test_agent"), "message: {message}");
+        // The chapter-summary step falls back to a deterministic summary only
+        // on rating-clearance errors; this refusal must not look like one.
+        let lowered = message.to_ascii_lowercase();
+        assert!(!lowered.contains("not cleared for rating"));
+        assert!(!lowered.contains("no model route resolves for `draft`"));
     }
 }
