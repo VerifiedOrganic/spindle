@@ -3420,6 +3420,13 @@ pub(crate) struct PlanningStagedCommitCandidate {
     pub fallback_host_request: PlanningHostRequest,
 }
 
+fn is_predispatch_noop(report: &PlanningAdvanceReport) -> bool {
+    matches!(
+        report.outcome,
+        PlanningSessionOutcome::BudgetExhausted | PlanningSessionOutcome::NeedsRoute
+    ) && report.generation_receipt.is_none()
+}
+
 fn check_budget_in_conn(
     budget: &PlanningBudget,
     usage: &PlanningBudgetUsage,
@@ -3428,33 +3435,41 @@ fn check_budget_in_conn(
     if budget.max_output_tokens_per_call == 0 {
         return Err("max_output_tokens_per_call is 0".to_string());
     }
-    if usage.model_calls.saturating_add(1) > budget.max_model_calls {
+    if let Some(max_model_calls) = budget.max_model_calls
+        && usage.model_calls.saturating_add(1) > max_model_calls
+    {
         return Err(format!(
-            "call ceiling reached ({}/{} session-wide model calls used; PlanningBudget caps apply across the whole session — raise max_model_calls above {} or omit budget to keep the current session ceiling)",
-            usage.model_calls, budget.max_model_calls, usage.model_calls
+            "call ceiling reached ({}/{} session-wide model calls used; PlanningBudget caps apply across the whole session — raise max_model_calls above {} or pass budget={{}} to clear caps)",
+            usage.model_calls, max_model_calls, usage.model_calls
         ));
     }
     let next_input = usage.input_tokens.saturating_add(estimated_input_tokens);
-    if next_input > budget.max_input_tokens {
+    if let Some(max_input_tokens) = budget.max_input_tokens
+        && next_input > max_input_tokens
+    {
         return Err(format!(
-            "session-wide input token ceiling exceeded (need {}, max {})",
-            next_input, budget.max_input_tokens
+            "session-wide input token ceiling exceeded (need {}, max {}; raise max_input_tokens or pass budget={{}} to clear caps)",
+            next_input, max_input_tokens
         ));
     }
     let reserved_output = u64::from(budget.max_output_tokens_per_call);
     let next_output = usage.output_tokens.saturating_add(reserved_output);
-    if next_output > budget.max_output_tokens {
+    if let Some(max_output_tokens) = budget.max_output_tokens
+        && next_output > max_output_tokens
+    {
         return Err(format!(
-            "session-wide output token ceiling cannot cover max_output_tokens_per_call (used {} + reserve {} > max {})",
-            usage.output_tokens, reserved_output, budget.max_output_tokens
+            "session-wide output token ceiling cannot cover max_output_tokens_per_call (used {} + reserve {} > max {}; raise max_output_tokens or pass budget={{}} to clear caps)",
+            usage.output_tokens, reserved_output, max_output_tokens
         ));
     }
     let reserved_total = estimated_input_tokens.saturating_add(reserved_output);
     let next_total = usage.total_tokens.saturating_add(reserved_total);
-    if next_total > budget.max_total_tokens {
+    if let Some(max_total_tokens) = budget.max_total_tokens
+        && next_total > max_total_tokens
+    {
         return Err(format!(
-            "session-wide total token ceiling cannot cover call (used {} + input {} + reserve {} > max {})",
-            usage.total_tokens, estimated_input_tokens, reserved_output, budget.max_total_tokens
+            "session-wide total token ceiling cannot cover call (used {} + input {} + reserve {} > max {}; raise max_total_tokens or pass budget={{}} to clear caps)",
+            usage.total_tokens, estimated_input_tokens, reserved_output, max_total_tokens
         ));
     }
     let reserved_cost_usd = match (
@@ -4252,56 +4267,66 @@ impl Repository {
                         if let Some((existing_id, outcome, existing_token, lease_expires_at, data)) = existing {
                             if outcome != "in_progress" {
                                 let report: PlanningAdvanceReport = serde_json::from_str(&data)?;
-                                return Ok(PlanningAttemptClaim::Existing(Box::new(report)));
-                            }
-                            let lease_unexpired =
-                                lease_expires_at.is_none_or(|exp| now < exp);
-                            anyhow::ensure!(
-                                !(lease_unexpired && super::is_planning_attempt_lock_held(&db_path, existing_token.as_deref())?),
-                                "planning generation attempt for retry_key '{rk}' is already in progress"
-                            );
-                            let claim_token = mint_id("planning_claim");
-                            let active_guard = super::acquire_planning_attempt_lock(&db_path, &claim_token)?;
-                            let created_at = now;
-                            let next_lease = created_at + lease_ttl_micros;
-                            let recovered_report = PlanningAdvanceReport {
-                                attempt_id: existing_id.clone(),
-                                session_id: session_id.clone(),
-                                level: PlanningLevel::Contract,
-                                retry_key: retry_key.clone(),
-                                outcome: PlanningSessionOutcome::NeedsRoute,
-                                proposal: None,
-                                generation_receipt: None,
-                                findings: Vec::new(),
-                                author_questions: Vec::new(),
-                                host_request: None,
-                                route_problem: None,
-                                usage: s.usage.clone(),
-                                budget: s.budget.clone(),
-                                message: Some(
-                                    "generation attempt was interrupted before completion; any reserved call budget was retained"
-                                        .to_string(),
-                                ),
-                                created_at,
-                            };
-                            tx.execute(
-                                "UPDATE planning_generation_attempt SET claim_token=?2, lease_expires_at=?3, data=?4, created_at=?5 WHERE id=?1 AND outcome='in_progress'",
-                                rusqlite::params![
-                                    existing_id,
+                                if is_predispatch_noop(&report) {
+                                    // Pre-dispatch no-ops never called a model, so release any
+                                    // legacy retry_key lock and fall through to a fresh attempt.
+                                    tx.execute(
+                                        "UPDATE planning_generation_attempt SET retry_key=NULL WHERE id=?1",
+                                        [&existing_id],
+                                    )?;
+                                } else {
+                                    return Ok(PlanningAttemptClaim::Existing(Box::new(report)));
+                                }
+                            } else {
+                                let lease_unexpired =
+                                    lease_expires_at.is_none_or(|exp| now < exp);
+                                anyhow::ensure!(
+                                    !(lease_unexpired && super::is_planning_attempt_lock_held(&db_path, existing_token.as_deref())?),
+                                    "planning generation attempt for retry_key '{rk}' is already in progress"
+                                );
+                                let claim_token = mint_id("planning_claim");
+                                let active_guard = super::acquire_planning_attempt_lock(&db_path, &claim_token)?;
+                                let created_at = now;
+                                let next_lease = created_at + lease_ttl_micros;
+                                let recovered_report = PlanningAdvanceReport {
+                                    attempt_id: existing_id.clone(),
+                                    session_id: session_id.clone(),
+                                    level: PlanningLevel::Contract,
+                                    retry_key: retry_key.clone(),
+                                    outcome: PlanningSessionOutcome::NeedsRoute,
+                                    proposal: None,
+                                    generation_receipt: None,
+                                    findings: Vec::new(),
+                                    author_questions: Vec::new(),
+                                    host_request: None,
+                                    route_problem: None,
+                                    usage: s.usage.clone(),
+                                    budget: s.budget.clone(),
+                                    message: Some(
+                                        "generation attempt was interrupted before completion; any reserved call budget was retained"
+                                            .to_string(),
+                                    ),
+                                    created_at,
+                                };
+                                tx.execute(
+                                    "UPDATE planning_generation_attempt SET claim_token=?2, lease_expires_at=?3, data=?4, created_at=?5 WHERE id=?1 AND outcome='in_progress'",
+                                    rusqlite::params![
+                                        existing_id,
+                                        claim_token,
+                                        next_lease,
+                                        serde_json::to_string(&recovered_report)?,
+                                        created_at
+                                    ],
+                                )?;
+                                tx.commit()?;
+                                return Ok(PlanningAttemptClaim::Claimed {
+                                    attempt_id: existing_id,
                                     claim_token,
-                                    next_lease,
-                                    serde_json::to_string(&recovered_report)?,
-                                    created_at
-                                ],
-                            )?;
-                            tx.commit()?;
-                            return Ok(PlanningAttemptClaim::Claimed {
-                                attempt_id: existing_id,
-                                claim_token,
-                                active_guard,
-                                created_at,
-                                session: Box::new(s),
-                            });
+                                    active_guard,
+                                    created_at,
+                                    session: Box::new(s),
+                                });
+                            }
                         }
                     }
                     let attempt_id = mint_id("planning_generation_attempt");
@@ -4846,12 +4871,17 @@ impl Repository {
                         .as_str()
                         .unwrap_or("staged")
                         .to_string();
+                    let persisted_retry_key: Option<&str> = if is_predispatch_noop(&report) {
+                        None
+                    } else {
+                        report.retry_key.as_deref()
+                    };
                     let updated = tx.execute(
                         "UPDATE planning_generation_attempt SET level=?2, retry_key=?3, outcome=?4, proposal_id=?5, claim_token=NULL, lease_expires_at=NULL, data=?6, created_at=?7 WHERE id=?1 AND outcome='in_progress' AND claim_token=?8",
                         rusqlite::params![
                             report.attempt_id,
                             level_str,
-                            report.retry_key,
+                            persisted_retry_key,
                             outcome_str,
                             proposal_id,
                             serde_json::to_string(&report)?,

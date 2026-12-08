@@ -384,18 +384,40 @@ pub enum PlanningCostStatus {
     UnknownMissingProviderUsage,
 }
 
+pub const DEFAULT_PLANNING_MAX_OUTPUT_TOKENS_PER_CALL: u32 = 8_192;
+
+fn default_max_output_tokens_per_call() -> u32 {
+    DEFAULT_PLANNING_MAX_OUTPUT_TOKENS_PER_CALL
+}
+
+fn deserialize_max_output_tokens_per_call<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u32>::deserialize(deserializer)?
+        .unwrap_or(DEFAULT_PLANNING_MAX_OUTPUT_TOKENS_PER_CALL))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PlanningBudget {
-    /// Maximum number of route calls across the whole session.
-    pub max_model_calls: u32,
-    /// Maximum input tokens the session may spend.
-    pub max_input_tokens: u64,
-    /// Maximum output tokens the session may spend.
-    pub max_output_tokens: u64,
-    /// Maximum combined input plus output tokens.
-    pub max_total_tokens: u64,
-    /// Maximum output tokens requested from a single route call.
+    /// Optional session call ceiling; omit for unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_model_calls: Option<u32>,
+    /// Optional input-token ceiling; omit for unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    /// Optional output-token ceiling; omit for unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    /// Optional total-token ceiling; omit for unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<u64>,
+    /// Maximum output tokens per route call (default 8192).
+    #[serde(
+        default = "default_max_output_tokens_per_call",
+        deserialize_with = "deserialize_max_output_tokens_per_call"
+    )]
     pub max_output_tokens_per_call: u32,
     /// Optional hard cost ceiling in US dollars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,11 +433,11 @@ pub struct PlanningBudget {
 impl Default for PlanningBudget {
     fn default() -> Self {
         Self {
-            max_model_calls: 24,
-            max_input_tokens: 200_000,
-            max_output_tokens: 80_000,
-            max_total_tokens: 280_000,
-            max_output_tokens_per_call: 8_192,
+            max_model_calls: None,
+            max_input_tokens: None,
+            max_output_tokens: None,
+            max_total_tokens: None,
+            max_output_tokens_per_call: DEFAULT_PLANNING_MAX_OUTPUT_TOKENS_PER_CALL,
             max_cost_usd: None,
             input_cost_per_million_usd: None,
             output_cost_per_million_usd: None,
@@ -1501,7 +1523,7 @@ pub struct PlanningBeginInput {
     /// Detailed chapter horizon to generate; defaults to three chapters with two scenes each.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizon: Option<PlanningTargetRange>,
-    /// Token and call ceiling for route generation.
+    /// Optional session ceilings; omit fields for unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<PlanningBudget>,
     /// Highest content rating the plan may request.
@@ -1818,7 +1840,7 @@ pub struct PlanningAdvanceInput {
     /// Highest content rating the generated plan may request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating_ceiling: Option<ContentRating>,
-    /// Session-wide token and call ceiling.
+    /// Optional session ceilings; omit fields for unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<PlanningBudget>,
     /// Host-authored artifact payload used by the stage_host_artifact action.
@@ -2560,6 +2582,47 @@ mod tests {
         let with_sched = PlanningArtifactV1::schema_for_level_operations(&cast_ops, true);
         assert!(with_sched.pointer("/properties/schedule").is_some());
         assert!(with_sched.pointer("/$defs/PlanningSchedule").is_some());
+    }
+
+    #[test]
+    fn planning_budget_defaults_unlimited_and_parses_empty_and_legacy_shapes() {
+        let def = PlanningBudget::default();
+        assert_eq!(def.max_model_calls, None);
+        assert_eq!(def.max_input_tokens, None);
+        assert_eq!(def.max_output_tokens, None);
+        assert_eq!(def.max_total_tokens, None);
+        assert_eq!(
+            def.max_output_tokens_per_call,
+            DEFAULT_PLANNING_MAX_OUTPUT_TOKENS_PER_CALL
+        );
+        assert!(def.is_default());
+
+        let from_empty: PlanningBudget = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(from_empty, def);
+
+        let from_nulls: PlanningBudget = serde_json::from_value(json!({
+            "max_model_calls": null,
+            "max_input_tokens": null,
+            "max_output_tokens": null,
+            "max_total_tokens": null,
+            "max_output_tokens_per_call": null
+        }))
+        .unwrap();
+        assert_eq!(from_nulls, def);
+
+        let legacy: PlanningBudget = serde_json::from_value(json!({
+            "max_model_calls": 12,
+            "max_input_tokens": 120_000,
+            "max_output_tokens": 24_000,
+            "max_total_tokens": 144_000,
+            "max_output_tokens_per_call": 2_000
+        }))
+        .unwrap();
+        assert_eq!(legacy.max_model_calls, Some(12));
+        assert_eq!(legacy.max_input_tokens, Some(120_000));
+        assert_eq!(legacy.max_output_tokens, Some(24_000));
+        assert_eq!(legacy.max_total_tokens, Some(144_000));
+        assert_eq!(legacy.max_output_tokens_per_call, 2_000);
     }
 }
 

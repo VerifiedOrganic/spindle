@@ -86,7 +86,10 @@ fn revision_feedback_section(
         return "none".to_string();
     }
     records.sort_by_key(|p| std::cmp::Reverse(p.decided_at.unwrap_or(p.created_at)));
-    let field_cap = if bounded { 1_500 } else { usize::MAX };
+    if !bounded {
+        records.truncate(5);
+    }
+    let field_cap = if bounded { 1_500 } else { 3_000 };
     let mut lines = Vec::with_capacity(records.len());
     for p in records {
         let mut line = format!("- {} ({:?}", p.id, p.status);
@@ -145,7 +148,6 @@ fn full_parent_artifact(proposal: &PlanningProposal) -> String {
         "assumptions": proposal.artifact.assumptions,
         "decision_note": proposal.decision_note,
         "operations": proposal.artifact.operations,
-        "schedule": proposal.artifact.schedule,
         "author_questions": proposal.artifact.author_questions,
     });
     serde_json::to_string(&full).unwrap_or_else(|_| proposal.artifact.rationale.clone())
@@ -155,6 +157,13 @@ fn full_parent_artifact(proposal: &PlanningProposal) -> String {
 /// identity, hash and operation coordinates. The host can fetch the exact
 /// payload with `planning_status(proposal_ids=[...], include_payloads=true)`.
 fn compact_parent_artifact(proposal: &PlanningProposal) -> serde_json::Value {
+    compact_parent_artifact_with_flag(proposal, false)
+}
+
+fn compact_parent_artifact_with_flag(
+    proposal: &PlanningProposal,
+    records_in_scope_digest: bool,
+) -> serde_json::Value {
     let operations: Vec<serde_json::Value> = proposal
         .artifact
         .operations
@@ -191,7 +200,7 @@ fn compact_parent_artifact(proposal: &PlanningProposal) -> serde_json::Value {
             summary
         })
         .collect();
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "proposal_id": proposal.id,
         "level": proposal.artifact.level,
         "status": proposal.status,
@@ -201,10 +210,15 @@ fn compact_parent_artifact(proposal: &PlanningProposal) -> serde_json::Value {
         "assumptions": proposal.artifact.assumptions,
         "decision_note": proposal.decision_note,
         "author_questions": proposal.artifact.author_questions,
-        "payload_elided": true,
         "operation_count": proposal.artifact.operations.len(),
         "operations": operations,
-    })
+    });
+    if records_in_scope_digest {
+        out["records_in_scope_digest"] = serde_json::json!(true);
+    } else {
+        out["payload_elided"] = serde_json::json!(true);
+    }
+    out
 }
 
 fn parent_artifact_summary(proposal: &PlanningProposal) -> String {
@@ -413,12 +427,19 @@ fn build_level_prompt(
         .filter(|p| ancestor_ids.contains(&p.id))
         .collect();
     ordered_parents.sort_by_key(|p| !parents.contains_key(&p.id));
+    let immediate_parent_level = ordered_parents.iter().map(|p| p.artifact.level).max();
     let bounded = mode == PromptMode::Host;
     let mut parent_summaries = Vec::new();
     let mut parent_section_chars = 0;
     for p in ordered_parents {
         let rendered = if bounded {
             parent_artifact_summary(p)
+        } else if session.scope.is_some()
+            && p.status == PlanningProposalStatus::Applied
+            && immediate_parent_level.is_some_and(|max_level| p.artifact.level < max_level)
+        {
+            serde_json::to_string(&compact_parent_artifact_with_flag(p, true))
+                .unwrap_or_else(|_| p.payload_hash.clone())
         } else {
             full_parent_artifact(p)
         };
@@ -437,10 +458,19 @@ fn build_level_prompt(
         }
     }
 
-    let remaining_calls = budget.max_model_calls.saturating_sub(usage.model_calls);
-    let remaining_in = budget.max_input_tokens.saturating_sub(usage.input_tokens);
-    let remaining_out = budget.max_output_tokens.saturating_sub(usage.output_tokens);
-    let remaining_total = budget.max_total_tokens.saturating_sub(usage.total_tokens);
+    let format_remaining = |cap: Option<u64>, used: u64| -> String {
+        match cap {
+            Some(limit) => limit.saturating_sub(used).to_string(),
+            None => "unlimited".to_string(),
+        }
+    };
+    let remaining_calls = format_remaining(
+        budget.max_model_calls.map(u64::from),
+        u64::from(usage.model_calls),
+    );
+    let remaining_in = format_remaining(budget.max_input_tokens, usage.input_tokens);
+    let remaining_out = format_remaining(budget.max_output_tokens, usage.output_tokens);
+    let remaining_total = format_remaining(budget.max_total_tokens, usage.total_tokens);
     let allowed_ops = allowed_operations_for_level(level, session.scope.is_some());
     let premise_section = if bounded {
         truncate_chars(&session.premise, MAX_PREMISE_CHARS)
@@ -1208,7 +1238,17 @@ impl SqliteSpindleService {
             )
             .await?
         {
-            crate::sqlite::repository::PlanningAttemptClaim::Existing(existing) => {
+            crate::sqlite::repository::PlanningAttemptClaim::Existing(mut existing) => {
+                if let Some(rk) = input.retry_key.as_deref() {
+                    let replay_note = format!(
+                        "Replayed cached attempt {} for retry_key '{rk}' (use a new retry_key to run a fresh attempt).",
+                        existing.attempt_id
+                    );
+                    existing.message = Some(match existing.message.take() {
+                        Some(prev) if !prev.trim().is_empty() => format!("{prev} ({replay_note})"),
+                        _ => replay_note,
+                    });
+                }
                 return Ok(*existing);
             }
             crate::sqlite::repository::PlanningAttemptClaim::Claimed {
