@@ -48,15 +48,30 @@ file Spindle uses to call itself back, and the `/console` operator page.
 > Steps that call a model fail from the CLI. The harness sends drafting,
 > revision, routed extraction, and chapter summaries through `test_agent`, and
 > `spindle-mcp` refuses `test_agent` from every external client, whatever the
-> profile, because it is one of the `OPERATOR_ONLY_TOOLS`. The call comes back
-> as `unknown tool: test_agent`. For live drafting, including
-> `draft_mode = "decoupled_prose"` and explicit offload to Venice, start a
-> supervisor run over the range (`authoring_start_run`, then
+> profile, because it is one of the `OPERATOR_ONLY_TOOLS`. For live drafting,
+> including `draft_mode = "decoupled_prose"` and explicit offload to Venice,
+> start a supervisor run over the range (`authoring_start_run`, then
 > `authoring_execute_next`). It keeps its own state in SQLite and runs the same
 > step engine against its own loopback listener with a server-issued internal
 > token, the only way past the `test_agent` refusal. A child server started
 > over stdio refuses it too. See
 > [Tool profiles](tool-profiles.md#operator-commands-stay-out).
+
+The CLI stops at the model call, without sending it:
+
+```text
+$ spindle-harness resume --state batch-3.state.json --execute-one --writeback \
+  --server-url http://127.0.0.1:8787/mcp
+...
+Next action: draft book scene 3.1
+Error: draft generation failed on initial call
+
+Caused by:
+    this step needs a model call, which the standalone spindle-harness CLI cannot make: spindle-mcp serves the operator-only test_agent tool only to its own authoring supervisor. Draft, revise, and summarize through a supervisor run (authoring_start_run, then authoring_execute_next); see the "What the CLI can run" section of docs/spindle-harness-usage.md
+```
+
+By then the step has recorded the scene's artifact path and written the
+prompt to the artifact, as any draft attempt does.
 
 | Step | Tools it calls | From the CLI |
 |---|---|---|
@@ -808,7 +823,7 @@ Add a model agent to your agent config (`.spindle/config.toml` or
 [Agent configuration](spindle-agent-config.md). The chapter summary step uses
 the same route. If a `draft` rule points at a local route, the error reads
 `draft route resolves to local adapter ...; configure a real model before running the harness`.
-Even with a real route, drafting from the CLI then fails on `test_agent`, as
+Even with a real route, drafting from the CLI then stops at the model call, as
 described in [What the CLI can run](#what-the-cli-can-run).
 
 </details>

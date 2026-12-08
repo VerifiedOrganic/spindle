@@ -231,7 +231,11 @@ async fn verify(command: VerifyCommand) -> Result<()> {
 
 async fn resume(command: ResumeCommand) -> Result<()> {
     let state = HarnessState::load(&command.state)?;
-    let client = McpHarnessClient::connect(&command.transport.to_config()).await?;
+    // The CLI is an external MCP client, so spindle-mcp refuses it the
+    // operator-only test_agent tool. Fail model steps with a clear message.
+    let client = McpHarnessClient::connect(&command.transport.to_config())
+        .await?
+        .without_model_dispatch();
     let snapshot = client.project_snapshot(&state).await?;
     let outcome = reconcile_state(state, &snapshot);
 
