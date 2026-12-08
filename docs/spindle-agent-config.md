@@ -1,64 +1,88 @@
-# Spindle agent configuration
+[Spindle](../README.md) › [Docs](README.md) › Agent configuration
 
-This document describes the shipped model-agent configuration system. It covers
-how Spindle resolves `.spindle/config.toml` / `spindle.toml`, how configured
-agents map onto Spindle's model routes and rating gates, CLI operator
-commands (`configure-agents`, `test-agent`, `init-grok-skills`), and read-only
-MCP inspection (`list_agents` and `bible://config/*` resources).
+# Agent configuration
 
-<!-- prettier-ignore -->
-> [!IMPORTANT]
-> This implementation configures the route-based model runtime. It does not use
-> legacy handoff concepts such as `create_handoff`, `dispatch_handoff`,
-> `submit_handoff_result`, `merge_handoff`, or `compute_content_boundaries`.
+Spindle makes its own model calls for drafting, review, reader simulation,
+canon mining, extraction, planning, research, import, style work, and search.
+Each kind of call is a route. This page shows how to bind routes to agents in
+`.spindle/config.toml`, how the rating gate keeps explicit prose on agents you
+cleared for it, and how to check what Spindle loaded.
 
-## What this system does
+Without a config file, every route uses Spindle's built-in local defaults and
+your AI client writes the prose.
 
-Spindle uses logical model routes (`draft`, `extract`, `mine`, `review`,
-`reader_sim`, `line_edit`, `replan`, `plan`, `outline`, `research`,
-`embedding`, `import_*`, `style_*`, `continuity_semantic`) to separate model
-capabilities and content-rating boundaries cleanly without changing service
-logic.
+| If you want to | Read |
+|---|---|
+| Send one route to your own model | [A first config](#a-first-config) |
+| See every route and what calls it | [Route names](#route-names) |
+| Draft and review explicit scenes on a cleared model | [Per-rating routing](#per-rating-routing-explicit-content-offload), then [Explicit offload via Venice AI](#explicit-offload-via-venice-ai) |
+| Use the Grok CLI as an agentic drafter | [Grok CLI provider](#grok-cli-provider-provider--grok-cli) |
+| Import a manuscript that has explicit scenes | [Import routes and content](#import-routes-and-content) |
+| Check a config before restarting | [Check and inspect a config](#check-and-inspect-a-config) |
+| Look up an environment variable | [Environment variables](#environment-variables) |
 
-The configuration system lets you:
+## How a request picks an agent
 
-- define named agents (`[[agents]]`) and routes (`[[routing]]`) in `.spindle/config.toml` or `spindle.toml`
-- validate configs and test agents from the operator CLI (`spindle-mcp configure-agents`, `spindle-mcp test-agent`)
-- inspect sanitized agent and route state via `list_agents` and `bible://config/*` MCP resources
-- route explicit content strictly through fail-closed rating gates (for example Venice AI)
+```mermaid
+flowchart LR
+  req["Model request<br/>route and scene rating"] --> rated{"Rule for this<br/>route and rating?"}
+  rated -->|"yes"| agent["Agent"]
+  rated -->|"no"| default{"Default rule<br/>for the route?"}
+  default -->|"yes"| agent
+  default -->|"no"| none["Error: no route"]
+  agent --> gate{"Agent's ratings<br/>include the rating?"}
+  gate -->|"yes"| send["Request sent"]
+  gate -->|"no"| refuse["Refused, fail closed"]
+```
 
-When no config file exists, Spindle keeps the existing built-in local route
-defaults.
-
-For `provider = "cli"`, `endpoint` is the executable name or path for that
-specific agent. Completion passes the route and prompt as two arguments.
-When the prompt exceeds the OS single-argument limit (Linux `MAX_ARG_STRLEN`
-is 128 KiB), Spindle writes it to a tempfile and invokes
-`<endpoint> <route> --prompt-file <path>` instead — the same overflow path
-as grok-cli. Configured endpoints take precedence over
-`SPINDLE_MODEL_CLI_COMMAND`; that environment variable remains a fallback
-for legacy CLI routes without an endpoint. Different rated agents therefore
-dispatch different executables.
+Prose-bearing routes carry the scene's content rating to the router, and the
+router refuses any agent that does not declare that rating. Routes that carry
+no prose resolve the same way without a rating.
 
 ## Config file locations
 
-Spindle resolves agent config in this order:
+Spindle reads the first config it finds:
 
-1. `SPINDLE_CONFIG`, if set
-2. the nearest project-local `.spindle/config.toml` found by walking up from
-   the current working directory
-3. `./spindle.toml` in the current working directory
-4. `~/.spindle/config.toml`
+1. The path in `SPINDLE_CONFIG`, if set.
+2. The nearest project-local `.spindle/config.toml`, found by walking up from
+   the current working directory.
+3. `./spindle.toml` in the current working directory.
+4. `~/.spindle/config.toml`.
 
-If none of those files exist, Spindle starts with the default built-in routes.
+When none exists, Spindle starts with its built-in local routes.
+
+> [!IMPORTANT]
+> Spindle reads the config once at startup. After editing it, run
+> `spindle-mcp configure-agents` to validate the file, then restart
+> `spindle-mcp`.
+
+## A first config
+
+The smallest useful config replaces the `draft` route:
+
+```toml
+[[agents]]
+id = "draft-http"
+name = "Draft model"
+provider = "openai-compatible"
+endpoint = "http://localhost:11434/v1"
+model = "mistral"
+
+[[routing]]
+route = "draft"
+agent = "draft-http"
+```
+
+An agent is a provider, an endpoint, and a model. A `[[routing]]` rule binds a
+route to an agent. Add an `api_key_env` field naming an environment variable
+when the endpoint needs a key; Spindle reads the key from that variable at
+startup and never from the config file.
 
 ## Config shape
 
-Top-level settings support `route_import_to_explicit` (boolean, default
-`false`), `[[agents]]`, `[[routing]]`, optional `[health_check]` and
-`[deep_check]` tables, and an optional `[anti_slop]` overlay.
-
-> **Valid content ratings:** `KNOWN_RATINGS` is strictly `["general", "teen", "mature", "explicit"]` (ASCII lowercase). Never use `"safe"` — unknown ratings trigger a load-time lint warning and fail clearance for `general` and `teen` scenes.
+Top-level settings are `route_import_to_explicit` (boolean, default `false`),
+`[[agents]]`, `[[routing]]`, and the optional `[health_check]`, `[deep_check]`,
+and `[anti_slop]` tables.
 
 ```toml
 route_import_to_explicit = false
@@ -129,166 +153,293 @@ promote_to_hard = []
 experimental_structural = false
 ```
 
-### Additional `[[routing]]` sampling & fallback fields
+> [!IMPORTANT]
+> The only valid content ratings (`KNOWN_RATINGS`) are `general`, `teen`,
+> `mature`, and `explicit`, in ASCII lowercase. Never use `"safe"`. An unknown rating raises
+> a load-time lint warning and fails clearance for `general` and `teen` scenes.
 
-In addition to `route`, `agent`, `rating`, `purpose`, `system_prompt`,
-`reasoning_effort`, and `extra_body`, any `[[routing]]` entry accepts:
+### Agent fields
 
-- `fallback` — optional backup agent ID (`[[agents]].id`)
-- `max_tokens` — max output tokens for completions on this route
-- `temperature` — sampling temperature (`0.0..=2.0`)
-- `top_p`, `seed`, `stop` (string array) — standard sampling controls
+| Field | Meaning |
+|---|---|
+| `id` | Unique name that routing rules point at. Required |
+| `name` | Display name |
+| `provider` | `openai-compatible`, `grok-cli`, or `cli`. The provider names `anthropic` and `openrouter` get their own auth headers |
+| `endpoint` | Base URL for HTTP agents; the binary name or path for `grok-cli` and `cli`. Required |
+| `model` | Model name sent to the provider. Required |
+| `api_key_env` | Environment variable holding the API key. Leave it unset for local servers without auth |
+| `max_context` | The model's context window in tokens |
+| `ratings` | Content ratings this agent is cleared for |
+| `quality_tier`, `capabilities`, `notes` | Descriptive metadata. `capabilities = ["system_prompt"]` does not change requests; `[[routing]].system_prompt` sets the system message |
+| `reasoning_effort` | Default reasoning effort for HTTP agents. See [Reasoning effort](#reasoning-effort) |
+| `extra_body` | Provider-specific request fields for HTTP agents. See [Provider-specific request fields](#provider-specific-request-fields-extra_body) |
+| `[agents.tokenizer]` | A verified local tokenizer. See [Verified token counting](#verified-token-counting-for-internal-packet-drafts) |
+| `effort`, `max_turns`, `agent_profile`, `working_directory`, `allow_tools`, `deny_tools`, `extra_args` | Grok CLI settings, allowed only on `provider = "grok-cli"`. See [TOML shape](#toml-shape) |
 
-`[anti_slop]` is a project overlay on the fiction shelf pack, not a new
-scanner. `disable` skips a shelf, `soften` keeps a hard shelf advisory, and
-`promote_to_hard` is the only way `said_bookism` (or another soft ID) becomes
-hard. Soft-on-save stays advisory. Chapter-scoped quotas roll across
-scenes. Learned suppressions apply when present. `experimental_structural`
-emits StoryScope notes only when true — never a fail gate. See
-[`authoring-supervisor.md`](authoring-supervisor.md) and
-[`fiction-anti-slop.md`](fiction-anti-slop.md).
+### Routing fields
 
-## Reasoning effort
+| Field | Meaning |
+|---|---|
+| `route` | The route name. See [Route names](#route-names) |
+| `agent` | An `[[agents]].id` |
+| `rating` | Optional. Makes this rule apply only to requests with that rating. See [Per-rating routing](#per-rating-routing-explicit-content-offload) |
+| `purpose` | Short description. Spindle derives the system message from it when `system_prompt` is unset |
+| `system_prompt` | The system message for this route |
+| `reasoning_effort`, `extra_body` | Per-route overrides of the agent's values |
+| `fallback` | Optional backup agent ID |
+| `max_tokens` | Maximum output tokens |
+| `temperature` | Sampling temperature, `0.0` to `2.0` |
+| `top_p`, `seed`, `stop` | Standard sampling controls. `stop` is a string array |
 
-OpenAI-compatible HTTP agents may set `reasoning_effort`. Spindle sends it as
-the `reasoning_effort` field of the `/chat/completions` request body, using one
-of `none`, `low`, `medium`, `high`, or `max`. An agent-level value is the
-default for every route that agent serves; a `[[routing]]` entry may override it
-per route. That is what lets one agent draft at `high` while deep consistency
-checks run at `low` without disabling reasoning entirely. When neither level
-sets a value, Spindle omits the field and the provider default applies.
+### Anti-slop overlay
 
-The effective value is recorded on each `model_call` payload as
-`reasoning_effort` and exposed on `bible://config/routing`, so a receipt shows
-which effort a call actually used.
+`[anti_slop]` tunes the fiction shelf pack for one project; it is not a
+separate scanner.
 
-```toml
-[[agents]]
-id = "shared-http"
-name = "Shared HTTP model"
-provider = "openai-compatible"
-endpoint = "http://localhost:11434/v1"
-model = "mistral"
-reasoning_effort = "high"
+| Key | Effect |
+|---|---|
+| `disable` | Skip these shelves |
+| `soften` | Keep these hard shelves advisory |
+| `promote_to_hard` | Make a soft shelf hard. This is the only way `said_bookism` or another soft shelf becomes hard |
+| `experimental_structural` | When `true`, emit StoryScope notes. They are never a failing gate |
 
-[[routing]]
-route = "draft"
-agent = "shared-http"
-
-[[routing]]
-route = "review"
-agent = "shared-http"
-reasoning_effort = "low"
-```
-
-`reasoning_effort` is HTTP-only. The grok CLI keeps its existing `effort`
-(`--effort`) knob; setting `reasoning_effort` on a non-HTTP agent is rejected at
-load time rather than silently ignored.
-
-## Provider-specific request fields (`extra_body`)
-
-`extra_body` adds provider-specific fields to the OpenAI-compatible request
-body. Set it on an agent to apply it to every route that agent serves, or on a
-`[[routing]]` entry to apply it to that route only. Route values are merged over
-agent values key by key; nested tables and arrays are sent as JSON.
-
-```toml
-[[agents]]
-id = "local-http"
-name = "Local HTTP model"
-provider = "openai-compatible"
-endpoint = "http://localhost:11434/v1"
-model = "mistral"
-extra_body = { top_k = 40, chat_template_kwargs = { enable_thinking = false } }
-
-[[routing]]
-route = "research"
-agent = "local-http"
-
-[routing.extra_body]
-service_tier = "priority"
-```
-
-`model`, `messages`, `max_tokens`, `stream`, and `reasoning_effort` are
-reserved: Spindle builds those fields itself, and the loader rejects an
-`extra_body` that tries to set one instead of silently overriding the request
-contract. `extra_body` is HTTP-only. Values are never written to logs or
-model-call telemetry; validation errors name only the offending field.
-
-## Deep-check timeout
-
-Model-backed consistency passes (`deep_check = true`) make one call per scene
-or candidate. `[deep_check].timeout_ms` bounds each call's wall-clock time;
-the default is `300000` (five minutes). A call that exceeds the budget, or
-that hits `max_tokens` before producing a parseable verdict, is reported as
-`INCONCLUSIVE` in `check_consistency`'s `audit_coverage`
-(`inconclusive_ids` plus an `inconclusive_reason`) and the audit continues with
-the remaining units. Truncated and timed-out calls are recorded in
-`model_call` with `outcome = "truncated"` / `"timed_out"`, and
-provider-reported reasoning tokens are kept in the call's usage block.
-
-```toml
-[deep_check]
-timeout_ms = 300000
-```
+Soft findings stay advisory on save, chapter-scoped quotas roll across scenes,
+and learned suppressions apply when present. See
+[Authoring supervisor](authoring-supervisor.md) and
+[Fiction anti-slop](fiction-anti-slop.md).
 
 ## Route names
 
-Spindle dispatches across **17 shipped routes** (9 built-in default entries plus
-8 specialized routes):
+Spindle has seventeen routes. Nine have built-in local defaults (`draft`,
+`review`, `research`, `embedding`, `import_extract`, `import_synthesize`,
+`import_validate`, `style_analyze`, `style_revise`); the rest exist only when
+you configure them or fall back as listed.
 
-- **7 `PROSE_BEARING_ROUTES` (strictly rating-gated):**
-  - `draft` — scene drafting, continuations, `draft_mode = "decoupled_prose"` Pass 1
-  - `extract` — independent shadow canon extraction & decoupled Pass-2 structured extraction
-  - `mine` — post-commit canon-delta mining (falls back to `review`)
-  - `line_edit` — targeted scene line editing
-  - `reader_sim` — cumulative reader simulation / `read_episode` (falls back to `review`)
-  - `review` — dual-persona reviews & model-backed deep consistency passes
-  - `continuity_semantic` — experimental semantic continuity judge
-- **2 `IMPORT_ROUTES` (exempt from rating gate; opt-in `route_import_to_explicit`):**
-  - `import_extract`, `import_synthesize`
-- **8 non-prose / setup / utility routes:**
-  - `import_validate`, `research`, `embedding`, `style_analyze`, `style_revise`,
-    `replan` (falls back to `review`), `plan`, `outline` (`plan`/`outline` fall back to `review` when allowed)
+The built-in defaults are local placeholders, not models. `embedding` uses the
+local `token-hash-v1` hash. `review` returns empty results for deep checks
+and canon mining, and placeholder text for reviews. `draft` and the import
+routes return placeholder text, so bind a real agent before you route
+drafting or import through them. `research`, `style_analyze`, and `style_revise` refuse with
+`no model configured for route '<route>' - configure an agent in .spindle/config.toml`
+rather than invent research or a style profile.
 
-For **`draft_mode = "decoupled_prose"`**, Pass-2 structured extraction resolves
-the first active non-local rating-cleared route in `["extract", "mine", "draft"]`.
+| Route | Used for | Rating-gated | Falls back to |
+|---|---|---|---|
+| `draft` | Scene drafting, continuations, and the prose pass of `draft_mode = "decoupled_prose"` | Yes | |
+| `extract` | Independent shadow canon extraction and the structured pass of decoupled drafting | Yes | |
+| `mine` | Mining committed scenes into canon deltas | Yes | `review` |
+| `line_edit` | Targeted scene line edits | Yes | |
+| `reader_sim` | Cumulative reader simulation and `read_episode` | Yes | `review` |
+| `review` | Dual-persona reviews and model-backed deep consistency passes | Yes | |
+| `continuity_semantic` | The experimental semantic continuity judge | Yes | `review` |
+| `import_extract`, `import_synthesize` | Manuscript import | No, see [Import routes and content](#import-routes-and-content) | |
+| `import_validate` | Import validation | No | |
+| `research` | Research queries | Explicit queries need an explicit rule, see [Research routing](#research-routing) | |
+| `embedding` | Search index and query vectors | No | The local `token-hash-v1` embedding |
+| `style_analyze`, `style_revise` | Style profile analysis and revision | No | |
+| `replan` | Plan amendments after drift | No | `review` |
+| `plan`, `outline` | Planning levels | No | `review`, when the planning call allows it |
 
-`embedding` stays local by default, but switches through the same config path
-when bound to an HTTP agent. Spindle uses the configured agent's
-OpenAI-compatible `POST /embeddings` endpoint for search indexing and query
-vectors, and falls back to `token-hash-v1` when no `embedding` route is
-configured.
+The seven gated routes are Spindle's prose-bearing routes
+(`PROSE_BEARING_ROUTES` in the code), and the two import routes are
+`IMPORT_ROUTES`. For
+`draft_mode = "decoupled_prose"`, the structured pass uses the first active,
+non-local, rating-cleared route in the order `extract`, `mine`, `draft`.
 
-## Independent extraction route (shadow integration)
+The `embedding` route stays local by default. Bound to an HTTP agent, it calls
+the agent's OpenAI-compatible `POST /embeddings` endpoint with the configured
+model and normalizes the vector for cosine scoring.
 
-The optional `extract` route serves independent canonical fact extraction from
-accepted scene prose (and decoupled Pass-2 structured extraction). In
-independent shadow extraction mode it receives exact accepted prose and bounded
-preceding ratified context in a fresh analysis call without activating a canon
-cutover or writing unratified claims.
+## Providers
 
-Bind it to an HTTP agent whose declared ratings cover the scene:
+### OpenAI-compatible HTTP
+
+HTTP agents receive OpenAI-compatible `POST /chat/completions` requests with:
+
+- the configured model name;
+- the rule's `system_prompt` as the system message, or a short system message
+  derived from the route `purpose`;
+- the user prompt Spindle's services build.
+
+Authentication depends on the provider name. `anthropic` sends `x-api-key` and
+`anthropic-version: 2023-06-01`, `openrouter` adds `X-Title: Spindle`, and
+every other provider uses bearer auth when `api_key_env` resolves. A local
+endpoint with no `api_key_env` gets no auth headers.
+
+For requests rated `explicit`, Spindle appends a floor to the system message.
+On `draft`, the explicit drafting directive tells the cleared model to keep the
+requested adult sexual material on the page without fading to black or
+euphemism, and to preserve consent, adult age, continuity, voice, and tone. On
+the other six prose-bearing routes (`mine`, `extract`, `line_edit`,
+`reader_sim`, `review`, `continuity_semantic`), it appends
+`EXPLICIT_ANALYSIS_SYSTEM_APPENDIX`, which keeps analysis clinical and
+faithful to the text without spurious refusals.
+
+### Command-line programs (`provider = "cli"`)
+
+For a `cli` agent, `endpoint` is the executable name or path. Spindle passes
+the route and the prompt as two arguments. When the prompt is longer than the
+operating system's single-argument limit (128 KiB `MAX_ARG_STRLEN` on Linux),
+Spindle writes it to a temporary file and runs
+`<endpoint> <route> --prompt-file <path>` instead, as it does for the Grok CLI.
+
+Each agent's `endpoint` wins over `SPINDLE_MODEL_CLI_COMMAND`, which remains a
+fallback for CLI routes without an endpoint, so agents with different ratings
+can run different programs.
+
+### Grok CLI provider (`provider = "grok-cli"`)
+
+The `grok-cli` provider runs a route, typically the explicit `draft` rule,
+through the installed `grok` CLI in single-turn headless mode. Grok runs as a
+child process with its own agentic loop and its own MCP session connected to
+Spindle, so it pulls the canon it needs on demand (`search_bible`,
+`get_scene_context`, `get_character_snapshot`, `get_entity`,
+`get_chapter_briefing`, ...) instead of receiving a pre-packed prompt.
+
+#### Prerequisites
+
+1. The `grok` CLI is installed and on the `PATH` of the `spindle-mcp` process,
+   or addressable by absolute path. A standard install puts it at
+   `~/.grok/bin/grok`.
+2. Grok can reach Spindle's MCP server. Grok loads MCP servers from
+   `~/.claude.json`, `~/.grok/config.toml`, and project-scoped
+   `.grok/config.toml` or `.mcp.json` files found by walking up from its
+   working directory. The simplest one-time setup is a `spindle` entry in
+   `~/.claude.json`:
+
+   ```jsonc
+   {
+     "mcpServers": {
+       "spindle": { "command": "/absolute/path/to/spindle-mcp" }
+     }
+   }
+   ```
+
+3. Recommended: run `spindle-mcp init-grok-skills` to install
+   `bible://skills/scene-writer` and the core specialist workflows as adapters
+   in `~/.grok/skills/`. Grok's autoloader picks them up when a prompt looks
+   like Spindle work.
+
+#### TOML shape
 
 ```toml
+[[agents]]
+id = "grok-local"
+name = "Local Grok CLI"
+provider = "grok-cli"
+# `endpoint` is the grok binary name or absolute path, not an HTTP URL.
+endpoint = "grok"
+# `model` is forwarded to grok via --model; leave it as your preferred grok
+# variant. The string is opaque to spindle.
+model = "example-grok-model"
+ratings = ["general", "teen", "mature", "explicit"]
+# Grok-specific knobs (all optional; defaults shown in brackets):
+effort = "high"                           # → --effort  [unset]
+max_turns = 250                           # → --max-turns  [200]
+agent_profile = "spindle-scene-writer"    # → --agent  [unset]
+working_directory = "/path/to/project"    # → --cwd  [spindle-mcp's cwd]
+allow_tools = ["mcp__spindle__search_bible"]   # additive --allow rules
+deny_tools  = ["mcp__spindle__delete_scene"]   # additive --deny rules
+extra_args  = ["--check"]                 # escape hatch, appended verbatim
+
 [[routing]]
-route = "extract"
-agent = "analysis-agent"
-max_tokens = 4096
+route = "draft"
+agent = "grok-local"
+rating = "explicit"
 ```
 
-Independent shadow extraction refuses agentic/CLI backends, runs within a
-bounded HTTP response timeout, and records incomplete coverage or timeouts
-explicitly without losing accepted prose receipts. The Rust
-`IndependentCanonExtractor` takes a local cache directory and uses frozen task
-IDs and request hashes to keep reports immutable and restart-safe.
+#### What Spindle sends Grok
+
+For each request, Spindle runs:
+
+```text
+grok \
+  --prompt-file <tempfile>            # the rendered prompt (verbatim)
+  --output-format json                # parseable envelope
+  --always-approve                    # required for non-interactive runs
+  --max-turns <N>                     # default 200, overridable per-agent
+  --system-prompt-override <...>      # composed system prompt (see below)
+  --model <model>                     # forwarded from agent.model
+  [--agent <agent_profile>]
+  [--effort <effort>]
+  [--cwd <working_directory>]
+  [--allow <rule>] ... (repeated)
+  [--deny  <rule>] ... (repeated)
+  [extra_args...]
+```
+
+Grok's system prompt is built in layers:
+
+1. The route's `system_prompt`.
+2. The explicit drafting directive, for `route = "draft"` with
+   `rating = "explicit"`, the same one HTTP agents get.
+3. An MCP usage hint telling Grok to call `set_active_project` first and then
+   use the read tools as needed.
+4. A Spindle Context block with the request's `project_id`, `book_id`,
+   `chapter_id`, and `scene_id`.
+
+#### The `set_active_project` bootstrap
+
+The Grok process runs in its own MCP session and does not inherit the caller's
+`active_project_id`. Calling `set_active_project` first is what points its later
+Spindle calls at the right bible.
+
+`continue_generation` accepts optional `project_id`, `book_id`, `chapter_id`,
+and `scene_id` on `ContinueGenerationInput`. When they are omitted, the MCP layer fills `project_id` from
+the calling session's active project, as the read tools do. Pass the IDs
+explicitly to draft for a project that isn't active. If no project ID can be
+resolved, Grok's first bible call fails with the standard "this MCP session
+has no active project" message.
+
+#### Long scenes and `max_turns`
+
+The default `--max-turns` is 200. Grok uses about six messages even for a
+trivial reply, and an explicit scene that pulls canon and spans several output
+continuations can use 50 to 150. If drafts stop at the turn limit, Grok exits
+non-zero with `Internal error: "max_turns exceeded: …"` in its JSON envelope,
+Spindle reports that error as is, and you can raise `max_turns` on the agent.
+
+#### Continuations
+
+Grok's headless `-p` mode cannot resume an earlier assistant message, so
+Spindle embeds the partial output in the prompt with an instruction to continue
+where it left off. The same `--max-turns`, system prompt, and MCP wiring apply.
+
+#### Output envelope
+
+With `--output-format json`, Grok writes one JSON object to stdout:
+
+```json
+{
+  "text": "<final assistant message>",
+  "stopReason": "EndTurn",
+  "sessionId": "...",
+  "requestId": "...",
+  "thought": "<chain-of-thought, may be very long>"
+}
+```
+
+Spindle uses `.text` as the output, treats any `.stopReason` other than
+`"EndTurn"` as truncated, and ignores `.thought`. On failure Grok prints
+`{"type":"error","message":"…"}` and exits non-zero; Spindle reports the
+`message` as is. Grok's tracing logs stream to the `spindle-mcp` process's
+stderr in real time, so long agentic loops show progress.
+
+#### Security and tool scoping
+
+Use `allow_tools` and `deny_tools` to limit which MCP tools Grok may call. For
+explicit drafting, a sensible default allows the bible-reading tools and denies
+every write tool. Spindle saves Grok's final prose through its own receipt
+pipeline (`continue_generation`, then server-side output verification, then
+`save_scene_draft` with the receipt's `generation_id`), and the system prompt
+tells Grok not to call write tools.
 
 ## Per-rating routing (explicit content offload)
 
-A `[[routing]]` block may carry an optional `rating` field. Multiple rules per
-route are allowed when each declares a distinct rating, plus at most one
-default rule (with no `rating` field) per route. Valid rating values are
-`general`, `teen`, `mature`, and `explicit`.
+A `[[routing]]` rule can carry a `rating`. A route may have several rules with
+distinct ratings plus at most one default rule without a `rating`. A typical
+setup keeps every route on your main model and adds explicit overrides on an
+agent cleared for explicit content:
 
 ```toml
 [[agents]]
@@ -326,80 +477,81 @@ rating = "explicit"
 system_prompt = "You are reviewing explicit adult manuscript prose for a fictional book project. Give critique only; do not continue the scene."
 ```
 
-Resolution order at request time:
+At request time Spindle resolves the agent in this order:
 
-1. If the request specifies a rating and a routing rule for `(route, rating)`
-   is configured, use that rule's agent.
-2. Otherwise fall back to the default rule for the route (the one with no
-   `rating` field).
-3. If neither exists for the requested route, the request errors.
+1. A rule for the request's route and rating, if the request has a rating and
+   such a rule exists.
+2. Otherwise the route's default rule.
+3. Otherwise the request fails.
 
-All prose-bearing paths forward their content rating to the router and verify
-the resolved agent declares that rating (fail closed):
+Every prose-bearing path sends its content rating to the router and checks
+that the resolved agent declares it, failing closed when it doesn't:
 
-- `complete_generation` / scene drafting receipts (`draft`)
-- `complete_continuation` (`continue_generation`, passing `rating: "explicit"` when explicit)
-- `revise_generation` and decoupled revise passes (preserving source receipt rating)
-- decoupled Pass-2 extraction (`extract` / `mine` / `draft`) & independent extraction (`extract`)
-- `mine_scene_canon` (`mine` / `review`)
-- `line_edit`
-- `reader_sim` / `read_episode` (`reader_sim` / `review`)
-- `run_dual_persona_review` & deep `check_consistency(deep_check: true)` tiers (`review`)
-- `prepare_semantic_continuity` / semantic continuity judge (`continuity_semantic`)
-- `research_query` (strict explicit override on `research`)
+| Path | Route |
+|---|---|
+| `complete_generation` and scene drafting receipts | `draft` |
+| `complete_continuation` (`continue_generation`, with `rating: "explicit"` for explicit scenes) | `draft` |
+| `revise_generation` and decoupled revise passes, keeping the source receipt's rating | `draft` |
+| Decoupled structured extraction, and independent extraction | `extract`, `mine`, or `draft`; `extract` |
+| `mine_scene_canon` | `mine`, then `review` |
+| Line edits | `line_edit` |
+| Reader simulation and `read_episode` | `reader_sim`, then `review` |
+| `run_dual_persona_review` and the deep tiers of `check_consistency(deep_check: true)` | `review` |
+| `prepare_semantic_continuity` and the semantic continuity judge | `continuity_semantic` |
+| `research_query`, with a strict explicit override | `research` |
 
-Validation rules enforced by the loader:
+The loader validates rating rules:
 
-- An unknown rating value emits a load-time lint warning and fails clearance for `KNOWN_RATINGS` (`general`, `teen`, `mature`, `explicit`).
-- Distinct agents on the same `(route, rating)` pair are rejected; duplicate `(route, rating, agent)` triples emit a non-fatal lint warning.
-- Two conflicting default rules (with no `rating`) for the same route are rejected.
+- An unknown rating value raises a lint warning and fails clearance.
+- Two different agents on the same route and rating are rejected. A repeated
+  identical route, rating, and agent raises a non-fatal lint warning.
+- Two default rules for the same route are rejected.
 
-Inspect the loaded rules through the `bible://config/routing` resource. The
-`rating` and `system_prompt` fields are surfaced on each rule when configured.
+The `bible://config/routing` resource shows the loaded rules, including each
+rule's `rating` and `system_prompt` when set.
 
 ## Mixed-rating chapters
 
-Rating is a property of the **scene**, not the chapter, book, or run. A chapter
-planned as General, General, Explicit dispatches its first two scenes to the
-default agent and only the third to the explicit-capable one. Nothing collapses
-those three ratings into a single chapter-level value.
+Rating belongs to the scene, not the chapter, book, or run. A chapter planned
+as general, general, explicit sends its first two scenes to the default agent
+and only the third to the explicit-capable one. Nothing collapses the three
+ratings into one chapter-level value.
 
-The rating travels from `plan_chapter`'s per-scene `content_rating` through the
-stored chapter plan, into the authoring run's per-scene state, and reaches the
-router at dispatch time for each scene individually — for drafting, for
-continuations, and for review (`run_dual_persona_review` and the checkpoint deep
-tiers pass the saved scene's own `content_rating`). To route a mixed chapter you
-need one `[[routing]]` default rule plus one `rating = "explicit"` override, as
-in the example above; nothing per-chapter is required.
+The rating travels from `plan_chapter`'s per-scene `content_rating`, through
+the stored chapter plan and the authoring run's per-scene state, to the router
+at dispatch time for each scene. That holds for drafting, continuations, and
+review: `run_dual_persona_review` and the checkpoint deep tiers pass the saved
+scene's own `content_rating`. A mixed chapter needs one default rule and one
+`rating = "explicit"` override, as in the example above, and nothing
+per-chapter.
 
 ### Preflight over the planned rating set
 
-`authoring_prepare_run` / `authoring_start_run` compute the set of **distinct**
-ratings across every planned scene in the chapter range, then check route
-coverage once per rating. So:
+`authoring_prepare_run` and `authoring_start_run` collect the distinct ratings
+across every planned scene in the chapter range and check route coverage once
+per rating.
 
-- Adding one Explicit scene to an otherwise-General chapter **does** require an
-  explicit-capable `draft` route; the run blocks without one, and the reported
+- One explicit scene in an otherwise general chapter needs an
+  explicit-capable `draft` route. Without one, the run blocks and the
   `missing_requirements` entry names `explicit`.
-- It does **not** require the General scenes to be servable by that explicit
-  agent, and it does not report the covered ratings as gaps.
+- The general scenes do not need to be servable by the explicit agent, and
+  covered ratings are not reported as gaps.
 
-The same per-rating pass runs for the `mine` route (under
-`mining_policy: "propose_all"`) and the `review` route (under the auto checkpoint
-policies).
+The same per-rating check runs for the `mine` route under
+`mining_policy: "propose_all"` and for the `review` route under the automatic
+checkpoint policies.
 
 ### Context does not cross the rating boundary
 
-Per-scene routing would be hollow if the prompt smuggled the prose across
-anyway. Drafting a General scene that follows an Explicit one assembles context —
-including the previous scene's closing prose — and dispatches it to the *General*
-route, i.e. an agent the operator never cleared for explicit content.
+Drafting a general scene right after an explicit one builds context that
+includes the previous scene's closing prose, and sends it to the general
+route, an agent you never cleared for explicit content. Per-scene routing
+would mean little if that prose went along.
 
-So `get_scene_context` elides across that boundary: when the preceding scene is
-Explicit and the scene being drafted is not, `previous_scene_tail.excerpt`
-carries the neighbour's stored **summary** instead of its prose, and
-`elided_reason` explains the substitution. The markdown rendering labels it
-rather than presenting it as closing lines:
+So `get_scene_context` elides across the boundary. When the preceding scene is
+explicit and the scene being drafted is not, `previous_scene_tail.excerpt`
+carries the neighbour's stored summary instead of its prose, and
+`elided_reason` explains why. The Markdown rendering labels the substitution:
 
 ```
 ## PREVIOUS SCENE (closing)
@@ -409,593 +561,68 @@ so its closing prose is replaced by the scene summary]
 Summary: Mara and the smith finally give in.
 ```
 
-Elision is a rating boundary, not a blanket filter — an Explicit scene following
-an Explicit one still receives the real closing prose, because it routes to the
-cleared agent. The policy **fails closed**: if the target scene has no planned
-rating and has not been drafted (so its clearance cannot be established), the
-explicit neighbour is elided rather than gambled. Planning your scenes' ratings
-is what restores the full hand-off.
-
-## Import routes and content
-
-The manuscript-import routes (`import_extract`, `import_synthesize`) carry your
-full manuscript prose, but they are **not rating-gated**. The rating gate cannot
-protect you here: content ratings are assigned by *analysis*, which runs during
-and after import, so at import time there is no rating to gate on. Import is also
-a direct operator action on your own manuscript — you point Spindle at your text
-and choose which agents run the import.
-
-Because the gate does not apply, the obligation is **informed configuration**: if
-your manuscript contains explicit content, configure `import_extract` and
-`import_synthesize` agents you trust with it end to end — for example, the same
-explicit-cleared local agents you use for drafting. An import agent that is not
-cleared for explicit content will still see your full explicit manuscript; the
-gate will not stop it.
-
-If you offload explicit work to a separate agent and want import to follow that
-offload without wiring each import route by hand, set the top-level flag:
-
-```toml
-route_import_to_explicit = true
-```
-
-With it enabled, `import_extract` and `import_synthesize` resolve to your
-explicit-cleared offload agent — the agent that serves `draft` at the `explicit`
-rating (or an `import_*`-specific `rating = "explicit"` override if you defined
-one) — instead of their default chair. This keeps un-rated manuscript prose off a
-default agent whose provider safety classifier would refuse it (e.g. Qwen). It is
-opt-in: a deliberately configured import chair is never overridden unless you set
-the flag. If no explicit-cleared agent is configured, import falls back to its
-default chair.
-
-As a nudge, `spindle-mcp configure-agents` emits an advisory warning when an import route's
-agent does **not** declare the `explicit` rating while another configured agent
-does — a heuristic sign that you work with explicit content somewhere but your
-import chair is not cleared for it. It is advisory, not an error: import routes
-are not rating-gated, so ensure the agent may see your full manuscript (or set
-`route_import_to_explicit = true`). The advisory is suppressed when the flag is
-enabled.
-
-## Research routing
-
-`route = "research"` is the first-class route for agent-assisted factual
-research. Research agents should return structured source/note/claim JSON and
-must not draft story prose. Use a default research route for ordinary setting,
-technical, historical, and social research. Add a rating-specific override for
-adult/explicit factual research so those queries do not fall through to the
-general research model.
-
-```toml
-[[agents]]
-id = "general-research"
-name = "General research model"
-provider = "openai-compatible"
-endpoint = "http://localhost:11434/v1"
-model = "research-model"
-api_key_env = "RESEARCH_API_KEY"
-
-[[agents]]
-id = "explicit-research"
-name = "Explicit/adult factual research model"
-provider = "grok-cli"
-endpoint = "grok"
-model = "example-grok-model"
-ratings = ["general", "teen", "mature", "explicit"]
-agent_profile = "spindle-researcher"
-
-[[routing]]
-route = "research"
-agent = "general-research"
-
-[[routing]]
-route = "research"
-agent = "explicit-research"
-rating = "explicit"
-```
-
-When `research_query` is called with `rating = "explicit"`, Spindle requires
-the explicit research override. This is stricter than generic model routing:
-explicit research should never silently use the unrated research route.
-
-## Startup behavior
-
-At startup, `spindle-mcp`:
-
-1. resolves the config path
-2. loads `.spindle/config.toml` or `spindle.toml` if it exists
-3. validates agent IDs, ratings, and route assignments
-4. resolves API keys from `api_key_env`
-5. populates the in-memory `ModelRouter`
-
-If config loading fails, `spindle-mcp` logs a `tracing::error!` diagnostic,
-falls back to local stubs, and surfaces `config_error` on HTTP `/health` and
-`/events`. Always run `spindle-mcp configure-agents` after editing TOML configs
-and **restart** `spindle-mcp` for changes to take effect. If the config file
-is absent, Spindle uses the shipped local route stubs.
-
-## Runtime behavior
-
-Configured HTTP routes use OpenAI-compatible `POST /chat/completions` requests
-(`anthropic` uses `x-api-key` + `anthropic-version: 2023-06-01`, and
-`openrouter` adds `X-Title: Spindle`; unauthenticated localhost endpoints omit
-auth headers when `api_key_env` is unset). Spindle sends:
-
-- the configured model name
-- `system_prompt` as the system message when the routing rule sets it
-- otherwise, a short system message derived from the route `purpose`
-- the user prompt generated by the existing service logic
-
-`capabilities = ["system_prompt"]` is descriptive agent metadata. It does not
-change request construction by itself; the actual field that controls the chat
-system message is `[[routing]].system_prompt`.
-
-For `rating = "explicit"` requests, Spindle also appends safety/craft floors to
-the system message:
-
-- On `route = "draft"`, Spindle appends the explicit-rating drafting directive
-  instructing the cleared model to keep requested adult sexual material on page,
-  avoid fade-to-black/euphemized handling, and preserve consent, adult age,
-  continuity, voice, and tone.
-- On the other six `PROSE_BEARING_ROUTES` (`mine`, `extract`, `line_edit`,
-  `reader_sim`, `review`, `continuity_semantic`), Spindle appends
-  `EXPLICIT_ANALYSIS_SYSTEM_APPENDIX` so explicit analytical passes stay clinical
-  and faithful to on-page text without spurious refusals.
-
-## Grok CLI provider (`provider = "grok-cli"`)
-
-The `grok-cli` provider routes a logical route — typically the
-explicit-rated `draft` rule — to the locally-installed `grok` CLI running in
-single-turn headless mode. Unlike OpenAI-compatible HTTP agents, grok spawns
-as a child process with full agentic loop, its own MCP session, and access to
-spindle's own MCP server. That last part is the win: grok pulls the canon it
-needs on demand (`search_bible`, `get_scene_context`, `get_character_snapshot`,
-`get_entity`, `get_chapter_briefing`, …) instead of every request hauling a
-pre-packed mega-prompt over the wire.
-
-### Prerequisites
-
-1. The `grok` CLI must be installed and on the spindle-mcp process's `PATH`
-   (or addressable by absolute path). The binary lives at
-   `~/.grok/bin/grok` after a standard install.
-2. Spindle's MCP server must be reachable from grok. Grok loads MCP servers
-   from `~/.claude.json`, `~/.grok/config.toml`, and project-scoped
-   `.grok/config.toml` / `.mcp.json` files walking up from the working
-   directory. The easiest one-time setup is to add a `spindle` entry to
-   `~/.claude.json`:
-
-   ```jsonc
-   {
-     "mcpServers": {
-       "spindle": { "command": "/absolute/path/to/spindle-mcp" }
-     }
-   }
-   ```
-
-3. Recommended: run the operator CLI command `spindle-mcp init-grok-skills` so the
-   `bible://skills/scene-writer` (and core specialist workflows) are installed as `~/.grok/skills/`
-   adapters — grok's autoloader picks them up when the prompt looks
-   spindle-flavored.
-
-### TOML shape
-
-```toml
-[[agents]]
-id = "grok-local"
-name = "Local Grok CLI"
-provider = "grok-cli"
-# `endpoint` is the grok binary name or absolute path, not an HTTP URL.
-endpoint = "grok"
-# `model` is forwarded to grok via --model; leave it as your preferred grok
-# variant. The string is opaque to spindle.
-model = "example-grok-model"
-ratings = ["general", "teen", "mature", "explicit"]
-# Grok-specific knobs (all optional; defaults shown in brackets):
-effort = "high"                           # → --effort  [unset]
-max_turns = 250                           # → --max-turns  [200]
-agent_profile = "spindle-scene-writer"    # → --agent  [unset]
-working_directory = "/path/to/project"    # → --cwd  [spindle-mcp's cwd]
-allow_tools = ["mcp__spindle__search_bible"]   # additive --allow rules
-deny_tools  = ["mcp__spindle__delete_scene"]   # additive --deny rules
-extra_args  = ["--check"]                 # escape hatch, appended verbatim
-
-[[routing]]
-route = "draft"
-agent = "grok-local"
-rating = "explicit"
-```
-
-### What spindle sends grok
-
-For each request, spindle spawns:
-
-```text
-grok \
-  --prompt-file <tempfile>            # the rendered prompt (verbatim)
-  --output-format json                # parseable envelope
-  --always-approve                    # required for non-interactive runs
-  --max-turns <N>                     # default 200, overridable per-agent
-  --system-prompt-override <...>      # composed system prompt (see below)
-  --model <model>                     # forwarded from agent.model
-  [--agent <agent_profile>]
-  [--effort <effort>]
-  [--cwd <working_directory>]
-  [--allow <rule>] ... (repeated)
-  [--deny  <rule>] ... (repeated)
-  [extra_args...]
-```
-
-The system prompt grok receives is layered:
-
-1. The route's base `system_prompt`.
-2. The explicit-rating drafting directive (for `route = "draft"` +
-   `rating = "explicit"`), same one the HTTP path receives.
-3. A grok-specific MCP usage hint instructing it to call
-   `set_active_project` **first**, then use the read tools as needed.
-4. A structured **Spindle Context** block listing the
-   `project_id` / `book_id` / `chapter_id` / `scene_id` for this request.
-
-### Bootstrap: `set_active_project` is required
-
-The spawned grok process runs in its **own** MCP session and does not
-inherit the caller's `active_project_id`. The bootstrap is what makes any
-subsequent spindle MCP call resolve to the right project's bible.
-
-To make this work, `continue_generation` now accepts optional
-`project_id` / `book_id` / `chapter_id` / `scene_id` on
-`ContinueGenerationInput`. When omitted, the MCP layer auto-fills
-`project_id` from the calling session's active project (same fallback the
-read tools already use). Pass the IDs explicitly when you're drafting
-for a project other than the active one. If no project_id can be resolved,
-the spawned grok session will error on its first bible call with the
-standard "this MCP session has no active project" message.
-
-### Long-scene drafting and `max_turns`
-
-Default `--max-turns` is **200**. Grok consumes ~6 messages even for a
-trivial reply (system reminders, reasoning, response), and a real explicit
-scene that pulls bible canon and spans multiple output continuations can
-legitimately use 50–150 messages. The 200 default leaves headroom; bump
-`max_turns` on the agent if you see drafts truncated by the max-turns
-guard (grok exits non-zero with `Internal error: "max_turns exceeded: …"`
-in the JSON envelope and spindle surfaces that error verbatim).
-
-### Continuations
-
-Grok's headless `-p` mode has no native concept of resuming a prior
-assistant message, so spindle handles continuations by embedding the
-prior partial output into the prompt body with an explicit "continue
-where you left off" instruction. The same `--max-turns`, system prompt,
-and MCP wiring apply.
-
-### Output envelope
-
-Grok writes one JSON object to stdout under `--output-format json`:
-
-```json
-{
-  "text": "<final assistant message>",
-  "stopReason": "EndTurn",
-  "sessionId": "...",
-  "requestId": "...",
-  "thought": "<chain-of-thought, may be very long>"
-}
-```
-
-Spindle uses `.text` as the output, treats any `.stopReason != "EndTurn"`
-as `truncated = true`, and ignores `.thought` on the happy path. On
-failure grok emits `{"type":"error","message":"…"}` (and exits non-zero);
-spindle surfaces the `message` verbatim. Grok's tracing logs go straight
-to spindle-mcp's stderr in real time so long agentic loops don't feel
-hung.
-
-### Security and tool scoping
-
-Use `allow_tools` / `deny_tools` to scope which MCP tools grok may call.
-A reasonable explicit-draft default is to allow only the bible-reading
-tools and deny every write tool; spindle persists grok's final prose
-through its own draft-receipt pipeline (`continue_generation` → server
-output verification → `save_scene_draft` with the receipt's
-`generation_id`). The system prompt also explicitly tells grok not to
-invoke any write tools.
+Elision applies only at the boundary. An explicit scene that follows an
+explicit one still gets the real closing prose, because it routes to the
+cleared agent. When the target scene has no planned rating and no draft, so
+its clearance can't be established, the explicit neighbour is elided. Planning
+scene ratings restores the full hand-off.
 
 ## Explicit draft origin enforcement
 
 `continue_generation` records a short-lived server-side generation receipt for
-the completed output (`prior_output + output`), including the resolved route,
-rating, agent id, and output hash. When `save_scene_draft` receives explicit
-sexual prose (`content_rating: "explicit"` plus explicit sexual language), it
-rejects the save unless the caller passes that receipt's `generation_id`. The
-receipt must be from:
+the completed output (`prior_output + output`), with the resolved route,
+rating, agent ID, and an output hash. When `save_scene_draft` receives
+explicit sexual prose (`content_rating: "explicit"` plus explicit sexual
+language), it rejects the save unless the caller passes that receipt's
+`generation_id`. The receipt must come from:
 
-- `route: "draft"`
-- `rating: "explicit"`
-- an agent whose `ratings` includes `"explicit"`
+- `route: "draft"`,
+- `rating: "explicit"`,
+- an agent whose `ratings` include `"explicit"`.
 
-The receipt is **provenance only**. The caller's `full_text` is authoritative
-and is what Spindle persists; the receipt proves the save was authorized by a
-cleared, explicit-capable draft generation and supplies the `agent:{id}` stamp.
-Spindle does not substitute the receipt's output for your prose — in practice a
-receipt carries agent narration and truncated turn fragments alongside the
-prose, so treating it as the source of truth silently destroyed real drafts.
+The receipt is provenance only. The caller's `full_text` is what Spindle
+saves; the receipt proves a cleared explicit draft generation authorized the
+save and supplies the `agent:{id}` stamp. Spindle does not swap in the
+receipt's output, because receipts carry agent narration and truncated turn
+fragments alongside the prose, and treating them as the source of truth
+destroyed real drafts.
 
-**One receipt authorizes one scene.** The first explicit save presenting a
-receipt binds it to that scene's `(book, chapter, scene_order)` placement.
-Re-saving the *same* scene with the same `generation_id` stays legal, so retries
-and re-saves work. Presenting it for a *different* scene is rejected:
+One receipt authorizes one scene. The first explicit save that presents a
+receipt binds it to that scene's book, chapter, and scene order. Saving the
+same scene again with the same `generation_id` works, so retries are safe.
+Presenting it for a different scene fails:
 
 ```
 generation_id "model_generation:7:a1b2c3d4e5f6" already authorized a different
 scene (book 1, chapter 1, scene 3); each explicit save needs its own receipt
 ```
 
-This matters most in mixed-rating chapters (below): without it, a single trip
-through the explicit-capable agent would blanket-authorize explicit saves across
-every neighbouring scene, each stamped `agent:{id}` as though that agent had
-written it.
+This matters most in [mixed-rating chapters](#mixed-rating-chapters). Without
+it, one trip through the explicit agent could authorize explicit saves for
+every neighbouring scene, each stamped `agent:{id}` as if that agent wrote it.
 
-This is a hard server-side gate. Explicit sexual scene text must be produced
-through the explicit draft route and saved with the returned `generation_id`.
-Minor cleanup of *any* generated draft — explicit, mature, teen, or general —
-should use `revise_generation`, which sends the server-held generation text
-plus edit instructions back through the **same draft route the source
-receipt used** (preserving its rating routing) and returns a new receipt.
-Save the revised receipt id. This lets you make surgical edits without a
-full `continue_generation` re-roll regardless of rating.
+The gate is enforced on the server: explicit sexual scene text must come
+through the explicit `draft` route and be saved with the returned
+`generation_id`. For small fixes to any generated draft, whatever its rating,
+use `revise_generation`. It sends the server-held generation text and your
+edit instructions back through the same `draft` route the source receipt used,
+keeping its rating routing, and returns a new receipt to save with. That
+avoids a full `continue_generation` re-roll.
 
-Saved scenes record `draft_origin` as `client` or `agent:{agent_id}` so later
-inspection can distinguish client-authored prose from server-side explicit
-route output.
-
-When an explicit draft route is configured, `get_scene_context` also injects a
-hard constraint reminding the caller to use `continue_generation` with
-`route: "draft"` and `rating: "explicit"`.
-
-Provider-specific headers are handled for:
-
-- `openrouter`
-- `anthropic`
-- all other providers through standard bearer auth when `api_key_env` resolves
-
-If no API key is required, such as some local servers, the request is sent
-without auth headers.
-
-When `embedding` is configured, Spindle instead uses OpenAI-compatible
-`POST /embeddings` requests with the configured model name and normalizes the
-returned vector for cosine scoring.
-
-When `[health_check].enabled = true`, Spindle also keeps agent reachability
-fresh after startup with a background heartbeat. The refresh interval is
-controlled by `SPINDLE_HEALTH_CHECK_INTERVAL_MS`; if unset it defaults to 10
-minutes, and `0` disables the periodic refresh. Each heartbeat emits tracing
-logs summarizing checked/unhealthy agents and logs reachability transitions
-when a configured agent changes status.
-
-## CLI operator commands vs. MCP inspection (`list_agents`)
-
-`configure-agents`, `test-agent`, and `init-grok-skills` are **CLI-only**
-operator commands (`OPERATOR_ONLY_TOOLS` are hidden and denied on stdio/HTTP
-model transports). Config edits require restarting `spindle-mcp`.
-
-```bash
-# Validate .spindle/config.toml / spindle.toml and report advisories
-spindle-mcp configure-agents --json
-
-# Send one smoke prompt through an agent or route (uses the server's routing/rating gate)
-spindle-mcp test-agent --agent local-http --route draft --rating general \
-  --prompt "Confirm you are reachable in one sentence."
-
-# Install Grok TUI skill adapters into ~/.grok/skills/
-spindle-mcp init-grok-skills
-```
-
-On model-facing MCP transports, `list_agents` returns the sanitized configured
-agent list, route assignments, and key-resolution status (`active`,
-`missing_api_key`, etc.) without exposing secrets.
-
-## MCP resources
-
-The following resources are now implemented.
-
-- `bible://config/agents`
-- `bible://config/routing`
-- `bible://system/model-routes`
-
-`bible://config/agents` exposes sanitized agent metadata only. It never returns
-resolved API keys.
-
-Each routing rule (`bible://config/routing`) and resolved route
-(`bible://system/model-routes`) carries two fields callers use to pick a
-prompt strategy:
-
-- `adapter_kind` — the resolved adapter (`http`, `grok`, `cli`, `local`).
-- `caller_should_send_brief` — `true` when the adapter runs a child process
-  that has its own MCP access back to spindle (currently `adapter_kind ==
-  "grok"`). Callers building prompts should send a short brief instead of
-  pre-packing canon, because the spawned agent pulls bible context on
-  demand. `false` for stateless adapters where the caller must pre-pack
-  everything. The scene-writer skill checks this flag before building its
-  `continue_generation` prompt.
-
-Routing rules also expose the effective `reasoning_effort` (the routing
-override, else the agent default) so an operator can confirm what each route
-will send without opening the config file.
-
-When a future CLI-with-MCP adapter is added (e.g. Codex-CLI), it should
-also report `caller_should_send_brief = true` so every existing caller
-automatically uses the brief shape without further code changes.
-
-## Validation rules
-
-The loader currently enforces these rules:
-
-- every agent must have a unique `id`
-- every agent must define `endpoint` and `model`
-- every routing rule must have a distinct `(route, rating)` when targeting different agents (duplicate `(route, rating, agent)` triples emit a non-fatal lint warning)
-- every routing rule must reference a known `agent`
-- every `fallback`, if present, must reference a known `agent`
-- `effort`, when set, must be one of `low | medium | high | xhigh | max`
-  (matches grok CLI's accepted values)
-- `reasoning_effort`, when set on an agent or routing rule, must be one of
-  `none | low | medium | high | max` and may only appear on HTTP agents
-- `extra_body`, when set, may only appear on HTTP agents/routing rules and
-  may not set `model`, `messages`, `max_tokens`, `stream`, or
-  `reasoning_effort`
-- `deep_check.timeout_ms`, when set, must be `>= 1`
-- `max_turns`, when set, must be `>= 1`
-- grok-cli-only fields (`effort`, `max_turns`, `agent_profile`,
-  `working_directory`, `allow_tools`, `deny_tools`, `extra_args`) may only
-  appear on agents whose `provider = "grok-cli"`. They are rejected at
-  load time on other providers so misconfigs surface immediately rather
-  than silently being ignored at request time.
-
-## Minimal example
-
-This is the smallest useful config for replacing the default `draft` route.
-
-```toml
-[[agents]]
-id = "draft-http"
-name = "Draft model"
-provider = "openai-compatible"
-endpoint = "http://localhost:11434/v1"
-model = "mistral"
-
-[[routing]]
-route = "draft"
-agent = "draft-http"
-```
-
-## Operational notes
-
-This implementation keeps the current architecture boundaries intact.
-
-- `spindle-core` owns the public DTOs for config tools and resources
-- `spindle-adapters` owns TOML loading, validation, and the runtime router
-- `spindle-mcp` owns the config tools, config resources, and startup reload
-
-The active source of truth is the resolved `spindle.toml` file plus environment variables used for API key resolution.
-
-## Privacy & Routing Implications for style_analyze and style_revise
-
-The `style_analyze` and `style_revise` routes handle processing of user-provided drafting corpora and target prose. Because these may contain sensitive or copyrighted material, Spindle provides specific privacy controls:
-
-1. **`metrics_only` Mode**: When creating a style profile, if `metrics_only` is set to `true`, Spindle completely strips all raw prose chunks from the synthesis prompt. The prompt only includes deterministic statistics (average sentence length, dialogue ratios, punctuation rates) and high-level structure metadata. This prevents any source text from leaking to the model.
-2. **Local vs. External Routing**:
-   - **External routing** (e.g., routing `style_analyze` to an external API provider like OpenAI or Anthropic): Chunks of the source corpus (up to `source_sample_word_budget`) will be sent over the network.
-   - **Local routing**: To keep the corpus completely offline, route `style_analyze` to a locally running model provider (e.g., llama.cpp or Ollama on localhost) or use the local fallback.
-
-## Environment variables reference
-
-| Variable | Purpose |
-|---|---|
-| `SPINDLE_TOOL_PROFILE` | Startup profile name (`workflow-write` default when unset; see `spindle-mcp profiles`) |
-| `SPINDLE_DATA_DIR` | Override workspace/data directory (same as `--data-dir`) |
-| `SPINDLE_CONFIG` | Override TOML config path (same as `--config`) |
-| `SPINDLE_HTTP_ADDR` | Bind HTTP listener for `/mcp`, `/console`, `/events`, `/health`, `/model-routes` |
-| `SPINDLE_HTTP_ALLOW_NONLOOPBACK` | Set `"1"` to permit non-loopback `SPINDLE_HTTP_ADDR` binds |
-| `SPINDLE_HEALTH_CHECK_INTERVAL_MS` | Agent health heartbeat interval in ms (default `600000`; `0` disables) |
-| `SPINDLE_MODEL_CLI_COMMAND` | Legacy fallback binary for `provider = "cli"` agents without `endpoint` |
-| `SPINDLE_SLOW_TOOL_MS` | Slow-tool logging threshold in ms (default `1000`) |
-| `SPINDLE_PERF_LOG` | Set `"1"` to log elapsed time for every MCP tool call |
-
-## Verified token counting for internal packet drafts
-
-Packet drafting remains opt-in and internal; legacy authoring stays the default.
-Configured HTTP routes can use a local Hugging Face `tokenizer.json` through the
-pinned Rust `tokenizers` 0.22.2 engine. The encoder counts every assembly step
-offline, including the complete system/user framing. No character estimate is
-used. Padding/truncation-enabled assets and checksum mismatches are rejected.
-CLI adapters without a verified counter still return `budget_unknown`.
-
-The following profile was calibrated against Ollama Cloud `gemma4:31b` with
-**zero-token tolerance**: four synthetic probes returned 26, 33, 30 and 790
-prompt tokens, exactly matching local counts. Download only the tokenizer asset
-from the immutable [Gemma revision](https://huggingface.co/google/gemma-4-31b-it/tree/842da3794eaa0b77d5f08bae87a17459d91ff475),
-verify the SHA below, and put this table after that agent's ordinary fields and
-before the next agent/routing table. Use the same exact model ID, deployment and
-`max_context` for calibration and drafting. Framing is the published text-only,
-non-thinking template; another template/model must be calibrated separately.
-
-```toml
-[agents.tokenizer]
-tokenizer_json = "tokenizers/gemma4.json"
-tokenizer_sha256 = "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"
-model_revision = "842da3794eaa0b77d5f08bae87a17459d91ff475"
-calibration_file = "tokenizers/gemma4-calibration.json"
-cache_dir = "tokenizers/count-cache"
-probe_mode = "cloud_one_token"
-tolerance_tokens = 0
-verify_each_prompt = true
-[agents.tokenizer.framing]
-prefix = "<bos><|turn>system\n"
-between = "<turn|>\n<|turn>user\n"
-suffix = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
-trim_system = true
-trim_user = true
-```
-
-Relative paths resolve against the config file. Assets are operator-provided;
-Spindle never downloads model files implicitly. After configuring the cleared
-`draft` route, calibrate explicitly (the usage database is required):
-
-```sh
-cargo build -p spindle-adapters --bin spindle-tokenizer
-OLLAMA_API_KEY="your-key" target/debug/spindle-tokenizer calibrate spindle.toml usage.db draft general
-target/debug/spindle-tokenizer count spindle.toml draft general messages.json
-```
-
-`messages.json` contains `{"system":"…","user":"…"}`. `count` needs no key or
-network. Certificates bind engine, checksum, revision, framing, tolerance and
-provider deployment. Calibration fails closed if any required sample differs;
-there is no estimate fallback. Explicit tolerances up to 16 tokens are supported;
-the tolerance is added to offline message counts as a conservative budget margin.
-Use zero unless measured evidence justifies another bound.
-
-Provider probes use native Ollama `/api/chat`, `stream=false`, `truncate=false`
-and the configured context window. Cloud uses bounded `num_predict=1`; only
-`prompt_eval_count` supplies the count, and the generated token is discarded.
-Each probe gets a durable pending row before dispatch, updated in place on
-completion (interruption keeps unknown usage visible without double counting).
-Probes are recorded in the existing `model_call` ledger with
-`prompt_template_id=token_count.ollama_probe`, route, exact model and reported
-input/output usage. Local `probe_mode="local_zero_output"` uses `num_predict=0`
-only if the response proves positive `prompt_eval_count`, `eval_count=0`, and
-empty generated text. Missing counts, model mismatches and excess generation
-fail closed. Probes do consume provider capacity and may incur charges.
-
-Counts are cached by exact model ID and message-byte hash, additionally scoped
-to endpoint, revision, probe mode and context window. Concurrent identical probes
-coalesce; disk cache survives restarts. Cache stores counts and call IDs, never
-prompt/generated text. Interrupted or uncertain probes retain a recovery marker;
-inspect provider/usage state before explicitly recovering it, rather than
-silently paying for another attempt. Cache/probe artifacts belong outside Git.
-The default final-message verification checks the actual assembled prompt once
-before a draft dispatch; assembly itself performs no provider calls. Keep this
-verification enabled for mutable provider model aliases; a changed deployment
-requires a new revision/cache scope and recalibration. Disabling it opts into
-certificate-only offline counting for a pinned deployment.
-
-Configured packet prose uses the same native `/api/chat` deployment as its
-probe, with identical `options.num_ctx`, `truncate=false` and `shift=false`.
-It does not use `/v1/chat/completions`, whose context window cannot be set per
-request. A deployment with a smaller default therefore receives the explicit
-admitted window; an unsupported/rejected override fails closed. The actual
-prose response's prompt count must also match the calibrated encoder before the
-draft is returned. Native length stops remain truncated and cannot be accepted.
-A configured profile takes precedence over an injected counter, preserving this
-transport binding. Routes without profiles retain the existing caller-verified
-counter contract (including responsibility for deployment window verification).
-Public legacy completions retain their existing transport. See [Ollama request options](https://github.com/ollama/ollama/blob/main/api/types.go)
-and [OpenAI compatibility limits](https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx).
+Saved scenes record `draft_origin` as `client` or `agent:{agent_id}`, so you
+can tell client-written prose from server-side route output. When an explicit
+`draft` route is configured, `get_scene_context` adds a hard constraint
+reminding the caller to use `continue_generation` with `route: "draft"` and
+`rating: "explicit"`.
 
 ## Explicit offload via Venice AI
 
-To keep explicit prose strictly off default non-explicit backends while letting
-non-explicit routes stay on your primary model, declare a Venice agent (with
-`ratings = ["general", "teen", "mature", "explicit"]`) and bind all seven
-`PROSE_BEARING_ROUTES` (`draft`, `mine`, `extract`, `line_edit`, `reader_sim`,
-`review`, `continuity_semantic`) for `rating = "explicit"` (model names below
-are illustrative — use your current Venice model IDs):
+This config keeps explicit prose off your non-explicit backends while every
+other request stays on your main model. Declare a Venice agent cleared for all
+four ratings and bind all seven prose-bearing routes (`draft`, `mine`,
+`extract`, `line_edit`, `reader_sim`, `review`, `continuity_semantic`) to it
+for `rating = "explicit"`. The model names are placeholders; use current
+Venice model IDs.
 
 ```toml
 [[agents]]
@@ -1066,33 +693,442 @@ extra_body = { venice_parameters = { include_venice_system_prompt = false, disab
 purpose = "explicit semantic continuity evaluation"
 ```
 
-Spindle enforces rating clearance fail-closed at route resolution: explicit
-voice anchors (`VoiceAnchor`), recent chapter prose (`recent_chapter_prose`), and
-offloaded generation receipts never cross to non-explicit or unrated targets,
-replacing explicit neighbor prose with summaries whenever `target_rating` is not
-explicit.
+Rating clearance is enforced when the route resolves. Explicit voice anchors
+(`VoiceAnchor`), recent chapter prose (`recent_chapter_prose`), and offloaded
+generation receipts never reach non-explicit or unrated targets, and explicit
+neighbour prose becomes a summary whenever `target_rating` is not explicit.
 
-### Decoupled Prose Drafting (`draft_mode = "decoupled_prose"`)
+### Decoupled prose drafting (`draft_mode = "decoupled_prose"`)
 
-Starting an authoring run with `draft_mode = "decoupled_prose"` splits offloaded
-autonomous drafting into two passes:
+Starting an authoring run with `draft_mode = "decoupled_prose"` splits
+offloaded drafting into two passes:
 
-1. **Pass 1 (`draft`)**: Renders a `## DIRECTOR'S CARD` + voice/momentum prompt and
-   generates raw UTF-8 scene prose (no JSON wrapper), binding a `generation_id`
-   receipt on a route cleared for the scene's rating.
-2. **Pass 2 (`["extract", "mine", "draft"]`)**: Resolves the first extraction route
-   whose agent is active, non-local, and cleared for the scene's rating (skipping
-   non-explicit agents and failing closed when none clears), then extracts
-   structured continuity changes while preserving Pass-1 prose across retries.
+| Pass | Route | What it does |
+|---|---|---|
+| 1. Prose | `draft` | Renders a `## DIRECTOR'S CARD` and voice and momentum prompt, generates raw UTF-8 scene prose with no JSON wrapper, and binds a `generation_id` receipt on a route cleared for the scene's rating |
+| 2. Structure | The first of `extract`, `mine`, `draft` whose agent is active, non-local, and cleared for the rating | Extracts structured continuity changes, keeping the pass 1 prose across retries. Skips uncleared agents and fails closed when none clears |
 
-### Venice Thinking Models & Output Budgets
+### Venice thinking models and output budgets
 
-Venice reasoning/thinking models count hidden reasoning tokens against
-`max_tokens`. If `max_tokens` is too small, a draft call can hit the cap before
-emitting visible prose, or a structured extraction call can truncate mid-JSON:
+Venice reasoning models count hidden reasoning tokens against `max_tokens`.
+With too small a budget, a draft can hit the cap before writing visible prose,
+or a structured call can stop mid-JSON.
 
-- Set `max_tokens = 8192` (or higher) on prose-generation routes (`draft`, `line_edit`).
-- On structured JSON routes (`extract`, `mine`, `review`, `reader_sim`, `plan`,
-  `style_analyze`, `continuity_semantic`), set `max_tokens = 4096` and disable
-  hidden thinking in Venice:
+- Set `max_tokens = 8192` or higher on prose routes (`draft`, `line_edit`).
+- On structured JSON routes (`extract`, `mine`, `review`, `reader_sim`,
+  `plan`, `style_analyze`, `continuity_semantic`), set `max_tokens = 4096` and
+  turn off hidden thinking:
   `extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }`.
+
+## Import routes and content
+
+The import routes (`import_extract`, `import_synthesize`) carry your full
+manuscript, but they are not rating-gated. Ratings come from analysis that runs
+during and after import, so at import time there is nothing to gate on. Import
+is also something you do directly to your own manuscript: you choose the text
+and the agents that read it.
+
+> [!CAUTION]
+> If your manuscript has explicit content, bind `import_extract` and
+> `import_synthesize` to agents you trust with all of it, such as the
+> explicit-cleared agents you draft with. An import agent that isn't cleared
+> for explicit content still sees the whole manuscript.
+
+If you offload explicit work to a separate agent and want import to follow it
+without wiring each import route, set the top-level flag:
+
+```toml
+route_import_to_explicit = true
+```
+
+With the flag on, `import_extract` and `import_synthesize` resolve to your
+explicit-cleared agent (the one serving `draft` at the `explicit` rating, or an
+`import_*` rule with `rating = "explicit"` if you defined one) instead of their
+default agent. That keeps unrated manuscript prose away from a default agent
+whose provider safety classifier would refuse it, Qwen for example. The flag is
+opt-in, so an import agent you chose on purpose is never overridden without
+it. If no explicit-cleared agent exists, import uses its default agent.
+
+`spindle-mcp configure-agents` prints an advisory when an import route's agent
+does not declare `explicit` while another agent does, a sign that you work
+with explicit content but your import agent isn't cleared for it. It is
+advisory, not an error, and the flag suppresses it.
+
+## Research routing
+
+`route = "research"` is the route for agent-assisted factual research. Research
+agents return structured source, note, and claim JSON and must not draft story
+prose. Use a default research rule for setting, technical, historical, and
+social research, and add an explicit override for adult factual research so
+those queries don't reach the general research model.
+
+```toml
+[[agents]]
+id = "general-research"
+name = "General research model"
+provider = "openai-compatible"
+endpoint = "http://localhost:11434/v1"
+model = "research-model"
+api_key_env = "RESEARCH_API_KEY"
+
+[[agents]]
+id = "explicit-research"
+name = "Explicit/adult factual research model"
+provider = "grok-cli"
+endpoint = "grok"
+model = "example-grok-model"
+ratings = ["general", "teen", "mature", "explicit"]
+agent_profile = "spindle-researcher"
+
+[[routing]]
+route = "research"
+agent = "general-research"
+
+[[routing]]
+route = "research"
+agent = "explicit-research"
+rating = "explicit"
+```
+
+`research_query` with `rating = "explicit"` requires the explicit override.
+That is stricter than general routing: explicit research never falls through
+to the default research rule.
+
+## Style routes and privacy
+
+`style_analyze` and `style_revise` process your drafting corpus and target
+prose, which may be private or copyrighted.
+
+- Create a style profile with `metrics_only: true` to strip every raw prose
+  chunk from the synthesis prompt. The prompt then carries only deterministic
+  statistics (average sentence length, dialogue ratio, punctuation rates) and
+  structure metadata.
+- Routed to an external provider, `style_analyze` sends corpus chunks, up to
+  `source_sample_word_budget` words, over the network.
+- To keep the corpus offline, route `style_analyze` to a model on localhost
+  (llama.cpp or Ollama, for example). The built-in default sends nothing
+  anywhere, but it also refuses to analyze, so style tools need a bound
+  agent.
+
+## Independent extraction route
+
+The optional `extract` route extracts canonical facts from accepted scene prose
+independently of what the drafter declared, and runs the structured pass of
+decoupled drafting. In shadow extraction mode it gets the exact accepted prose
+and bounded preceding ratified context in a fresh call, without switching canon
+over or writing unratified claims.
+
+Bind it to an HTTP agent whose ratings cover the scene:
+
+```toml
+[[routing]]
+route = "extract"
+agent = "analysis-agent"
+max_tokens = 4096
+```
+
+Shadow extraction refuses agentic and CLI backends, runs within a bounded HTTP
+response timeout, and records incomplete coverage or timeouts without losing
+accepted prose receipts. The Rust `IndependentCanonExtractor` takes a local
+cache directory and uses frozen task IDs and request hashes, so its reports are
+immutable and safe across restarts.
+
+## Tuning requests
+
+### Reasoning effort
+
+HTTP agents may set `reasoning_effort` to `none`, `low`, `medium`, `high`, or
+`max`. Spindle sends it as the `reasoning_effort` field of the
+`/chat/completions` body. An agent-level value applies to every route that
+agent serves, and a `[[routing]]` rule can override it, so one agent can draft
+at `high` while deep consistency checks run at `low`. With neither set, Spindle
+omits the field and the provider default applies.
+
+```toml
+[[agents]]
+id = "shared-http"
+name = "Shared HTTP model"
+provider = "openai-compatible"
+endpoint = "http://localhost:11434/v1"
+model = "mistral"
+reasoning_effort = "high"
+
+[[routing]]
+route = "draft"
+agent = "shared-http"
+
+[[routing]]
+route = "review"
+agent = "shared-http"
+reasoning_effort = "low"
+```
+
+Each `model_call` record stores the effective `reasoning_effort`, and
+`bible://config/routing` shows it, so you can see what a call used.
+`reasoning_effort` is HTTP-only. The Grok CLI uses its own `effort`
+(`--effort`) setting, and `reasoning_effort` on a non-HTTP agent is rejected at
+load time.
+
+### Provider-specific request fields (`extra_body`)
+
+`extra_body` adds provider-specific fields to the OpenAI-compatible request
+body. Set it on an agent for every route the agent serves, or on a
+`[[routing]]` rule for one route. Route values merge over agent values key by
+key, and nested tables and arrays are sent as JSON.
+
+```toml
+[[agents]]
+id = "local-http"
+name = "Local HTTP model"
+provider = "openai-compatible"
+endpoint = "http://localhost:11434/v1"
+model = "mistral"
+extra_body = { top_k = 40, chat_template_kwargs = { enable_thinking = false } }
+
+[[routing]]
+route = "research"
+agent = "local-http"
+
+[routing.extra_body]
+service_tier = "priority"
+```
+
+Spindle builds `model`, `messages`, `max_tokens`, `stream`, and
+`reasoning_effort` itself, and the loader rejects an `extra_body` that sets
+one. `extra_body` is HTTP-only. Its values are never written to logs or
+model-call telemetry, and validation errors name only the offending field.
+
+### Deep-check timeout
+
+Model-backed consistency passes (`deep_check = true`) make one call per scene
+or candidate. `[deep_check].timeout_ms` limits each call's wall-clock time and
+defaults to `300000` (five minutes). A call that runs out of time, or reaches
+`max_tokens` before a parseable verdict, is reported as `INCONCLUSIVE` in
+`check_consistency`'s `audit_coverage` (`inconclusive_ids` plus an
+`inconclusive_reason`), and the audit continues with the remaining units.
+Truncated and timed-out calls are recorded in `model_call` with
+`outcome = "truncated"` or `"timed_out"`, and provider-reported reasoning tokens
+stay in the call's usage block.
+
+```toml
+[deep_check]
+timeout_ms = 300000
+```
+
+### Health checks
+
+With `[health_check].enabled = true`, Spindle keeps agent reachability fresh
+with a background heartbeat after startup. `SPINDLE_HEALTH_CHECK_INTERVAL_MS`
+sets the interval (default 10 minutes; `0` turns it off). Each heartbeat logs a
+summary of checked and unhealthy agents, and logs when an agent's status
+changes.
+
+## Verified token counting for internal packet drafts
+
+Packet drafting is opt-in and internal; ordinary authoring is the default.
+Configured HTTP routes can count tokens with a local Hugging Face
+`tokenizer.json` through the pinned Rust `tokenizers` engine (`=0.22.2`). The
+encoder counts every assembly step offline, including the full system and user
+framing, with no character estimate. Tokenizer assets with padding or
+truncation enabled, and checksum mismatches, are rejected. CLI adapters without
+a verified counter return `budget_unknown`.
+
+This profile was calibrated against Ollama Cloud `gemma4:31b` with zero-token
+tolerance: four synthetic probes returned 26, 33, 30, and 790 prompt tokens,
+exactly matching local counts. Download only the tokenizer asset from the
+immutable
+[Gemma revision](https://huggingface.co/google/gemma-4-31b-it/tree/842da3794eaa0b77d5f08bae87a17459d91ff475),
+verify the SHA below, and put this table after that agent's ordinary fields and
+before the next agent or routing table. Use the same model ID, deployment, and
+`max_context` for calibration and drafting. The framing is the published
+text-only, non-thinking template; calibrate any other template or model
+separately.
+
+```toml
+[agents.tokenizer]
+tokenizer_json = "tokenizers/gemma4.json"
+tokenizer_sha256 = "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"
+model_revision = "842da3794eaa0b77d5f08bae87a17459d91ff475"
+calibration_file = "tokenizers/gemma4-calibration.json"
+cache_dir = "tokenizers/count-cache"
+probe_mode = "cloud_one_token"
+tolerance_tokens = 0
+verify_each_prompt = true
+[agents.tokenizer.framing]
+prefix = "<bos><|turn>system\n"
+between = "<turn|>\n<|turn>user\n"
+suffix = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+trim_system = true
+trim_user = true
+```
+
+Relative paths resolve against the config file. You provide the assets;
+Spindle never downloads model files. After configuring the cleared `draft`
+route, calibrate explicitly with `OLLAMA_API_KEY` set in the environment. The
+usage database is required:
+
+```sh
+cargo build -p spindle-adapters --bin spindle-tokenizer
+target/debug/spindle-tokenizer calibrate spindle.toml usage.db draft general
+target/debug/spindle-tokenizer count spindle.toml draft general messages.json
+```
+
+`messages.json` contains `{"system":"…","user":"…"}`. `count` needs no key and
+no network.
+
+### Calibration certificates
+
+Certificates bind the engine, checksum, revision, framing, tolerance, and
+provider deployment. Calibration fails closed if any required sample differs,
+with no estimate fallback. Explicit tolerances up to 16 tokens are supported,
+and the tolerance is added to offline counts as a conservative budget margin.
+Use zero unless measurements justify another bound.
+
+### Provider probes
+
+Probes use Ollama's native `/api/chat` with `stream=false`, `truncate=false`,
+and the configured context window. Cloud probes use `num_predict=1`; only
+`prompt_eval_count` supplies the count, and the generated token is discarded.
+Local `probe_mode="local_zero_output"` uses `num_predict=0`, and only when the
+response shows a positive `prompt_eval_count`, `eval_count=0`, and empty
+generated text. Missing counts, model mismatches, and excess generation fail
+closed. Probes consume provider capacity and may cost money.
+
+Each probe gets a durable pending row before dispatch, updated in place when it
+completes, so an interruption leaves the unknown usage visible without double
+counting. Probes are recorded in the `model_call` ledger with
+`prompt_template_id=token_count.ollama_probe`, the route, the exact model, and
+the reported input and output usage.
+
+### Count cache
+
+Counts are cached by exact model ID and message-byte hash, scoped to the
+endpoint, revision, probe mode, and context window. Concurrent identical probes
+share one call, and the disk cache survives restarts. The cache stores counts
+and call IDs, never prompt or generated text. Interrupted or uncertain probes
+keep a recovery marker; check the provider and usage state before recovering
+one explicitly rather than paying for another attempt. Keep cache and probe
+files out of Git.
+
+By default, Spindle verifies the final assembled prompt once before a draft
+dispatch; assembly itself makes no provider calls. Keep verification on for
+mutable provider model aliases, since a changed deployment needs a new revision
+and cache scope and a fresh calibration. Turning it off opts into
+certificate-only offline counting for a pinned deployment.
+
+### Prose transport
+
+Configured packet prose uses the same native `/api/chat` deployment as its
+probe, with identical `options.num_ctx`, `truncate=false`, and `shift=false`.
+It does not use `/v1/chat/completions`, which can't set the context window per
+request, so a deployment with a smaller default still gets the admitted window,
+and an unsupported or rejected override fails closed. The prose response's
+prompt count must match the calibrated encoder before the draft is returned,
+and native length stops count as truncated and are never accepted.
+
+A configured profile takes precedence over an injected counter, which keeps
+this transport binding. Routes without a profile keep the caller-verified
+counter contract, including responsibility for checking the deployment window.
+Public completions keep their usual transport. See
+[Ollama request options](https://github.com/ollama/ollama/blob/main/api/types.go)
+and
+[OpenAI compatibility limits](https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx).
+
+## Check and inspect a config
+
+### Operator commands
+
+`configure-agents`, `test-agent`, and `init-grok-skills` are command-line
+operator commands. They are in `OPERATOR_ONLY_TOOLS`, so model-facing stdio
+and HTTP transports hide and refuse them.
+
+```bash
+# Validate .spindle/config.toml / spindle.toml and report advisories
+spindle-mcp configure-agents --json
+
+# Send one smoke prompt through an agent or route (uses the server's routing/rating gate)
+spindle-mcp test-agent --agent local-http --route draft --rating general \
+  --prompt "Confirm you are reachable in one sentence."
+
+# Install Grok TUI skill adapters into ~/.grok/skills/
+spindle-mcp init-grok-skills
+```
+
+### From an MCP client
+
+`list_agents` returns the configured agents, route assignments, and API key
+status (`active`, `missing_api_key`, and so on) without secrets. Three
+resources show the same state:
+
+| Resource | Shows |
+|---|---|
+| `bible://config/agents` | Agent metadata, never resolved API keys |
+| `bible://config/routing` | Routing rules with `rating`, `system_prompt`, and the effective `reasoning_effort` |
+| `bible://system/model-routes` | Resolved routes |
+
+Each routing rule and resolved route also carries two fields a caller uses to
+choose a prompt strategy:
+
+| Field | Meaning |
+|---|---|
+| `adapter_kind` | The resolved adapter: `http`, `grok`, `cli`, or `local` |
+| `caller_should_send_brief` | `true` when the adapter runs a child process with its own MCP access to Spindle (today, `adapter_kind == "grok"`). The caller then sends a short brief, because the agent pulls bible context itself. `false` for stateless adapters, where the caller packs everything into the prompt. The `scene-writer` skill checks this before building a `continue_generation` prompt |
+
+### At startup
+
+`spindle-mcp` resolves the config path, loads the file if it exists, validates
+agent IDs, ratings, and route assignments, resolves API keys from
+`api_key_env`, and fills the in-memory `ModelRouter`.
+
+If loading fails, `spindle-mcp` logs a `tracing::error!` diagnostic, falls back
+to the local routes, and reports `config_error` on the HTTP `/health` and
+`/events` endpoints. Without a config file, Spindle uses its built-in local
+routes.
+
+## Validation rules
+
+The loader enforces:
+
+- Every agent has a unique `id`, an `endpoint`, and a `model`.
+- Different agents on the same route need distinct ratings. A repeated
+  identical route, rating, and agent raises a non-fatal lint warning.
+- Every routing rule names a known `agent`, and every `fallback` names a known
+  agent.
+- `effort` is one of `low`, `medium`, `high`, `xhigh`, or `max`, the values
+  the Grok CLI accepts.
+- `reasoning_effort` is one of `none`, `low`, `medium`, `high`, or `max`, and
+  appears only on HTTP agents and their rules.
+- `extra_body` appears only on HTTP agents and their rules, and does not set
+  `model`, `messages`, `max_tokens`, `stream`, or `reasoning_effort`.
+- `deep_check.timeout_ms` and `max_turns` are at least `1` when set.
+- Grok-only fields (`effort`, `max_turns`, `agent_profile`,
+  `working_directory`, `allow_tools`, `deny_tools`, `extra_args`) appear only
+  on `provider = "grok-cli"` agents. On any other provider they fail at load
+  time instead of being ignored at request time.
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `SPINDLE_TOOL_PROFILE` | Startup profile name (`workflow-write` when unset; see `spindle-mcp profiles`) |
+| `SPINDLE_DATA_DIR` | Workspace data directory (same as `--data-dir`) |
+| `SPINDLE_CONFIG` | Config file path (same as `--config`) |
+| `SPINDLE_HTTP_ADDR` | HTTP listener for `/mcp`, `/console`, `/events`, `/health`, and `/model-routes` |
+| `SPINDLE_HTTP_ALLOW_NONLOOPBACK` | Set to `1` to allow a non-loopback `SPINDLE_HTTP_ADDR` |
+| `SPINDLE_HEALTH_CHECK_INTERVAL_MS` | Agent heartbeat interval in ms (default `600000`; `0` turns it off) |
+| `SPINDLE_MODEL_CLI_COMMAND` | Fallback program for `provider = "cli"` agents without an `endpoint` |
+| `SPINDLE_SLOW_TOOL_MS` | Slow tool call logging threshold in ms (default `1000`) |
+| `SPINDLE_PERF_LOG` | Set to `1` to log the elapsed time of every MCP tool call |
+
+Each agent's `api_key_env` names one more variable, holding that agent's key.
+
+## Where the code lives
+
+- `spindle-core` owns the public DTOs for config tools and resources.
+- `spindle-adapters` owns TOML loading, validation, and the runtime router.
+- `spindle-mcp` owns the config tools, config resources, and startup loading.
+
+The resolved config file plus the API key environment variables are the whole
+source of truth. A new adapter that runs a child process with its own MCP
+access back to Spindle should report `caller_should_send_brief = true`, so
+existing callers switch to the brief shape with no other change.

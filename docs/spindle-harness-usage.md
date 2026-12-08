@@ -1,1021 +1,894 @@
-# Spindle Harness — Usage Guide
+[Spindle](../README.md) › [Docs](README.md) › Harness and console
 
-This guide documents the `spindle-harness` CLI and harness state/seed format
-for multi-chapter writing with editorial checkpoints.
+# Harness and console
+
+`spindle-harness` drives a batch of chapters from the command line. You
+describe the batch in a seed file: the chapter range, each scene's cast,
+location, and rating, and standing editorial directives. The harness turns the
+seed into a state file you own and moves the batch one continuity-safe step at
+a time: draft a scene, commit its continuity changes, annotate its beats,
+summarize the chapter, and stop at regular checkpoints for review. Before every
+step it reconciles the state file with what Spindle actually holds, and it
+refuses to act when they disagree.
+
+The [authoring supervisor](authoring-supervisor.md) runs the same step engine
+inside `spindle-mcp` through the `authoring_*` tools (`authoring_prepare_run`,
+`authoring_start_run`, `authoring_execute_next`, `authoring_status`), with run
+state in SQLite. Use the supervisor for live drafting. Use the CLI to check a
+batch plan against your book, inspect and verify a batch, review checkpoints
+offline, unstick blocked scenes, and step the bookkeeping for scenes written
+elsewhere. The
+second half of this page covers running `spindle-mcp` over HTTP, the address
+file Spindle uses to call itself back, and the `/console` operator page.
+
+| If you want to | Go to |
+|---|---|
+| Know which steps the CLI can run | [What the CLI can run](#what-the-cli-can-run) |
+| Check a batch plan against your book | [Step 2](#step-2-write-a-seed-file) and [Step 3](#step-3-initialize-the-batch) |
+| See where a batch stands | [Step 4: Check status](#step-4-check-status) |
+| Advance a batch one step at a time | [Step 5: Step through the batch](#step-5-step-through-the-batch) |
+| Clear a checkpoint | [Step 6: Review the checkpoint](#step-6-review-the-checkpoint) |
+| Reconcile the state file after edits elsewhere | [Step 7: Verify the state file](#step-7-verify-the-state-file) |
+| Unstick a blocked scene | [Step 8: Resolve a blocked scene](#step-8-resolve-a-blocked-scene) |
+| Look up a command or flag | [Command reference](#command-reference) |
+| Run Spindle over HTTP | [HTTP mode and the address file](#http-mode-and-the-address-file) |
+| Watch runs and decide queued changes in a browser | [The operator console](#the-operator-console) |
+
+> [!NOTE]
+> The output on this page comes from a fresh book workspace with two planned
+> chapters and no model routes configured. The scene drafts and chapter
+> summaries went in through `save_scene_draft` and `save_summary`, standing in
+> for a writer, so the harness drafted nothing; every other step ran through
+> the CLI. IDs are real, paths are shortened to neutral ones under `~`, and long
+> output is trimmed with `...`.
+
+## What the CLI can run
 
 > [!IMPORTANT]
-> **Use Authoring Supervisor for live MCP runs.** The primary way to drive
-> autonomous multi-chapter drafting (including `draft_mode = "decoupled_prose"`
-> and Venice explicit offload) is the MCP-native supervisor (`authoring_prepare_run`,
-> `authoring_start_run`, `authoring_execute_next`, `authoring_status`) described in
-> [`authoring-supervisor.md`](authoring-supervisor.md), which executes the harness
-> engine in-process inside `spindle-mcp`. Standalone `spindle-harness` CLI
-> `--execute-one` calls `test_agent` over external MCP, which `spindle-mcp` now
-> denies on external model transports (`OPERATOR_ONLY_TOOLS`); use the CLI for
-> seed validation, state inspection, offline checkpoint review, and verification
-> (`init`, `status`, `verify`, `review-checkpoint`, `resolve-scene-block`).
+> Steps that call a model fail from the CLI. The harness sends drafting,
+> revision, routed extraction, and chapter summaries through `test_agent`, and
+> `spindle-mcp` refuses `test_agent` from every external client, whatever the
+> profile, because it is one of the `OPERATOR_ONLY_TOOLS`. The call comes back
+> as `unknown tool: test_agent`. For live drafting, including
+> `draft_mode = "decoupled_prose"` and explicit offload to Venice, start a
+> supervisor run over the range (`authoring_start_run`, then
+> `authoring_execute_next`). It keeps its own state in SQLite and runs the same
+> step engine against its own loopback listener with a server-issued internal
+> token, the only way past the `test_agent` refusal. A child server started
+> over stdio refuses it too. See
+> [Tool profiles](tool-profiles.md#operator-commands-stay-out).
 
-## Prerequisites
+| Step | Tools it calls | From the CLI |
+|---|---|---|
+| Draft, revise, decoupled extraction | `test_agent`, `continue_generation` | Fails |
+| Chapter summary | `test_agent` on the `draft` route, then `save_summary` | Fails, unless the `draft` route isn't cleared for the chapter's rating; then the harness builds the summary from the scene packages with no model |
+| Verify | `check_consistency` | Runs |
+| Commit | `commit_scene_changes` | Runs |
+| Mine | `mine_scene_canon` | Runs when the server's profile has it |
+| Annotate beats | `annotate_scene_beats` | Runs |
+| Replan | `replan_chapter` | Runs when the server's profile has it |
+| Checkpoint | `check_consistency`, `create_save_point` | Runs when the server's profile has `create_save_point` |
 
-1. The Spindle MCP server must be buildable (`cargo build -p spindle-mcp`)
-2. A Spindle project must exist with characters, locations, and chapter plans
-3. A model agent must be configured for the `draft` route in your `spindle.toml`
+The default `workflow-write` profile lacks `create_save_point`,
+`mine_scene_canon`, and `replan_chapter`. `full` is the only profile with all
+of the step tools (`revision` has `create_save_point` but not mining or
+replanning), so point the harness at a server started with
+`SPINDLE_TOOL_PROFILE=full`.
 
-Build the harness:
+## Before you start
+
+You need:
+
+1. `spindle-harness`. Release archives include it next to `spindle-mcp`. From
+   a checkout, build it with `cargo build --release -p spindle-harness`, or run
+   `cargo run -p spindle-harness --` wherever this page says `spindle-harness`.
+2. A project with the characters and locations the batch uses, and a chapter
+   record for every chapter in the range. Chapter plans are optional, but when
+   a chapter has one, the seed must agree with it (see
+   [Seed fields](#seed-fields)).
+3. A Spindle server for the harness to talk to (see
+   [Connect to Spindle](#connect-to-spindle)).
+
+### Connect to Spindle
+
+The commands that read Spindle (`init`, `verify`, and `resume`) take these
+transport flags:
+
+| Flag | Effect |
+|---|---|
+| `--server-url URL` | Connects to a running `spindle-mcp` HTTP endpoint, such as `http://127.0.0.1:8787/mcp` |
+| none | Starts a child `spindle-mcp` over stdio by running `cargo run -q -p spindle-mcp` against the source checkout the harness was built from |
+| `--server-data-dir PATH` | Sets `SPINDLE_DATA_DIR` for the child |
+| `--server-config PATH` | Sets `SPINDLE_CONFIG` for the child |
+
+The checkout path is compiled into the binary, so the child mode needs that
+checkout and a Rust toolchain on the same machine. A harness from a release
+archive should use `--server-url`. The child inherits your environment,
+including `SPINDLE_TOOL_PROFILE`, and resolves its data directory from the
+directory you run the harness in: a `.spindle/` workspace there or in a parent,
+or else `~/.local/share/spindle` on Linux and
+`~/Library/Application Support/spindle` on macOS.
+
+For HTTP, start the server in your book workspace:
 
 ```bash
-cargo build -p spindle-harness
+cd ~/books/the-ledger
+SPINDLE_TOOL_PROFILE=full SPINDLE_HTTP_ADDR=127.0.0.1:8787 spindle-mcp
 ```
 
-Or run it directly with `cargo run -p spindle-harness --`.
+The examples below use that server. The harness writes connection logs to
+stderr; set `RUST_LOG=warn` to quiet them.
 
-## Concepts
+## How a batch is tracked
 
-### Harness State File
+The seed file is your input: the chapter range, a manifest for each scene, and
+standing editorial directives. `init` reads it once and writes the state file.
 
-A JSON file you own. It tracks everything the harness needs that the Spindle DB
-does not store: which scenes to write, what phase each scene is in, checkpoint
+The state file is a JSON file you own. It holds what the Spindle database
+doesn't: which scenes the batch covers, the phase each scene is in, checkpoint
 history, editorial directives, and artifact paths.
 
-### Seed File
+Artifacts are JSON files the harness writes in a directory beside the state
+file: the full model prompt, every completion fragment, the parsed scene
+package, the output of each tool call, chapter summaries, and checkpoint
+reports. They survive crashes, so a step resumes without generating again. The
+directory is `artifacts/` when you run `init` inside a book workspace (a
+`.spindle/` in the current directory or a parent) and
+`spindle-harness-artifacts/` anywhere else.
 
-A JSON file you create before starting a batch. It defines the chapter range,
-per-scene manifests (characters, locations, ratings, tones), and standing
-editorial directives. The harness initializes its state file from the seed.
+Each scene moves through four phases:
 
-### Artifacts
-
-Generated content is saved as JSON files alongside the state file in a
-`spindle-harness-artifacts/` directory. This includes the full model prompt,
-all completion fragments, parsed scene packages, and checkpoint reports. These
-survive crashes and enable resume without regeneration.
-
-### Scene Phases
-
-Each scene progresses through four phases:
-
-```
+```text
 pending → draft_saved → changes_committed → beats_annotated
 ```
 
-After all scenes in a chapter reach `beats_annotated`, the chapter summary is
-saved and the chapter is marked complete.
+When every scene in a chapter reaches `beats_annotated`, the harness saves the
+chapter summary and marks the chapter complete. After every
+`checkpoint_interval` completed chapters it runs a checkpoint and pauses for
+your review. A range that ends between intervals gets a final, shorter
+checkpoint.
 
-### Checkpoints
+## Step 1: Find your entity IDs
 
-After every N completed chapters (configurable), the harness runs a full
-editorial review: consistency audit, dual-persona craft review on sampled
-scenes, pacing check, and creates a save point. It then pauses for human
-review.
+A seed names the project, characters, and locations by ID:
 
----
-
-## Step 1: Find Your Entity IDs
-
-Before writing a seed file, you need your project's real entity IDs. You can
-get these from the Spindle MCP tools or from the Claude Code session where you
-created them.
-
-The IDs look like:
-
-```
-project:ftxjajglsj23zufjmovr
-character:abc123
-location:def456
+```text
+project:01M9B6TZ581MXQZCD4CVJQV3C7
+character:01M9B6V63YSFXV3TYJK95J1787
+location:01M9B6VQPN3SJ9BHNT4ABG7B19
 ```
 
-If you are in a Claude Code session with Spindle connected, you can use tools
-like `list_projects`, `search_bible`, or read resources like
-`bible://projects/{project_id}/characters` to find your IDs.
+The tools that create them return their IDs. In a client session with Spindle
+connected, `list_projects` and `search_bible` find them, and so do resources
+such as `bible://projects/{project_id}/characters` and
+`bible://projects/{project_id}/locations`.
 
----
+## Step 2: Write a seed file
 
-## Step 2: Write a Seed File
+The seed lists exactly which chapters and scenes the batch covers. Every scene
+needs `character_ids`, `location_id`, and `content_rating`, because the harness
+uses them to route drafts and build scene context. MCP-native runs store the
+same fields on `plan_chapter` scene entries instead.
 
-Create a JSON file that describes exactly what chapters and scenes to write.
-Every scene must include `character_ids`, `location_id`, and `content_rating`
-because the authoring harness uses those fields to route drafts and build
-scene context. MCP-native runs can store the same fields directly on
-`plan_chapter` scene entries.
-
-### Minimal Seed — 2 Chapters, 3 Scenes Total
-
-Save this as `~/ledger-batch-1.seed.json`:
+Save this as `~/harness/batch-1.seed.json`:
 
 ```json
 {
-  "project_id": "project:gf2fnhdoxeea8obvd3xr",
+  "project_id": "project:01M9B6TZ581MXQZCD4CVJQV3C7",
   "book_number": 1,
-  "range": {
-    "start_chapter": 11,
-    "end_chapter": 12
-  },
+  "range": {"start_chapter": 1, "end_chapter": 2},
   "checkpoint_interval": 2,
   "editorial_directives": [
-    "Maintain continuity with chapters 1-10",
     "Keep content rating at teen",
     "Marcus should sound clipped and formal in dialogue"
   ],
   "chapters": [
     {
-      "chapter_number": 11,
+      "chapter_number": 1,
       "synopsis": "Marcus confronts Elena about the ledger discrepancies.",
-      "pov_character_id": "character:marcus",
+      "pov_character_id": "character:01M9B6V63YSFXV3TYJK95J1787",
       "scenes": [
-        {
-          "scene_order": 1,
-          "character_ids": ["character:marcus", "character:elena"],
-          "location_id": "location:archive",
-          "content_rating": "teen",
-          "tone": "tense"
-        },
-        {
-          "scene_order": 2,
-          "character_ids": ["character:marcus"],
-          "location_id": "location:roof",
-          "content_rating": "teen",
-          "tone": "grim"
-        }
+        {"scene_order": 1, "character_ids": ["character:01M9B6V63YSFXV3TYJK95J1787", "character:01M9B6V6805K15F218Q5PFZTB2"], "location_id": "location:01M9B6VQPN3SJ9BHNT4ABG7B19", "content_rating": "teen", "tone": "tense"},
+        {"scene_order": 2, "character_ids": ["character:01M9B6V63YSFXV3TYJK95J1787"], "location_id": "location:01M9B6VQV127QSVVWJE51JN6EA", "content_rating": "teen", "tone": "grim"}
       ]
     },
     {
-      "chapter_number": 12,
+      "chapter_number": 2,
       "synopsis": "Elena tests whether Marcus will keep her secret.",
-      "pov_character_id": "character:elena",
+      "pov_character_id": "character:01M9B6V6805K15F218Q5PFZTB2",
       "scenes": [
-        {
-          "scene_order": 1,
-          "character_ids": ["character:elena", "character:marcus"],
-          "location_id": "location:safehouse",
-          "content_rating": "teen",
-          "tone": "suspicious"
-        }
+        {"scene_order": 1, "character_ids": ["character:01M9B6V6805K15F218Q5PFZTB2", "character:01M9B6V63YSFXV3TYJK95J1787"], "location_id": "location:01M9B6VQZAN7BGPEPWN814F1GQ", "content_rating": "teen", "tone": "suspicious"}
       ]
     }
   ]
 }
 ```
 
-### Larger Seed — 6 Chapters With Checkpoint
+[`spindle-harness-seed.example.json`](spindle-harness-seed.example.json) is a
+template that also sets every policy field to its off value.
 
-Save as `~/ledger-batch-2.seed.json`:
-
-```json
-{
-  "project_id": "project:gf2fnhdoxeea8obvd3xr",
-  "book_number": 1,
-  "range": {
-    "start_chapter": 13,
-    "end_chapter": 18
-  },
-  "checkpoint_interval": 6,
-  "editorial_directives": [
-    "Accelerate the trust arc — Marcus must begin doubting Elena by chapter 16",
-    "Content rating: teen throughout",
-    "Reduce interior monologue; prefer action and dialogue"
-  ],
-  "chapters": [
-    {
-      "chapter_number": 13,
-      "synopsis": "A third party reveals information that contradicts Elena's story.",
-      "pov_character_id": "character:marcus",
-      "scenes": [
-        {
-          "scene_order": 1,
-          "character_ids": ["character:marcus", "character:vasquez"],
-          "location_id": "location:precinct",
-          "content_rating": "teen",
-          "tone": "procedural"
-        }
-      ]
-    },
-    {
-      "chapter_number": 14,
-      "synopsis": "Marcus verifies the contradicting information on his own.",
-      "pov_character_id": "character:marcus",
-      "scenes": [
-        {
-          "scene_order": 1,
-          "character_ids": ["character:marcus"],
-          "location_id": "location:archive",
-          "content_rating": "teen",
-          "tone": "methodical"
-        },
-        {
-          "scene_order": 2,
-          "character_ids": ["character:marcus"],
-          "location_id": "location:apartment",
-          "content_rating": "teen",
-          "tone": "anxious"
-        }
-      ]
-    },
-    {
-      "chapter_number": 15,
-      "synopsis": "Elena realizes Marcus is pulling away and makes a preemptive move.",
-      "pov_character_id": "character:elena",
-      "scenes": [
-        {
-          "scene_order": 1,
-          "character_ids": ["character:elena"],
-          "location_id": "location:safehouse",
-          "content_rating": "teen",
-          "tone": "calculating"
-        },
-        {
-          "scene_order": 2,
-          "character_ids": ["character:elena", "character:marcus"],
-          "location_id": "location:restaurant",
-          "content_rating": "teen",
-          "tone": "tense"
-        }
-      ]
-    },
-    {
-      "chapter_number": 16,
-      "synopsis": "The confrontation. Marcus lays out what he found.",
-      "pov_character_id": "character:marcus",
-      "scenes": [
-        {
-          "scene_order": 1,
-          "character_ids": ["character:marcus", "character:elena"],
-          "location_id": "location:rooftop",
-          "content_rating": "teen",
-          "tone": "volatile"
-        }
-      ]
-    },
-    {
-      "chapter_number": 17,
-      "synopsis": "Aftermath. Marcus decides whether to report Elena or protect her.",
-      "pov_character_id": "character:marcus",
-      "scenes": [
-        {
-          "scene_order": 1,
-          "character_ids": ["character:marcus"],
-          "location_id": "location:apartment",
-          "content_rating": "teen",
-          "tone": "conflicted"
-        },
-        {
-          "scene_order": 2,
-          "character_ids": ["character:marcus", "character:vasquez"],
-          "location_id": "location:precinct",
-          "content_rating": "teen",
-          "tone": "guarded"
-        }
-      ]
-    },
-    {
-      "chapter_number": 18,
-      "synopsis": "Elena discovers Marcus's decision through a third party.",
-      "pov_character_id": "character:elena",
-      "scenes": [
-        {
-          "scene_order": 1,
-          "character_ids": ["character:elena", "character:vasquez"],
-          "location_id": "location:precinct",
-          "content_rating": "teen",
-          "tone": "cold"
-        }
-      ]
-    }
-  ]
-}
-```
-
-### Seed Field Reference
+### Seed fields
 
 | Field | Required | Description |
 |---|---|---|
-| `project_id` | Yes | Spindle project ID (e.g. `project:abc123`) |
+| `project_id` | Yes | Spindle project ID |
 | `book_number` | Yes | Which book in the project |
 | `range.start_chapter` | Yes | First chapter to write |
 | `range.end_chapter` | Yes | Last chapter to write |
-| `checkpoint_interval` | Yes | Run editorial review every N completed chapters |
-| `editorial_directives` | No | Standing instructions applied to every scene prompt |
-| `draft_mode` | No | `"legacy_json"` (default) or `"decoupled_prose"` (two-pass director-card drafting) |
-| `mining_policy` | No | Canon-mining policy (`disabled` or `propose_all`; omit or `disabled` to disable) |
-| `max_revise_attempts` | No | Bounded in-run verify/revise budget (`0`, `1`, or `2`; omit or `0` to disable) |
-| `checkpoint_policy` | No | Checkpoint review policy (`manual`, `auto_advisory`, or `auto_strict`; omit or `manual` for manual review) |
-| `replan_policy` | No | Living-outline replan policy (`disabled` or `propose_all`; omit or `disabled` to disable) |
-| `editorial` | No | Opt-in `EditorialRunConfig` for `critique_v1` controller runs |
-| `editorial_controller_path` | No | Path to host submission / controller payload when driving hybrid `critique_v1` |
-| `chapters[].chapter_number` | Yes | Must be contiguous within range, no gaps |
+| `checkpoint_interval` | Yes | Run a checkpoint every N completed chapters. At least 1 |
+| `editorial_directives` | No | Standing instructions added to every scene prompt |
+| `draft_mode` | No | `legacy_json` (default) or `decoupled_prose` (two-pass director-card drafting) |
+| `mining_policy` | No | `disabled` (default) or `propose_all`, which adds a canon-mining step after each commit |
+| `max_revise_attempts` | No | In-run verify and revise budget: `0` (default, off), `1`, or `2` |
+| `checkpoint_policy` | No | `manual` (default), `auto_advisory`, or `auto_strict`. The CLI stores it but always waits for a manual review; auto policies run only under the supervisor (see [Checkpoint policies](authoring-supervisor.md#checkpoint-policies)) |
+| `replan_policy` | No | `disabled` (default) or `propose_all`, which adds a living-outline replan step after each chapter summary |
+| `editorial` | No | Opt-in `EditorialRunConfig` for `critique_v1` controller runs (see [Editorial controller runs](#editorial-controller-runs)) |
+| `editorial_controller_path` | No | Path to the editorial controller artifact the server prepares for a hybrid `critique_v1` run |
+| `chapters[].chapter_number` | Yes | Chapters must cover the range exactly, with no gaps |
 | `chapters[].synopsis` | Yes | Must match the persisted `plan_chapter` synopsis if one exists |
-| `chapters[].pov_character_id` | No | POV character for the chapter |
-| `chapters[].scenes[].scene_order` | Yes | Must be contiguous starting from 1 |
-| `chapters[].scenes[].character_ids` | Yes | All characters present in the scene |
+| `chapters[].pov_character_id` | No | POV character for the chapter. Must match the persisted plan's POV if one exists |
+| `chapters[].scenes[].scene_order` | Yes | Contiguous from 1, and the same orders as the persisted plan |
+| `chapters[].scenes[].character_ids` | Yes | Everyone in the scene. Must list the same IDs in the same order as the persisted plan's scene |
 | `chapters[].scenes[].location_id` | Yes | Where the scene takes place |
 | `chapters[].scenes[].content_rating` | Yes | `general`, `teen`, `mature`, or `explicit` |
-| `chapters[].scenes[].tone` | No | Target tone (e.g. `tense`, `grim`, `hopeful`) |
-| `chapters[].scenes[].source_path` | No | Optional reference to source manuscript file |
-| `chapters[].scenes[].research_required` | No | Whether pre-draft research verification is required (`bool`) |
+| `chapters[].scenes[].tone` | No | Target tone, such as `tense`, `grim`, or `hopeful` |
+| `chapters[].scenes[].source_path` | No | Reference to a source manuscript file |
+| `chapters[].scenes[].research_required` | No | Whether pre-draft research is required (`bool`) |
 | `chapters[].scenes[].research_tags` | No | Topic tags checked against the project research library |
-| `chapters[].scenes[].explicit_query` | No | Opt-in query hint when dispatching adult/explicit factual research |
+| `chapters[].scenes[].explicit_query` | No | Opt-in query hint for adult or explicit factual research |
 
----
+When a chapter has a persisted plan, the plan's `research_required`,
+`research_tags`, and `explicit_query` replace the seed's values for its scenes.
 
-## Step 3: Initialize the Harness
+## Step 3: Initialize the batch
 
-The `init` command reads your seed, connects to the Spindle MCP server,
-validates everything against live data, and writes the harness state file.
-
-### Spawning a Fresh Spindle MCP Child
-
-The simplest mode — the harness starts its own `spindle-mcp` process:
+`init` reads the seed, connects to Spindle, validates the batch against live
+data, and writes the state file only if the batch is continuity-safe:
 
 ```bash
-cargo run -p spindle-harness -- init \
-  --state ~/ledger-batch-1.state.json \
-  --seed ~/ledger-batch-1.seed.json
+spindle-harness init \
+  --state ~/harness/batch-1.state.json \
+  --seed ~/harness/batch-1.seed.json \
+  --server-url http://127.0.0.1:8787/mcp
 ```
 
-### With a Custom Data Directory
-
-When no `.spindle/` workspace exists in the current directory or ancestors,
-Spindle falls back to `~/.local/share/spindle` on Linux or
-`~/Library/Application Support/spindle` on macOS. To target a specific store:
-
-```bash
-cargo run -p spindle-harness -- init \
-  --state ~/ledger-batch-1.state.json \
-  --seed ~/ledger-batch-1.seed.json \
-  --server-data-dir /path/to/your/spindle/data
-```
-
-### Connecting to an Already-Running Spindle Server
-
-If Spindle is already running with HTTP enabled (`SPINDLE_HTTP_ADDR`):
-
-```bash
-cargo run -p spindle-harness -- init \
-  --state ~/ledger-batch-1.state.json \
-  --seed ~/ledger-batch-1.seed.json \
-  --server-url http://127.0.0.1:4321/mcp
-```
-
-### Expected Output
-
-```
+```text
 No findings.
-Initialized harness state at /Users/you/ledger-batch-1.state.json
-Active branch: bible_branch:main
-Next action: draft book scene 11.1
+Initialized harness state at ~/harness/batch-1.state.json
+Active branch: bible_branch:01M9B6TZ58N90CRDW0KS28F2FH
+Next action: draft book scene 1.1
 ```
 
-If there are problems (missing chapter plans, branch mismatches, missing
-characters), you will see findings:
+When the seed disagrees with the book, `init` lists findings and writes
+nothing. This seed changed chapter 1's synopsis and emptied a cast list:
 
+```text
+[error] missing_scene_characters: chapter 2 scene 1 has no character_ids
+[error] chapter_plan_synopsis_mismatch: chapter 1 synopsis differs from persisted chapter plan
+[error] chapter_plan_character_mismatch: chapter 2 scene 1 character_ids differ between harness manifest and persisted chapter plan
+Error: refusing to write harness state because initialization is not continuity-safe
 ```
-[error] chapter_plan_synopsis_mismatch: chapter 11 synopsis differs from persisted chapter plan
-[error] missing_scene_characters: chapter 12 scene 1 has no character_ids
-refusing to write harness state because initialization is not continuity-safe
+
+Fix the seed and run `init` again. Other errors include `missing_chapter`,
+`chapter_range_gap`, `scene_order_gap`, `missing_scene_location`, and
+`chapter_plan_pov_mismatch`. A chapter with no persisted plan only gets the
+warning `missing_chapter_plan`, and the seed becomes its only plan. Scenes and
+summaries that already exist are adopted, as in
+[Step 7](#step-7-verify-the-state-file).
+
+## Step 4: Check status
+
+`status` reads only the state file, so it works offline. The rest of the
+commands run from `~/harness`:
+
+```bash
+spindle-harness status --state batch-1.state.json
 ```
 
-Fix the seed file and re-run init.
+```text
+Project: project:01M9B6TZ581MXQZCD4CVJQV3C7
+Active branch: bible_branch:01M9B6TZ58N90CRDW0KS28F2FH
+Range: book 1 chapters 1-2
+Checkpoint interval: 2
+Completed chapters: 0
+Last checkpoint end: 0
+Editorial directives: 2
+Checkpoint history: 0
+Chapter 1 [pending] summary_saved=false scenes=[1:pending, 2:pending]
+Chapter 2 [pending] summary_saved=false scenes=[1:pending]
+```
 
-### Primacy, the addr file, and HTTP mode
+Add `--verbose` for the artifacts root, the directives, each scene's ID and
+artifact path, block reasons, draft diagnostics (pacing, agency, tone, and
+rating warnings), and checkpoint records. At this batch's checkpoint it showed:
 
-Spindle's run-phase actions (mining, checkpoint execution, scene verify) dispatch
-back to the server's own MCP surface over HTTP. The executor discovers where to
-connect by reading `.spindle/runtime/spindle.addr`, which names the **primary's
-internal MCP listener**, and connecting to `http://<addr>/mcp`.
+```text
+...
+Checkpoint history: 1
+Artifacts root: spindle-harness-artifacts
+Directives:
+  - Keep content rating at teen
+  - Marcus should sound clipped and formal in dialogue
+Chapter 1 [complete] summary_saved=true scenes=[1:beats_annotated, 2:beats_annotated]
+  summary_artifact: spindle-harness-artifacts/summaries/chapter-0001.json
+  Scene 1 [beats_annotated] scene_id=scene:01M9B6X13T3CRMQFZNZF8GVH9Q artifact=-
+  Scene 2 [beats_annotated] scene_id=scene:01M9B6X18WX1NFC7573Y7CQK82 artifact=-
+Chapter 2 [complete] summary_saved=true scenes=[1:beats_annotated]
+  summary_artifact: spindle-harness-artifacts/summaries/chapter-0002.json
+  Scene 1 [beats_annotated] scene_id=scene:01M9B6Y2TEHC9ECNNPGAKHMPB1 artifact=-
+Checkpoints:
+  1-2 [pending_review] save_point=save_point:01M9B6Y6JR0BRAD53819BYFY2D report=spindle-harness-artifacts/checkpoints/chapter-0001-0002.json
+```
+
+Scenes written outside the harness have no artifact (`artifact=-`).
+
+## Step 5: Step through the batch
+
+`resume --execute-one` takes exactly one continuity-safe step:
+
+```bash
+spindle-harness resume --state batch-1.state.json --writeback --execute-one \
+  --server-url http://127.0.0.1:8787/mcp
+```
+
+Each call reconciles the state with Spindle, prints findings and the next
+action, takes the step, reconciles again, and saves the state. `--writeback`
+also saves the first reconciliation's corrections before the step. Two calls
+on chapter 1 scene 2, which a writer saved outside the harness, went:
+
+```text
+No findings.
+Updated harness state at batch-1.state.json
+Next action: commit scene changes for chapter 1 scene 2 (scene:01M9B6X18WX1NFC7573Y7CQK82)
+Committed scene changes for chapter 1 scene 2
+No findings.
+Next action: annotate beats for chapter 1 scene 2 (scene:01M9B6X18WX1NFC7573Y7CQK82)
+Updated harness state at batch-1.state.json
+```
+
+```text
+No findings.
+Updated harness state at batch-1.state.json
+Next action: annotate beats for chapter 1 scene 2 (scene:01M9B6X18WX1NFC7573Y7CQK82)
+Annotated beats for chapter 1 scene 2
+No findings.
+Next action: save summary for chapter 1
+Updated harness state at batch-1.state.json
+```
+
+Scene 1.2 has no artifact, so both steps sent an empty package: the commit
+applied no continuity changes and no beats were recorded. A scene the harness
+drafts carries its package in its artifact, and the draft step reports
+`Saved draft for chapter 1 scene 1 as` and the new scene ID in the same place.
+
+### What each step does
+
+The harness picks the next step from the state:
+
+| Step | Printed `Next action` | When | What it does |
+|---|---|---|---|
+| `AwaitResearch` | `await_research: chapter N scene M needs research. ...` | A pending scene has `research_required` and no research, or `research_tags` that no research matches | Stops and names the searched tags, query, and location |
+| `DraftScene` | `draft book scene N.M` | A scene is `pending` | Assembles context and the director card, drafts prose (`legacy_json` or two-pass `decoupled_prose`), and saves the draft |
+| `VerifyScene` | `verify scene for chapter N scene M` | `max_revise_attempts` is above 0 and the saved draft is unverified | Runs the deterministic `SCENE_VERIFY_CHECKS`, with no model call |
+| `ReviseScene` | `revise scene for chapter N scene M (attempt K)` | Verify found warnings or errors and budget remains | Sends the findings back to the drafter, up to `max_revise_attempts` times |
+| `CommitSceneChanges` | `commit scene changes for chapter N scene M (ID)` | A scene is `draft_saved` | Applies character states, canonical facts (superseding evolving ones), and relationship updates |
+| `MineScene` | `mine canon for chapter N scene M` | `mining_policy` is `propose_all` and the committed scene isn't mined yet | Mines the committed prose into staged canon deltas |
+| `AnnotateSceneBeats` | `annotate beats for chapter N scene M (ID)` | A scene is `changes_committed` | Saves the scene's structural beats from its artifact |
+| `SaveChapterSummary` | `save summary for chapter N` | Every scene in the chapter is `beats_annotated` | Generates and saves the chapter summary |
+| `ReplanChapter` | `replan future plans after chapter N` | `replan_policy` is `propose_all` and a summarized chapter isn't replanned yet | Compares the chapter with plans for later chapters and stages amendments |
+| `RunCheckpoint` | `run checkpoint for chapters A-B` | `checkpoint_interval` chapters completed since the last checkpoint, or the range ran out | Runs a consistency check, samples scenes, and creates a save point (see [Step 6](#step-6-review-the-checkpoint)) |
+| `AwaitCheckpointReview` | `await checkpoint review for chapters A-B (save point ID)` | A checkpoint is pending review | Stops until you review it |
+| `Complete` | `complete` | Every chapter is summarized and checkpointed | Nothing |
+
+When reconciliation finds an error, the next action is `blocked` and the
+command exits 1 without acting.
+
+### Preview the next step
+
+Without `--execute-one`, `resume` reconciles and reports, and changes nothing
+unless you add `--writeback`:
+
+```bash
+spindle-harness resume --state batch-1.state.json --server-url http://127.0.0.1:8787/mcp
+```
+
+```text
+No findings.
+Next action: draft book scene 1.1
+Execution is not implemented yet; this is a continuity-safe dry run.
+```
+
+The last line is the harness's fixed dry-run message. A dry run exits 1 when
+the next action is `blocked` or `await_research`.
+
+### Run steps in a loop
+
+`--execute-one` exits with a code a shell loop can follow. From the CLI, the
+loop also stops with exit code 1 at the first draft or summary step (see
+[What the CLI can run](#what-the-cli-can-run)):
+
+| Exit code | Meaning |
+|---|---|
+| `0` | A step ran |
+| `1` | A checkpoint awaits review, research is missing, reconciliation found an error, or the step failed |
+| `2` | The range is complete (`NextAction::Complete`). The harness prints `Harness range is complete.` |
+
+```bash
+while spindle-harness resume --state batch-1.state.json --writeback --execute-one \
+    --server-url http://127.0.0.1:8787/mcp; do
+  echo "--- step done ---"
+done
+echo "--- paused: checkpoint, block, error, or complete ---"
+```
+
+For this batch of two chapters and three scenes, the engine takes the steps in
+this order: twelve calls do work and the thirteenth stops at the review. In
+this run the three draft calls and two summary calls were replaced by
+`save_scene_draft` and `save_summary` over MCP.
+
+```text
+draft book scene 1.1              → save_scene_draft
+commit scene changes 1.1          → commit_scene_changes
+annotate beats 1.1                → annotate_scene_beats
+draft book scene 1.2              → save_scene_draft
+commit scene changes 1.2          → commit_scene_changes
+annotate beats 1.2                → annotate_scene_beats
+save summary for chapter 1        → save_summary
+draft book scene 2.1              → save_scene_draft
+commit scene changes 2.1          → commit_scene_changes
+annotate beats 2.1                → annotate_scene_beats
+save summary for chapter 2        → save_summary
+run checkpoint for chapters 1-2   → check_consistency + sampled scene IDs + create_save_point
+await checkpoint review           (exit code 1)
+```
+
+## Step 6: Review the checkpoint
+
+A checkpoint step:
+
+1. Runs a non-deep `check_consistency` over the range.
+2. Samples scenes for dual-persona review.
+3. Reads the pacing overview, chapter summaries, and narrative promises.
+4. Creates a save point named `checkpoint-b1-ch1-2`, so you can compare or
+   restore the manuscript as it stood.
+5. Writes the report to `checkpoints/chapter-0001-0002.json` under the
+   artifacts directory, with the deep check and the reviews marked pending.
+
+In this run the chapter 2 summary had been saved outside the harness, so the
+call adopted it first:
+
+```text
+[info] summary_promoted: chapter 2 already has a persisted summary; marked summary_saved
+Updated harness state at batch-1.state.json
+Next action: run checkpoint for chapters 1-2
+Created checkpoint for chapters 1-2; awaiting deep consistency and sampled dual-persona review (save_point:01M9B6Y6JR0BRAD53819BYFY2D) before operator checkpoint review. Run check_consistency for project project:01M9B6TZ581MXQZCD4CVJQV3C7 over book 1 chapters 1-2 with deep_check=true, then call authoring_record_checkpoint_audit with the returned consistency payload. Run dual-persona review for sampled scenes [scene:01M9B6X13T3CRMQFZNZF8GVH9Q, scene:01M9B6Y2TEHC9ECNNPGAKHMPB1], inspect this checkpoint report, ...
+No findings.
+Next action: await checkpoint review for chapters 1-2 (save point save_point:01M9B6Y6JR0BRAD53819BYFY2D)
+Updated harness state at batch-1.state.json
+```
+
+The next call stops:
+
+```text
+...
+Error: checkpoint 1-2 is awaiting human review (save point save_point:01M9B6Y6JR0BRAD53819BYFY2D)
+```
+
+### Read the report
+
+```bash
+cat spindle-harness-artifacts/checkpoints/chapter-0001-0002.json | python3 -m json.tool
+```
+
+| Field | Holds |
+|---|---|
+| `save_point` | The save point, for rollback |
+| `consistency` | The full output of the non-deep `check_consistency` |
+| `deep_consistency`, `deep_consistency_status`, `deep_consistency_instruction` | The deep audit (`null` and `pending_deep_consistency` until recorded) and how to run it |
+| `sampled_scene_ids` | The scenes picked for dual-persona review |
+| `sampled_reviews`, `sampled_review_status`, `sampled_review_instruction` | Persisted `run_dual_persona_review` results (empty and `pending_dual_persona_review` until filled) and how to run them |
+| `pacing_overview` | Current pacing state |
+| `chapter_summaries` | The project's chapter summaries |
+| `narrative_promises` | Promise tracking status |
+| `reader_sim` | Reader simulation, present only when supervisor auto-checkpoint automation ran it |
+
+The CLI never fills `deep_consistency` or `sampled_reviews`. Under the
+supervisor, `authoring_record_checkpoint_audit` records the deep audit, and
+auto-checkpoint automation or `authoring_review_checkpoint` records the
+reviews.
+
+### Run the deep checks, then mark it reviewed
+
+Before you mark the checkpoint reviewed, run `check_consistency` with
+`deep_check: true` over the range and `run_dual_persona_review` with
+`rounds: 2` for each `sampled_scene_ids` entry. Both run as detached
+start-or-join background jobs: a response with `status: "in_progress"` means
+call again with the same inputs to join the job or collect the finished result.
+Fix local findings before approval. In a supervisor run, save host-written
+revisions with `authoring_save_scene_draft`, so the revised prose carries
+character states, canonical facts, relationship updates, beats, and continuity
+notes into the commit step. The supervisor's
+[Step 6](authoring-supervisor.md#step-6-clear-the-checkpoint) shows these
+calls.
+
+`review-checkpoint` doesn't check that you ran them. It marks the checkpoint
+reviewed and adds optional directives for later chapters:
+
+```bash
+spindle-harness review-checkpoint --state batch-1.state.json \
+  --start-chapter 1 --end-chapter 2 \
+  --directive "Keep Marcus's doubt unspoken through chapter 4" \
+  --directive "Keep Marcus's doubt unspoken through chapter 4" \
+  --directive "Give Elena more edge from chapter 3"
+```
+
+```text
+Marked checkpoint 1-2 as reviewed; added 2 new directive(s).
+```
+
+The repeated directive went in once. Directives are stored as
+`[After Ch 2] Keep Marcus's doubt unspoken through chapter 4`. The seed's
+directives apply to every chapter, and a checkpoint's directives apply from the
+next chapter until a later checkpoint adds its own. A checkpoint can be
+reviewed only once:
+
+```text
+Error: checkpoint 1-2 is already marked reviewed
+```
+
+After the review, `resume` continues with the next chapter. This batch had
+none left, so the next call exited with code 2:
+
+```text
+No findings.
+Updated harness state at batch-1.state.json
+Next action: complete
+Harness range is complete.
+```
+
+## Step 7: Verify the state file
+
+If you suspect the state file has drifted from Spindle, for example after you
+edited scenes in a client session, run `verify`. It reads the real scenes,
+summaries, and branch state and reports mismatches. After a writer saved two
+scenes outside the harness:
+
+```bash
+spindle-harness verify --state batch-1.state.json --server-url http://127.0.0.1:8787/mcp
+```
+
+```text
+[info] scene_id_captured: captured scene_id scene:01M9B6X13T3CRMQFZNZF8GVH9Q for chapter 1 scene 1
+[info] phase_promoted_to_draft_saved: chapter 1 scene 1 exists in Spindle; promoted phase to draft_saved
+[info] scene_id_captured: captured scene_id scene:01M9B6X18WX1NFC7573Y7CQK82 for chapter 1 scene 2
+[info] phase_promoted_to_draft_saved: chapter 1 scene 2 exists in Spindle; promoted phase to draft_saved
+Next action: commit scene changes for chapter 1 scene 1 (scene:01M9B6X13T3CRMQFZNZF8GVH9Q)
+```
+
+Add `--writeback` to save those corrections; the output then ends with
+`Updated harness state at batch-1.state.json`. `verify` exits 1 on errors and
+refuses to write back while any remain. A chapter that already has prose and a
+summary from outside the batch is adopted (`adopted_preexisting_chapter`), and
+its scenes skip the batch's commit, mining, and beat steps. With an `editorial`
+config, `verify` also checks the editorial controller file.
+
+## Step 8: Resolve a blocked scene
+
+If `commit_scene_changes` reports per-item errors (some items applied, some
+failed), the harness marks the scene blocked and stops. The reason reads
+`commit_scene_changes applied partial results: <errors>. inspect <artifact path> before continuing`,
+and `status --verbose` shows it on a `blocked:` line under the scene. Until you
+resolve it, every `resume` reports `scene_manual_review_required` and exits 1.
+
+Open the scene artifact, such as
+`spindle-harness-artifacts/scenes/chapter-0001/scene-001.json`, and read its
+`commit_output` field to see which items failed and why. After you fix the
+problem, or decide to skip the failed items, advance the scene one phase:
+
+```bash
+spindle-harness resolve-scene-block --state batch-1.state.json \
+  --chapter-number 1 --scene-order 1 --target-phase changes-committed
+```
+
+It prints `Advanced scene 1.1 to changes_committed after operator review. Previous block:`
+followed by the old reason, and the next `resume --execute-one` continues with
+the beat step. A move goes exactly one phase forward:
+
+| Phase now | `--target-phase` |
+|---|---|
+| `pending` | `draft-saved` |
+| `draft_saved` | `changes-committed` |
+| `changes_committed` | `beats-annotated` |
+
+`resolve-scene-block` works offline. It acts only on a scene with a
+`blocked_reason`, and only when the scene has a `scene_id` and its recorded artifact
+exists. It can't send a scene back to drafting; for supervisor runs,
+`authoring_resolve_block` with `redraft` does that.
+
+## Step 9: Start a new batch
+
+When a batch is done, write a seed for the next chapter range and initialize a
+new state file:
+
+```bash
+spindle-harness init \
+  --state ~/harness/batch-2.state.json \
+  --seed ~/harness/batch-2.seed.json \
+  --server-url http://127.0.0.1:8787/mcp
+```
+
+Each batch is independent. You can keep several state files for different
+projects or chapter ranges.
+
+## Command reference
+
+| Command | Connects to Spindle | Flags | What it does |
+|---|---|---|---|
+| `init` | Yes | `--state`, `--seed`, transport flags | Validates the seed against live data and writes the state file. Refuses on continuity errors |
+| `status` | No | `--state`, `--verbose` | Prints progress. `--verbose` adds artifact paths, directives, block reasons, diagnostics, and checkpoint details |
+| `verify` | Yes | `--state`, `--writeback`, transport flags | Reconciles the state with Spindle. `--writeback` saves corrections and refuses on errors |
+| `resume` | Yes | `--state`, `--writeback`, `--execute-one`, `--host-submission PATH`, transport flags | Reports the next step as a dry run, or takes it with `--execute-one` |
+| `review-checkpoint` | No | `--state`, `--start-chapter N`, `--end-chapter M`, `--directive TEXT` (repeatable) | Marks a pending checkpoint reviewed and adds directives, ignoring duplicates |
+| `resolve-scene-block` | No | `--state`, `--chapter-number N`, `--scene-order M`, `--target-phase {draft-saved,changes-committed,beats-annotated}` | Advances a blocked scene one phase |
+
+The transport flags are in [Connect to Spindle](#connect-to-spindle).
+
+### Editorial controller runs
+
+A seed whose `editorial` config sets `editorial_policy` to `critique_v1` makes
+`init` print `Editorial settings persisted (opt-in critique_v1 controller).`
+and switches `resume --execute-one` to the editorial controller at
+`editorial_controller_path`. The server-side prepare step must create that
+artifact first. Each call reports the controller's next action with the calls,
+tokens, and time it reserves. `--host-submission PATH` hands the controller a
+host draft as JSON (`{task_id, packet_hash, text, usage?, truncated?}`), and
+the harness reports where it kept the exact prose. The CLI holds no model
+routes, so it refuses model passes, and it refuses revision submissions, which
+need server-side checks and judging. `status` adds the editorial status.
+
+## Files a batch writes
+
+```text
+~/harness/
+├── batch-1.seed.json                 # Your input; keep it for reference
+├── batch-1.state.json                # Harness state; edit by hand only to recover
+└── spindle-harness-artifacts/        # artifacts/ when init ran inside a book workspace
+    ├── scenes/
+    │   ├── chapter-0001/
+    │   │   ├── scene-001.json        # Prompt, completion fragments, parsed package, tool outputs
+    │   │   └── scene-002.json
+    │   └── chapter-0002/
+    │       └── scene-001.json
+    ├── summaries/
+    │   ├── chapter-0001.json         # Prompt, output, parsed summary
+    │   └── chapter-0002.json
+    └── checkpoints/
+        └── chapter-0001-0002.json    # Checkpoint report
+```
+
+## HTTP mode and the address file
+
+Set `SPINDLE_HTTP_ADDR` and `spindle-mcp` serves HTTP instead of stdio. It
+refuses a non-loopback address with
+`refusing to bind non-loopback address ... (set SPINDLE_HTTP_ALLOW_NONLOOPBACK=1 to override)`.
+One listener serves:
+
+| Path | Serves |
+|---|---|
+| `/mcp` | The Streamable HTTP MCP transport, with the startup profile |
+| `/health` | Server status |
+| `/model-routes` | The current model-route snapshot |
+| `/events` | Server-sent events: the model-route snapshot, or a run journal with `?topic=run:<run_id>` (see [Stream a run over SSE](authoring-supervisor.md#stream-a-run-over-sse)) |
+| `/console`, `/console/api/*` | The [operator console](#the-operator-console) and its read endpoints |
+
+```bash
+curl -s http://127.0.0.1:8787/health
+```
+
+```json
+{"console":"/console","mcp_endpoint":"/mcp","mode":"mcp-http","read_only_endpoints":["/health","/model-routes","/events"],"status":"ok"}
+```
+
+Every route checks browser origins. A request with an `Origin` that isn't this
+exact loopback address, or marked `cross-site`, gets `403` with
+`Browser requests must come from this local Spindle address`. CLI MCP clients
+send no `Origin` and pass.
+
+### Primacy and the address file
+
+Spindle's run-phase actions (mining, checkpoint execution, scene verify)
+dispatch back to the server's own MCP surface over HTTP. The executor finds it
+by reading `runtime/spindle.addr` in the data directory
+(`.spindle/runtime/spindle.addr` in a book workspace), which names the
+primary's internal listener, and connects to `http://<addr>/mcp`. The primary
+holds the cross-process file lock beside it (`.spindle/runtime/spindle.lock`).
+
+```mermaid
+flowchart LR
+  client["MCP client or spindle-harness"] -->|"POST /mcp, startup profile"| public["Public listener<br/>SPINDLE_HTTP_ADDR"]
+  browser["Browser"] -->|"GET /console"| public
+  run["authoring_execute_next"] -->|"reads spindle.addr, POST /mcp with internal token"| internal["Internal listener<br/>127.0.0.1, any free port"]
+  secondary["stdio secondary"] -->|"POST /mcp?profile=..."| internal
+  public -->|"same service"| db[("Spindle service and SQLite")]
+  internal -->|"same service"| db
+```
 
 Primacy is claimed in two ways:
 
-- **At startup** (fast path): the first stdio-mode process to acquire the
-  cross-process file lock (`.spindle/runtime/spindle.lock`) becomes primary,
-  starts the internal listener (an accept loop that serves each session to
-  completion and keeps accepting — a session close never tears it down), and
-  claims `.spindle/runtime/spindle.addr`. Additional stdio processes on the
-  same data directory proxy to the primary's internal listener. The addr file is
-  removed only by its owner on shutdown (including early-return error paths).
-- **Lazily at dispatch time**: if a process needs to dispatch but no live primary
-  owns the addr file yet (e.g. it started before the workspace was initialized,
-  or it came up as a secondary), it claims primacy on the spot — binding a
-  listener and atomically writing the addr file — then proceeds. The claim is
-  idempotent and race-safe: whoever wins the atomic addr-file create is primary;
-  a loser defers to the live winner. A stale addr file naming a dead listener is
-  reclaimed.
+- At startup, the first stdio process to take the lock becomes primary, starts
+  the internal listener, and claims the address file. The listener is an accept
+  loop that serves each session to completion and keeps accepting, so a closed
+  session never tears it down. Other stdio processes on the same data directory
+  proxy to the primary's internal listener.
+- At dispatch time, a process that needs to dispatch when no live primary owns
+  the address file (it started before the workspace existed, or came up as a
+  secondary) claims primacy on the spot: it binds a listener, writes the file
+  atomically, and proceeds. Whoever creates the file first is primary; a loser
+  defers to the live winner. A file naming a dead listener is reclaimed.
 
-**HTTP mode also claims primacy.** A server started with `SPINDLE_HTTP_ADDR`
-acquires the primary lock, starts a loopback internal listener, and claims the
-addr file pointing at that internal listener (removed by its owner on
-shutdown). The public `SPINDLE_HTTP_ADDR` listener remains the model-facing
-surface with the startup profile; the addr file is for the server's own
-run-phase dispatch and for stdio secondaries. This split is deliberate: the
-server's run-phase dispatch reads the addr file, not `SPINDLE_HTTP_ADDR`, and a
-secondary forwards its own generated profile (`?profile=`) to the internal
-listener. A validated internal token still upgrades that request to the full
-registry; tokenless internal requests either use the startup profile or the
-secondary's declared profile. (External harnesses still connect via
-`--server-url`.)
+HTTP mode claims primacy too. A server started with `SPINDLE_HTTP_ADDR` takes
+the lock, starts a separate loopback internal listener, and points the address
+file at it, so the startup log names both listeners. The public listener stays
+the model-facing surface with the startup profile. The address file serves the
+server's own run-phase dispatch and stdio secondaries, which forward their own
+generated profile with `?profile=`. On the internal listener, a request with a
+valid server-issued internal token gets the full registry, and tokenless
+requests get the startup profile or the secondary's declared profile. The
+harness CLI never reads the address file; it connects with `--server-url`.
 
-### Operator Console (`/console` v2)
+The owner removes the address file on shutdown, including early-return error
+paths. `spindle-mcp` installs no signal handler, so a server stopped with a
+signal leaves the file behind, and the next server finds the listener dead and
+reclaims it. A second HTTP server on a workspace whose primary is alive refuses
+to start:
 
-When Spindle runs in HTTP mode, an embedded operator console is served at
-`/console` on the same listener. It is a single embedded HTML page (`console.html`,
-zero build steps, zero external network dependencies — nothing leaves localhost)
-designed in [`../DESIGN.md`](../DESIGN.md).
+```text
+Error: cannot start HTTP server on 127.0.0.1:0: primary lock for workspace ~/books/the-ledger/.spindle is already held by another process (active primary listener at 127.0.0.1:52319)
+```
 
-**Enable it** by starting the server with `SPINDLE_HTTP_ADDR` set to a localhost
-address (non-loopback binds refuse unless `SPINDLE_HTTP_ALLOW_NONLOOPBACK=1`),
-then open `/console`:
+## The operator console
+
+In HTTP mode the same listener serves an operator console at `/console`. It is
+one embedded HTML page (`console.html`) with inline CSS and JavaScript, no build
+step, and no requests beyond the local server. Its design is in
+[DESIGN.md](../DESIGN.md). Start the server with the `full` profile and open
+the page (from a checkout, `cargo build --release -p spindle-mcp` puts the
+binary at `target/release/spindle-mcp`):
 
 ```bash
-cargo build --release -p spindle-mcp
-SPINDLE_HTTP_ADDR=127.0.0.1:8787 ./target/release/spindle-mcp
+cd ~/books/the-ledger
+SPINDLE_TOOL_PROFILE=full SPINDLE_HTTP_ADDR=127.0.0.1:8787 spindle-mcp
 # then browse to:
 open http://127.0.0.1:8787/console
 ```
 
-**Seven panes in Console v2:**
-
-- **Series** — contiguous episode release cursor, draft backlog, `prepare_episode_release`, and immutable local `release_episode` actions.
-- **Editorial** — reader-simulation concerns queue (`get_editorial_queue`) and ratification (`decide_editorial_item`).
-- **Threads** — narrative promises × chapters, character arcs, plot lines, and motif density.
-- **Runs** — active authoring run chapter/scene/phase grid (`mine` / `verify` / `revise` / checkpoint status) plus a **live SSE timeline** streaming `/events?topic=run:<id>` (including `anti_slop` ID/count badges on saved drafts).
-- **Manuscript** — compiled book reading pane (`compile_manuscript`; undrafted scenes flagged).
-- **Canon queue** — `staged` canon deltas with evidence quotes and guarded `decide_canon_deltas` ratification.
-- **Plan queue** — `staged` living-outline plan amendments with rationale and guarded `decide_plan_amendments` ratification.
-
-**Security & transport posture.** Read views query localhost-only `GET /console/api/*`
-endpoints (strictly read-only). State-changing operator decisions execute through
-the guarded Streamable HTTP `POST /mcp` transport using the same tool validation
-and rating boundaries as MCP clients. The server enforces localhost binding by
-default and checks browser origins on HTTP endpoints.
-
----
-
-## Step 4: Check Status
-
-See where things stand at any time:
-
-```bash
-cargo run -p spindle-harness -- status \
-  --state ~/ledger-batch-1.state.json
-```
-
-Output:
-
-```
-Project: project:gf2fnhdoxeea8obvd3xr
-Active branch: bible_branch:main
-Range: book 1 chapters 11-12
-Checkpoint interval: 2
-Completed chapters: 0
-Last checkpoint end: 10
-Editorial directives: 3
-Checkpoint history: 0
-Chapter 11 [pending] summary_saved=false scenes=[1:pending, 2:pending]
-Chapter 12 [pending] summary_saved=false scenes=[1:pending]
-```
-
-### Verbose Status
-
-Add `--verbose` for full detail including artifact paths, diagnostics, and
-checkpoint records:
-
-```bash
-cargo run -p spindle-harness -- status \
-  --state ~/ledger-batch-1.state.json \
-  --verbose
-```
-
-Output:
-
-```
-Project: project:gf2fnhdoxeea8obvd3xr
-Active branch: bible_branch:main
-Range: book 1 chapters 11-12
-Checkpoint interval: 2
-Completed chapters: 0
-Last checkpoint end: 10
-Editorial directives: 3
-Checkpoint history: 0
-Artifacts root: /Users/you/spindle-harness-artifacts
-Directives:
-  - Maintain continuity with chapters 1-10
-  - Keep content rating at teen
-  - Marcus should sound clipped and formal in dialogue
-Chapter 11 [pending] summary_saved=false scenes=[1:pending, 2:pending]
-  Scene 1 [pending] scene_id=- artifact=-
-  Scene 2 [pending] scene_id=- artifact=-
-Chapter 12 [pending] summary_saved=false scenes=[1:pending]
-  Scene 1 [pending] scene_id=- artifact=-
-```
-
----
-
-## Step 5: Execute One Step
-
-The harness advances exactly one continuity-safe action per `--execute-one`
-call. This is the core loop.
-
-```bash
-cargo run -p spindle-harness -- resume \
-  --state ~/ledger-batch-1.state.json \
-  --writeback \
-  --execute-one
-```
-
-### What Happens Per Step
-
-The harness state machine determines the next action automatically based on state:
-
-| State | Next Action | What It Does |
-|---|---|---|
-| Research incomplete | `AwaitResearch` | Waits for scene `research_tags` / required sources before drafting |
-| Scene is `pending` | `DraftScene` | Assembles context/director card, drafts prose (`legacy_json` or two-pass `decoupled_prose`), saves scene draft |
-| `max_revise_attempts > 0` | `VerifyScene` / `ReviseScene` | Runs deterministic `SCENE_VERIFY_CHECKS` and bounces findings back to the drafter (up to 2 attempts) |
-| Scene is `draft_saved` | `CommitSceneChanges` | Applies state, evolving fact superseding, and relationship deltas |
-| `mining_policy = "propose_all"` | `MineScene` | Mines committed prose into staged canon deltas |
-| Scene is `changes_committed` | `AnnotateSceneBeats` | Persists structural beats from the scene artifact |
-| All scenes `beats_annotated` | `SaveChapterSummary` | Generates and persists chapter summary |
-| `replan_policy = "propose_all"` | `ReplanChapter` | Compares chapter reality against future plans and stages amendments |
-| N chapters completed | `RunCheckpoint` | Runs consistency audit, sampled dual-persona reviews, reader simulation (`auto_*`), and creates save point |
-| Checkpoint pending review | `AwaitCheckpointReview` | Pauses in `manual` mode (or on `auto_*` findings) until reviewed |
-
-### Expected Output
-
-First call:
-
-```
-No findings.
-Next action: draft book scene 11.1
-Saved draft for chapter 11 scene 1 as scene:abc123
-No findings.
-Next action: commit scene changes for chapter 11 scene 1 (scene:abc123)
-Updated harness state at /Users/you/ledger-batch-1.state.json
-```
-
-Second call:
-
-```
-No findings.
-Next action: commit scene changes for chapter 11 scene 1 (scene:abc123)
-Committed scene changes for chapter 11 scene 1
-No findings.
-Next action: annotate beats for chapter 11 scene 1 (scene:abc123)
-Updated harness state at /Users/you/ledger-batch-1.state.json
-```
-
-### Dry Run (Without --execute-one)
-
-To see what would happen next without doing it:
-
-```bash
-cargo run -p spindle-harness -- resume \
-  --state ~/ledger-batch-1.state.json
-```
-
-Output:
-
-```
-No findings.
-Next action: draft book scene 11.1
-Execution is not implemented yet; this is a continuity-safe dry run.
-```
-
----
-
-## Step 6: Run Multiple Steps in a Loop
-
-To execute continuously until the harness pauses (checkpoint or error), wrap
-`resume` in a shell loop:
-
-```bash
-while cargo run -p spindle-harness -- resume \
-  --state ~/ledger-batch-1.state.json \
-  --writeback \
-  --execute-one; do
-  echo "--- Step completed, continuing... ---"
-done
-echo "--- Harness paused (checkpoint, error, or complete) ---"
-```
-
-The loop exits when:
-- A checkpoint requires human review (exit code `1`)
-- An error or block occurs (exit code `1`)
-- All chapters are complete (`NextAction::Complete`, exit code `2`)
-
-### For a 2-Chapter Batch With 3 Scenes
-
-The full sequence of steps would be:
-
-```
-draft book scene 11.1              → save_scene_draft
-commit scene changes 11.1          → commit_scene_changes
-annotate beats 11.1                → annotate_scene_beats
-draft book scene 11.2              → save_scene_draft
-commit scene changes 11.2          → commit_scene_changes
-annotate beats 11.2                → annotate_scene_beats
-save summary for chapter 11        → save_summary
-draft book scene 12.1              → save_scene_draft
-commit scene changes 12.1          → commit_scene_changes
-annotate beats 12.1                → annotate_scene_beats
-save summary for chapter 12        → save_summary
-run checkpoint for chapters 11-12  → shallow check_consistency + sampled scene IDs + create_save_point
-(pauses — awaiting human review)
-```
-
-That is 13 steps total for this batch.
-
----
-
-## Step 7: Review a Checkpoint
-
-When the harness runs a checkpoint, it creates a save point in Spindle and
-writes a detailed report artifact. The report includes instructions for the
-separate deep consistency audit and sampled scene IDs for dual-persona review.
-Run those model-heavy checks as separate resumable calls before marking the
-checkpoint reviewed.
-
-### Read the Report
-
-The report is saved as a JSON file:
-
-```bash
-cat ~/spindle-harness-artifacts/checkpoints/chapter-0011-0012.json | python3 -m json.tool
-```
-
-The report contains:
-- `consistency` — full output of `check_consistency`
-- `deep_consistency` — recorded output from the separate `check_consistency`
-  call with `deep_check: true`
-- `sampled_reviews` — persisted `run_dual_persona_review` results for sampled scenes, filled by auto-checkpoint automation or when manual checkpoint review is closed
-- `pacing_overview` — current pacing state
-- `chapter_summaries` — summaries for the chapters in range
-- `narrative_promises` — promise tracking status
-- `save_point` — the save point ID for rollback
-- `sampled_scene_ids` — which scenes were reviewed
-
-### Run Sampled Reviews and Mark the Checkpoint Reviewed
-
-Run `check_consistency` with `deep_check: true` for the checkpoint range and
-record it with `authoring_record_checkpoint_audit` when using the MCP authoring
-supervisor. Run `run_dual_persona_review` with `rounds: 2` for each
-`sampled_scene_ids` entry — both `check_consistency(deep_check=true)` and
-`run_dual_persona_review` run as detached start-or-join background jobs returning
-`status: "in_progress"` until complete (re-call with the same inputs to collect
-the finished result). Fix local findings before approval, then approve the
-checkpoint and optionally add new directives. Use `authoring_save_scene_draft`
-for host-written revisions so revised prose carries character states, canonical
-facts, relationship updates, beats, and continuity notes into the commit step:
-
-```bash
-cargo run -p spindle-harness -- review-checkpoint \
-  --state ~/ledger-batch-1.state.json \
-  --start-chapter 11 \
-  --end-chapter 12 \
-  --directive "Good pacing — maintain this rhythm" \
-  --directive "Elena's voice needs more edge in chapter 13+"
-```
-
-Output:
-
-```
-Marked checkpoint 11-12 as reviewed; added 2 new directive(s).
-```
-
-### Mark Reviewed Without New Directives
-
-```bash
-cargo run -p spindle-harness -- review-checkpoint \
-  --state ~/ledger-batch-1.state.json \
-  --start-chapter 11 \
-  --end-chapter 12
-```
-
-After reviewing, `resume` will continue to the next chapter.
-
----
-
-## Step 8: Verify State Against Live DB
-
-If you suspect the harness state has drifted from what is actually in Spindle
-(e.g. after manual edits via Claude Code), verify:
-
-```bash
-cargo run -p spindle-harness -- verify \
-  --state ~/ledger-batch-1.state.json
-```
-
-This connects to Spindle, reads the actual scenes, summaries, and branch state,
-and reports any mismatches.
-
-### Auto-Fix Minor Drift
-
-Add `--writeback` to let the harness update its state file with corrections
-(e.g. capturing scene_ids for scenes that exist in Spindle but were missing
-from state):
-
-```bash
-cargo run -p spindle-harness -- verify \
-  --state ~/ledger-batch-1.state.json \
-  --writeback
-```
-
-Verification will refuse to write back if there are blocking errors.
-
----
-
-## Step 9: Handle Blocked Scenes
-
-If `commit_scene_changes` returns partial errors (some items applied, some
-failed), the harness marks the scene as blocked and stops.
-
-Check what is blocked:
-
-```bash
-cargo run -p spindle-harness -- status \
-  --state ~/ledger-batch-1.state.json \
-  --verbose
-```
-
-```
-Chapter 11 [in_progress] summary_saved=false scenes=[1:draft_saved, 2:pending]
-  Scene 1 [draft_saved] scene_id=scene:abc123 artifact=/.../scene-001.json
-    blocked: commit_scene_changes applied partial results; inspect artifact ...
-```
-
-### Inspect the Artifact
-
-```bash
-cat ~/spindle-harness-artifacts/scenes/chapter-0011/scene-001.json | python3 -m json.tool
-```
-
-Look at the `commit_output` field to see which items failed and why.
-
-### Resolve the Block
-
-After fixing the issue (or deciding to skip the failed items), manually advance
-the scene to the next phase:
-
-```bash
-cargo run -p spindle-harness -- resolve-scene-block \
-  --state ~/ledger-batch-1.state.json \
-  --chapter-number 11 \
-  --scene-order 1 \
-  --target-phase changes-committed
-```
-
-Output:
-
-```
-Advanced scene 11.1 to changes_committed after operator review.
-Previous block: commit_scene_changes applied partial results; inspect artifact ...
-```
-
-The harness will then continue from `annotate_scene_beats` on the next
-`resume --execute-one`.
-
-### Allowed Phase Advances
-
-You can only advance one phase at a time:
-
-| Current Phase | Allowed Target |
-|---|---|
-| `pending` | `draft-saved` |
-| `draft-saved` | `changes-committed` |
-| `changes-committed` | `beats-annotated` |
-
----
-
-## Step 10: Start a New Batch
-
-After completing a batch, create a new seed file for the next chapter range
-and initialize a new state file:
-
-```bash
-cargo run -p spindle-harness -- init \
-  --state ~/ledger-batch-2.state.json \
-  --seed ~/ledger-batch-2.seed.json
-```
-
-Each batch is independent. You can have multiple state files for different
-projects or different chapter ranges.
-
----
-
-## Transport Options Reference
-
-Every command that talks to Spindle accepts these transport flags:
-
-| Flag | Description |
-|---|---|
-| (none) | Spawns a child `spindle-mcp` process automatically |
-| `--server-data-dir PATH` | Sets `SPINDLE_DATA_DIR` for the spawned child |
-| `--server-config PATH` | Sets `SPINDLE_CONFIG` for the spawned child |
-| `--server-url URL` | Connects to an already-running HTTP endpoint |
-
-### Examples
-
-Spawn child with default data dir:
-```bash
-cargo run -p spindle-harness -- resume \
-  --state ~/batch.state.json --writeback --execute-one
-```
-
-Spawn child with custom data dir:
-```bash
-cargo run -p spindle-harness -- resume \
-  --state ~/batch.state.json --writeback --execute-one \
-  --server-data-dir ~/my-spindle-data
-```
-
-Connect to running server:
-```bash
-cargo run -p spindle-harness -- resume \
-  --state ~/batch.state.json --writeback --execute-one \
-  --server-url http://127.0.0.1:4321/mcp
-```
-
----
-
-## Command Reference
-
-### `init`
-
-Initialize harness state from a seed file.
-
-```bash
-spindle-harness init --state STATE_PATH --seed SEED_PATH [transport flags]
-```
-
-- Connects to Spindle and validates the seed against live data
-- Refuses to write state if there are continuity errors
-- Creates the state file at `STATE_PATH`
-
-### `status`
-
-Display current harness progress.
-
-```bash
-spindle-harness status --state STATE_PATH [--verbose]
-```
-
-- Offline — does not connect to Spindle
-- `--verbose` shows artifact paths, diagnostics, directives, checkpoint details
-
-### `verify`
-
-Reconcile harness state against live Spindle data.
-
-```bash
-spindle-harness verify --state STATE_PATH [--writeback] [transport flags]
-```
-
-- Connects to Spindle and compares state
-- `--writeback` updates state file with corrections (refuses on errors)
-
-### `resume`
-
-Determine next action and optionally execute it.
-
-```bash
-spindle-harness resume --state STATE_PATH [--writeback] [--execute-one] [--host-submission PATH] [transport flags]
-```
-
-- Without `--execute-one`: dry run showing the next action
-- With `--execute-one`: executes step logic (`authoring_execute_next` in `spindle-mcp` is required for model-routed `--execute-one` steps because external `test_agent` MCP calls are CLI-restricted)
-- `--host-submission PATH`: supplies host draft/controller submission JSON when driving hybrid `critique_v1` runs
-- `--writeback`: allows state updates from reconciliation
-- Exit codes with `--execute-one`: `0` when a step executed and more work remains, `2` when the harness range is complete (`NextAction::Complete`), and `1` at checkpoints, blocks, or errors
-
-### `review-checkpoint`
-
-Mark a checkpoint as reviewed and optionally add editorial directives.
-
-```bash
-spindle-harness review-checkpoint --state STATE_PATH \
-  --start-chapter N --end-chapter M \
-  [--directive "..."] [--directive "..."]
-```
-
-- Offline — does not connect to Spindle
-- Duplicate directives are ignored
-- Unblocks the harness to continue past the checkpoint
-
-### `resolve-scene-block`
-
-Manually advance a blocked scene to the next phase.
-
-```bash
-spindle-harness resolve-scene-block --state STATE_PATH \
-  --chapter-number N --scene-order M \
-  --target-phase {draft-saved|changes-committed|beats-annotated}
-```
-
-- Offline — does not connect to Spindle
-- Only allowed when the scene has a `blocked_reason`
-- Can only advance one phase at a time
-
----
-
-## File Layout After a Batch Run
-
-```
-~/
-├── ledger-batch-1.seed.json           # Your input — keep for reference
-├── ledger-batch-1.state.json          # Harness state — do not hand-edit
-└── spindle-harness-artifacts/         # Generated content
-    ├── scenes/
-    │   ├── chapter-0011/
-    │   │   ├── scene-001.json         # Full artifact: prompt, output, parsed package
-    │   │   └── scene-002.json
-    │   └── chapter-0012/
-    │       └── scene-001.json
-    ├── summaries/
-    │   ├── chapter-0011.json          # Summary artifact: prompt, output, parsed summary
-    │   └── chapter-0012.json
-    └── checkpoints/
-        └── chapter-0011-0012.json     # Checkpoint report: consistency, reviews, pacing
-```
-
----
-
-## Quick Reference: Full Batch Workflow
-
-```bash
-# 1. Write seed file
-vim ~/ledger-batch-1.seed.json
-
-# 2. Initialize
-cargo run -p spindle-harness -- init \
-  --state ~/ledger-batch-1.state.json \
-  --seed ~/ledger-batch-1.seed.json
-
-# 3. Run all steps until checkpoint
-while cargo run -p spindle-harness -- resume \
-  --state ~/ledger-batch-1.state.json \
-  --writeback --execute-one; do
-  echo "--- Step done ---"
-done
-
-# 4. Read checkpoint report
-cat ~/spindle-harness-artifacts/checkpoints/chapter-0011-0012.json \
-  | python3 -m json.tool | less
-
-# 5. Review checkpoint
-cargo run -p spindle-harness -- review-checkpoint \
-  --state ~/ledger-batch-1.state.json \
-  --start-chapter 11 --end-chapter 12 \
-  --directive "Tighten scene transitions"
-
-# 6. Check status
-cargo run -p spindle-harness -- status \
-  --state ~/ledger-batch-1.state.json --verbose
-
-# 7. Continue (if more chapters remain after checkpoint)
-while cargo run -p spindle-harness -- resume \
-  --state ~/ledger-batch-1.state.json \
-  --writeback --execute-one; do
-  echo "--- Step done ---"
-done
-```
-
----
+Each pane has its own project picker:
+
+| Pane | Shows | Actions | Reads through |
+|---|---|---|---|
+| Series | The contiguous episode release cursor, released, ready, and drafted-but-unreleased counts, each episode's readiness, and model usage | Preview a release (`prepare_episode_release`), record an immutable local release (`release_episode`), read a released version, run a reader review (`read_episode`) | `get_series_status`, `get_model_usage` over `/mcp` |
+| Editorial | The reader-concern queue from `get_editorial_queue`, filtered by status | Accept, defer, resolve, dismiss, or reopen a concern with `decide_editorial_item`, after reading the chapter (`compile_manuscript`) | `/mcp` |
+| Threads | Narrative promises, plot lines, and character arcs, with their status | None | Resources over `/mcp` |
+| Runs | The project's latest authoring run: a chapter, scene, and phase grid with mine, verify, revise, and checkpoint status, plus a live timeline streamed from `/events?topic=run:<id>`, including `anti_slop` ID and count badges on saved drafts | None | `/console/api/status` |
+| Manuscript | The compiled book (`compile_manuscript`) with scene and word counts, undrafted scenes flagged | None | `/console/api/manuscript` |
+| Canon queue | Staged canon deltas with evidence quotes and the proposed change | Add to canon or reject, with `decide_canon_deltas` | `/console/api/canon_deltas` |
+| Plan queue | Staged living-outline plan amendments with rationale | Apply or reject, with `decide_plan_amendments` | `/console/api/plan_amendments` |
+
+The `GET /console/api/*` endpoints are strictly read-only. Every action, and
+the Series, Editorial, and Threads reads, go through the Streamable HTTP
+`POST /mcp` transport with the same session, tool validation, project locks,
+and rating boundaries as any MCP client. Its tool calls are subject to the
+server's startup profile: `full` is the only profile with every tool the
+console calls, and under the default `workflow-write` the Series and Editorial
+panes and the queue decisions fail with `unknown tool`. The Runs pane shows
+supervisor runs from SQLite, not harness state files.
+
+> [!CAUTION]
+> The console has no login. It relies on the loopback bind, and the Manuscript
+> and queue panes show your prose. Setting `SPINDLE_HTTP_ALLOW_NONLOOPBACK=1`
+> exposes the console, every action it offers, and the manuscript to anyone who
+> can reach that address.
 
 ## Troubleshooting
 
-### "draft route resolves to local adapter"
+<details>
+<summary>A step fails with "missing routing rule for route 'draft'"</summary>
 
-The harness requires a real LLM backend for the `draft` route. Configure a
-model agent in your `spindle.toml` and assign it to the `draft` route.
+Your agent config has no `draft` route. With no agent config at all, only the
+built-in local routes exist and this is what you see:
 
-### "branch_mismatch" error on init
+```text
+...
+Next action: draft book scene 1.1
+Error: missing routing rule for route 'draft'
+```
 
-The harness state tracks the active branch. If you switch branches in Spindle
-between runs, verification will block. Either switch back or create a new
-harness state file for the new branch.
+Add a model agent to your agent config (`.spindle/config.toml` or
+`spindle.toml`) and route `draft` to it; see
+[Agent configuration](spindle-agent-config.md). The chapter summary step uses
+the same route. If a `draft` rule points at a local route, the error reads
+`draft route resolves to local adapter ...; configure a real model before running the harness`.
+Even with a real route, drafting from the CLI then fails on `test_agent`, as
+described in [What the CLI can run](#what-the-cli-can-run).
 
-### "chapter_plan_synopsis_mismatch"
+</details>
 
-Your seed file synopsis does not match what is stored in Spindle's chapter
-plan. Either update the seed to match or re-run `plan_chapter` with the
-correct synopsis.
+<details>
+<summary>init or verify reports branch_mismatch</summary>
 
-### "missing_scene_artifact" after a crash
+The state file records the active branch. If you switch branches in Spindle
+between runs, verification blocks. Switch back, or create a new state file for
+the new branch.
 
-The harness found that a scene has been saved to Spindle (it has a scene_id)
-but there is no local artifact file. This happens if the artifact directory
-was deleted. The harness cannot safely resume without the artifact because it
-needs the original prompt and generation data for commit and annotation phases.
+</details>
 
-Options:
-1. If the scene was fully committed and annotated in Spindle, use
-   `resolve-scene-block` to advance it manually
-2. Otherwise, delete the scene from Spindle and reset the scene phase in the
-   state file to `pending` (requires hand-editing the state JSON)
+<details>
+<summary>init reports chapter_plan_synopsis_mismatch</summary>
 
-### Scene generation produces invalid JSON (or empty decoupled prose)
+The seed's synopsis doesn't match the chapter plan stored in Spindle. Update
+the seed to match, or run `plan_chapter` again with the synopsis you want.
+`chapter_plan_pov_mismatch` and `chapter_plan_character_mismatch` work the same
+way for the POV and a scene's cast.
+
+</details>
+
+<details>
+<summary>A step fails with "failed to read artifact"</summary>
+
+The state records an artifact path for the scene, but the file isn't there.
+The artifact directory may have been deleted, or a draft attempt failed after
+recording the path and the scene was later saved another way:
+
+```text
+...
+Next action: commit scene changes for chapter 1 scene 1 (scene:01M9B6X13T3CRMQFZNZF8GVH9Q)
+Error: failed to read artifact spindle-harness-artifacts/scenes/chapter-0001/scene-001.json
+
+Caused by:
+    No such file or directory (os error 2)
+```
+
+The commit and beat steps replay the original prompt and generated package from
+that file, and `resolve-scene-block` refuses a scene whose recorded artifact
+is missing. Edit the state file by hand. Either set the scene's
+`scene_artifact_path` to `null`, which lets commit and beats run with an empty
+package, so no continuity changes or beats are recorded for that scene; or
+stop the server, delete the scene from Spindle with
+`spindle-mcp operator-delete-scene --project <project_id> --scene-id <scene_id>`
+(it needs the workspace lock), and set the scene's `phase` to `pending` and its
+`scene_id` to `null`. The scene then needs a fresh draft, which the CLI can't
+run (see [What the CLI can run](#what-the-cli-can-run)).
+
+</details>
+
+<details>
+<summary>Scene generation produces invalid JSON, or empty decoupled prose</summary>
 
 In `draft_mode = "legacy_json"`, model output must be valid JSON matching the
-`GeneratedScenePackage` schema. If a reasoning model wraps JSON in prose or
-truncates before valid output, check the artifact's `last_parse_error`, switch
-to `draft_mode = "decoupled_prose"` (which separates raw UTF-8 Pass-1 prose from
-Pass-2 extraction and includes a 1-shot JSON repair retry), and follow the
-`max_tokens` / `disable_thinking` tips in
-[`spindle-agent-config.md`](spindle-agent-config.md).
+`GeneratedScenePackage` schema. If a reasoning model wraps the JSON in prose or
+stops before finishing it, check the artifact's `last_parse_error`. The
+harness discards the bad completion, so the next call drafts again. Switch to
+`draft_mode = "decoupled_prose"`, which separates raw UTF-8 prose (pass 1) from
+structured extraction (pass 2) and retries a failed extraction once with a JSON
+repair prompt, and follow the `max_tokens` and `disable_thinking` advice in
+[Agent configuration](spindle-agent-config.md#venice-thinking-models-and-output-budgets).
+
+</details>
+
+<details>
+<summary>The console's Series or Editorial pane says "unknown tool"</summary>
+
+The server's startup profile doesn't include the tools the console calls.
+Restart it with `SPINDLE_TOOL_PROFILE=full`. The Runs, Manuscript, and Threads
+panes and the queue lists work under the default profile too.
+
+</details>
+
+## Related pages
+
+- [Authoring supervisor](authoring-supervisor.md): the MCP-native run driver
+  that executes this engine in-process
+- [Concepts](concepts.md#authoring-runs): where runs fit in Spindle
+- [Agent configuration](spindle-agent-config.md): routes, ratings, and providers
+- [Tool profiles](tool-profiles.md): what each startup profile exposes
+- [DESIGN.md](../DESIGN.md): the console's design

@@ -1,75 +1,121 @@
-# Schema and discovery guards
+[Spindle](../README.md) › [Docs](README.md) › Tool surface guards
 
-The guard infrastructure inspects the finalized public `Tool` values after the
-input and output sanitizers, with no runtime schema mutation. It preserves the
-existing strict-client tests and all `tools/list` snapshots.
+# Tool surface guards
 
-`cargo test -p spindle-mcp quality` covers:
+The guards inspect the final public `Tool` values, after the input and output
+sanitizers, and change nothing at runtime. They catch schema errors, vague
+descriptions, open vocabularies that should be closed, and catalogs that grow
+past their budgets. The strict-client tests and every `tools/list` snapshot
+still apply alongside them.
 
-- `tool_schema_lint`: validates every advertised input/output schema against its
-  JSON-Schema meta-schema, checks each profile against its explicit discovery projection, and records current
-  compatibility-catalog descriptive debt with tool names and JSON pointers.
-- Description checks on every nested/optional property, including local `$ref`
-  targets. The walker follows schema keywords, visits distinct pointer nodes,
-  escapes property names and terminates on cycles. Unresolved/external refs are
-  diagnostic findings; the validator has HTTP/file retrieval features disabled.
-- Empty and field-name-only descriptions (`placeholder_description`), emitted
-  implementation jargon (`implementation_jargon`), and provider-specific research
-  promises (`provider_promise`) are enforced at zero findings across the entire
-  catalog. String fields named `mode`, `status`, `action`, or ending in `_policy`
-  without enums are review candidates, not proof that those fields should have
-  closed vocabularies.
-- `crates/spindle-mcp/src/tools/quality/closed-fields.json` explicitly identifies
-  the closed enum fields (`prepare_scene` `/properties/intent`,
-  `authoring_execute_next`, `authoring_prepare_run`, and `authoring_start_run`
-  including `/properties/draft_mode`); missing schema fields or enums fail
-  `tool_schema_lint` immediately, and `closed_set_enum_values_round_trip_through_parsers`
-  verifies that every advertised enum value and compatibility alias round-trips
-  through `parse_arguments` and `serde_json`.
-- `skill_load_budgets` (in `crates/spindle-mcp/src/tools/quality/tests.rs`): enforces
-  the token/byte caps and content rules for `skills/spindle/SKILL.md` (4 KB),
-  `skills/scene-writer/SKILL.md` (10 KB), every other skill/reference (12 KB), and
-  all `references/*.md` craft docs (12 KB).
-- `profile_token_budgets`: checks explicit current profile ceilings. Synthetic
-  tests independently reject oversized inputs, descriptions and outputs. The
-  strict canonical helper has no exemption path and rejects per-tool discovery
-  over 4,096 bytes as well as descriptive lint.
-- `http_profile_discovery_matches_registry_budgets`: initializes a real loopback
-  HTTP MCP session for each current profile using the shared server handler and
-  asserts identical ordered tool values and byte measurements. Requests have
-  timeouts; session cancellation and a task guard clean up on every exit.
+## The checks
 
-`tools/profile-budgets.json` is shared by Rust and
-`tools/profile_snapshot_probe.py`. It separates the **current compatibility
-ceilings** from the **future canonical acceptance ceilings** in the design.
-Compact UTF-8 tool-array bytes are authoritative; token estimates are
-`ceil(bytes / 4)`. Input-only measurement includes name, description and input
-schema. Full measurement includes advertised outputs. The live isolated stdio
-probe checks the same ceilings plus exact registry snapshots and per-tool growth
-on mismatch. The live probe also asserts unknown startup profiles are rejected before data
-access; direct unknown-profile routers fail closed.
+`cargo test -p spindle-mcp quality` runs:
 
-The current long-form catalogs are not lint-clean and do not meet canonical size
-targets. `crates/spindle-mcp/src/tools/quality/legacy-schema-inventory.json` is
-a generated diagnostic inventory of their findings, not a waiver accepted by the
-strict canonical helper. Normal tests compare it exactly, so new, moved, or
-removed findings need review. Even after R+1 removed the legacy profiles, the
-generated catalogs continue to retain `legacy-schema-inventory.json` under
-`tool_schema_lint` until canonical schema cleanup completes. Do not copy its
+| Test | What it enforces |
+|---|---|
+| `tool_schema_lint` | Every advertised input and output schema validates against its JSON Schema meta-schema, and each profile matches its explicit discovery projection. Records the compatibility catalog's descriptive debt with tool names and JSON pointers |
+| Description checks | Every nested and optional property has a description, including local `$ref` targets |
+| Closed fields | The fields in `closed-fields.json` exist and have enums |
+| `closed_set_enum_values_round_trip_through_parsers` | Every advertised enum value and compatibility alias round-trips through `parse_arguments` and `serde_json` |
+| `skill_load_budgets` | Size caps and content rules for skills and references |
+| `profile_token_budgets` | Each profile's current ceilings |
+| `http_profile_discovery_matches_registry_budgets` | A real loopback HTTP session per profile returns the same ordered tools and byte sizes as the registry |
+
+### Description checks
+
+The walker follows schema keywords, visits each distinct pointer once, escapes
+property names, and stops on cycles. Unresolved or external refs are reported
+as findings; the validator has HTTP and file retrieval turned off.
+
+Three rules must have zero findings across the whole catalog:
+
+| Rule | Catches |
+|---|---|
+| `placeholder_description` | Empty descriptions, or ones that only repeat the field name |
+| `implementation_jargon` | Implementation jargon in emitted descriptions |
+| `provider_promise` | Provider-specific promises in research descriptions |
+
+String fields named `mode`, `status`, or `action`, or ending in `_policy`,
+without an enum are flagged for review. That is not proof they need a closed
+vocabulary.
+
+### Closed fields
+
+`crates/spindle-mcp/src/tools/quality/closed-fields.json` lists the fields
+that must have closed enums: `prepare_scene` `/properties/intent`, and fields
+on `authoring_execute_next`, `authoring_prepare_run`, and
+`authoring_start_run`, including `/properties/draft_mode`. A missing field or
+enum fails `tool_schema_lint` immediately.
+
+### Skill load budgets
+
+`skill_load_budgets`, in `crates/spindle-mcp/src/tools/quality/tests.rs`,
+enforces token and byte caps and content rules:
+
+| File | Cap |
+|---|---|
+| `skills/spindle/SKILL.md` | 4 KB |
+| `skills/scene-writer/SKILL.md` | 10 KB |
+| Every other skill and reference | 12 KB |
+| `references/*.md` craft docs | 12 KB |
+
+See [Skill manifests](skill-manifests.md#load-budgets) for the token figures.
+
+### Profile budgets
+
+`profile_token_budgets` checks each profile's current ceilings, and synthetic
+tests separately reject oversized inputs, descriptions, and outputs. The
+strict canonical helper has no exemption path: it rejects any tool whose
+discovery entry exceeds 4,096 bytes, and any descriptive lint finding.
+
+`http_profile_discovery_matches_registry_budgets` uses the shared server
+handler. Its requests have timeouts, and session cancellation plus a task
+guard clean up on every exit path.
+
+## Budgets file
+
+Rust tests and `tools/profile_snapshot_probe.py` share
+`tools/profile-budgets.json`. It keeps two sets of ceilings apart: the current
+compatibility ceilings, and the stricter canonical acceptance ceilings from
+the design.
+
+- Compact UTF-8 bytes of the tool array are authoritative. Token estimates are
+  `ceil(bytes / 4)`.
+- Input-only measurement covers name, description, and input schema. Full
+  measurement adds advertised outputs.
+- The live, isolated stdio probe checks the same ceilings, exact registry
+  snapshots, and per-tool growth on a mismatch. It also checks that unknown
+  startup profiles are rejected before data access; directly built
+  unknown-profile routers fail closed.
+
+## The legacy schema inventory
+
+The long-form catalogs are not yet lint-clean and don't meet the canonical
+size targets. `crates/spindle-mcp/src/tools/quality/legacy-schema-inventory.json`
+is a generated inventory of their findings, not a waiver the strict canonical
+helper accepts. Normal tests compare it exactly, so any new, moved, or removed
+finding needs review. The generated catalogs keep this inventory under
+`tool_schema_lint` until canonical schema cleanup is done. Don't copy its
 findings into canonical exemptions.
 
-After an intentional schema change, regenerate with
-`SPINDLE_UPDATE_SCHEMA_INVENTORY=1 cargo test -p spindle-mcp tool_schema_lint`,
-inspect the pointer/rule diff, and rerun without the update setting. This does
-not update discovery snapshots or authorize a budget increase. Intentional
-public surface changes still require same-PR snapshot updates and a changelog.
-Generated profiles carry measured compatibility ceilings in
-`tools/profile-budgets.json`, while stricter canonical byte ceilings are tracked
-separately.
+After an intentional schema change, regenerate it, review the pointer and
+rule diff, and run the test again without the update variable:
 
-Generated discovery now applies an explicit output-schema policy for large
-results; full contracts remain optional resources/references. Compatibility
-inventory still checks the complete legacy descriptors. A separate projection
-boundary test preserves all input validation keywords, receipts and unrelated
-metadata, and real HTTP/proxy/stdio checks use the same projected descriptors.
-See `docs/tool-response-contracts.md` for the v1 loading routes and limits.
+```bash
+SPINDLE_UPDATE_SCHEMA_INVENTORY=1 cargo test -p spindle-mcp tool_schema_lint
+```
+
+That updates neither the discovery snapshots nor any budget. Intentional
+public surface changes still need snapshot updates and a changelog entry in
+the same pull request.
+
+## Output schema projection
+
+Generated discovery leaves large output schemas out by an explicit policy, and
+the full contracts stay available as resources and references; see
+[Tool response contracts](tool-response-contracts.md). The compatibility
+inventory still checks the complete descriptors. A separate projection
+boundary test preserves every input validation keyword, receipt, and unrelated
+metadata, and the HTTP, proxy, and stdio checks use the same projected
+descriptors.

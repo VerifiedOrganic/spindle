@@ -1,51 +1,38 @@
+[Spindle](../README.md) › [Docs](README.md) › Writing with Codex
+
 # Writing with Codex
 
-Use your preferred writing model in the Codex app or CLI. Codex writes and
-revises the prose; Spindle supplies the story bible, context, validation, and
-persistent drafts. This host-writing path needs no OpenAI API key in Spindle.
-Spindle's optional internal model routes are separate from your Codex session.
+Codex writes and revises the prose with whichever model you pick in the Codex
+app or CLI, and Spindle supplies the story bible, scene context, continuity
+checks, and saved drafts. This path needs no OpenAI API key in Spindle.
+Spindle's own model routes are separate from your Codex session.
 
-## Connect your existing book
+| You'll | Section |
+|---|---|
+| Point Codex at a new or existing book | [Connect a book](#connect-a-book) |
+| Install the `$spindle` skill | [Install the skill](#install-the-skill) |
+| Register the MCP server | [Add Spindle to Codex](#add-spindle-to-codex) |
+| Start writing | [First session](#first-session) |
+| Get better prose out of the loop | [Get the best writing from the workflow](#get-the-best-writing-from-the-workflow) |
 
-Build the updated binary from the Spindle source checkout:
+You need `spindle-mcp` installed (see [Getting started](getting-started.md))
+and Codex.
 
-```sh
-cargo build --release -p spindle-mcp
-```
+## Connect a book
 
-Use the **same book folder and Spindle data/config paths you used with Claude**.
-Switching clients does not require importing the manuscript or creating a new
-project. If Claude used `SPINDLE_DATA_DIR` or `SPINDLE_CONFIG`, carry those exact
-values into the Codex MCP configuration. Otherwise, use the same working
-directory so Spindle resolves the same `.spindle/` workspace or platform-global
-store. Do not run `spindle-mcp init` in an existing global-store book folder:
-creating a new `.spindle/` there would select a new, empty workspace.
+For a book you already write with Spindle in another client, use the same book
+folder and the same data and config paths. Switching clients needs no import
+and no new project. If the other client set `SPINDLE_DATA_DIR` or
+`SPINDLE_CONFIG`, give Codex those exact values. Otherwise, use the same
+working directory so Spindle resolves the same `.spindle/` workspace or
+platform-wide store.
 
-Install the discoverable global skill (from any folder):
+> [!WARNING]
+> Don't run `spindle-mcp init` in a folder whose book lives in the
+> platform-wide store. It creates a new `.spindle/` there, and Spindle then
+> opens that new, empty workspace instead.
 
-```sh
-/absolute/path/to/spindle-mcp init-codex
-```
-
-Both `spindle-mcp init` and `spindle-mcp init-codex` install one `spindle` entry
-skill in `~/.agents/skills/spindle/`, available across book folders. It loads
-all 13 specialist workflows (14 embedded skills total, including `new-book`)
-from the running MCP server as needed,
-including scene writing, authoring supervision, revision, canon stewardship,
-and research. One discovery entry keeps Spindle's startup footprint small.
-
-`init-codex` only installs the skill: it does not initialize a database or change
-model/client configuration. It is repeatable and refuses to replace differing
-content, preserving customized skills. When upgrading an installed skill,
-preserve any custom edits before replacing the file. The previous
-`init-codex-skills` command is an alias.
-
-For project scope instead of global installation, pass
-`init-codex --target-dir "/path/to/my-book"`. This installs the same entry under
-that folder's `.agents/skills/`; avoid installing both scopes for the same book
-unless you intentionally want duplicate entries in the skill picker.
-
-For a **new** book only, initialize its workspace first:
+For a new book, create the workspace first:
 
 ```sh
 mkdir my-book
@@ -54,18 +41,47 @@ git init
 /absolute/path/to/spindle-mcp init
 ```
 
-`init` creates the local workspace and installs the global skill in one step.
+`init` creates the workspace and installs the skill in one step.
 
-If Codex warns that skill descriptions were shortened, its discovery list has
-exceeded its context budget. Selected skills still load their full instructions;
-this warning does not truncate Spindle's writing workflows. Use `$spindle`
-explicitly and disable unused skills/plugins if the warning persists. Avoid
-installing separate local copies of the specialist workflows. See OpenAI's
+## Install the skill
+
+Both `spindle-mcp init` and `spindle-mcp init-codex` install a single
+`spindle` entry skill in `~/.agents/skills/spindle/`, available in every book
+folder. From any folder:
+
+```sh
+/absolute/path/to/spindle-mcp init-codex
+```
+
+The entry skill loads the other 13 workflow skills (14 embedded skills in all,
+including `new-book`) from the running server when it needs them: scene
+writing, authoring runs, revision, canon review, research, and the rest. One
+discovery entry keeps Spindle's footprint in Codex's skill list small.
+
+`init-codex` only installs the skill. It doesn't create a database or change
+model or client settings. You can run it again safely: it refuses to replace a
+skill whose content differs, so your edits survive, and you should save any
+custom edits before replacing the file by hand. `init-codex-skills` is an
+alias.
+
+To install for one book instead of globally, pass
+`init-codex --target-dir "/path/to/my-book"`, which writes the same entry under
+that folder's `.agents/skills/`. Installing both scopes for one book puts two
+entries in the skill picker.
+
+If Codex warns that skill descriptions were shortened, its discovery list is
+over its context budget. Selected skills still load their full instructions,
+so Spindle's workflows aren't cut. Call `$spindle` explicitly, and turn off
+unused skills or plugins if the warning stays. Don't install separate local
+copies of the workflow skills. See OpenAI's
 [skill discovery guidance](https://learn.chatgpt.com/docs/build-skills).
 
-Add the following to your book's `.codex/config.toml`, merging with any existing
-settings. Replace the example paths with absolute paths. Project configuration
-is loaded for trusted projects; open/trust the book folder in Codex.
+## Add Spindle to Codex
+
+Add this to the book's `.codex/config.toml`, merged with any settings already
+there, and replace the example paths with absolute ones. Codex loads project
+configuration only for trusted projects, so open and trust the book folder in
+Codex.
 
 ```toml
 # Optional: set your preferred Codex model and reasoning effort
@@ -84,22 +100,23 @@ SPINDLE_TOOL_PROFILE = "workflow-write"
 # SPINDLE_CONFIG = "/absolute/path/to/existing/config.toml"
 ```
 
-The `workflow-write` profile (48 tools — also the default when
-`SPINDLE_TOOL_PROFILE` is unset) covers the ordinary writing loop (use
-`workflow-authoring` with 80 tools for supervised multi-chapter runs), including
-voice anchors (`save_voice_anchor` / `list_voice_anchors`), character snapshots,
-knowledge updates, scene clocks, and the writer's saved position.
+`workflow-write` (48 tools, and the default when `SPINDLE_TOOL_PROFILE` is
+unset) covers the everyday writing loop: voice anchors (`save_voice_anchor`,
+`list_voice_anchors`), character snapshots, knowledge updates, scene clocks,
+and the writer's saved position. For supervised multi-chapter runs use
+`workflow-authoring` (80 tools).
 
-When doing specialist imports, planning, or multi-workflow sessions, switch
-profiles live in the same MCP session without restarting by calling
-`use_profile` (for example `{"profile":"workflow-import"}` or
-`{"profile":"full"}` for all 179 model-facing tools), or set
-`SPINDLE_TOOL_PROFILE` explicitly to that profile name. Unsetting
-`SPINDLE_TOOL_PROFILE` starts `workflow-write`, not `full`.
+For imports, planning, or mixed sessions, switch profiles in the same session
+without restarting by calling `use_profile`, for example
+`{"profile":"workflow-import"}`, or `{"profile":"full"}` for all 179
+model-facing tools. You can also set `SPINDLE_TOOL_PROFILE` to the profile
+name. Unsetting it starts `workflow-write`, not `full`.
 
-The native `codex mcp add` command is an alternative for registering a server in
-your user configuration. Bind its data path explicitly when it should always
-open one book, and avoid duplicating the project-scoped entry above:
+### Register with `codex mcp add` instead
+
+`codex mcp add` registers the server in your user configuration. Bind the data
+path when it should always open one book, and don't also keep the
+project-scoped entry above:
 
 ```sh
 codex mcp add spindle \
@@ -108,18 +125,20 @@ codex mcp add spindle \
   -- /absolute/path/to/spindle-mcp
 ```
 
-Include `--env SPINDLE_CONFIG=...` as well if your existing setup uses it.
+Add `--env SPINDLE_CONFIG=...` too if your setup uses it.
 
-Open the book folder in the Codex app, select your writing model, and start a fresh
-thread after changing MCP configuration. For the CLI:
+## First session
+
+Open the book folder in the Codex app, pick your writing model, and start a
+new thread after any MCP configuration change. From the CLI:
 
 ```sh
 cd /absolute/path/to/my-book
 codex -c model_reasoning_effort=high
 ```
 
-Use `/mcp` in the CLI to inspect the connection. If the skill has not appeared,
-restart Codex. Start with:
+`/mcp` in the CLI shows the connection. If the skill hasn't appeared, restart
+Codex. Then start with:
 
 ```text
 $spindle Resume my existing book. Read the writer state and the last saved scene,
@@ -128,54 +147,70 @@ continuity, fix local prose issues, and update the story state. Ask only about
 unresolved creative decisions.
 ```
 
-Spindle should list your existing projects and recover the expected branch and
-cursor. If the book appears empty, check the MCP working directory and data
-overrides before creating anything.
+Spindle should list your projects and recover the expected branch and cursor.
+If the book looks empty, check the MCP working directory and data overrides
+before creating anything.
 
 ## Get the best writing from the workflow
 
-Give the book a concrete reader contract and a few accepted passages seeded via
-`save_voice_anchor` (or `list_voice_anchors` to inspect active anchors) that show
-the voice you want. Keep positive targets specific: narrative distance, humor,
-interiority, rhythm, dialogue, and what the reader should feel. The writing skill
-uses `prepare_scene` / `get_scene_context` to assemble curated voice samples, up
-to 8,000 characters of rating-gated recent chapter prose, and a bounded context
-packet instead of loading an entire manuscript into every turn.
+### Give it a voice to match
 
-Ask for a complete scene at a useful length and with a clear purpose. For example:
-“About 1,200 words, close third, past tense; she agrees to the bargain but hides
-the missing key. Keep the restrained humor and end on the cost of her choice.”
-The updated craft guidance allows purposeful summary and quiet beats, keeps
-soft anti-slop findings advisory, and avoids forcing every paragraph through a
+Give the book a concrete reader contract and a few accepted passages saved
+with `save_voice_anchor` (`list_voice_anchors` shows the active ones). Keep
+the targets specific: narrative distance, humor, interiority, rhythm,
+dialogue, and what the reader should feel. The writing skill uses
+`prepare_scene` or `get_scene_context` to assemble curated voice samples, up to
+8,000 characters of rating-gated recent chapter prose, and a bounded context
+packet, instead of loading the whole manuscript every turn.
+
+### Ask for a whole scene
+
+Ask for a complete scene at a useful length with a clear purpose, for example:
+"About 1,200 words, close third, past tense; she agrees to the bargain but
+hides the missing key. Keep the restrained humor and end on the cost of her
+choice." The craft guidance allows purposeful summary and quiet beats, keeps
+soft anti-slop findings advisory, and doesn't force every paragraph through a
 stock bodily reaction.
 
-For standalone scenes, prefer writing long prose to a workspace-relative file
-and passing `prose_path` to `commit_scene` (which atomically saves the draft,
-state changes, beats, and optional chapter summary), or use legacy
-`save_scene_draft` + `commit_scene_changes`. For multi-chapter runs, use
-`authoring-supervisor` in default **hybrid** mode: Codex responds to a
-host-draft step by writing the scene and saving it with
-`authoring_save_scene_draft` (including its continuity package). AI-written or
-AI-revised prose is always marked `authorship: "assistant"`.
+### Save scenes the reliable way
 
-Selecting your writing model in Codex does **not** redirect `continue_generation`,
-internal reviews, reader simulation, or canon mining to that host model. Those
-use the agents in Spindle's configuration (`spindle.toml` /
-`.spindle/config.toml`). Existing rating/receipt gates still apply — see
-[agent configuration](spindle-agent-config.md). Inspect route availability before
-requesting those passes; empty local-stub results are not an independent model
-review. Ordinary host drafting can use deterministic consistency checks plus
-Codex's own editorial pass. Note also that `check_consistency` (`deep_check: true`)
-and `run_dual_persona_review` run as detached start-or-join background jobs
-(`status: "in_progress"`) so long reviews do not hit `tool_timeout_sec = 180` —
-re-invoke the same call to collect the finished result. Authoring runs retain their
-checkpoint requirements and report unavailable coverage honestly.
+For single scenes, write long prose to a workspace-relative file and pass
+`prose_path` to `commit_scene`, which saves the draft, state changes, beats,
+and an optional chapter summary in one atomic step. The two-step
+`save_scene_draft` then `commit_scene_changes` path still works.
 
-`high` reasoning is a starting configuration, not a measured prose-quality
-guarantee. Judge the result against your own accepted scenes. The existing
-[serial-fiction comparison kit](../evals/README.md) can compare context and
-workflow conditions without claiming unmeasured wins; host-model usage must
-come from Codex because Spindle cannot see it.
+For multi-chapter runs, use the `authoring-supervisor` skill in its default
+`hybrid` mode. When a step asks the host to draft, Codex writes the scene and
+saves it with `authoring_save_scene_draft`, including its continuity package.
+Prose written or revised by an AI is always marked `authorship: "assistant"`.
 
-Setup follows the official [Codex MCP documentation](https://developers.openai.com/codex/mcp)
-and [skill discovery documentation](https://developers.openai.com/codex/skills).
+### Know which model does what
+
+> [!IMPORTANT]
+> Choosing a model in Codex does not change `continue_generation`, Spindle's
+> reviews, reader simulation, or canon mining. Those use the agents in
+> `.spindle/config.toml` or `spindle.toml`, and the rating and receipt gates
+> still apply. See [Agent configuration](spindle-agent-config.md).
+
+Check which routes are available before asking for those passes: an empty
+result from a local default route is not an independent model review. Ordinary
+host drafting can rely on the deterministic consistency checks plus Codex's own
+editorial pass.
+
+`check_consistency` with `deep_check: true` and `run_dual_persona_review` run
+as background jobs that return `status: "in_progress"`, so long reviews don't
+hit `tool_timeout_sec = 180`. Repeat the same call to collect the result.
+Authoring runs keep their checkpoint requirements and report coverage they
+couldn't get.
+
+### Measure, don't assume
+
+`high` reasoning is a starting point, not a measured guarantee of better
+prose. Judge results against your own accepted scenes. The
+[serial-fiction comparison kit](../evals/README.md) compares context and
+workflow conditions without claiming unmeasured wins. Host model usage has to
+come from Codex, because Spindle can't see it.
+
+Setup follows the
+[Codex MCP documentation](https://developers.openai.com/codex/mcp) and the
+[skill discovery documentation](https://developers.openai.com/codex/skills).
