@@ -1,105 +1,136 @@
-# Local Markdown Style Profiles
+[Spindle](../README.md) › [Docs](README.md) › Style profiles
 
-Status: implemented (MVP and subsequent versioning, drift checking, revision
-planning, patch evaluation/rollback, and style learning are shipped on `main`;
-earlier data-model sketches and rollout checklists below are retained as
-historical design reference — see [`spindle-architecture.md`](spindle-architecture.md)
-and `crates/spindle-core/src/style/profile.rs` for the current structs).
+# Style profiles
 
-> **Relationship to Golden Voice Anchors (V0059):** Style profiles capture
-> high-level quantitative metrics and abstract `do`/`avoid` guidance (without
-> persisting long source excerpts). To give drafting concrete, rating-cleared
-> on-voice exemplars and anti-examples, pair an active style profile with curated
-> branch-scoped `VoiceAnchor` entries (`save_voice_anchor` / `list_voice_anchors`),
-> and note `StyleDirective::scan` checks (`fade_to_black_drift`, `litrpg_stat_wall`,
-> `deflating_chapter_ending`) during `commit_scene`.
+A style profile is an abstract description of how a body of prose reads,
+measured from Markdown files already on your disk: earlier chapters, a draft,
+or an export of a serial you have the right to use. Spindle measures sentence
+and paragraph length, dialogue, punctuation, and pronoun use in Rust, then asks
+the `style_analyze` model route to turn those numbers and capped samples into
+guidance on POV, tense, pacing, diction, dialogue, and do/avoid rules. The
+saved profile card holds metrics, guidance, and file fingerprints, never the
+source text. From there you can apply it to drafting, check prose for drift,
+plan and patch revisions, roll any of it back, rebuild it when the sources
+change, and teach it from your own edits.
 
-## Summary
+| If you want to | Go to |
+|---|---|
+| Derive a style from your own Markdown | [Create a profile](#create-a-profile) |
+| Put a profile's guidance into drafting and review | [Apply a profile](#apply-a-profile) |
+| Undo an apply | [Roll back an apply](#roll-back-an-apply) |
+| See how far a scene, chapter, or passage has drifted | [Check for drift](#check-for-drift) |
+| Turn drift into edit steps and rewrite examples | [Plan a revision](#plan-a-revision) |
+| Let a model revise scenes, with evaluation and rollback | [Patch scenes to the profile](#patch-scenes-to-the-profile) |
+| Rebuild a profile after editing its sources | [Refresh a profile](#refresh-a-profile) |
+| Feed your edits of AI drafts into the profile | [Learn from your edits](#learn-from-your-edits) |
+| Look up a tool, field, or error | [Tools](#tools), [Profile card](#profile-card), [Errors](#errors) |
 
-Spindle should support deriving a reusable style profile from one or more
-user-provided local Markdown files. The user is responsible for how the files
-arrived on disk and whether they have rights to use them. Spindle's job is to
-read the local corpus, measure and summarize prose style, produce a structured
-style card, and optionally apply that card to the project's existing style
-contract surfaces.
+> [!NOTE]
+> Output on this page comes from a fresh book workspace whose corpus is the
+> four fixtures in `testdata/style/`, with `style_analyze` bound to an agent
+> that could not be reached. That is why guidance is empty and the profile is
+> `needs_review`. Metrics, findings, and errors are real. Paths are shortened
+> to `~/books/my-book` and long output is trimmed with `...`.
 
-This should be implemented as a local corpus feature, not as a web crawler.
-Web import can be layered on later by any external tool that produces Markdown.
+## How a profile moves
 
-The output is not "write like this author." The output is an abstract,
-project-local style profile: POV, tense, rhythm, paragraph density, dialogue
-habits, pacing, exposition style, diction, scene shape, humor mechanics, and
-concrete do/avoid guidance. Drafting tools then use this profile as style
-context without copying source text.
-
-## Why Local Markdown First
-
-Local Markdown is the right first version because it avoids crawler-specific
-complexity and makes the trust boundary clear.
-
-- No site-specific extraction logic.
-- No auth, paywall, robots, or rate-limit behavior inside Spindle.
-- No need to infer provenance from URLs.
-- Easy deterministic tests with fixture files.
-- Works for web serials, personal drafts, exports, transcripts, and any other
-  source once the user has converted them to Markdown.
-- Aligns with existing external Markdown manuscript support in the import
-  slicer.
-
-## Goals
-
-1. Accept one or more local Markdown files, or a directory of Markdown files,
-   as a style corpus.
-2. Normalize and chunk the corpus without persisting long source excerpts by
-   default.
-3. Compute deterministic style statistics before asking a model for synthesis.
-4. Produce a structured style profile card that can be inspected, saved, and
-   applied to a project.
-5. Integrate with Spindle's existing project style contract:
-   `ReaderContract.style_notes`, `style` world rules, and `NarratorVoice`.
-6. Invalidate style-sensitive validator caches when an applied profile changes
-   project style state.
-7. Keep MCP thin: DTOs in `spindle-core`, service orchestration in
-   `spindle-adapters`, tool wiring in `spindle-mcp`.
-
-## Non-Goals
-
-- Crawling web pages or downloading URLs.
-- Verifying ownership, copyright status, license status, or provenance of the
-  local files.
-- Generating prose that imitates a named living author or reuses distinctive
-  source phrasing.
-- Storing the entire source corpus in SQLite as the default behavior.
-- Building a general plagiarism detector.
-- Replacing character-specific voice profiles. This feature describes the
-  narrator/prose style for the whole project or branch.
-- Supporting binary formats directly. EPUB, DOCX, PDF, and HTML can be handled
-  by existing or future import/export tools that produce Markdown first.
-
-## User Experience
-
-### Create A Profile
-
-The user points Spindle at files:
-
-```json
-{
-  "project_id": "project:abc",
-  "profile_name": "Fast close-POV serial",
-  "source_paths": [
-    "corpus/series/chapter-001.md",
-    "corpus/series/chapter-002.md"
-  ],
-  "recursive": false,
-  "apply": false
-}
+```mermaid
+flowchart TB
+  md["Markdown corpus<br/>inside the workspace"] -->|"create_style_profile_from_markdown"| prof["Style profile"]
+  md -->|"check_style_profile_sources"| report["Staleness report"]
+  report -->|"refresh_style_profile"| prof
+  prof -->|"apply_style_profile"| contract["Style contract<br/>narrator voice, style notes, style rule"]
+  contract -->|"rollback_style_profile_application"| prior["Previous style contract"]
+  prof -->|"check_style_against_profile"| drift["Drift findings"]
+  drift -->|"plan_style_revision"| plan["Revision plan"]
+  prof -->|"create_style_revision_patch"| patch["Proposed patch"]
+  patch -->|"evaluate_style_revision_patch"| verdict["Evaluation"]
+  patch -->|"apply_style_revision_patch"| saved["Revised scenes<br/>and audit row"]
+  saved -->|"rollback_style_revision_patch"| restored["Prior scene prose"]
 ```
 
-Or a directory:
+A refresh never overwrites a profile. It saves a new, linked version.
+
+## What stays out of scope
+
+You are responsible for how the files reached your disk and whether you may
+use them. Spindle reads local Markdown only: it doesn't download URLs, verify
+ownership or license, or read EPUB, DOCX, PDF, or HTML (convert those to
+Markdown first). A profile describes the narrator and prose style of the whole
+project, not one character's voice. It doesn't imitate a named author, reuse
+distinctive source phrasing, store the corpus, or detect plagiarism.
+
+> [!TIP]
+> For concrete on-voice examples and anti-examples, which a profile never
+> holds, pin branch-scoped `VoiceAnchor` entries with `save_voice_anchor` and
+> review them with `list_voice_anchors`. Drafting packets put rating-cleared anchors
+> ahead of profile guidance. Saves and commits also run `StyleDirective::scan`
+> checks such as `fade_to_black_drift`, `litrpg_stat_wall`, and
+> `deflating_chapter_ending`.
+
+## Before you start
+
+### Load the style tools
+
+The default `workflow-write` profile has no style tools. All 17 are in the
+`style` profile (44 tools) and `full`; `revision` and `workflow-authoring`
+carry only `refresh_style_profile`. Switch with `use_profile`
+(`{"profile": "style"}`) or start the server with
+`SPINDLE_TOOL_PROFILE=style`. See [Tool profiles](tool-profiles.md). Every
+style tool takes an optional `project_id` that defaults to the session's
+active project.
+
+### Bind the style routes
+
+`style_analyze` builds and refreshes profiles. `style_revise` writes patch
+prose and a plan's optional rewrite examples. Every other style tool is
+deterministic and calls no model.
+
+> [!IMPORTANT]
+> With no agent bound, both routes refuse instead of inventing guidance, even
+> for `metrics_only` profiles, whose metrics still go to `style_analyze`:
+>
+> ```text
+> Error: no model configured for route 'style_analyze' - configure an agent in .spindle/config.toml
+> ```
+
+Bind both in `.spindle/config.toml`. A model on localhost keeps the corpus on
+your machine:
+
+```toml
+[[agents]]
+id = "style-local"
+name = "Local style model"
+provider = "openai-compatible"
+endpoint = "http://localhost:11434/v1"
+model = "mistral"
+
+[[routing]]
+route = "style_analyze"
+agent = "style-local"
+
+[[routing]]
+route = "style_revise"
+agent = "style-local"
+```
+
+Run `spindle-mcp configure-agents` to validate the file, then restart the
+server. See [Agent configuration](spindle-agent-config.md#style-routes-and-privacy).
+
+### Put the corpus inside the workspace
+
+Spindle reads sources only under the data directory and its parent. In a
+project-local workspace that is `.spindle/` and the book folder holding it,
+so a `corpus/` folder beside `.spindle/` works. No setting adds roots.
+Relative paths resolve against the server's working directory and are stored
+as given, so checks and refreshes resolve them the same way.
+
+## Create a profile
+
+Point `create_style_profile_from_markdown` at files, or at a folder:
 
 ```json
 {
-  "project_id": "project:abc",
   "profile_name": "Season 1 reference style",
   "source_paths": ["corpus/season-1"],
   "recursive": true,
@@ -108,986 +139,643 @@ Or a directory:
 }
 ```
 
-Spindle returns:
+| Input | Default | Effect |
+|---|---|---|
+| `profile_name`, `source_paths` | required | Profile name, and files or folders inside the [allowed roots](#put-the-corpus-inside-the-workspace). A named folder lists its own Markdown files |
+| `recursive` | `false` | Also walk subfolders |
+| `include_globs`, `exclude_globs` | none | `*` and `?` wildcards matched against the full path or file name. A leading `**/` also matches the bare file name |
+| `max_files` | `100` | Files beyond this count, in path order, are dropped |
+| `max_bytes_per_file` | `10485760` (10 MiB) | Larger files are skipped |
+| `max_total_words` | `200000` | A file that would push the corpus past this is skipped |
+| `source_sample_word_budget` | `12000` | Words of source prose sent to `style_analyze` |
+| `metrics_only` | `false` | Send statistics only, no prose |
+| `apply`, `application_mode` | `false`, `merge` | Apply right after saving, in this [mode](#apply-modes) |
+| `force_apply` | `false` | Apply despite a quality classification other than `ready`, and pass `force` to the apply |
 
-- profile id
-- corpus summary
-- deterministic stats
-- generated style card
-- warnings and skipped files
-- whether the profile was applied
-- which project style fields were changed
+Spindle checks every path against the roots, collects `.md` and `.markdown`
+files in path order under the [file rules](#path-and-file-safety),
+[normalizes and chunks](#markdown-normalization-and-chunking) them, and
+computes the [metrics](#corpus-metrics). It sends the metrics and capped
+samples to `style_analyze` with a JSON schema, retries once with a repair
+prompt if the reply doesn't parse (see [The analysis prompt](#the-analysis-prompt)),
+scores [quality](#quality-report), saves the profile, and applies it if asked.
 
-### Inspect A Profile
-
-The user can inspect saved profiles through either a dynamic tool or a stable
-resource:
-
-- `list_style_profiles`
-- `get_style_profile`
-- `bible://projects/{project_id}/style-profiles`
-- `bible://projects/{project_id}/style-profiles/{profile_id}`
-
-### Apply A Profile
-
-Applying a profile should update the project style contract, not silently change
-drafting behavior through a hidden side channel.
-
-MVP application should:
-
-1. set `NarratorVoice` from the profile's narrator-facing fields
-2. append or replace selected `ReaderContract.style_notes`
-3. optionally create or update a `style` world rule named after the profile
-4. invalidate style-related validator cache rows
-
-The create tool can support `apply: true`, but application should also exist as
-an explicit follow-up operation:
+If synthesis returns nothing usable, the call fails and saves nothing. The
+exception is `metrics_only`, which saves the profile at `needs_review`, as
+here:
 
 ```json
 {
-  "project_id": "project:abc",
-  "profile_id": "style_profile:def",
-  "mode": "merge"
+  "applied": false,
+  "profile": {
+    "corpus": {
+      "analyzed_source_count": 4,
+      "chunk_count": 4,
+      "skipped_source_count": 0,
+      "source_refs": [{"canonical_path": "~/books/my-book/corpus/dialogue-heavy-scene.md", "included": true, "word_count": 75, ...}, ...],
+      "total_words": 276,
+      "warnings": ["The corpus is thin (under 3,000 words). Style metrics and synthesis may be less reliable."]
+    },
+    "metrics": {
+      "average_sentence_words": 7.096774193548387,
+      "dialogue_word_ratio": 0.21363636363636362,
+      "top_functional_markers": ["jake", "said", "back", "level", "loop", ...],
+      ...
+    },
+    "model_receipt": null,
+    "profile_id": "style_profile:01M9B724WPFADYC2KPVVA9DXQB",
+    "quality": {"classification": "thin", "confidence_score": 0.4818930121339905, ...},
+    "source_policy": {"allowed_roots": ["~/books/my-book/.spindle", "~/books/my-book"], "source_text_persisted": false, ...},
+    "status": "needs_review"
+  }
 }
 ```
 
-### Apply Modes (Merge vs ReplaceGeneratedStyleNotes)
+Two labels describe a profile. `status` is `ready` when synthesis produced
+guidance and `needs_review` when it didn't (`failed` exists but nothing sets
+it). `quality.classification` is `ready`, `thin` (under 3,000 words), or
+`inconsistent` (chunks vary too much), and gates `apply: true` (see
+[Apply gates](#apply-gates)). Aim for 3,000 words or more in one consistent
+voice.
 
-Applying a profile supports two modes:
+## Inspect and compare profiles
 
-1. `merge`: Appends the new profile-generated notes to the project's `ReaderContract.style_notes`. It uses a case-insensitive check to avoid duplicate notes.
-2. `replace_generated_style_notes`: Filters out any previously generated style notes (which are tagged with the stable marker `(Style Profile: profile_id/profile_name)`) and replaces them with the new ones. Crucially, all user-authored style notes (which do not have the marker) are fully preserved.
+`list_style_profiles` returns every unarchived profile, newest first.
+`get_style_profile` returns one card by `profile_id`, archived or not. Both
+are also [resources](#resources).
 
-### Preview, Auditing, and Rollback
+`compare_style_profiles` takes two unarchived profiles, `profile_id_a` and
+`profile_id_b`, and returns `metric_deltas` (B minus A),
+`guidance_differences` (whether summary, POV, tense, narrator distance, or
+voice changed, and the do and avoid rules added and removed), and
+`likely_material_change` with `change_reasons`. A change is material when POV
+or tense differ, average sentence length moves by more than 3 words, average
+paragraph length by more than 10, or the dialogue word ratio by more than
+0.15.
 
-- **Preview**: Users can run `apply_style_profile` with `dry_run: true` to view proposed changes (including narrator voice changes, added/removed style notes, world rule creation/updates, and validation cache invalidations) without mutating any project state.
-- **Auditing & Active State**: Every successful application is logged in the `style_profile_application` table. In addition, the project's `active_style_profile_id` is set to the applied profile.
-- **Rollback**: Users can revert any application via the `rollback_style_profile_application` tool. The rollback restores the original narrator voice and style notes, conservatively reverts the style world rules, and appropriately clears or restores the project's `active_style_profile_id` to its previous state.
+## Apply a profile
 
-### Quality Scoring and Safeguards
+`apply_style_profile` writes a profile into the style contract that drafting
+already reads. It is an ordinary project mutation, not a hidden side channel:
 
-During profile creation, Spindle computes a `StyleProfileQualityReport` containing:
-- **Corpus Size**: Number of words and files.
-- **Dialogue Coverage**: Proportion of dialogue words.
-- **POV/Tense Confidence**: Confidence scores for POV and tense.
-- **Chunk Consistency**: Variance across prose chunks.
-- **Classification**: Classified as `Ready`, `Thin`, or `Inconsistent`.
-- **Safeguard**: Auto-apply is blocked by default if quality is below a safe threshold (e.g. thin or inconsistent corpus), unless `force_apply = true` is passed.
-
-### Drift Checking
-
-Spindle supports checking drift for a scene or a full chapter against a style profile:
-- **Chapter Drift**: Analyzes all scenes in a chapter and returns scene-scoped findings.
-- **Metric Deltas**: Computes specific delta metrics (e.g. sentence length or dialogue ratio variance).
-- **Summary Score**: Classified as `Aligned`, `Mild Drift`, or `Strong Drift`.
-- **Default Active Comparison**: By default, checks against the project's currently active profile.
-- **Non-mutating**: Drift checking is purely diagnostic and never rewrites manuscript prose.
-
-### Style Revision Planning
-
-To turn diagnostic style drift findings into actionable, previewable revision guidance, Spindle provides a non-mutating style revision planner:
-- **Tool**: `plan_style_revision`
-- **Goal**: Analyzes a target (`raw_text`, `scene_id`, or `chapter_id`) against the active profile (or a specified `profile_id`) and returns a structured plan to align the target's prose with the profile.
-- **Difference from Drift Checking**: While drift checking diagnostics highlight *where* style diverges (e.g., specific metrics deviations or scanner rules triggered), the revision planner translates these findings into ordered instructions and (optionally) concrete rewrite examples to assist the user in editing the prose.
-- **Deterministic and Non-Mutating**:
-  - The revision planner strictly defaults to deterministic metrics and scanner heuristic findings.
-  - It does not rewrite or persist target prose, and guarantees `mutates_prose: false`.
-- **Optional LLM Rewrite Examples**:
-  - If `include_rewrite_examples` is enabled, the service uses the `style_revise` model route to synthesize short original-to-revised prose snippets highlighting how to resolve style drift.
-  - `max_suggestions` caps findings, ordered steps, and any generated rewrite examples.
-  - To preserve privacy, raw source prose, target prose, and generated examples are processed purely in-memory and are never stored or persisted to the database.
-
-#### Input / Output Examples
-
-##### 1. Raw Text Target
-**Input**:
 ```json
-{
-  "project_id": "project_1",
-  "raw_text": "She went to the store. She bought some milk. She was happy.",
-  "include_rewrite_examples": true
-}
+{"profile_id": "style_profile:01M9B724WPFADYC2KPVVA9DXQB", "mode": "merge"}
 ```
 
-**Output**:
+| What changes | How |
+|---|---|
+| Narrator voice | Replaced by the profile's `guidance.narrator_voice`, in either mode |
+| `ReaderContract.style_notes` | Gains the summary, a `Do: ...` note per do rule, and an `Avoid: ...` note per avoid rule, each tagged `(Style Profile: <profile_id>/<profile name>)` |
+| `style` world rule | With a non-empty `prompt_snippet`, the active branch's rule named `<name>` or `Style Profile: <name>` takes the snippet as its description. With no such rule, Spindle creates `Style Profile: <name>` |
+| Validator caches | `style_compliance` and `world_rule_semantic_drift` are invalidated |
+| Active profile | `active_style_profile_id` points at this profile |
+| Audit | A row in `style_profile_application` with the before and after state |
+
+Those surfaces feed `StyleDirective::assemble`, the single source for scene
+context, the save gate, the `style_compliance` validator, and dual-persona
+review. `save_scene_draft` (which `revise_scene` saves through) and
+`commit_scene` scan new prose against it. The active profile's do rules,
+snippet, and narrator notes also feed the drafting packet's `voice_samples`,
+its avoid rules feed `scene_negatives`, and its rules can adjust anti-slop
+shelves (see [Fiction anti-slop](fiction-anti-slop.md#packet-fields)). The
+corpus itself never reaches a drafting prompt.
+
+### Apply modes
+
+`mode` is a `StyleProfileApplyMode`:
+
+| Mode | Style notes |
+|---|---|
+| `merge` | Appends the profile's notes, skipping case-insensitive duplicates |
+| `replace_generated_style_notes` | Removes every note tagged `(Style Profile: style_profile:...)`, from any profile, keeps your own notes, then adds the new ones |
+
+### Apply gates
+
+| Gate | Checked by | Blocks when | Override |
+|---|---|---|---|
+| Quality | `create_style_profile_from_markdown` with `apply`, `refresh_style_profile` with `apply_after_refresh` | `quality.classification` isn't `ready`. Checked before saving, so nothing is saved | `force_apply: true` |
+| Status | `apply_style_profile` | `status` isn't `ready` | `force: true` |
+| Guidance | `apply_style_profile` | No summary, narrator voice, snippet, or rule | `force: true` |
+| Archive | Every tool that uses a profile | `archived_at` is set | None |
+
+Forcing a profile with no guidance, such as a metrics-only profile kept for
+drift checks, only makes it active: narrator voice, notes, and world rules
+stay as they are. When an apply fails after a create or refresh saved the
+profile, the profile stays saved and a refresh's edit candidates stay
+consumed.
+
+The output carries the resulting `narrator_voice` and
+`reader_contract_style_notes`, the `style_rule_id`, and
+`invalidated_validator_findings`. Pass `dry_run: true` to preview an apply with
+no writes, no activation, no cache invalidation, and no audit row; the count is
+then 0, and `preview` holds the narrator voice before and after, notes added
+and removed, `style_rule_action` (`create`, `update`, or `no_op`), and the
+caches a live apply would invalidate.
+
+### Roll back an apply
+
+`list_style_profile_applications` lists applies newest first, with
+`rollback_status` `not_rolled_back` or `rolled_back`. Pass an `id` as
+`application_id` to `rollback_style_profile_application`. It restores the
+captured narrator voice and style notes, deletes a world rule the apply
+created or restores the old description of one it updated (`style_rule_action`
+`deleted`, `restored`, or `no_op`), invalidates the two caches, and marks the
+row rolled back. If the profile is still active, Spindle activates the
+profile of the most recent other application that isn't rolled back, skipping
+archived profiles, or clears the active profile.
+
+> [!WARNING]
+> Rollback writes back the captured style notes wholesale, so notes you added
+> or edited after that apply are replaced.
+
+Each apply rolls back once. Applies appear in `list_changes` as kind
+`style_apply`, and `undo_change` refuses them as `checkpoint_only`.
+
+## Check for drift
+
+`check_style_against_profile` compares one of `scene_id`, `chapter_id`
+(scene by scene), or `raw_text` against `profile_id`, or the active profile
+when omitted. It never changes prose.
+
+| Check | `category` | Warns when |
+|---|---|---|
+| Sentence length | `sentence_length` | Average sentence length is under 0.7 or over 1.3 times the profile's |
+| Paragraph length | `paragraph_length` | Average paragraph length is under 0.6 or over 1.5 times the profile's |
+| Dialogue | `dialogue_ratio` | Both have dialogue and the dialogue word ratios differ by more than 0.2 |
+| Style directive | `scanner_heuristic` | `StyleDirective::scan`, built from the profile's POV, summary, rules, snippet, and narrator voice, flags the prose (`warning` or `info`) |
+
+`summary_score` is `strong_drift` with three or more warnings or any error,
+`mild_drift` with one or two, and `aligned` with none:
+
 ```json
 {
-  "project_id": "project_1",
-  "profile_id": "style_profile_1",
-  "target_summary": "Raw text target (word count: 12)",
-  "drift_summary_score": "mild_drift",
   "findings": [
     {
-      "severity": "warning",
       "category": "sentence_length",
-      "evidence_summary": "Draft average sentence length is 4.0 words, but the style profile average is 15.0 words.",
+      "evidence_summary": "Draft average sentence length is 4.0 words, but the style profile average is 7.1 words.",
+      "metric_delta": -3.096774193548387,
+      "metric_name": "average_sentence_words",
+      "severity": "warning",
       "suggested_correction": "Combine short, choppy sentences to flow more naturally."
     }
   ],
+  "profile_id": "style_profile:01M9B724WPFADYC2KPVVA9DXQB",
+  "summary_score": "mild_drift",
+  ...
+}
+```
+
+## Plan a revision
+
+`plan_style_revision` takes the same targets, runs the drift check, and turns
+each finding (warnings first) into an ordered step. A step's `instructions`
+are the suggested correction, `target_scope` is `raw_text`, `scene`, or
+`chapter`, and `confidence` is `high` for metric findings and `medium` for
+scanner findings.
+
+| Input | Effect |
+|---|---|
+| `metrics_only` | Keeps only the three metric categories and skips rewrite examples |
+| `max_suggestions` | Caps findings, steps, and rewrite examples |
+| `include_rewrite_examples` | Sends up to 4,000 words of the target, with the profile's POV, tense, voice, and rules, to `style_revise` for up to `max_suggestions` (default 3) `original_prose`, `revised_prose`, `explanation` examples. A failed or unparseable reply leaves them out |
+
+Plans never write or store prose, and `mutates_prose` is always `false`. The
+passage above, with `metrics_only: true`:
+
+```json
+{
+  "drift_summary_score": "mild_drift",
+  "mutates_prose": false,
   "steps": [
-    {
-      "order": 1,
-      "finding_category": "sentence_length",
-      "instructions": "Combine short, choppy sentences to flow more naturally.",
-      "target_scope": "raw_text",
-      "confidence": "high"
-    }
+    {"confidence": "high", "finding_category": "sentence_length", "instructions": "Combine short, choppy sentences to flow more naturally.", "order": 1, "target_scope": "raw_text"}
   ],
-  "rewrite_examples": [
-    {
-      "original_prose": "She went to the store. She bought some milk. She was happy.",
-      "revised_prose": "Walking down the dusty aisle, she grabbed the cool glass bottle of milk, a small smile softening her face.",
-      "explanation": "Combined short, choppy sentences into a more fluid narrative with sensory details to match the style profile."
-    }
-  ],
-  "mutates_prose": false
+  "target_summary": "Raw text target (word count: 12)",
+  ...
 }
 ```
 
-##### 2. Scene Target
-**Input**:
+## Patch scenes to the profile
+
+A patch is model-revised prose you review before it touches the manuscript.
+Creating and evaluating a patch changes and stores nothing. Applying saves
+the scenes and an audit row, and rolling back restores the prior versions.
+
+### Create the patch
+
+Pass one of `scene_id` or `chapter_id` (every scene in it), and optionally
+`profile_id` (default: the active profile) and `instructions`. Each scene's
+first 4,000 words go to `style_revise` with the profile's POV, tense, voice,
+and rules. Each patch scene returns `original_word_count`,
+`revised_word_count`, `before_hash` and `after_hash` (SHA-256 of the current
+and revised text), a `unified_diff` with three lines of context, `hunks`
+(`old_range`, `new_range`, `lines`), and `revised_text`, and the output carries a `model_receipt`. `run_evaluation:
+true` embeds the evaluation below, honoring `run_validator_preflight` and
+`minimum_improvement_score`.
+
+### Evaluate it
+
+`evaluate_style_revision_patch` takes `profile_id` and the patch `scenes`. It
+refuses an archived profile, an empty or duplicated scene list, a scene from
+another project or off the active branch, a `before_hash` that no longer
+matches the scene (`text has changed; patch is stale`), and an `after_hash`
+that doesn't match `revised_text`.
+
+It drift-checks the current and revised prose and scores each as warnings
+plus three times errors. `improvement_score` is current minus revised; status
+is `improved` above zero, `neutral` at zero, `regressed` below, and the
+aggregate sums the scenes. Risks are listed alongside and never change the
+status:
+
+| `risk_type` | Severity | Raised when |
+|---|---|---|
+| `increased_style_drift` | `warning` | The revised prose scores worse |
+| `large_word_count_swing` | `warning` | Word count changes by 30% or more |
+| `empty_revised_prose` | `error` | The revised text is empty |
+| `near_empty_revised_prose` | `warning` | Fewer than 5 words or 15 characters |
+| `content_rating_change` | `warning` | The detected content rating changes |
+| `unsafe_explicit_save_constraint` | `error` | Explicit sexual prose, which the apply's save refuses without a `generation_id` |
+| `preflight:<check_type>` | `warning`, `error` | With `run_validator_preflight: true`, a scene validator flags the revised text, run in memory |
+| `preflight_error` | `error` | The preflight couldn't run |
+| `minimum_improvement_score_failed` | `error` | The aggregate is below `minimum_improvement_score` |
+
+### Apply it
+
+`apply_style_revision_patch` takes `profile_id`, the `scenes`, and the
+create output's `model_receipt`. With `require_positive_evaluation: true` it
+evaluates first (without preflight) and refuses a patch that is `regressed`
+(`style revision patch evaluation regressed`) or below
+`minimum_improvement_score`; otherwise it skips evaluation and ignores the
+minimum. It repeats the evaluation's checks, refuses empty text, saves each
+scene through `save_scene_draft` as `assistant` prose with its summary,
+rating, tone, and location, invalidates the two style caches, and writes a
+`style_patch_audit:` row with the profile ID, scene IDs, both hashes, and the
+receipt. It returns `applied_scene_ids` and `audit_id`.
+
+### Roll it back
+
+Find the `audit_id` with `list_style_revision_patch_audits` (newest first).
+`rollback_style_revision_patch` refuses an audit already rolled back, a scene
+from another project or off the active branch, a scene whose text no longer
+matches the audit's `after_hash` (`rollback is stale`), and a scene with no
+`scene_version` whose text matches `before_hash`. It writes each matching
+version back, which keeps the patched prose in history and marks the scene's
+reviews stale, invalidates the caches, and sets the audit's `rollback_status`
+to `rolled_back` with `rolled_back_at`. Patches appear in `list_changes` as
+kind `style_patch`, and `undo_change` refuses them as `checkpoint_only`.
+
+## Refresh a profile
+
+Refresh when you edit, add, or delete chapters in the same corpus. For a
+different reference manuscript, genre, or tone, or a style line that shouldn't
+share history or replace the current profile, create a new profile instead.
+
+`check_style_profile_sources` collects files again with the saved paths,
+`recursive` flag, globs, and `max_files`, compares canonical paths and SHA-256
+hashes with the saved fingerprints in memory, and returns metadata only:
+
 ```json
 {
-  "project_id": "project_1",
-  "scene_id": "scene_abc123",
-  "metrics_only": true
+  "added_files": [],
+  "can_refresh": true,
+  "changed_files": [],
+  "missing_source_roots": [],
+  "profile_id": "style_profile:01M9B724WPFADYC2KPVVA9DXQB",
+  "removed_files": [],
+  "stale": false,
+  "unchanged_count": 4
 }
 ```
 
-**Output**:
+`changed_files` covers new hashes and files skipped last time;
+`missing_source_roots` names source paths that no longer exist; `can_refresh`
+means at least one Markdown file was found. An archived profile needs
+`include_archived: true`, and a path outside the roots aborts the check.
+
+`refresh_style_profile` with `dry_run: true` rebuilds a candidate in memory
+from the current files and pending [edit candidates](#learn-from-your-edits).
+It calls `style_analyze` like a create (`metrics_only: true` sends no prose
+but still calls it) and saves, consumes, and applies nothing. The full
+candidate is in `new_profile`, and `preview` holds:
+
+| Field | Meaning |
+|---|---|
+| `old_profile_id`, `candidate_profile_id`, `candidate_name` | The profile and the unsaved candidate |
+| `candidate_quality` | Classification, confidence score, word count, warnings |
+| `material_change` | The same rule as `compare_style_profiles` |
+| `apply_safety` | Notes when the candidate isn't `ready` (an auto-apply would be blocked), confidence is under 0.6, or POV or tense changed |
+| `metric_deltas` | Before, after, and delta for `average_sentence_words`, `average_paragraph_words`, `dialogue_word_ratio`, `first_person_pronoun_rate_per_1k_words` |
+| `style_edit_candidates` | Edit candidates the refresh would include or withhold |
+
+A dry run refuses `apply_after_refresh` and `dismiss_candidate_ids`, which
+mutate. A live refresh dismisses those candidates, rebuilds, saves a new
+version, and marks the edit candidates it used `consumed`. With
+`apply_after_refresh: true` it then applies the new version in `merge` mode,
+making it active whether or not the old one was. The quality gate applies
+first. The apply doesn't pass `force`, so a `needs_review` version is saved
+but its apply fails. Archived profiles can't be refreshed or previewed.
+
+| Lineage field | Value on a refreshed version |
+|---|---|
+| `parent_profile_id` | The first profile in the lineage, carried forward |
+| `refreshed_from_profile_id` | The profile it was refreshed from |
+| `version_number` | Previous plus one. An original has none and counts as 1, so the first refresh is 2 |
+| `refreshed_at` | When the refresh ran |
+
+The name carries over. Older versions stay intact, archived or not, and
+remain valid for audits and rollbacks.
+
+## Learn from your edits
+
+When you rewrite an AI-drafted scene by hand, the before and after pair shows
+how you want the prose to read. With style learning on, Spindle keeps these
+pairs as candidates for your next refresh. Nothing reaches a profile until you
+run it. Learning is off by default; turn it on with `update_entity` and set it
+to `0` to stop:
+
 ```json
-{
-  "project_id": "project_1",
-  "profile_id": "style_profile_1",
-  "target_summary": "Scene: scene_abc123 (word count: 320)",
-  "drift_summary_score": "aligned",
-  "findings": [],
-  "steps": [],
-  "rewrite_examples": null,
-  "mutates_prose": false
-}
+{"entity_type": "project", "entity_id": "project:01M9B71W2C6DHT7BXC1AHWT5CH", "changes": {"style_learning": 1}}
 ```
 
-##### 3. Chapter Target
-**Input**:
-```json
-{
-  "project_id": "project_1",
-  "chapter_id": "chapter_xyz789"
-}
-```
-
-**Output**:
-```json
-{
-  "project_id": "project_1",
-  "profile_id": "style_profile_1",
-  "target_summary": "Chapter: chapter_xyz789 (Chapter 1, 2 scenes, total word count: 850)",
-  "drift_summary_score": "strong_drift",
-  "findings": [
-    {
-      "severity": "warning",
-      "category": "sentence_length",
-      "evidence_summary": "Draft average sentence length is 24.5 words, but the style profile average is 12.0 words.",
-      "suggested_correction": "Break up long sentences into shorter, punchier clauses.",
-      "scene_id": "scene_1"
-    }
-  ],
-  "steps": [
-    {
-      "order": 1,
-      "finding_category": "sentence_length",
-      "instructions": "Break up long sentences into shorter, punchier clauses.",
-      "target_scope": "scene",
-      "target_id": "scene_1",
-      "confidence": "high"
-    }
-  ],
-  "rewrite_examples": null,
-  "mutates_prose": false
-}
-```
-
-### Profile Comparison and Management
-
-- **Comparison**: Use `compare_style_profiles` to compare two profiles in the same project, showing metric deltas and guidance differences.
-- **Archiving**: Profiles can be archived using `archive_style_profile` (setting `archived_at` timestamp). Archiving an active profile is blocked unless `force = true` is passed. Archived profiles are omitted from active/default selections, but their historical audit logs remain preserved.
-
-### Source Refresh and Versioning
-
-Spindle provides a workflow to detect changes in a style profile's local markdown source corpus, preview the style profile differences, and apply/promote the updated profile version.
-
-#### 1. Refresh Lifecycle
-The refresh workflow consists of three main stages:
-- **Staleness Check (`check_style_profile_sources`)**:
-  - Compares the current local files (using canonical paths, sizes, modified timestamps, and content hashes) against the saved metadata-only fingerprints of the source files in the style profile.
-  - Reports if the profile is stale (`stale: true`), what files were added, removed, or changed, and if a refresh is possible (`can_refresh`).
-  - By default, rejects archived profiles unless `include_archived` is explicitly set to true.
-- **Refresh Preview (`refresh_style_profile` with `dry_run: true`)**:
-  - Re-reads the current files matching the profile's original source policy in memory.
-  - Recomputes metrics and regenerates guidance (via the `style_analyze` model route, unless `metrics_only` is true) to construct a candidate profile.
-  - Compares the candidate profile against the current profile to report metric deltas, quality changes, and warnings without mutating any project state or persisting anything.
-- **Refresh Apply (`refresh_style_profile`)**:
-  - Re-reads, regenerates, and writes a new profile version.
-  - Automatically handles quality gating, active profile promotion, audit logging, and cache invalidation.
-
-#### 2. Versioning Behavior
-Instead of overwriting the existing profile, a refresh operation creates a brand new profile record to keep a clean history.
-- The new profile is linked to the previous version via:
-  - `parent_profile_id`: References the profile ID from which this version was refreshed.
-  - `version_number`: A 1-indexed counter incremented sequentially for each version.
-  - `refreshed_from_profile_id` / `refreshed_at`: Timestamps and linkages mapping the lineage of refreshes.
-- Parent profiles that are archived remain fully intact as valid historical references for audits and rollbacks.
-
-#### 3. Privacy Guarantees
-To maintain security and data ownership boundaries:
-- **Metadata-only Fingerprints**: Spindle stores canonical safe paths, file sizes, modified timestamps, content hashes, glob metadata, and captured timestamps in the `style_profile_source` table.
-- **No Persisted Prose**: The raw source prose is processed strictly in-memory during checks, previews, and refreshes. At no point is raw prose persisted in database columns, refresh records, audits, or MCP resource outputs.
-- **Path Traversal Protection**: Existing safe directory boundary checks are strictly enforced. Paths residing outside of the allowed workspace roots will cause the check or refresh to abort immediately.
-- **MCP Resource Constraints**: Resources such as `bible://projects/{project_id}/style-profiles/{profile_id}/sources` and `bible://projects/{project_id}/style-profiles/{profile_id}/refresh-preview` expose only metadata (e.g. file lists, metric deltas) and never any raw text content.
-
-#### 4. When to Refresh vs. Create a New Unrelated Profile
-- **Refresh**: Use when editing, adding, or deleting chapters within the same target manuscript/corpus to keep the profile updated with the project's current evolution. Refresh preserves the parent-child lineage.
-- **Create New Profile**: Use when targeting a completely different reference manuscript, exploring a distinct genre/tone, or establishing a new style line that should not share version history or automatically replace the currently active profile.
-
-#### 5. Active Profile Promotion
-- If `apply_after_refresh` is true and the parent profile was the project's currently active profile, the project's `active_style_profile_id` is automatically promoted/moved to the newly created profile version.
-- If `apply_after_refresh` is false, the active profile remains unchanged, but the new version is still stored and can be manually applied later.
-- If auto-applying, the profile must pass the standard quality gate (having a status of `Ready` in its quality report) unless bypassed with `force_apply: true`.
-
-### Style Learning from Edits
-
-When you re-draft an agent-written scene by hand, that edit is signal: it shows how you actually want the prose to read. Spindle can capture those before/after pairs and fold them into the **existing** style-refresh flow — no new tools, and nothing enters a profile until you run refresh yourself (the same explicit action you already take).
-
-- **Opt-in per project (`style_learning`).** Disabled by default (the flag is `NULL`). Enable it by setting `style_learning` to `1` through `update_entity` on the project (e.g. `update_entity { entity_id: "project:…", changes: { "style_learning": 1 } }`). Set it back to `0` to stop capturing.
-- **Capture rule.** When style learning is enabled and you re-save a scene the agent drafted with **different** prose (byte compare after trim), Spindle stores the agent draft and your edit as a *pending style-edit candidate*. Only an operator edit over an agent draft is captured — agent-over-agent re-saves (the revise loop) and operator-over-operator edits are not. A second operator edit of the same scene **replaces** the pending candidate (one per scene; the latest edit is the signal). The captured signal is the scene's `draft_origin`: agent authorship is recognized from a `draft_origin` starting with `agent:` (recorded on the agent draft path). A scene larger than 60,000 characters is skipped (a degenerate case that would only bloat the corpus).
-- **The preview→refresh review gate (I4-consistent).** `refresh_style_profile` with `dry_run: true` gains a `style_edit_candidates` section listing the pending candidates by scene reference with a **bounded, prose-free diff summary** (character counts and delta — never the full prose). `refresh_style_profile` then feeds each included candidate's edited prose into the refresh corpus as a positive example alongside the profile's file sources, and marks the candidates `consumed`. Because refresh is an explicit operator action, nothing reaches a profile without your review — the dry-run→refresh pair *is* the review gate.
-- **Dismissal.** Pass `dismiss_candidate_ids: ["style_edit_candidate:…"]` to `refresh_style_profile` to drop candidates instead of consuming them; they are flipped to `dismissed` and never fed.
-- **Explicit-content withholding (source-side rating discipline).** An explicit-rated candidate is **withheld** from the refresh sources unless the `style_analyze` route's resolved agent declares the `explicit` rating. Withheld candidates stay pending, and the preview notes them (e.g. *"1 explicit candidate withheld: style route not explicit-cleared"*). Style routes are non-prose-bearing, so this guard protects at the **source** — an explicit example never enters an analyzer that never declared explicit coverage — mirroring the prose-bearing dispatch gate. Point `style_analyze` at an explicit-cleared agent to include them.
-
-### Privacy and Data Minimization
-
-- Creating a style profile sends capped chunks of source prose to the configured `style_analyze` model route.
-- `source_sample_word_budget` controls the maximum source-sample words sent to that route.
-- A `metrics_only` option is supported: when enabled, the analysis prompt excludes all raw prose chunks and relies entirely on deterministic statistics and local observations.
-- **Privacy Implications**:
-  - Routing `style_analyze` to an external provider transmits source chunks. If privacy is paramount, configure a local agent (e.g. local llama/ollama) or use `metrics_only` mode.
-  - Spindle does not persist raw source prose in style profiles, application audit logs, or drift findings.
-
-## Product Language
-
-Use neutral corpus/profile language in public fields and prompts.
-
-Use:
-
-- "style profile"
-- "style card"
-- "derived from user-provided local Markdown"
-- "abstract prose guidance"
-- "do/avoid rules"
-
-Avoid:
-
-- "clone"
-- "copy"
-- "write exactly like"
-- "author imitation"
-
-## Data Model
-
-### `StyleProfileCard`
-
-`StyleProfileCard` lives in `crates/spindle-core/src/style/profile.rs` and is
-re-exported from core (alongside migrations `V0011`–`V0016` adding
-`style_profile_application`, `active_style_profile_id`, `archived_at`,
-versioning/fingerprint columns, `style_revision_patch_audit`, and
-`style_edit_candidate`).
-
-Original MVP proposal shape (superseded in code by full `StyleProfileCard`,
-`StyleSourceRef`, and `StyleProfileSourcePolicy` fields):
-
-```rust
-pub struct StyleProfileCard {
-    pub profile_id: String,
-    pub project_id: String,
-    pub name: String,
-    pub status: StyleProfileStatus,
-    pub created_at: String,
-    pub updated_at: String,
-    pub corpus: StyleCorpusSummary,
-    pub metrics: StyleCorpusMetrics,
-    pub guidance: StyleProfileGuidance,
-    pub source_policy: StyleProfileSourcePolicy,
-    pub model_receipt: Option<StyleProfileModelReceipt>,
-}
-```
-
-### `StyleCorpusSummary`
-
-```rust
-pub struct StyleCorpusSummary {
-    pub source_count: usize,
-    pub analyzed_source_count: usize,
-    pub skipped_source_count: usize,
-    pub total_words: usize,
-    pub total_characters: usize,
-    pub chunk_count: usize,
-    pub source_refs: Vec<StyleSourceRef>,
-    pub warnings: Vec<String>,
-}
-
-pub struct StyleSourceRef {
-    pub display_name: String,
-    pub canonical_path: String,
-    pub sha256: String,
-    pub word_count: usize,
-    pub included: bool,
-    pub skip_reason: Option<String>,
-}
-```
-
-`canonical_path` should be stored for reproducibility, but source text should
-not be stored by default.
-
-### `StyleCorpusMetrics`
-
-The deterministic metrics should be computed in Rust and included in the model
-prompt. They should also be persisted so the profile remains useful even when a
-model call fails.
-
-```rust
-pub struct StyleCorpusMetrics {
-    pub average_sentence_words: f64,
-    pub median_sentence_words: f64,
-    pub p90_sentence_words: f64,
-    pub average_paragraph_words: f64,
-    pub median_paragraph_words: f64,
-    pub dialogue_line_ratio: f64,
-    pub dialogue_word_ratio: f64,
-    pub question_mark_rate_per_1k_words: f64,
-    pub exclamation_rate_per_1k_words: f64,
-    pub semicolon_rate_per_1k_words: f64,
-    pub em_dash_rate_per_1k_words: f64,
-    pub ellipsis_rate_per_1k_words: f64,
-    pub first_person_pronoun_rate_per_1k_words: f64,
-    pub third_person_pronoun_rate_per_1k_words: f64,
-    pub top_functional_markers: Vec<String>,
-}
-```
-
-These are signals, not absolute judgements. The generated guidance should treat
-them as evidence.
-
-### `StyleProfileGuidance`
-
-```rust
-pub struct StyleProfileGuidance {
-    pub summary: String,
-    pub pov: Option<String>,
-    pub tense: Option<String>,
-    pub narrator_distance: Option<String>,
-    pub narrator_voice: NarratorVoice,
-    pub pacing: Vec<String>,
-    pub paragraphing: Vec<String>,
-    pub sentence_rhythm: Vec<String>,
-    pub diction: Vec<String>,
-    pub dialogue: Vec<String>,
-    pub exposition: Vec<String>,
-    pub interiority: Vec<String>,
-    pub humor_or_tension: Vec<String>,
-    pub scene_structure: Vec<String>,
-    pub do_rules: Vec<String>,
-    pub avoid_rules: Vec<String>,
-    pub prompt_snippet: String,
-}
-```
-
-`prompt_snippet` is the compact form inserted into drafting/review context.
-It must be abstract guidance only. It must not contain source passages longer
-than the configured excerpt limit.
-
-### `StyleProfileSourcePolicy`
-
-```rust
-pub struct StyleProfileSourcePolicy {
-    pub local_user_provided: bool,
-    pub source_text_persisted: bool,
-    pub max_excerpt_words: usize,
-    pub allowed_roots: Vec<String>,
-}
-```
-
-MVP default:
-
-- `local_user_provided = true`
-- `source_text_persisted = false`
-- `max_excerpt_words = 0`
-
-### SQLite Tables
-
-Add a migration in `crates/spindle-adapters/migrations`.
-
-Recommended minimal tables:
-
-```sql
-CREATE TABLE style_profile (
-    id TEXT PRIMARY KEY,
-    project_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    status TEXT NOT NULL,
-    card_json TEXT NOT NULL,
-    metrics_json TEXT NOT NULL,
-    guidance_json TEXT NOT NULL,
-    source_policy_json TEXT NOT NULL,
-    model_receipt_json TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE INDEX idx_style_profile_project
-    ON style_profile(project_id, created_at);
-
-CREATE TABLE style_profile_source (
-    id TEXT PRIMARY KEY,
-    profile_id TEXT NOT NULL,
-    display_name TEXT NOT NULL,
-    canonical_path TEXT NOT NULL,
-    sha256 TEXT NOT NULL,
-    word_count INTEGER NOT NULL,
-    included INTEGER NOT NULL,
-    skip_reason TEXT,
-    source_order INTEGER NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX idx_style_profile_source_profile
-    ON style_profile_source(profile_id, source_order);
-```
-
-Do not add a source-text table in the MVP. If later needed for audit/debug,
-make it opt-in and store excerpts only.
-
-## Tool Surface
-
-### `create_style_profile_from_markdown`
-
-Category: compute/write
-
-Input:
-
-```rust
-pub struct CreateStyleProfileFromMarkdownInput {
-    pub project_id: String,
-    pub profile_name: String,
-    pub source_paths: Vec<String>,
-    pub recursive: Option<bool>,
-    pub include_globs: Option<Vec<String>>,
-    pub exclude_globs: Option<Vec<String>>,
-    pub max_files: Option<usize>,
-    pub max_bytes_per_file: Option<usize>,
-    pub max_total_words: Option<usize>,
-    pub apply: Option<bool>,
-    pub application_mode: Option<StyleProfileApplyMode>,
-}
-```
-
-Output:
-
-```rust
-pub struct CreateStyleProfileFromMarkdownOutput {
-    pub profile: StyleProfileCard,
-    pub applied: bool,
-    pub application: Option<ApplyStyleProfileOutput>,
-}
-```
-
-Behavior:
-
-1. Validate project exists.
-2. Resolve and validate local paths.
-3. Collect Markdown files deterministically by canonical path.
-4. Normalize and chunk the text.
-5. Compute deterministic metrics.
-6. Run model synthesis through `style_analyze`.
-7. Validate model JSON and repair once if needed.
-8. Persist the profile and source metadata.
-9. If requested, apply the profile.
-
-### `list_style_profiles`
-
-Input:
-
-```rust
-pub struct ListStyleProfilesInput {
-    pub project_id: String,
-}
-```
-
-Output:
-
-```rust
-pub struct ListStyleProfilesOutput {
-    pub profiles: Vec<StyleProfileCard>,
-}
-```
-
-### `get_style_profile`
-
-Input:
-
-```rust
-pub struct GetStyleProfileInput {
-    pub project_id: String,
-    pub profile_id: String,
-}
-```
-
-Output:
-
-```rust
-pub struct GetStyleProfileOutput {
-    pub profile: StyleProfileCard,
-}
-```
-
-### `apply_style_profile`
-
-Input:
-
-```rust
-pub enum StyleProfileApplyMode {
-    Merge,
-    ReplaceGeneratedStyleNotes,
-}
-
-pub struct ApplyStyleProfileInput {
-    pub project_id: String,
-    pub profile_id: String,
-    pub mode: StyleProfileApplyMode,
-}
-```
-
-Output:
-
-```rust
-pub struct ApplyStyleProfileOutput {
-    pub project_id: String,
-    pub profile_id: String,
-    pub narrator_voice: NarratorVoice,
-    pub reader_contract_style_notes: Vec<String>,
-    pub style_rule_id: Option<String>,
-    pub invalidated_validator_findings: usize,
-}
-```
-
-Both `Merge` and `ReplaceGeneratedStyleNotes` are implemented (`apply_style_profile`
-also supports `force` and `dry_run`, and `CreateStyleProfileFromMarkdownInput`
-supports `source_sample_word_budget`, `metrics_only`, and `force_apply`).
-
-## Resource Surface
-
-Implemented resources:
-
-- `bible://projects/{id}/style-profiles`
-- `bible://projects/{id}/style-profiles/{profile_id}`
-- `bible://projects/{id}/style-profile-applications`
-- `bible://projects/{id}/style-revision-patch-audits`
-
-The list resource should omit bulky model receipts and source refs beyond a
-small summary. The detail resource can return the full card.
-
-## Path And File Safety
-
-This feature reads local files, so path handling must be explicit.
-
-Rules:
-
-1. Resolve every input path to a canonical path before reading.
-2. Follow symlinks only after canonicalizing and checking the final target.
-3. By default, allow files under the project workspace root and the repository
-   data directory.
-4. *(Design note — unimplemented config key)* Additional external corpus root config arrays (`style_corpus_roots`) are not implemented; place local Markdown corpora under the project workspace or data directory roots.
-5. Reject device files, sockets, FIFOs, and files larger than
-   `max_bytes_per_file`.
-6. Reject non-UTF-8 files in MVP.
-7. Ignore hidden directories by default unless explicitly passed as a file.
-8. Sort files by canonical path for deterministic output.
-
-The implementation should not try to determine where the text originally came
-from. The explicit contract is "user-provided local Markdown."
-
-## Markdown Normalization
-
-Create a small normalizer in `spindle-adapters`, preferably near the existing
-import slicer code.
-
-MVP normalization:
-
-1. Strip UTF-8 BOM.
-2. Strip YAML frontmatter delimited by `---` at the start of the file.
-3. Strip HTML comments.
-4. Strip fenced code blocks.
-5. Convert ATX headings to blank-line separators while keeping heading text as
-   optional chunk labels.
-6. Treat `***`, `---`, and `_ _ _` separator lines as scene breaks.
-7. Collapse runs of more than three blank lines to two.
-8. Keep quoted dialogue and prose punctuation intact.
-
-Do not over-normalize. The point is to measure prose rhythm, so punctuation and
-paragraph boundaries matter.
-
-## Chunking
-
-Chunk after normalization. Reuse existing manuscript slicer behavior where it
-fits, but style analysis should not require valid chapter/scene structure.
-
-MVP chunking rules:
-
-- Prefer heading and scene-break boundaries.
-- Target 1,200 to 2,500 words per chunk.
-- Keep paragraphs intact.
-- Drop chunks below 150 words unless the entire corpus is small.
-- Cap total prompt payload with `max_total_words`.
-- Preserve source ref, byte offsets, word count, and label in memory.
-
-Only metrics and source metadata are persisted by default.
-
-## Deterministic Metrics
-
-Metrics should run before model synthesis and should be covered by unit tests.
-
-Required MVP metrics:
-
-- file count, included count, skipped count
-- word count
-- paragraph count
-- sentence count
-- average, median, and p90 sentence length
-- average and median paragraph length
-- dialogue line ratio
-- dialogue word ratio
-- punctuation rates per 1,000 words:
-  - question marks
-  - exclamation marks
-  - semicolons
-  - em dashes
-  - ellipses
-- first-person and third-person pronoun rates
-- top repeated non-content markers, excluding ordinary stopwords
-
-Approximate is acceptable if documented. These numbers are there to ground the
-LLM, not to be a perfect stylometry engine.
-
-## Model Route
-
-Add a dedicated model route:
-
-```toml
-[[routing]]
-route = "style_analyze"
-agent = "local-http"
-```
-
-Default local route behavior should exist so tests and offline usage do not
-fail. The route should use a low temperature, structured-output prompt.
-
-Files to update:
-
-- `crates/spindle-adapters/src/ai.rs`
-- `crates/spindle-adapters/src/agent_config.rs`
-- `docs/spindle-agent-config.md`
-- config resource tests that assert route names
-
-If this is too much for the first implementation PR, temporarily route through
-`import_synthesize`, but keep the service code behind a constant named
-`STYLE_ANALYZE_ROUTE` so the dedicated route can be added without touching
-business logic.
-
-## Model Prompt Contract
-
-The style synthesis prompt must require JSON and must forbid source copying.
-
-Prompt requirements:
-
-- State that the corpus is user-provided local Markdown.
-- Ask for abstract prose guidance, not imitation.
-- Include deterministic metrics.
-- Include short anonymized chunk summaries if available.
-- Forbid quoting source passages except very short examples when
-  `max_excerpt_words > 0`.
-- Require every guidance claim to be supported by either a metric or a chunk
-  observation.
-- Require uncertainty fields when the corpus is thin or inconsistent.
-- Require output that maps cleanly to `StyleProfileGuidance`.
-
-The service should parse JSON strictly. If parsing fails, run one repair prompt
-using the same route. If repair fails, persist a profile with metrics and
-`status = "needs_review"` rather than dropping all work.
-
-## Application Semantics
-
-Applying a profile is a normal project mutation.
-
-MVP mapping:
-
-- `guidance.narrator_voice` -> `SetNarratorVoiceInput`
-- compact summary and strongest do/avoid rules -> `ReaderContract.style_notes`
-- `guidance.prompt_snippet` -> optional `style` world rule
-
-Application must:
-
-1. preserve user-authored style notes in merge mode
-2. avoid adding duplicate generated notes
-3. record which profile was applied
-4. invalidate validator caches whose context hash included style state
-5. return a clear diff of changed style fields
-
-The profile itself should remain saved even if application fails.
-
-## Drafting And Review Integration
-
-The existing `StyleDirective::assemble` path is the right integration point.
-Do not create a second style context path in drafting.
-
-Once a profile is applied:
-
-1. scene context rendering should show the applied style guidance through the
-   existing style directive section
-2. `save_scene_draft` and `revise_scene` should continue to use the existing
-   style compliance scanner and review surfaces
-3. dual-persona review should see the profile through the target reader style
-   contract
-
-The style profile source corpus should not be injected into drafting prompts.
-Only the abstract profile guidance should be injected.
-
-## Tests
-
-### Unit Tests
-
-Add focused tests for:
-
-- Markdown frontmatter stripping
-- code fence stripping
-- scene separator recognition
-- chunk sizing and paragraph preservation
-- sentence and paragraph metrics
-- dialogue ratio calculation
-- path canonicalization and root rejection
-- JSON parsing and repair fallback
-
-### Service Tests
-
-Add tests under `crates/spindle-adapters/tests` or service tests for:
-
-- create profile from two Markdown fixture files
-- skipped non-Markdown and oversized files
-- persisted source refs contain hashes but not source text
-- list/get profile round trip
-- apply profile updates narrator voice and style notes
-- style cache invalidation is triggered on apply
-- thin corpus returns warnings
-
-### MCP Tests
-
-Add tests for:
-
-- tool schema generation
-- calling create/list/get/apply through the tool router
-- resource read for list and detail
-- tool profile exposure if any restricted profiles need the new tools
-
-### Regression Fixtures
-
-Add small files under `testdata/style/`:
-
-- `fast-serial-chapter-1.md`
-- `dialogue-heavy-scene.md`
-- `frontmatter-and-code.md`
-- `thin-corpus.md`
-
-Keep fixtures original and purpose-built for the test suite.
-
-## Historical Design Notes: Original Rollout Plan & MVP Checklist
-
-*(Retained from the initial implementation spec; Phases 1–4 plus revision
-planning, patch evaluation/rollback, and style learning have shipped.)*
-
-### Phase 1: Profile MVP
-
-- Core DTOs.
-- SQLite migration and repository methods.
-- Local Markdown collection, normalization, chunking, metrics.
-- `create_style_profile_from_markdown`.
-- Deterministic local model fallback.
-- Persist profile and source metadata.
-- Unit and service tests.
-
-### Phase 2: Apply And Context Integration
-
-- `apply_style_profile`.
-- `list_style_profiles` and `get_style_profile`.
-- Style-profile resources.
-- Merge profile guidance into existing `StyleDirective` sources.
-- Validator cache invalidation.
-- MCP tests.
-
-### Phase 3: Route And Config Polish
-
-- Add `style_analyze` route to config docs and route defaults.
-- Add model route resource coverage.
-- Tune prompt and repair behavior.
-- Add CLI/harness examples if needed.
-
-### Phase 4: Optional Enhancements
-
-- Multiple active profiles with weights.
-- Compare two style profiles.
-- Profile drift report for a scene or chapter.
-- Opt-in excerpt retention for local audit.
-- External importer command that converts URLs or documents to Markdown before
-  calling this feature.
-
-## Error Handling
-
-Use specific, user-actionable errors:
-
-- `source path is outside allowed roots`
-- `source path does not exist`
-- `source path is not a regular UTF-8 Markdown file`
-- `source file exceeds max_bytes_per_file`
-- `no analyzable Markdown files found`
-- `corpus is too small for confident style analysis`
-- `style model returned invalid JSON`
-- `style profile was saved but could not be applied`
-
-Warnings should not fail the whole operation when at least one file is
-analyzable.
+A save captures a candidate when learning is on, the save is yours
+(`save_scene_draft` with the default `human` authorship and no
+`generation_id`), the prose changed after trimming, neither version exceeds
+60,000 characters, and the current version was AI-drafted: an agent draft
+saved with a `generation_id` (`draft_origin` `agent:<id>`) or host-AI prose
+saved with `authorship: "assistant"` (`assistant:host`). The candidate keeps
+both versions on the active branch, and the scene's origin becomes
+`operator`. Each scene has at most one pending candidate; a later edit updates
+it and keeps the original AI draft. AI saves over AI prose and your edits over
+your own prose aren't captured, and a failed capture never fails the save. The
+same capture teaches [anti-slop suppressions](fiction-anti-slop.md#learned-suppressions).
+
+| At refresh | What happens |
+|---|---|
+| Preview | `style_edit_candidates` gives `included_count`, `withheld_count`, `withholding_note`, and per candidate `candidate_id`, `scene_id`, `scene_ref` (`book.chapter.scene`), `content_rating`, `included`, and a prose-free `diff_summary` in the form `agent <n> chars → operator <m> chars (Δ <m minus n>)` |
+| Refresh | Your edited prose joins the corpus as a source named `style-edit <scene_id>`. The AI draft is kept for contrast but not fed. Used candidates become `consumed` |
+| Dismiss | `dismiss_candidate_ids` marks pending candidates `dismissed`; they are never fed |
+
+An explicit-rated candidate is withheld unless the agent bound to
+`style_analyze` lists `explicit` in its `ratings`. It stays pending and the
+preview says so, for example `1 explicit candidate withheld: style route not
+explicit-cleared`. Style requests carry no rating, so this check at the source
+keeps explicit examples from an analyzer that never declared explicit
+coverage.
+
+## Archive a profile
+
+`archive_style_profile` sets `archived_at`. It refuses the active profile
+(`Cannot archive the active style profile unless force=true is provided`)
+unless you pass `force: true`, which also clears the active profile. An
+archived profile leaves `list_style_profiles` and the list resource and can't
+be applied, compared, drift-checked, planned against, refreshed, or patched.
+`get_style_profile` and the detail resource still return it, and its audits
+stay.
+
+## Tools
+
+| Tool | What it does | Key inputs | Model route |
+|---|---|---|---|
+| `create_style_profile_from_markdown` | Builds and saves a profile | `profile_name`, `source_paths`, [options](#create-a-profile) | `style_analyze` |
+| `check_style_profile_sources` | Reports whether sources changed | `profile_id`, `include_archived` | None |
+| `refresh_style_profile` | Previews or saves a new version | `profile_id`, `dry_run`, `apply_after_refresh`, `force_apply`, `metrics_only`, `dismiss_candidate_ids` | `style_analyze` |
+| `list_style_profiles` | Lists unarchived profiles | none | None |
+| `get_style_profile` | Returns one card | `profile_id` | None |
+| `apply_style_profile` | Writes a profile into the style contract | `profile_id`, `mode`, `force`, `dry_run` | None |
+| `list_style_profile_applications` | Lists applies and rollback status | none | None |
+| `rollback_style_profile_application` | Reverts one apply | `application_id` | None |
+| `check_style_against_profile` | Reports drift | one of `scene_id`, `chapter_id`, `raw_text`; `profile_id` | None |
+| `plan_style_revision` | Turns drift into steps | as above, `metrics_only`, `max_suggestions`, `include_rewrite_examples` | `style_revise`, for examples |
+| `compare_style_profiles` | Compares two profiles | `profile_id_a`, `profile_id_b` | None |
+| `archive_style_profile` | Archives a profile | `profile_id`, `force` | None |
+| `create_style_revision_patch` | Proposes revised prose and diffs | one of `scene_id`, `chapter_id`; `profile_id`, `instructions`, `max_suggestions`, `run_evaluation`, `run_validator_preflight`, `minimum_improvement_score` | `style_revise` |
+| `evaluate_style_revision_patch` | Scores a patch and lists risks | `profile_id`, `scenes`, `run_validator_preflight`, `minimum_improvement_score` | None |
+| `apply_style_revision_patch` | Saves patched scenes with an audit | `profile_id`, `scenes`, `model_receipt`, `require_positive_evaluation`, `minimum_improvement_score` | None |
+| `list_style_revision_patch_audits` | Lists patch audits | none | None |
+| `rollback_style_revision_patch` | Restores the replaced prose | `audit_id` | None |
+
+All take an optional `project_id`. Full response schemas for the create,
+refresh, list, and get tools are at `bible://contracts/tools/v1/<tool>`, also
+readable with `get_reference`. Each tool's DTOs live in
+`crates/spindle-core/src/style/profile.rs`, for example
+`CreateStyleProfileFromMarkdownInput` and `ApplyStyleProfileOutput`.
+
+## Resources
+
+| URI | Returns |
+|---|---|
+| `bible://projects/{project_id}/style-profiles` | Unarchived profiles without `source_refs`, `model_receipt`, or lineage fields |
+| `bible://projects/{project_id}/style-profiles/{profile_id}` | The full card |
+| `bible://projects/{project_id}/style-profiles/{profile_id}/sources` | The card's `source_refs`, metadata only |
+| `bible://projects/{project_id}/style-profiles/{profile_id}/refresh-preview` | A dry-run refresh `preview`. Reading it calls `style_analyze` |
+| `bible://projects/{project_id}/style-profile-applications` | Apply history, newest first |
+| `bible://projects/{project_id}/style-revision-patch-audits` | Patch audits, newest first |
+
+## Profile card
+
+| `StyleProfileCard` field | Meaning |
+|---|---|
+| `profile_id`, `project_id`, `name` | `style_profile:` plus a ULID, the owning project, and the name |
+| `status` | `StyleProfileStatus`: `ready`, `needs_review`, or `failed` |
+| `created_at`, `updated_at`, `archived_at` | Timestamps |
+| `corpus` | `StyleCorpusSummary`: `source_count`, `analyzed_source_count`, `skipped_source_count`, `total_words`, `total_characters`, `chunk_count`, `source_refs`, `warnings` |
+| `metrics`, `guidance`, `quality`, `source_policy` | See below |
+| `model_receipt` | `StyleProfileModelReceipt`: `model_route`, `model_name`, `latency_ms`, and `input_tokens` and `output_tokens`, which Spindle leaves empty. `null` when the call failed |
+| `parent_profile_id`, `refreshed_from_profile_id`, `version_number`, `refreshed_at` | [Lineage](#refresh-a-profile) |
+
+Each `StyleSourceRef` in `source_refs` records `display_name`,
+`canonical_path`, `sha256`, `word_count`, `included`, `skip_reason`,
+`file_size`, `modified_at`, `glob_policy_metadata` (the `recursive` flag and
+globs), and `captured_at`.
+
+### Corpus metrics
+
+`StyleCorpusMetrics` is computed in Rust before the model call and kept even
+when the call fails. The numbers are approximate evidence for the guidance,
+not verdicts.
+
+| Field | How it's measured |
+|---|---|
+| `average_sentence_words`, `median_sentence_words`, `p90_sentence_words` | Sentences end at `.`, `?`, or `!` before whitespace, after any closing quotes or brackets |
+| `average_paragraph_words`, `median_paragraph_words` | Paragraphs are blocks between blank lines |
+| `dialogue_line_ratio`, `dialogue_word_ratio` | Share of paragraphs with a straight or curly double quote, and of words inside quotes |
+| `question_mark_rate_per_1k_words`, `exclamation_rate_per_1k_words`, `semicolon_rate_per_1k_words` | Per 1,000 words |
+| `em_dash_rate_per_1k_words`, `ellipsis_rate_per_1k_words` | `—` or `--`, and `…` or `...`, per 1,000 words |
+| `first_person_pronoun_rate_per_1k_words`, `third_person_pronoun_rate_per_1k_words` | I and we forms, and he, she, it, and they forms, per 1,000 words |
+| `top_functional_markers` | The 15 most frequent alphabetic words outside a stopword list |
+
+### Guidance
+
+`StyleProfileGuidance` is parsed leniently; a missing field becomes empty.
+`summary`, `pov`, `tense`, and `narrator_distance` are strings.
+`narrator_voice` is a `NarratorVoice` (`comedy_density`, `pacing_feel`,
+`interiority_ratio`, `emotional_register`, `chapter_ending_style`, `notes`).
+`pacing`, `paragraphing`, `sentence_rhythm`, `diction`, `dialogue`,
+`exposition`, `interiority`, `humor_or_tension`, and `scene_structure` are
+lists of observations, and `do_rules` and `avoid_rules` are lists of rules.
+`prompt_snippet` is the compact abstract form used in drafting and review
+context and as the `style` world rule's description.
+
+### Quality report
+
+| `StyleProfileQualityReport` field | Meaning |
+|---|---|
+| `corpus_size_words`, `file_count`, `dialogue_coverage` | Analyzed words, collected files, and the dialogue word ratio |
+| `pov_tense_confidence` | 0.5 plus half the normalized difference between first- and third-person pronoun rates; 0.75 with no pronouns |
+| `chunk_consistency` | Mean of 1 minus twice the mean absolute deviation of chunk dialogue ratios, and 1 minus the relative mean absolute deviation of chunk sentence length. 1.0 with one chunk |
+| `confidence_score` | 0.4 × words over 3,000 (capped at 1) + 0.3 × POV confidence + 0.3 × consistency |
+| `classification` | `thin` under 3,000 words, else `inconsistent` below 0.6 consistency, else `ready` |
+| `warnings` | Thin corpus, no dialogue, inconsistent chunks, POV confidence under 0.6 |
+
+### Source policy
+
+`StyleProfileSourcePolicy` records how the corpus was gathered, and refreshes
+reuse it: `source_paths`, `recursive`, `include_globs`, `exclude_globs`,
+`max_files`, `max_bytes_per_file`, `max_total_words`, `metrics_only`,
+`source_sample_word_budget`, and `allowed_roots`. `local_user_provided` is
+always `true`, `source_text_persisted` always `false`, and
+`max_excerpt_words` always `0`.
+
+## SQLite tables
+
+Migrations live in `crates/spindle-adapters/migrations/`. No table holds
+source text.
+
+| Table | Holds |
+|---|---|
+| `style_profile` | One row per version: `id`, `project_id`, `name`, `status`, `card_json`, `metrics_json`, `guidance_json`, `source_policy_json`, `model_receipt_json`, timestamps, `archived_at`, and lineage. Index `idx_style_profile_project` |
+| `style_profile_source` | One row per file: `profile_id`, `display_name`, `canonical_path`, `sha256`, `word_count`, `included`, `skip_reason`, `source_order`, `created_at`, `file_size`, `modified_at`, `glob_policy_metadata`. Index `idx_style_profile_source_profile`. `captured_at` lives in the card JSON |
+| `style_profile_application` | One row per apply: mode, narrator voice and style notes before and after, notes added and removed, the style rule's ID, action, and previous description, invalidation count, rollback fields |
+| `style_revision_patch_audit` | One row per patch apply: `profile_id`, `target_ids_json`, `before_hashes_json`, `after_hashes_json`, `model_receipt_json`, `rolled_back_at`, `rollback_status` |
+| `style_edit_candidate` | One row per captured edit: branch, scene, placement, `agent_draft`, `operator_edit`, `content_rating`, `status` (`pending`, `consumed`, `dismissed`) |
+| `project` | `active_style_profile_id` and `style_learning` columns |
+
+## Routes and privacy
+
+`style_analyze` (the `STYLE_ANALYZE_ROUTE` constant) receives the metrics and
+up to `source_sample_word_budget` words of chunk text, each headed with its
+file name, or the metrics alone with `metrics_only: true`. `style_revise`
+receives the [plan](#plan-a-revision) or [patch](#create-the-patch) text. On an
+external provider that prose crosses the network; bind both routes to a model
+on localhost to keep it local.
+
+> [!CAUTION]
+> Style routes aren't rating-gated, because their requests carry no content
+> rating. A patch of an explicit scene goes to whatever agent `style_revise`
+> names. Bind it to an agent you trust with every rating in the book, or don't
+> patch explicit scenes.
+
+Profiles keep metrics, guidance, and source fingerprints, never source text.
+Audits keep settings, hashes, and receipts, never prompts or model output.
+Drift findings, plans, rewrite examples, and unapplied patches are never
+stored. Style-edit candidates keep both versions of the edited scene, which
+already lives in the database (see [SQLite tables](#sqlite-tables)). Resources
+expose metadata only, apart from guidance in the detail resource. Reading the
+`refresh-preview` resource runs a dry-run refresh, which sends corpus samples
+to `style_analyze`.
+
+## Path and file safety
+
+1. Every source path is canonicalized, resolving symlinks, before it is
+   checked or read.
+2. It must sit under the data directory or its parent, or the call fails with
+   `Path is outside allowed roots`. Folder walks skip entries that resolve
+   outside.
+3. A missing path is skipped (`check_style_profile_sources` lists it in
+   `missing_source_roots`). With none left, the call fails with
+   `no analyzable Markdown files found`.
+4. Only `.md` and `.markdown` files, in any letter case, are collected.
+   Folder walks skip names starting with `.`; a hidden file you name is read.
+5. Files are sorted by canonical path and cut to `max_files`.
+6. A file is skipped with a `skip_reason` when it isn't a regular file (`not
+   a regular file`), exceeds `max_bytes_per_file` (`file size exceeds
+   limit`), isn't UTF-8 (`not valid UTF-8`), would exceed `max_total_words`
+   (`exceeds max_total_words limit`), or can't be read (`failed to read
+   metadata`, `failed to read content`). Skips don't fail the call while one
+   file is analyzable.
+
+Spindle doesn't try to work out where the text came from. The contract is
+user-provided local Markdown.
+
+## Markdown normalization and chunking
+
+The normalizer in `crates/spindle-adapters/src/sqlite/style_helper.rs` keeps
+punctuation and paragraph boundaries, since those are what it measures. It
+strips a UTF-8 BOM, leading YAML frontmatter between `---` lines, HTML
+comments, and fenced code blocks; turns ATX headings (one to six `#` and a
+space) into heading labels; treats `***`, `---`, `___`, `_ _ _`, and `* * *`
+lines as scene breaks; and collapses runs of blank lines to two.
+
+Chunking needs no chapter or scene structure. A chunk closes at a heading or
+scene break once it holds 1,200 words, or before a paragraph that would take
+it past 2,500; paragraphs are never split. Chunks under 150 words are dropped
+unless the corpus is under 1,000 words. Chunks keep their text, word count,
+heading label, and file name in memory only. Metrics count every paragraph;
+chunks only shape the samples and the consistency score.
+
+## The analysis prompt
+
+The prompt says the corpus is user-provided local Markdown, asks for abstract
+prose guidance rather than author imitation or cloning, and forbids copying
+or quoting long passages. It lists the metrics, adds the capped chunks or a
+metrics-only notice, and includes the JSON Schema of `StyleProfileGuidance`,
+asking for one object with every field. Spindle strips code fences from the
+reply and parses it. If that fails, one repair prompt on the same route sends
+the error and the previous reply. Empty or unparseable guidance means
+`needs_review`: a create then fails unless metrics-only, and a refresh saves
+the version anyway.
+
+Public fields and prompts say "style profile", "style card", "derived from
+user-provided local Markdown", "abstract prose guidance", and "do/avoid
+rules", never "clone", "copy", "write exactly like", or "author imitation".
+
+## Errors
+
+Errors specific to one step are described with it. The common ones:
+
+| Message | Cause |
+|---|---|
+| `no model configured for route 'style_analyze' - configure an agent in .spindle/config.toml` | No agent bound. Patches name `style_revise` |
+| `Path is outside allowed roots: <path>` | A source path is outside the data directory and its parent |
+| `no analyzable Markdown files found` | No path exists, or no Markdown file survived the filters |
+| `create_style_profile_from_markdown failed: the style_analyze route returned no usable guidance ...` | Synthesis came back empty or unparseable. Check the agent, retry, or use `metrics_only` |
+| `Style profile quality is too low to auto-apply (classification: Thin). Use force_apply=true to override.` | `apply` or `apply_after_refresh` on a corpus that isn't `ready` |
+| `style profile is not ready to apply: NeedsReview (pass force=true to apply deliberately)` | Applying a `needs_review` profile |
+| `style profile has no application guidance to apply: <id> ...` | Applying a profile with no guidance |
+| `style profile is archived and cannot be used: <id>` | Using an archived profile |
+| `No profile_id specified and no active style profile is set for this project` | Drift check, plan, or patch with no profile |
+| `provide only one of chapter_id, scene_id, or raw_text` | More than one target |
 
 ## Observability
 
-The tool output should include:
+The create and refresh output shows how many files were analyzed or skipped
+and why (`corpus.analyzed_source_count`, `corpus.skipped_source_count`,
+`source_refs[].skip_reason`), how much prose went in (`total_words`,
+`total_characters`, `chunk_count`), which route and model answered
+(`model_receipt`), whether source text was stored
+(`source_policy.source_text_persisted`, always `false`), and what to watch
+(`corpus.warnings`, `quality.warnings`). It doesn't record whether the repair
+prompt ran.
 
-- analyzed file count
-- skipped file count
-- total words
-- chunk count
-- model adapter and model name
-- whether model output was repaired
-- whether source text was persisted
-- any warnings
+## Tests
 
-## Style Revision Patch Workflow (Preview and Apply)
+| Where | Covers |
+|---|---|
+| `crates/spindle-adapters/src/sqlite/style_helper.rs` | Normalization, chunking, metrics, root checks, globs |
+| `crates/spindle-core/src/style/profile.rs` | The guidance schema and lenient parsing |
+| `crates/spindle-adapters/tests/style_profiles.rs` | Create, apply, rollback, quality, drift, compare, archive, plans, patches, refresh, forced activation, empty guidance, the unconfigured route |
+| `crates/spindle-adapters/tests/style_dry_run.rs` | Dry runs change nothing, patch creation is non-mutating, undo is checkpoint-only |
+| `crates/spindle-adapters/src/sqlite/service/drafting/tests.rs`, `crates/spindle-mcp/src/sqlite_integration_tests.rs` | Style-learning capture |
+| `crates/spindle-mcp/src/tools/style/tests.rs`, `crates/spindle-mcp/src/resources.rs` | Tool registration and style resources |
 
-To make style revision planning operational, Spindle supports a non-mutating patch preview and an explicit apply workflow. This enables review of proposed prose changes before committing them to the manuscript.
+The fixtures in `testdata/style/` are original and purpose-built:
+`fast-serial-chapter-1.md`, `dialogue-heavy-scene.md`,
+`frontmatter-and-code.md`, and `thin-corpus.md`. Service tests bind both style
+routes to a `provider = "local"` stub agent that returns fixed mock guidance.
 
-### Comparison: Style Workflow Features
+## Related pages
 
-| Feature | Mutates Manuscript? | Scope | Output | Persisted? | Purpose |
-|---|---|---|---|---|---|
-| **Drift Check** | No | Diagnostic (Scene or Chapter) | Metric deviations and scanner heuristics | No | Identifies *where* and *how much* style drifts from the active profile. |
-| **Revision Plan** | No | Diagnostic (Scene, Chapter, or Raw Text) | Ordered steps and optional rewrite examples | No | Provides edit instructions to correct style drift. |
-| **Patch Preview** | No | Scene or Chapter | Structured hunks, unified diffs, original/revised word counts, and proposed prose | No | Generates and previews the full style-aligned text draft without changing the manuscript. |
-| **Patch Evaluation** | No | Proposed Scenes | Aggregate and per-scene metrics comparison, improvement scores, status, and safety risks | No | Assesses proposed revisions for style improvement, warnings, and safety risks before applying. |
-| **Patch Apply** | **Yes** | Proposed Scenes | Applied scene IDs, audit ID | Yes (Saves scene drafts, records audit row) | Commits proposed text changes to the manuscript through the standard save pipeline. |
-| **Patch Rollback** | **Yes** | Prior Audit ID | Restored scene IDs, rollback timestamp | Yes (Restores prior scene versions, updates audit) | Reverts the changes made by a specific patch application using historical scene versions. |
-
-### Style Revision Patch Evaluation
-
-To build trust and verify the quality of proposed edits before committing them, Spindle provides a non-mutating patch evaluation workflow. It analyzes the proposed revised prose against the original text and style profile to ensure the revision actually improves style alignment without introducing structural or semantic risks.
-
-#### Key Validation Rules
-
-Before evaluation takes place, the following guards are enforced:
-1. **Ownership & Active Branch**: Verifies that all target scenes belong to the specified project and exist on the project's active branch.
-2. **Profile Status**: Rejects evaluation if the style profile is archived.
-3. **Stale Protection**: Validates that each patch's `before_hash` matches the current scene text hash in the database.
-4. **Integrity Check**: Verifies that each patch's `after_hash` matches the calculated SHA256 of its proposed `revised_text`.
-
-#### Analysis & Risk Detection Heuristics
-
-The evaluation performs the following checks for each scene:
-- **Style Metrics Delta**: Compares sentence length, paragraph length, and dialogue ratio distributions before and after revision.
-- **Drift Warnings**: Runs the style drift scanner on both the original and revised text.
-- **Improvement Score**: Computes a numeric improvement score based on the reduction of warnings and errors.
-- **Status Classification**: Classifies each scene and the overall patch as:
-  - `improved`: Warnings/errors decreased and improvement score is positive.
-  - `neutral`: Warnings/errors remained the same.
-  - `regressed`: Warnings/errors increased, or risks triggered regression.
-- **Risk Identification**: Detects and reports critical risks:
-  - *Increased Style Drift*: Warnings/errors increased.
-  - *Large Word-Count Swings*: A word-count change of 30% or more.
-  - *Empty/Near-Empty Prose*: Revised prose that is empty or contains fewer than 5 words or 15 characters.
-  - *Content Rating / Safety Violations*: Major tone or rating changes.
-  - *Validator Preflight Errors*: Optionally runs style-sensitive validators in-memory (using the phase-four registry with in-memory scene snapshots) to catch semantic/rule violations without persisting any draft.
-
-#### Integration Points
-
-1. **Preview Integration**: The `create_style_revision_patch` input supports an optional `run_evaluation` flag. If `true`, the preview output embeds a complete `EvaluateStyleRevisionPatchOutput`.
-2. **Apply Gating Integration**: The `apply_style_revision_patch` input accepts `require_positive_evaluation: Option<bool>` and `minimum_improvement_score: Option<f64>`. When enabled:
-   - It runs the evaluation before applying.
-   - It rejects the apply with an error if the overall patch status is `regressed` or if the score falls below the minimum threshold.
-   - Default behavior preserves explicit applying of patches without evaluation.
-3. **MCP Interface**: Exposed via the `evaluate_style_revision_patch` MCP tool.
-
-### Privacy and Data Security
-
-Prose sent to the model via the `style_revise` route is processed purely in-memory and **never persisted** during preview.
-The database audit logs recorded on apply (in `style_revision_patch_audit` table) store only metadata, including:
-- Profile ID
-- Target Scene/Chapter IDs
-- Pre-apply and post-apply text hashes
-- Route completion receipt (without prompt or output content)
-- Rollback status metadata (`rolled_back_at`, `rollback_status`)
-
-Crucially, **no source prose, target prose, or generated drafts** are stored in the audit trail database rows. This ensures complete privacy for draft content.
-
-### Patch Audit & Rollback Lifecycle
-
-Every patch application writes a metadata-only audit row to the database. Spindle supports rolling back applied patches to restore the manuscript back to its prior state.
-
-- **Listing Audits**: The `list_style_revision_patch_audits` service method and MCP tool, and the `bible://projects/{project_id}/style-revision-patch-audits` resource list the patch audits, which include fields like `rolled_back_at` and `rollback_status`.
-- **Rollback Process**: Rolling back a patch (via the `rollback_style_revision_patch` tool/service method) performs the following:
-  1. **Validation**: Loads the audit row and ensures it exists and has not been rolled back yet. It preserves project and branch boundaries by validating that all target scenes belong to the project and its active branch.
-  2. **Stale Protection**: Rejects rollback if the current scene text hash has changed since the patch was applied (protecting against stale rollbacks).
-  3. **Metadata-only Restoration**: Restores each scene to its matching previous prose version. Since audit rows contain only metadata (to preserve privacy), the rollback relies on the scene version history (`scene_version` table). It searches for a version whose text hash matches the audit's `before_hash` and restores it using the standard scene save/update pipeline.
-  4. **Audit Update**: Updates the audit row's `rollback_status` to `"rolled_back"` and records `rolled_back_at`.
-  5. **Cache Invalidation**: Invalidates the style-sensitive validator caches (`StyleCompliance` and `WorldRuleSemanticDrift`).
-
-## Historical Open Questions (Resolved)
-
-*(From the initial design spec: `ReplaceGeneratedStyleNotes`, audit logging,
-style comparison, and drift/patch evaluation are all implemented; extra external
-config roots remain deferred.)*
-
-1. Should style profiles be project-wide only in the MVP, or branch-scoped from
-   day one?
-2. Should applying a profile update the reader contract directly, or should
-   reader-contract rendering include applied profile guidance as a separate
-   source?
-3. Should `ReplaceGeneratedStyleNotes` wait until style notes have stable
-   provenance tags?
-4. Should additional allowed corpus roots live in `.spindle/config.toml`, a
-   per-project DB setting, or both?
-
-Recommended MVP answers:
-
-1. Project-wide only.
-2. Update existing style surfaces so all current drafting/review paths work.
-3. Wait.
-4. Config later; start with workspace/data-dir roots.
-
-## Implementation Checklist
-
-1. Add core DTOs for profile create/list/get/apply.
-2. Add style profile storage migration.
-3. Add repository methods for profile/source insert and lookup.
-4. Add Markdown corpus collector with canonical path checks.
-5. Add normalizer, chunker, and metrics modules.
-6. Add style synthesis prompt and parser.
-7. Add service methods.
-8. Wire MCP tools.
-9. Add resources.
-10. Add route/config docs for `style_analyze`.
-11. Add tests and fixtures.
-12. Update public docs and examples.
+- [Agent configuration](spindle-agent-config.md#style-routes-and-privacy): binding the style routes
+- [Fiction anti-slop](fiction-anti-slop.md): how profile guidance shapes drafting packets and shelves
+- [Tool profiles](tool-profiles.md): the `style` profile
+- [Concepts](concepts.md#ratings-and-model-routes): ratings and model routes
+- [Architecture](spindle-architecture.md): where the style service sits

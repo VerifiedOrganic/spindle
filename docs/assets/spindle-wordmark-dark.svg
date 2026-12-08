@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="210" height="64" viewBox="0 0 210 64" role="img" aria-labelledby="t">
+  <title id="t">Spindle</title>
+  <g fill="none" stroke-linecap="round">
+    <line x1="30" y1="5" x2="30" y2="59" stroke="#d7dbe2" stroke-width="3"/>
+    <path d="M30 12 C43 22 43 40 30 50 C17 40 17 22 30 12 Z" fill="#6ea8fe" stroke="none"/>
+    <path d="M22 22 L38 30 M21 30 L39 38 M23 39 L36 45 M24 17 L36 23" stroke="#14161a" stroke-width="1.6" opacity="0.85"/>
+    <ellipse cx="30" cy="53" rx="10" ry="3.2" fill="#d7dbe2" stroke="none"/>
+  </g>
+  <text x="58" y="45" fill="#d7dbe2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="42" font-weight="600" letter-spacing="-0.5">spindle</text>
+</svg>

@@ -1,27 +1,66 @@
-# Spindle Research Subsystem
+[Spindle](../README.md) › [Docs](README.md) › Research library
 
-This document describes the design, routing mechanisms, safety boundaries, and ingest workflows of Spindle's project-local Research Subsystem.
+# Research library
 
-## Architecture & Core Principle
+Each book can keep a research library in its own database
+(`.spindle/spindle.db`): sources, notes about them, and claims with
+provenance and confidence, all tagged. Scenes declare research tags, and
+Spindle packs the matching research into the scene's context when you draft.
 
-The Research Subsystem is a project-local research library backed by SQLite (stored at `.spindle/spindle.db`).
-
-**Core Principle:** Research agents do not write story prose. They gather, summarize, tag, cite, and store factual research to serve scene drafting. Explicit/adult research is allowed only as factual, sourced, adult-only context, and is kept separate from general/non-explicit drafting.
+Research agents never write story prose. They gather, summarize, tag, cite, and
+store facts that serve drafting. Adult research is allowed only as factual,
+sourced, adult-only context, kept apart from general drafting.
 
 ```mermaid
-graph TD
-    A[research_query / Ingest] --> B(Research Source)
-    B --> C(Research Note)
-    C --> D(Research Claim)
-    D --> E[research_pack_for_scene]
-    E --> F[Drafting Agent]
+flowchart LR
+  ingest["research_query<br/>or research_ingest_report"] --> source["Source"]
+  source --> note["Note"]
+  note --> claim["Claim"]
+  claim --> pack["research_pack_for_scene"]
+  pack --> drafter["Drafting agent"]
 ```
 
-## Config Routing (`route = "research"`)
+## Tools
 
-Support for the `"research"` route is fully integrated with the model router configuration in project-local `.spindle/config.toml` (or an explicit `SPINDLE_CONFIG` override).
+| Tool | What it does |
+|---|---|
+| `research_add_source` | Registers a source: title, author, publisher, URL, bibliographic notes, and tags |
+| `research_add_note` | Stores a curated note linked to sources and tags |
+| `research_add_claim` | Records a structured claim with provenance and confidence (`verified`, `unverified`, and so on) |
+| `research_search` | Searches source `title`, `author`, and `publisher`, note text, claim text, and tags, ranked by the number of distinct query terms matched. Optional tag filters match normalized tags |
+| `research_query` | Sends a request to the `research` route and stores the structured sources, notes, and claims it returns. Enforces `source_policy` and the explicit boundary |
+| `research_ingest_report` | Parses a text report you supply into sources, notes, and claims |
+| `research_plan_for_scene` | Compares a scene's `research_tags` with the library and says whether drafting should wait (`await_research`) |
+| `research_pack_for_scene` | Gathers the sources, notes, and claims whose normalized tags match a scene into a research pack |
+| `research_usage_for_scene` | Shows which claims and sources were surfaced for a scene |
 
-### Configuration Example
+`research_search` splits a query into lowercase alphanumeric terms. It treats
+`-` and `_` as word separators and drops internal apostrophes, so
+`supply-lines`, `supply_lines`, and `supply lines` match the same records.
+`research_plan_for_scene` reports `missing_tags` by case-folded exact tag
+equality.
+
+`research_query` parses the agent's JSON and fails closed: malformed output
+writes nothing to the database instead of storing partial results.
+`source_policy` is `require_sources` or `allow_unsourced_leads`.
+
+### Resources
+
+All read-only:
+
+- `bible://projects/{project_id}/research`
+- `bible://projects/{project_id}/research/tags`
+- `bible://projects/{project_id}/research/usage`
+- `bible://projects/{project_id}/research/usage/{scene_id}`
+- `bible://projects/{project_id}/research-log/{offset}/{limit}`
+
+## Routing research
+
+`research_query` uses the `research` route from `.spindle/config.toml`, or the
+file `SPINDLE_CONFIG` names. With no agent bound, the built-in route refuses
+with `no model configured for route 'research' - configure an agent in .spindle/config.toml`
+rather than invent sources. Give it a default agent, and an explicit override
+for adult factual research:
 
 ```toml
 [[agents]]
@@ -51,48 +90,37 @@ agent = "explicit-research"
 rating = "explicit"
 ```
 
-## 1970s Las Vegas Book Example
+An explicit query needs the explicit override. Without one, Spindle fails
+closed instead of using the default research agent. See
+[Research routing](spindle-agent-config.md#research-routing).
 
-Below are practical research queries for a historical fiction project set in 1970s Las Vegas:
+### The safety frame
 
-### 1. General Research Query
-- **Query:** "casino culture, hotel labor unions, music venues, and organized crime influence in 1970s Las Vegas"
-- **Behavior:** Routed to the `general-research` agent.
-- **Factual result saved:**
-  - **Source:** "The Battle for Las Vegas: The Law vs. The Mob"
-  - **Note:** "Mob ownership of casinos was heavily targeted by the FBI and Nevada Gaming Control Board throughout the 1970s."
-  - **Claim:** "Federal investigators increased pressure on casino skim operations in the mid-1970s." (confidence: verified)
+Every `research_query` prompt carries a fiction-research frame: the request is
+factual research for a fictional book, for historical, cultural, legal, social,
+technical, sensory, or setting accuracy. The frame forbids story prose,
+real-world operational instructions, evasion tactics, exploitation guidance,
+and actionable wrongdoing. Explicit research adds an adult-only,
+consenting-adults frame.
 
-### 2. Explicit/Adult Factual Query
-- **Query:** "adult entertainment laws, social boundaries, and adult-only showgirl culture in 1970s Las Vegas"
-- **Behavior:** Routed to the `explicit-research` agent (with `rating = "explicit"`). If no explicit research route is configured, Spindle fails closed instead of using the default research route.
-- **Factual result saved:**
-  - **Source:** "Las Vegas Showgirl History & Culture"
-  - **Note:** "Showgirl entertainment in the 1970s transitioned to include both topless show performances and family-friendly spectacles, separated by strict venue/gaming room zoning."
-  - **Claim:** "Topless showgirl revues in 1970s Las Vegas were restricted by municipal zoning to adult-only theater spaces." (tags: `explicit`, `adult`)
+## Example: a book set in 1970s Las Vegas
 
-## Subsystem Tools (9) & Resources
+A general query:
 
-1. **`research_add_source`**: register a factual source record (title, author, publisher, URL, bibliographic notes, tags).
-2. **`research_add_note`**: store curated factual notes linked to sources and tags.
-3. **`research_add_claim`**: record structured claims with provenance and confidence (`verified` | `unverified`, etc.).
-4. **`research_search`**: splits multi-word queries into lowercase alphanumeric terms (treating `-` and `_` as word separators and stripping internal apostrophes so `supply-lines`, `supply_lines`, and `supply lines` match identically), searches across source `title`, `author`, `publisher`, note text, claim text, and tags, and ranks results by distinct matched terms; optional tag filters match normalized tags.
-5. **`research_query`**: dispatches prompts to `route = "research"`, parses structured JSON sources/notes/claims **fail-closed** (malformed/unparseable output fails cleanly with zero DB writes rather than storing partial junk), enforces `source_policy` (`require_sources` vs `allow_unsourced_leads`), and enforces explicit boundaries.
-6. **`research_ingest_report`**: parses an operator-supplied text report into structured SQLite sources/notes/claims.
-7. **`research_plan_for_scene`**: compares scene `research_tags` against the library (`missing_tags` currently uses case-folded exact tag equality) and indicates whether drafting blocks with `await_research`.
-8. **`research_pack_for_scene`**: gathers normalized-tag-matched sources, notes, and claims into a scene research pack.
-9. **`research_usage_for_scene`**: inspects which research claims and sources were surfaced for a scene.
+| Step | Result |
+|---|---|
+| Query | "casino culture, hotel labor unions, music venues, and organized crime influence in 1970s Las Vegas" |
+| Routed to | `general-research` |
+| Source saved | "The Battle for Las Vegas: The Law vs. The Mob" |
+| Note saved | "Mob ownership of casinos was heavily targeted by the FBI and Nevada Gaming Control Board throughout the 1970s." |
+| Claim saved | "Federal investigators increased pressure on casino skim operations in the mid-1970s." (confidence: verified) |
 
-Read-only MCP resources: `bible://projects/{project_id}/research`,
-`bible://projects/{project_id}/research/tags`,
-`bible://projects/{project_id}/research/usage`,
-`bible://projects/{project_id}/research/usage/{scene_id}`, and
-`bible://projects/{project_id}/research-log/{offset}/{limit}`.
+An adult factual query, with `rating = "explicit"`:
 
-Every `research_query` prompt includes a mandatory fiction-research safety
-frame: the request is factual research for a fictional book project, intended
-for historical, cultural, legal, social, technical, sensory, or setting
-accuracy. The frame also forbids story prose, real-world operational
-instructions, evasion tactics, exploitation guidance, and actionable
-wrongdoing. Explicit-rated research adds an adult-only consenting-adults frame
-and rejects fallback to the unrated research route.
+| Step | Result |
+|---|---|
+| Query | "adult entertainment laws, social boundaries, and adult-only showgirl culture in 1970s Las Vegas" |
+| Routed to | `explicit-research`. With no explicit research rule, Spindle fails closed |
+| Source saved | "Las Vegas Showgirl History & Culture" |
+| Note saved | "Showgirl entertainment in the 1970s transitioned to include both topless show performances and family-friendly spectacles, separated by strict venue/gaming room zoning." |
+| Claim saved | "Topless showgirl revues in 1970s Las Vegas were restricted by municipal zoning to adult-only theater spaces." (tags: `explicit`, `adult`) |

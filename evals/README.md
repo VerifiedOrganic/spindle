@@ -1,14 +1,37 @@
-# Eval kits
+[Spindle](../README.md) › [Docs](../docs/README.md) › Evaluations
 
-## Fiction anti-slop (scanner regressions)
+# Evaluations
 
-Phase 4 locks the twelve fiction shelves against scanner drift and false
-positives. Regression cases live in `evals/anti_slop/cases.json`, and the
-precision/recall evaluation corpus lives in `evals/anti_slop/corpus.json`
-(160 public-domain human prose passages from Project Gutenberg documented in
-`evals/anti_slop/SOURCES.md` plus 48 synthetic LLM-style positive passages).
-Optional `preference_dims` are labeled editorial observations
-(`present` / `absent` / `n/a`) — not a quality superiority claim.
+These kits measure what Spindle's checks catch and whether its context and
+workflow change the prose, and they say plainly what each one doesn't prove.
+Most run offline against fixtures; live runs call models you configure.
+
+| Kit | Script | Measures | In CI |
+|---|---|---|---|
+| [Fiction anti-slop](#fiction-anti-slop) | `evals/anti_slop.py` | Scanner regressions, shelf drift, and per-shelf precision and recall | `self-test`, `drift`, `report` |
+| [Continuity recall](#continuity-recall) | `evals/continuity_recall.py` | Recall of planted contradictions, and false positives on clean controls | `self-test`, the baseline run, `held-out` |
+| [Prose judge](#prose-judge) | `evals/prose_judge.py` | Pairwise prose quality with swapped-order, multi-family judges | `self-test` |
+| [Plan judge](#plan-judge) | `evals/plan_judge.py` | Planning intent: hard gates plus a blinded pairwise rubric | `self-test` |
+| [Serial-fiction comparison](#serial-fiction-comparison) | `evals/serial_fiction.py` | Compact context against Spindle's packet and full workflow, rated by blinded readers | |
+
+CI also runs `tools/profile_snapshot_probe.py`, the `tools/test_*.py` tests,
+and `console_antislop_timeline.cjs` on every pull request; see
+[CONTRIBUTING.md](../CONTRIBUTING.md#run-the-checks).
+
+> [!NOTE]
+> Live commands below read API keys from environment variables and never print
+> them. They are written as `ai run OLLAMA_API_KEY -- <command>`, which runs a
+> command with that variable set from a local secret store. Any other way of
+> setting `OLLAMA_API_KEY` works the same. A missing key stops a live
+> experiment instead of quietly substituting a fixture.
+
+## Fiction anti-slop
+
+This kit locks the twelve fiction shelves against scanner drift and false
+positives. Regression cases are in `evals/anti_slop/cases.json`. The
+precision and recall corpus, `evals/anti_slop/corpus.json`, holds 160
+public-domain human passages from Project Gutenberg, documented in
+`evals/anti_slop/SOURCES.md`, and 48 synthetic model-style positive passages.
 
 ```sh
 python3 evals/anti_slop.py self-test
@@ -18,257 +41,35 @@ python3 evals/anti_slop.py report
 python3 evals/anti_slop.py score
 ```
 
-`self-test` validates case and corpus schemas, twelve-shelf coverage, and
-`solitary_fade` stability. `drift` fails if catalog markdown, the v0 pack,
-the scanner constant, and the eval manifest disagree. `regress` runs
-`cargo test -p spindle-core --test antislop_eval`. `report` prints the
-per-shelf precision/recall report on the corpus and enforces that every `hard`
-shelf achieves precision ≥ 0.9. `score` tallies labeled dims without ranking
-writing quality.
+| Command | Does |
+|---|---|
+| `self-test` | Validates the case and corpus schemas, twelve-shelf coverage, and `solitary_fade` stability |
+| `drift` | Fails if the catalog Markdown, the v0 pack, the scanner constant, and the eval manifest disagree |
+| `regress` | Runs `cargo test -p spindle-core --test antislop_eval` |
+| `report` | Prints per-shelf precision and recall on the corpus, and requires every `hard` shelf to reach precision of at least 0.9 |
+| `score` | Tallies the optional `preference_dims` labels (`present`, `absent`, `n/a`), which are editorial observations, not a ranking of writing quality |
 
-CI runs `self-test`, `drift`, and `report` on every pull request.
+See [Fiction anti-slop](../docs/fiction-anti-slop.md).
 
----
+## Continuity recall
 
-# Plan-quality evaluation kit
+`evals/continuity_recall.py` measures how many planted contradictions
+`check_consistency` finds, and how many false positives it raises on clean
+copies. The baseline uses two synthetic 20-chapter manuscripts,
+`ashfall_expedition` and `veridian_station`, with distinct events in each of
+their 40 chapters. Each is seeded twice against a disposable `spindle-mcp`
+server with a temporary `SPINDLE_DATA_DIR`:
 
-`evals/plan_judge.py` evaluates planning intent rather than prose. It uses a
-fixed 30-brief suite: 10 greenfield new-book briefs, 10 chapter-horizon
-continuations, and 10 mid-book replans/amendments, spanning single and rotating
-POV, standalone/series/serial modes, and deliberate constraint conflicts.
+| Copy | Purpose |
+|---|---|
+| Unplanted control | Counts false positives from `check_consistency` when nothing is planted |
+| Planted | Plants two contradictions per category per manuscript (14 each, 28 total) across seven categories, pairing a lexical, direct variant with a natural-prose paraphrase in each |
 
-Layer 1 applies deterministic hard gates to a candidate plan:
-`schema_validity_rate`, `entity_ref_integrity`, `causality_connectivity`,
-`promise_coverage`, `constraint_compliance`, and `idempotent_apply`. A plan is
-not release-eligible while any hard gate fails. Layer 2 runs a blinded pairwise
-rubric with two independent judge families, swapped presentation order,
-per-brief bootstrap confidence intervals, position-bias reporting, and a
-20-pair calibration pilot. Offline judges are deterministic fixtures: they prove
-evaluation plumbing, not literary quality. The checked-in calibration labels are
-synthetic and must be replaced by blinded author labels before making a live
-judge-human claim.
+The seven categories are `character_attribute`, `dead_character_acting`,
+`timeline_chronology_rewind`, `knowledge_leak_before_learned`,
+`world_rule_cost_violation`, `quantity_affordability`, and `secret_leak`.
 
-```sh
-python3 evals/plan_judge.py self-test
-python3 evals/plan_judge.py gate
-python3 evals/plan_judge.py judge
-python3 evals/plan_judge.py calibrate
-python3 evals/plan_judge.py report
-```
-
-`gate` returns non-zero when a hard gate fails. `judge` returns non-zero when the
-release gate is not met (candidate wins excluding ties >= 60%, 95% interval lower
-bound above 50%, no contract-fidelity regression). `calibrate` returns non-zero
-below 70% judge-human agreement. `report` combines all three. To judge real
-plans, pass `--plans` with a `{brief_id: {baseline: plan, candidate: plan}}`
-JSON mapping. For a live run, select `--live` with `ai run OLLAMA_API_KEY -- ...`
-and record model IDs, usage and elapsed time; missing credentials stop that
-experiment rather than substituting a fixture.
-
-The disposable release smoke lives in the MCP integration suite
-(`phase_f_disposable_smoke_blank_project_to_scene_one_one_draft`). It creates a
-temporary workspace, stages a contract without writing a project, obtains human
-root acceptance, explicitly delegates chapter/scene detail, reads a real
-readiness report, starts a bounded authoring run, and saves/commits scene 1.1
-through the MCP tools. Fixture prose proves wiring only.
-
----
-
-# Serial-fiction comparison kit
-
-Twelve original synthetic cases compare three conditions: compact context,
-Spindle’s actual context packet, and the full draft/review/revision workflow.
-The long case expands to 200 chapter summaries across two books. This tests
-synopsis retention; it is not a substitute for evaluating a real 200-chapter
-manuscript. The cases cover delayed and reopened promises, historical knowledge,
-world-rule costs, voice, quiet endings, retcons, hiatus recovery and revision.
-
-No writing model is invoked by this script. No human ratings are supplied.
-`collect` creates new `EVAL …` projects and captures context through real MCP
-calls. Use a disposable workspace so fixtures do not clutter your actual books.
-
-## Run
-
-Start a second Spindle server with an empty model configuration and a fresh data
-directory. In one terminal (replace the binary path with your local build):
-
-```sh
-mkdir -p /tmp/spindle-eval-workspace
-printf '' > /tmp/spindle-eval-workspace/config.toml
-SPINDLE_DATA_DIR=/tmp/spindle-eval-workspace \
-SPINDLE_CONFIG=/tmp/spindle-eval-workspace/config.toml \
-SPINDLE_HTTP_ADDR=127.0.0.1:8940 target/debug/spindle-mcp
-```
-
-In another terminal, from this repository:
-
-```sh
-python3 evals/serial_fiction.py self-test
-python3 evals/serial_fiction.py collect --server http://127.0.0.1:8940/mcp --out /tmp/serial-captures
-python3 evals/serial_fiction.py prepare --captures /tmp/serial-captures/captures.json --out /tmp/serial-requests
-```
-
-`collect` uses setup and read tools only. The full-workflow condition needs your
-intended draft/review model configuration when you generate its candidate.
-Preserve captures: they include exact requests, responses and a case hash.
-Interrupted collection preserves completed captures; use a new output directory
-for a fresh collection. It does not remove existing fixture projects.
-
-Generate all 36 requests in `requests.json` through the agent/model you are
-comparing. Copy `candidate-template.json` to your candidate file and fill each
-prose, model/version and usage field. Keep the same model version, output length,
-temperature/seed (when supported) and creative instructions across conditions.
-Record these settings with the results. The full workflow gets one revision;
-record review and revision costs as well as the final generation. If any call’s
-token count is unknown, mark the candidate’s total null rather than silently
-summing an incomplete total. Host-agent calls outside Spindle require the host’s
-own usage records; `get_model_usage` cannot see them.
-
-The compact condition receives only the last three earlier summaries and the
-contract. The context condition receives the actual captured packet. This is a
-context-value comparison; input sizes intentionally differ. The full workflow
-uses the fixture’s project and existing scene-writer tools. Use fresh fixture
-projects for another run so previous candidates cannot contaminate it. Do not
-release evaluation chapters.
-
-```sh
-python3 evals/serial_fiction.py blind --candidates /tmp/candidates.json --out /tmp/blind-review --seed 20260905
-```
-
-Give the reviewer **only** `reviewer-packet.json` and `ratings.json`. Keep
-`private-key.json` private until the ratings are final. Its condition labels,
-model identities and token figures are absent from the reviewer packet. A fixed
-seed reproducibly balances the A/B/C positions across the 12 cases. Prose can
-still reveal stylistic clues; blinding is not a guarantee of anonymity.
-
-For each case, `preferred` is one label, multiple tied labels, or `[]` for no
-judgment. Rate each passage’s voice and engagement from 1–5. Count concrete
-continuity errors against the supplied checklist and record actual minutes
-spent revising that passage if you perform that edit. Leave unmeasured fields
-null. A zero is a measured zero. Use human readers for human-preference claims;
-a model critic must be identified as a model critic in the accompanying record.
-
-```sh
-python3 evals/serial_fiction.py score --key /tmp/blind-review/private-key.json --ratings /tmp/blind-review/ratings.json
-```
-
-The report includes outright wins, tied top choices, fractional preference
-credit, rated counts, separate craft/effort means and known/unknown usage. It
-reports missing judgments and does not rank an unjudged experiment as a win.
-Twelve cases are a screening set. Before changing your production writing
-workflow, repeat on several real arcs and have the author judge the results.
-
----
-
-# Continuity recall benchmark
-
-`evals/continuity_recall.py` measures continuity detection recall and control
-false-positive counts across two synthetic 20-chapter manuscripts
-(`ashfall_expedition` and `veridian_station`, 40 chapters total with distinct
-narrative events per chapter). Each manuscript is seeded twice against a
-disposable `spindle-mcp` server and temporary `SPINDLE_DATA_DIR`:
-
-1. **Unplanted control copy** — measures false positives emitted by
-   `check_consistency` when no contradictions are planted.
-2. **Planted copy** — plants 2 contradictions per known category per manuscript
-   (14 per manuscript, 28 total across the 7 categories:
-   `character_attribute`, `dead_character_acting`,
-   `timeline_chronology_rewind`, `knowledge_leak_before_learned`,
-   `world_rule_cost_violation`, `quantity_affordability`, and `secret_leak`),
-   pairing a lexical/direct variant with a natural-prose/paraphrased variant in
-   each category.
-
-## Held-out corpus
-
-`evals/continuity_held_out.py` is a separate, independently authored corpus for
-generalization testing. It does not reuse the baseline fixture prose and does not
-change the baseline or any detector. It adds two 16-chapter manuscripts in
-distinct genres and voices, plants four contradictions for each of the seven
-public contradiction types (28 per manuscript, 56 total), and includes near-miss
-controls for negation, hypotheticals, flashbacks, dreams, quoted rumors, letters
-and mentions. Secrets and knowledge are seeded through the public canonical-fact
-and knowledge paths; attributes, life status, quantities, world rules and scene
-clocks use their public tools.
-
-```sh
-python3 evals/continuity_recall.py held-out
-python3 evals/continuity_recall.py held-out --output evals/results/continuity_recall_held_out.json
-```
-
-This mode reports per-type recall and control false positives but is not the
-release baseline. The checked-in report records the current main result: 24/56
-overall (42.86%), 0 control false positives, with `timeline_chronology_rewind`
-8/8, `quantity_affordability` 8/8 and `world_rule_cost_violation` 8/8, while
-`character_attribute`, `dead_character_acting`,
-`knowledge_leak_before_learned` and `secret_leak` each returned 0/8 against
-exact-phrase, cast-present natural paraphrases. Treat the held-out result as a
-generalization signal, not a replacement for the baseline gate.
-
-## Held-out-2 corpus
-
-`evals/continuity_held_out_2.py` is a second, independently authored corpus for
-grading upcoming detector changes. It was written from the seven public
-contradiction categories and the MCP tool interface only, without reading
-detector implementations or the first held-out corpus. It adds two new
-15-chapter manuscripts in different genres and voices (a wry close-third coastal
-mystery and a lyrical first-person orchard science fantasy), plants four
-contradictions for each of the seven public types per manuscript (56 total), and
-seeds deaths as both character state and a `life_status` fact. Clean twins of
-both manuscripts measure false positives; the controls use only warning/error
-findings so metadata-only info does not inflate the count.
-
-```sh
-python3 evals/continuity_recall.py held-out-2
-python3 evals/continuity_recall.py held-out-2 --output evals/results/continuity_recall_held_out_2.json
-```
-
-The current main (`0a58908`, after the #76 detector generalization) result is
-**16/56 localized (28.57%)**, **16/56 type-present (28.57%)**, and **0 control
-warnings/errors** (2 info diagnostics). Before #76 (on `53721c8`) it was 9/56
-localized and 8/56 type-present. Type-present counts only warning/error findings of a
-category-specific check; localized additionally requires the planted
-scene/keyword (broad checks must name the planted evidence and never count as
-type-present). The gap is the target for upcoming detector work, not a release
-gate. This mode leaves the baseline and first held-out corpus untouched.
-
-## Held-out-3 corpus
-
-`evals/continuity_held_out_3.py` is a third independently authored blind corpus
-(2 manuscripts, 56 planted contradictions) runnable via:
-
-```sh
-python3 evals/continuity_recall.py held-out-3
-```
-
-## Held-out-4 corpus
-
-`evals/continuity_held_out_4.py` (+ `evals/continuity_held_out_4_ground_truth.py`
-and `evals/continuity_held_out_4_errata.json`) adds a fourth blind 2-manuscript,
-16-chapter-per-manuscript benchmark (`56` frozen / `55` scored plants after one
-voicemail-before-death errata exclusion) with results recorded in
-`evals/results/continuity_recall_held_out_4.json` (`30/56` as frozen / `29/55`
-errata-corrected deterministic detection, `+1` localized semantic-on lift):
-
-```sh
-python3 evals/continuity_recall.py held-out-4
-```
-
-## Semantic continuity & candidate snapshots (`--semantic`, `semantic_eval.py`)
-
-`continuity_recall.py` accepts `--semantic off|shadow|on --agent-config PATH`
-(and `semantic_eval.py` drives `on` vs `shadow` passes across public corpora):
-
-```sh
-python3 evals/continuity_recall.py run --semantic shadow --agent-config /path/to/agents.toml --binary target/debug/spindle-mcp
-python3 evals/continuity_recall.py verify-accepted-prose --accepted-artifacts-dir /tmp/spindle-g/artifacts/artifacts --output /tmp/verify.json
-python3 evals/semantic_candidate_snapshots.py --binary target/debug/spindle-mcp
-```
-
-See [`evals/semantic_candidates/README.md`](semantic_candidates/README.md) for
-the 8 deterministic public candidate-selection snapshots (`baseline`, `held-out-72`,
-`held-out-2`, `held-out-3` × `control`/`planted`).
-
-## Run
+### Run the baseline
 
 ```sh
 cargo build -p spindle-mcp
@@ -276,46 +77,96 @@ python3 evals/continuity_recall.py self-test
 python3 evals/continuity_recall.py --output evals/results/continuity_recall_baseline.json
 ```
 
-To include the optional model-backed deep tier (`deep_check: true`), pass
-`--deep` with a configured `review` route:
+The checked-in deterministic baseline is
+`evals/results/continuity_recall_baseline.json`. To include the optional
+model-backed deep tier (`deep_check: true`), pass `--deep` with a configured
+`review` route:
 
 ```sh
 python3 evals/continuity_recall.py --deep --agent-config /path/to/spindle.toml --output /tmp/continuity_recall_deep.json
 ```
 
-The checked-in deterministic baseline lives at
-`evals/results/continuity_recall_baseline.json`. By default the benchmark runs
-`cargo build -p spindle-mcp` and selects the debug executable, so Cargo determines
-which source, build-script and embedded-asset changes require rebuilding. A newer
-test-only/non-build file does not incorrectly reject a current executable.
-An explicit `--binary /path/to/spindle-mcp` or `--no-build` deliberately bypasses
-the build for a chosen artifact; freshness is then the caller's responsibility.
-The default uses Cargo's reported executable path, honoring build configuration
-without falling back to an old conventional path. `--no-build` honors
-`CARGO_TARGET_DIR`. CI runs `self-test`, `continuity_recall.py`, and
-`continuity_recall.py held-out` (plus `anti_slop.py self-test|drift|report`,
-`prose_judge.py self-test`, `plan_judge.py self-test`, `profile_snapshot_probe.py`,
-`test_*.py`, and `console_antislop_timeline.cjs`) on every pull request.
+By default the benchmark runs `cargo build -p spindle-mcp` and uses the debug
+executable Cargo reports, so Cargo decides which source, build-script, and
+embedded-asset changes need a rebuild, and a newer test-only file doesn't
+wrongly reject a current executable. It honors the build configuration and
+never falls back to an old conventional path. An explicit
+`--binary /path/to/spindle-mcp` or `--no-build` skips the build for a chosen
+artifact, and freshness is then up to you. `--no-build` honors
+`CARGO_TARGET_DIR`.
 
----
+### Held-out corpora
 
-# Pairwise LLM-judge prose quality kit
+Each held-out corpus was written independently of the baseline fixtures and
+detectors to test generalization. None of them is a release gate.
 
-`evals/prose_judge.py` (+ fixtures under `evals/prose_judge/`) evaluates pairwise
-prose quality across a fixed suite of 30 scene briefs (`PJ01`–`PJ30` in
-`evals/prose_judge/briefs.json`). The 30 briefs span six synthetic projects and
-seven genres (`fantasy`, `comic fantasy`, `science fiction`, `noir mystery`,
-`political intrigue`, `progression fantasy`, `gothic horror`), three POV modes
-(`first_person`, `third_limited`, `close_third`), and five scene types (six
-briefs each: `action`, `dialogue-heavy`, `quiet-interior`, `reveal`,
-`chapter-closer`). Every brief carries the full Spindle drafter context packet
-(location, in-world time anchor, hard constraints, character snapshots with
-knowledge gates, prior episode summaries, previous-scene closing lines, open
-promises, and rendered Markdown context).
+| Corpus | Script | Contents | Recorded result |
+|---|---|---|---|
+| `held-out` | `evals/continuity_held_out.py` | Two 16-chapter manuscripts in distinct genres and voices, four plants for each of the seven types (56 total), and near-miss controls for negation, hypotheticals, flashbacks, dreams, quoted rumors, letters, and mentions | 24/56 (42.86%), 0 control false positives |
+| `held-out-2` | `evals/continuity_held_out_2.py` | Two 15-chapter manuscripts (a wry close-third coastal mystery and a lyrical first-person orchard science fantasy), 56 plants, deaths seeded as character state and a `life_status` fact, and clean twins | 16/56 localized and 16/56 type-present (28.57%), 0 control warnings or errors, 2 info diagnostics |
+| `held-out-3` | `evals/continuity_held_out_3.py` | A third blind corpus: two manuscripts, 56 plants | |
+| `held-out-4` | `evals/continuity_held_out_4.py`, with `evals/continuity_held_out_4_ground_truth.py` and `evals/continuity_held_out_4_errata.json` | A fourth blind corpus: two 16-chapter manuscripts, 56 frozen plants, 55 scored after one voicemail-before-death errata exclusion | 30/56 frozen, 29/55 errata-corrected deterministic, `+1` localized semantic-on lift, in `evals/results/continuity_recall_held_out_4.json` |
 
-## Offline self-test & CI-free evaluation
+```sh
+python3 evals/continuity_recall.py held-out
+python3 evals/continuity_recall.py held-out --output evals/results/continuity_recall_held_out.json
+python3 evals/continuity_recall.py held-out-2
+python3 evals/continuity_recall.py held-out-2 --output evals/results/continuity_recall_held_out_2.json
+python3 evals/continuity_recall.py held-out-3
+python3 evals/continuity_recall.py held-out-4
+```
 
-CI runs `python3 evals/prose_judge.py self-test` offline on every pull request:
+In `held-out`, secrets and knowledge are seeded through the public
+canonical-fact and knowledge paths, and attributes, life status, quantities,
+world rules, and scene clocks through their public tools. Its recorded result
+breaks down as `timeline_chronology_rewind`, `quantity_affordability`, and
+`world_rule_cost_violation` at 8/8 each, while `character_attribute`,
+`dead_character_acting`, `knowledge_leak_before_learned`, and `secret_leak`
+each scored 0/8 against exact-phrase, cast-present natural paraphrases.
+
+`held-out-2` was written from the seven public categories and the MCP tool
+interface only, without reading detector code or the first held-out corpus.
+Its controls count only warning and error findings, so info-level metadata
+doesn't inflate them. A plant is type-present when a category-specific check
+raises a warning or error; localized also requires the planted scene or
+keyword, and broad checks must name the planted evidence and never count as
+type-present. The recorded result is from commit `0a58908`, after a detector
+generalization change; before it, at `53721c8`, the score was 9/56 localized
+and 8/56 type-present. The remaining gap is the target for detector work.
+
+### Semantic continuity
+
+`continuity_recall.py` accepts `--semantic off|shadow|on --agent-config PATH`,
+and `semantic_eval.py` drives `on` and `shadow` passes across the public
+corpora:
+
+```sh
+python3 evals/continuity_recall.py run --semantic shadow --agent-config /path/to/agents.toml --binary target/debug/spindle-mcp
+python3 evals/continuity_recall.py verify-accepted-prose --accepted-artifacts-dir /tmp/spindle-g/artifacts/artifacts --output /tmp/verify.json
+python3 evals/semantic_candidate_snapshots.py --binary target/debug/spindle-mcp
+```
+
+[`evals/semantic_candidates/README.md`](semantic_candidates/README.md)
+describes the eight deterministic public candidate-selection snapshots
+(`baseline`, `held-out-72`, `held-out-2`, and `held-out-3`, each as `control`
+and `planted`). See also
+[Tool profiles](../docs/tool-profiles.md#semantic-continuity-evaluation).
+
+## Prose judge
+
+`evals/prose_judge.py`, with fixtures under `evals/prose_judge/`, compares
+prose quality pairwise across 30 fixed scene briefs (`PJ01` to `PJ30` in
+`evals/prose_judge/briefs.json`). They span six synthetic projects; seven
+genres (`fantasy`, `comic fantasy`, `science fiction`, `noir mystery`,
+`political intrigue`, `progression fantasy`, `gothic horror`); three POV modes
+(`first_person`, `third_limited`, `close_third`); and five scene types, six
+briefs each (`action`, `dialogue-heavy`, `quiet-interior`, `reveal`,
+`chapter-closer`). Every brief carries the full Spindle drafting context
+packet: location, in-world time anchor, hard constraints, character snapshots
+with knowledge gates, prior episode summaries, the previous scene's closing
+lines, open promises, and the rendered Markdown context.
+
+### Offline
 
 ```sh
 python3 evals/prose_judge.py self-test
@@ -323,46 +174,42 @@ python3 evals/prose_judge.py check-keys
 python3 evals/prose_judge.py judge --out evals/results/prose_judge_offline_baseline.json
 ```
 
-`evals/prose_judge/fixture_pairs.json` supplies 30 saved `(baseline, candidate)`
-pairs (22 where `candidate` is stronger, 5 where `baseline` is stronger, and 3
-closely matched ties) so bidirectional discrimination, position-bias guards,
-bootstrap confidence intervals, and inter-judge kappa can be verified without
-network calls.
+`evals/prose_judge/fixture_pairs.json` supplies 30 saved
+`(baseline, candidate)` pairs: 22 where the candidate is stronger, 5 where the
+baseline is, and 3 close ties. They verify two-way discrimination, the
+position-bias guards, bootstrap confidence intervals, and inter-judge kappa
+with no network calls.
 
-## Swapped-order double judging & multi-family judge panels
+### How judging works
 
-For every `(brief, judge)` pair, `prose_judge.py` runs **two independent passes**:
+Every brief and judge pair gets two independent passes. In the first, a seeded
+random generator assigns `baseline` and `candidate` to the neutral labels
+`Passage 1` and `Passage 2`. In the second, the order is swapped.
 
-1. **Pass 1 (randomized order):** a seeded RNG assigns `baseline` and `candidate`
-   to neutral labels `Passage 1` and `Passage 2`.
-2. **Pass 2 (swapped order):** the passages are evaluated again in reversed
-   order (`Passage 1` and `Passage 2` swapped).
-
-Each pass requires a structured 7-dimension rubric (`scene_purpose_fulfilled`,
+Each pass returns a seven-dimension rubric (`scene_purpose_fulfilled`,
 `tension_turn`, `pov_discipline`, `voice_distinctiveness`, `dialogue`,
-`prose_freshness`, `continuity_with_brief` scored 1–5 with per-dimension winner
-and note) plus `overall_preference` and `rationale`. If swapping presentation
-order changes the judge's de-blinded winner, the pair is flagged as
-order-inconsistent (`position_bias_kind`: `first_position`, `second_position`,
-or `tie_flip`) and resolved to a tie rather than awarded as an outright win.
+`prose_freshness`, `continuity_with_brief`), each scored 1 to 5 with a
+per-dimension winner and note, plus `overall_preference` and `rationale`. If
+swapping the order changes the de-blinded winner, the pair is flagged as
+order-inconsistent (`position_bias_kind`: `first_position`,
+`second_position`, or `tie_flip`) and counted as a tie, not a win.
 
-Judge panels are configured in `evals/prose_judge/judges.json` across multiple
-model families and providers (`ollama`, `anthropic`, `openai-compatible`, and
-`fake`). Multi-judge runs enforce at least two distinct model families and
+Judge panels are configured in `evals/prose_judge/judges.json` across model
+families and providers (`ollama`, `anthropic`, `openai-compatible`, and
+`fake`). Multi-judge runs require at least two distinct model families and
 report:
 
-- **Win rates** (`candidate_win_rate_tie_half`, `candidate_outright_win_rate`,
-  `baseline_outright_win_rate`, `tie_rate`) with **95% non-parametric bootstrap
-  confidence intervals** (`n_resamples = 2000`).
-- **Position-bias rate** and order-consistency rate (overall and per-judge).
-- **Inter-judge agreement** (pairwise raw agreement, non-tie directional
-  agreement, **Cohen's kappa**, and multi-rater **Fleiss' kappa**).
+- win rates (`candidate_win_rate_tie_half`, `candidate_outright_win_rate`,
+  `baseline_outright_win_rate`, `tie_rate`) with 95% non-parametric bootstrap
+  confidence intervals (`n_resamples = 2000`);
+- position-bias and order-consistency rates, overall and per judge;
+- inter-judge agreement: pairwise raw agreement, non-tie directional
+  agreement, Cohen's kappa, and multi-rater Fleiss' kappa.
 
-## Live evaluation & generation adapter (`ai run`)
+### Live runs
 
-API keys are read from environment variables only and never printed or logged.
-Check key status with `ai keys ls` or `python3 evals/prose_judge.py check-keys`,
-and run live calls via `ai run`:
+Check key status with `python3 evals/prose_judge.py check-keys` (or
+`ai keys ls`), then:
 
 ```sh
 # Generate candidate outputs for two prompt variants end-to-end:
@@ -376,17 +223,17 @@ ai run OLLAMA_API_KEY -- python3 evals/prose_judge.py judge \
   --live --limit 5 --out evals/results/prose_judge_live_ollama_smoke.json
 ```
 
-You can also compare saved candidate files directly via
-`--baseline /path/to/base.json --candidate /path/to/cand.json` or compare two
-prompt variants from `evals/prose_judge/prompt_variants.json` in one step with
+To compare saved candidate files, pass
+`--baseline /path/to/base.json --candidate /path/to/cand.json`. To compare two
+prompt variants from `evals/prose_judge/prompt_variants.json` in one step, pass
 `--variant-a compact_baseline --variant-b spindle_full_context`.
 
-### Rust packet generation bridge & multi-seed release gate G
+### Rust packet generation and the multi-seed gate G
 
-To evaluate internal Rust `DraftingPacketV1` / `PlainTextDraftArtifactV1`
-generation against the frozen legacy prompt under the same calibrated tokenizer
-and native Ollama `/api/chat` context/sampling policy across multiple generation
-seeds (`101,202,303`):
+This compares internal Rust `DraftingPacketV1` and `PlainTextDraftArtifactV1`
+generation with the frozen legacy prompt, under the same calibrated tokenizer
+and native Ollama `/api/chat` context and sampling policy, across generation
+seeds `101,202,303`:
 
 ```sh
 cargo build -p spindle-adapters --bin spindle-tokenizer -p spindle-mcp
@@ -417,10 +264,10 @@ python3 evals/continuity_recall.py \
   --output /tmp/spindle-g/continuity_recall_with_accepted_prose.json
 ```
 
-## Human calibration (~100 pairs)
+### Human calibration
 
-`prose_judge.py` reuses and extends `serial_fiction.py blind` (`--pairwise`) so
-an operator can blind and label ~100 pairs without seeing condition names,
+`prose_judge.py` reuses and extends `serial_fiction.py blind` (`--pairwise`),
+so you can blind and label about 100 pairs without seeing condition names,
 prompt variants, or model identities:
 
 ```sh
@@ -432,16 +279,17 @@ python3 evals/prose_judge.py calibrate \
   --judge-results evals/results/prose_judge_offline_baseline.json
 ```
 
-`calibrate` reports raw agreement, non-tie directional agreement, Cohen's kappa
-between each judge (and panel consensus) and the human rater, the 3×3 confusion
-matrix, and candidate/tie preference drift relative to human labels.
+`calibrate` reports raw agreement, non-tie directional agreement, Cohen's
+kappa between each judge (and the panel consensus) and the human rater, the
+3×3 confusion matrix, and candidate and tie preference drift against the human
+labels.
 
-### Offline critic-quality replay (`evals/critic_quality.py`)
+### Critic replay
 
-`evals/critic_quality.py replay` replays the `critique_v1` critic, prior-draft
-revision, and internal acceptance judge over saved `PlainTextDraftArtifactV1`
-initial drafts from an earlier G loop run (without redrafting or running the
-full 3-family judge panel):
+`evals/critic_quality.py replay` replays the `critique_v1` critic, the
+prior-draft revision, and the internal acceptance judge over saved
+`PlainTextDraftArtifactV1` first drafts from an earlier gate G loop run,
+without redrafting or running the full three-family judge panel:
 
 ```sh
 python3 evals/critic_quality.py replay \
@@ -452,17 +300,156 @@ python3 evals/critic_quality.py replay \
   --out evals/results/drafting_critic_quality.json
 ```
 
-## What this kit does and does not establish
+### What the prose judge does and doesn't establish
 
-- **What it establishes:** reproducible pairwise comparisons between two drafting
-  configurations or saved candidate sets across 30 structured scene briefs,
-  explicit accounting for presentation-order position bias via swapped-order
-  double judging, inter-judge agreement across distinct model families, and
-  quantified judge-human alignment when paired with a blinded human calibration
-  set.
-- **What it does NOT establish:** LLM judges are automated proxies with known
-  failure modes (surface fluency bias, length sensitivity, and blind spots on
-  long-horizon structural payoff). Uncalibrated LLM-judge win rates do not prove
-  human reader preference or publication-grade novel quality across a full book.
-  Use blinded human calibration ratings before treating proxy win-rate gains as
-  validated story-quality improvements.
+It establishes reproducible pairwise comparisons between two drafting
+configurations or saved candidate sets across 30 structured briefs, with
+position bias accounted for by swapped-order judging, agreement measured
+across distinct model families, and judge-human alignment quantified when
+paired with a blinded human calibration set.
+
+It does not establish reader preference. Model judges are automated proxies
+with known failure modes: surface fluency bias, length sensitivity, and blind
+spots on long-range structural payoff. Uncalibrated win rates don't prove human
+preference or publication-grade quality across a whole book. Use blinded human
+calibration before treating proxy gains as real story-quality improvements.
+
+## Plan judge
+
+`evals/plan_judge.py` evaluates planning intent rather than prose, over a
+fixed 30-brief suite: 10 new-book briefs, 10 chapter-horizon continuations, and
+10 mid-book replans or amendments. They span single and rotating POV,
+standalone, series, and serial modes, and deliberate constraint conflicts.
+
+| Layer | What it checks |
+|---|---|
+| 1. Hard gates | `schema_validity_rate`, `entity_ref_integrity`, `causality_connectivity`, `promise_coverage`, `constraint_compliance`, and `idempotent_apply`. A plan isn't release-eligible while any gate fails |
+| 2. Pairwise rubric | Blinded, with two independent judge families, swapped presentation order, per-brief bootstrap confidence intervals, position-bias reporting, and a 20-pair calibration pilot |
+
+```sh
+python3 evals/plan_judge.py self-test
+python3 evals/plan_judge.py gate
+python3 evals/plan_judge.py judge
+python3 evals/plan_judge.py calibrate
+python3 evals/plan_judge.py report
+```
+
+| Command | Exits non-zero when |
+|---|---|
+| `gate` | A hard gate fails |
+| `judge` | The release gate isn't met: candidate wins excluding ties of at least 60%, a 95% interval lower bound above 50%, and no contract-fidelity regression |
+| `calibrate` | Judge-human agreement is below 70% |
+| `report` | Any of the three above fails |
+
+To judge real plans, pass `--plans` with a
+`{brief_id: {baseline: plan, candidate: plan}}` JSON mapping. For a live run,
+add `--live` under `ai run OLLAMA_API_KEY -- ...`, and record model IDs, usage,
+and elapsed time.
+
+> [!WARNING]
+> The offline judges are deterministic fixtures. They prove the evaluation
+> plumbing, not literary quality, and the checked-in calibration labels are
+> synthetic. Replace them with blinded author labels before claiming
+> judge-human agreement.
+
+The disposable release smoke test lives in the MCP integration suite as
+`phase_f_disposable_smoke_blank_project_to_scene_one_one_draft`. It creates a
+temporary workspace, stages a contract without writing a project, gets human
+root acceptance, explicitly delegates chapter and scene detail, reads a real
+readiness report, starts a bounded authoring run, and saves and commits scene
+1.1 through the MCP tools. Its fixture prose proves wiring only.
+
+## Serial-fiction comparison
+
+Twelve original synthetic cases compare three conditions: compact context,
+Spindle's real context packet, and the full draft, review, and revision
+workflow. The long case grows to 200 chapter summaries across two books; that
+tests synopsis retention and doesn't substitute for a real 200-chapter
+manuscript. The cases cover delayed and reopened promises, historical
+knowledge, world-rule costs, voice, quiet endings, retcons, hiatus recovery,
+and revision.
+
+The script calls no writing model and supplies no human ratings. `collect`
+creates new `EVAL …` projects and captures context through real MCP calls, so
+use a disposable workspace to keep fixtures out of your books.
+
+### Collect and prepare
+
+Start a second Spindle server with an empty model config and a fresh data
+directory. In one terminal, with your local build:
+
+```sh
+mkdir -p /tmp/spindle-eval-workspace
+printf '' > /tmp/spindle-eval-workspace/config.toml
+SPINDLE_DATA_DIR=/tmp/spindle-eval-workspace \
+SPINDLE_CONFIG=/tmp/spindle-eval-workspace/config.toml \
+SPINDLE_HTTP_ADDR=127.0.0.1:8940 target/debug/spindle-mcp
+```
+
+In another terminal, from this repository:
+
+```sh
+python3 evals/serial_fiction.py self-test
+python3 evals/serial_fiction.py collect --server http://127.0.0.1:8940/mcp --out /tmp/serial-captures
+python3 evals/serial_fiction.py prepare --captures /tmp/serial-captures/captures.json --out /tmp/serial-requests
+```
+
+`collect` uses only setup and read tools. Keep the captures: they hold the
+exact requests, responses, and a case hash. An interrupted collection keeps
+the captures it finished; use a new output directory for a fresh one. It
+doesn't remove existing fixture projects.
+
+### Generate candidates
+
+Generate all 36 requests in `requests.json` with the agent or model you are
+comparing. The full-workflow condition needs your intended draft and review
+model configuration. Copy `candidate-template.json` to a candidate file and
+fill in each prose, model and version, and usage field.
+
+- Keep the model version, output length, temperature and seed (where
+  supported), and creative instructions the same across conditions, and
+  record them with the results.
+- The full workflow gets one revision. Record the review and revision costs as
+  well as the final generation.
+- If any call's token count is unknown, set the candidate's total to null
+  instead of summing an incomplete total. Calls a host agent makes outside
+  Spindle need the host's own usage records, because `get_model_usage` can't
+  see them.
+
+The compact condition gets only the last three earlier summaries and the
+contract; the context condition gets the captured packet. This compares the
+value of context, so input sizes differ on purpose. The full workflow uses the
+fixture's project and the existing scene-writer tools. Use fresh fixture
+projects for each run so earlier candidates can't contaminate it, and never
+release evaluation chapters.
+
+### Blind and rate
+
+```sh
+python3 evals/serial_fiction.py blind --candidates /tmp/candidates.json --out /tmp/blind-review --seed 20260905
+```
+
+Give the reviewer only `reviewer-packet.json` and `ratings.json`, and keep
+`private-key.json` private until the ratings are final. The reviewer packet
+leaves out condition labels, model identities, and token figures. A fixed seed
+balances the A, B, and C positions across the 12 cases reproducibly. Prose can
+still give away stylistic clues, so blinding doesn't guarantee anonymity.
+
+For each case, `preferred` is one label, several tied labels, or `[]` for no
+judgment. Rate each passage's voice and engagement from 1 to 5, count concrete
+continuity errors against the supplied checklist, and record the real minutes
+spent revising a passage if you edit it. Leave unmeasured fields null; a zero
+is a measured zero. Use human readers for claims about human preference, and
+identify a model critic as a model critic in the record.
+
+### Score
+
+```sh
+python3 evals/serial_fiction.py score --key /tmp/blind-review/private-key.json --ratings /tmp/blind-review/ratings.json
+```
+
+The report gives outright wins, tied top choices, fractional preference
+credit, rated counts, separate craft and effort means, and known and unknown
+usage. It reports missing judgments and never ranks an unjudged experiment as
+a win. Twelve cases are a screening set: before changing your production
+workflow, repeat on several real arcs and have the author judge the results.
