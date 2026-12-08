@@ -9105,7 +9105,7 @@ pub struct AuthoringStartRunInput {
     /// Optional editorial directives carried into the run.
     #[serde(default)]
     pub editorial_directives: Option<Vec<String>>,
-    /// Execution mode (`hybrid` for host drafting or `agent` for routed offload).
+    /// Not stored on the run; pass `mode` to each `authoring_execute_next` call.
     #[serde(default)]
     pub mode: Option<AuthoringMode>,
     /// Canon-mining policy (`disabled` or `propose_all` to stage canon deltas per scene).
