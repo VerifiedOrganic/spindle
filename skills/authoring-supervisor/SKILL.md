@@ -27,8 +27,7 @@ You coordinate structured multi-chapter authoring runs safely, keeping SQLite ru
    - If `ready_to_draft` is `false`, report `missing_requirements`. Fix missing scene `location_id` or `content_rating` fields in the chapter plan via `plan_chapter` (`get_chapter_briefing` to inspect).
    - If the book tracks in-world time, ensure the calendar is configured via `set_project_calendar`.
 3. **Start the run (`authoring_start_run`)**:
-   - Launch with `authoring_start_run` using supported execution mode and policy values:
-     - `mode`: `"hybrid"` (default; host assistant drafts non-explicit scenes) or `"agent"` (route-offloaded drafting).
+   - Launch with `authoring_start_run` using supported policy values. The run does not store a drafting `mode`; choose `hybrid` or `agent` on each `authoring_execute_next` call (Step 2).
      - `draft_mode`: `"legacy_json"` (default structured JSON package) or `"decoupled_prose"` (Pass-1 raw prose via Director's Card + Pass-2 rating-cleared structured continuity extraction).
      - `checkpoint_policy`: `"manual"` (default 4-step operator flow), `"auto_advisory"` (self-clears when deep check has nothing at or above `warning`), or `"auto_strict"` (self-clears only on zero findings and `anti_slop.hard_count == 0`).
      - `mining_policy`: `"disabled"` (default) or `"propose_all"` (stages canon deltas after each committed scene).
