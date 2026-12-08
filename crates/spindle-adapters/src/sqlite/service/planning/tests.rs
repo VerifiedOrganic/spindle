@@ -2938,7 +2938,7 @@ agent = "budget-agent"
             allow_review_backend: None,
             rating_ceiling: None,
             budget: Some(PlanningBudget {
-                max_output_tokens: 500,
+                max_output_tokens: Some(500),
                 max_output_tokens_per_call: 2000,
                 ..PlanningBudget::default()
             }),
@@ -2982,10 +2982,10 @@ agent = "budget-agent"
 
     // 3. Call 1 with external prices configured -> EstimatedFromConfiguredPrices
     let priced_budget = PlanningBudget {
-        max_model_calls: 3,
-        max_input_tokens: 48_000,
-        max_output_tokens: 24_000,
-        max_total_tokens: 72_000,
+        max_model_calls: Some(3),
+        max_input_tokens: Some(48_000),
+        max_output_tokens: Some(24_000),
+        max_total_tokens: Some(72_000),
         max_output_tokens_per_call: 2_000,
         max_cost_usd: Some(10.0),
         input_cost_per_million_usd: Some(10.0),
@@ -3017,7 +3017,7 @@ agent = "budget-agent"
 
     // 4. Call 2 omits provider usage -> UnknownMissingProviderUsage and None cost
     let unpriced_budget = PlanningBudget {
-        max_model_calls: 3,
+        max_model_calls: Some(3),
         ..PlanningBudget::default()
     };
     let c2 = svc
@@ -3485,10 +3485,10 @@ agent = "tight-usd-agent"
         .await
         .unwrap();
     let tight_repair_budget = PlanningBudget {
-        max_model_calls: 6,
-        max_input_tokens: 48_000,
-        max_output_tokens: 24_000,
-        max_total_tokens: 72_000,
+        max_model_calls: Some(6),
+        max_input_tokens: Some(48_000),
+        max_output_tokens: Some(24_000),
+        max_total_tokens: Some(72_000),
         max_output_tokens_per_call: 1_000,
         max_cost_usd: Some(1.50),
         input_cost_per_million_usd: Some(10.0),
@@ -3543,10 +3543,10 @@ agent = "tight-usd-agent"
         .await
         .unwrap();
     let multi_budget = PlanningBudget {
-        max_model_calls: 6,
-        max_input_tokens: 48_000,
-        max_output_tokens: 24_000,
-        max_total_tokens: 72_000,
+        max_model_calls: Some(6),
+        max_input_tokens: Some(48_000),
+        max_output_tokens: Some(24_000),
+        max_total_tokens: Some(72_000),
         max_output_tokens_per_call: 1_000,
         max_cost_usd: Some(2.20),
         input_cost_per_million_usd: Some(10.0),
@@ -3807,7 +3807,7 @@ agent = "concurrent-agent"
         .await
         .unwrap();
     let cap1_budget = PlanningBudget {
-        max_model_calls: 1,
+        max_model_calls: Some(1),
         ..PlanningBudget::default()
     };
     let c1_a = AdvancePlanningInput {
@@ -3858,7 +3858,7 @@ agent = "concurrent-agent"
         .await
         .unwrap();
     let cap2_budget = PlanningBudget {
-        max_model_calls: 2,
+        max_model_calls: Some(2),
         ..PlanningBudget::default()
     };
     let c2_a = AdvancePlanningInput {
@@ -4394,7 +4394,7 @@ agent = "tx-guard-agent"
         allow_review_backend: None,
         rating_ceiling: None,
         budget: Some(PlanningBudget {
-            max_model_calls: 1,
+            max_model_calls: Some(1),
             ..PlanningBudget::default()
         }),
         host_submission: None,
@@ -8437,7 +8437,10 @@ max_tokens = 4096
         .await
         .unwrap();
     let initial_calls = s.budget.max_model_calls;
-    assert_eq!(initial_calls, 24);
+    assert_eq!(initial_calls, None);
+    assert_eq!(s.budget.max_input_tokens, None);
+    assert_eq!(s.budget.max_output_tokens, None);
+    assert_eq!(s.budget.max_total_tokens, None);
     assert_eq!(s.budget.max_output_tokens_per_call, 8_192);
 
     let first = svc
@@ -8469,7 +8472,7 @@ max_tokens = 4096
             allow_review_backend: None,
             rating_ceiling: None,
             budget: Some(PlanningBudget {
-                max_model_calls: 1,
+                max_model_calls: Some(1),
                 ..PlanningBudget::default()
             }),
             host_submission: None,
@@ -8478,7 +8481,7 @@ max_tokens = 4096
         .await
         .unwrap();
     assert_eq!(exhausted.outcome, PlanningSessionOutcome::BudgetExhausted);
-    assert_eq!(exhausted.budget.max_model_calls, initial_calls);
+    assert_eq!(exhausted.budget.max_model_calls, None);
     assert!(
         exhausted
             .message
@@ -8835,4 +8838,529 @@ max_tokens = 4096
     assert_eq!(r1["response_format"], json!({"type": "json_object"}));
     assert!(r2.get("response_format").is_none());
     assert_eq!(handle.join().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn predispatch_budget_exhausted_does_not_lock_retry_key_and_clearing_budget_succeeds() {
+    use serde_json::json;
+
+    let contract_json = json!({
+        "schema_version": 1,
+        "level": "contract",
+        "rationale": "Retry-key clearance regression test.",
+        "operations": [{
+            "output_ref": "contract:project",
+            "operation": {
+                "operation": "create_project",
+                "input": {
+                    "name": "Unstuck Harbor",
+                    "project_type": "novel",
+                    "genre": "mystery",
+                    "reader_contract": {"promise": "Clear retry locks", "style_notes": [], "boundaries": []}
+                }
+            }
+        }]
+    });
+    let (endpoint, _captured, handle) = spawn_planning_http_server(vec![
+        (
+            200,
+            json!({"choices": [{"message": {"content": contract_json.to_string()}}], "usage": {"prompt_tokens": 120, "completion_tokens": 90}}),
+        ),
+        (
+            200,
+            json!({"choices": [{"message": {"content": contract_json.to_string()}}], "usage": {"prompt_tokens": 120, "completion_tokens": 90}}),
+        ),
+    ]);
+    let (_tmp, svc) = service_with_toml(&format!(
+        r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "retry-agent"
+name = "Retry Agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "glm-test"
+ratings = ["general", "teen", "mature"]
+
+[[routing]]
+route = "plan"
+agent = "retry-agent"
+"#
+    ))
+    .await;
+
+    // 1. Pre-dispatch BudgetExhausted must NOT lock the retry_key.
+    let s1 = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Pre-dispatch budget exhaustion retry_key clearance.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let blocked = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s1.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::Contract),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: Some(PlanningBudget {
+                max_input_tokens: Some(10),
+                ..PlanningBudget::default()
+            }),
+            host_submission: None,
+            retry_key: Some("chapter-retry-1".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(blocked.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert!(blocked.generation_receipt.is_none());
+
+    // Retrying with the SAME retry_key and budget={} clears caps and succeeds.
+    let cleared_budget: PlanningBudget = serde_json::from_value(json!({})).unwrap();
+    let recovered = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s1.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::Contract),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: Some(cleared_budget),
+            host_submission: None,
+            retry_key: Some("chapter-retry-1".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovered.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(recovered.budget.max_input_tokens, None);
+    let persisted = svc.get_planning_session(&s1.id).await.unwrap();
+    assert_eq!(persisted.budget.max_input_tokens, None);
+
+    // Reusing the SAME retry_key AFTER a real Staged attempt still replays idempotently
+    // without another HTTP call, and includes a clear replay message.
+    let replayed = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s1.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::Contract),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("chapter-retry-1".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(replayed.attempt_id, recovered.attempt_id);
+    assert!(
+        replayed
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Replayed cached attempt"),
+        "replayed message must identify cached replay: {:?}",
+        replayed.message
+    );
+
+    // 2. A legacy v0.4.2/v0.4.3 pre-dispatch BudgetExhausted row with a locked retry_key
+    // in SQLite must automatically release its lock when retried with the same retry_key.
+    let s2 = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Legacy locked pre-dispatch retry_key release.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let legacy_attempt_id = "planning_generation_attempt:legacy_stuck_001".to_string();
+    let legacy_report = PlanningAdvanceReport {
+        attempt_id: legacy_attempt_id.clone(),
+        session_id: s2.id.clone(),
+        level: PlanningLevel::Contract,
+        retry_key: Some("legacy-stuck-key".into()),
+        outcome: PlanningSessionOutcome::BudgetExhausted,
+        proposal: None,
+        generation_receipt: None,
+        findings: Vec::new(),
+        author_questions: Vec::new(),
+        host_request: None,
+        route_problem: None,
+        usage: s2.usage.clone(),
+        budget: PlanningBudget {
+            max_model_calls: Some(12),
+            max_input_tokens: Some(120_000),
+            max_output_tokens: Some(24_000),
+            max_total_tokens: Some(144_000),
+            max_output_tokens_per_call: 2_000,
+            max_cost_usd: None,
+            input_cost_per_million_usd: None,
+            output_cost_per_million_usd: None,
+        },
+        message: Some("session-wide input token ceiling exceeded".into()),
+        created_at: 1,
+    };
+    let legacy_session_id = s2.id.clone();
+    let legacy_json = serde_json::to_string(&legacy_report).unwrap();
+    svc.repository
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO planning_generation_attempt(id,session_id,level,retry_key,outcome,proposal_id,claim_token,lease_expires_at,data,created_at) VALUES(?1,?2,'contract','legacy-stuck-key','budget_exhausted',NULL,NULL,NULL,?3,1)",
+                rusqlite::params![legacy_attempt_id, legacy_session_id, legacy_json],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let unstuck = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s2.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::Contract),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: Some(PlanningBudget::default()),
+            host_submission: None,
+            retry_key: Some("legacy-stuck-key".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(unstuck.outcome, PlanningSessionOutcome::Staged);
+    assert_ne!(
+        unstuck.attempt_id,
+        "planning_generation_attempt:legacy_stuck_001"
+    );
+    assert_eq!(handle.join().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn predispatch_needs_route_does_not_lock_retry_key() {
+    use serde_json::json;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("needs_route_retry.db"))
+        .await
+        .unwrap();
+    let router = crate::ai::ModelRouter::local_only();
+    let repo = Repository::with_model_router(pool, tmp.path().join("data"), router.clone());
+    let svc = SqliteSpindleService::new(repo);
+
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "NeedsRoute retry_key clearance.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let needs_route = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::Contract),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("route-retry-1".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(needs_route.outcome, PlanningSessionOutcome::NeedsRoute);
+    assert!(needs_route.generation_receipt.is_none());
+
+    let contract_json = json!({
+        "schema_version": 1,
+        "level": "contract",
+        "rationale": "Route configured retry test.",
+        "operations": [{
+            "output_ref": "contract:project",
+            "operation": {
+                "operation": "create_project",
+                "input": {
+                    "name": "Routed Harbor",
+                    "project_type": "novel",
+                    "genre": "mystery",
+                    "reader_contract": {"promise": "Recover after route added", "style_notes": [], "boundaries": []}
+                }
+            }
+        }]
+    });
+    let (endpoint, _captured, handle) = spawn_planning_http_server(vec![(
+        200,
+        json!({"choices": [{"message": {"content": contract_json.to_string()}}], "usage": {"prompt_tokens": 110, "completion_tokens": 80}}),
+    )]);
+    let config_path = tmp.path().join("spindle.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "route-agent"
+name = "Route Agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "glm-test"
+ratings = ["general", "teen", "mature"]
+
+[[routing]]
+route = "plan"
+agent = "route-agent"
+"#
+        ),
+    )
+    .unwrap();
+    router
+        .configure(Some(&config_path.display().to_string()))
+        .unwrap();
+
+    let recovered = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s.id.clone(),
+            scope: None,
+            level: Some(PlanningLevel::Contract),
+            parents: None,
+            target_range: None,
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("route-retry-1".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovered.outcome, PlanningSessionOutcome::Staged);
+    assert_ne!(recovered.attempt_id, needs_route.attempt_id);
+    assert_eq!(handle.join().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn routed_prompt_compacts_applied_older_ancestors_and_deduplicates_schedules() {
+    use serde_json::json;
+
+    let chapter_payload = json!({
+        "schema_version": 1,
+        "level": "chapter",
+        "rationale": "Single-chapter plan for prompt deduplication verification.",
+        "operations": [
+            {
+                "output_ref": "chapter:1",
+                "operation": {
+                    "operation": "create_chapter",
+                    "input": {
+                        "book_id": {"kind": "proposal_ref", "value": "project:root:book"},
+                        "book_number": 1,
+                        "chapter_number": 1,
+                        "title": "Harbor Arrival"
+                    }
+                }
+            },
+            {
+                "output_ref": "outline:chapter:1",
+                "operation": {
+                    "operation": "set_chapter_outline",
+                    "input": {
+                        "entity_id": {"kind": "proposal_ref", "value": "chapter:1"},
+                        "book_number": 1,
+                        "chapter_number": 1,
+                        "content": "Ada arrives at the quay and finds the forged seal.",
+                        "beats": [{"order": 1, "summary": "Inspect ledger", "status": "planned"}]
+                    }
+                }
+            }
+        ]
+    });
+    let (endpoint, captured, handle) = spawn_planning_http_server(vec![(
+        200,
+        json!({
+            "choices": [{"message": {"content": chapter_payload.to_string()}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 400, "completion_tokens": 180}
+        }),
+    )]);
+    let (_tmp, svc) = service_with_toml(&format!(
+        r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "outline-agent"
+name = "Outline Agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "outline-v1"
+ratings = ["general", "teen", "mature"]
+
+[[routing]]
+route = "outline"
+agent = "outline-agent"
+"#
+    ))
+    .await;
+
+    let (s, root) = accepted_root(&svc).await;
+    let cast = bundle(
+        &svc,
+        &s,
+        PlanningLevel::CastWorld,
+        &[&root],
+        vec![
+            planned(
+                "cast:ada",
+                "create_character",
+                json!({
+                    "name": "Ada",
+                    "summary": "Harbor archivist",
+                    "role": "protagonist",
+                    "aliases": ["UNIQUE_CASTWORLD_ALIAS_MARKER"]
+                }),
+            ),
+            planned(
+                "place:harbor",
+                "create_location",
+                json!({"name": "Harbor", "kind": "city", "summary": "A tidal port"}),
+            ),
+        ],
+    )
+    .await;
+    accept(&svc, &s, &cast).await;
+
+    let mut arc_stage = artifact(&s, "unused");
+    arc_stage.level = PlanningLevel::SeriesArc;
+    arc_stage.parents = BTreeMap::from([(cast.id.clone(), cast.payload_hash.clone())]);
+    arc_stage.operations = vec![planned(
+        "theme:trust",
+        "create_theme",
+        json!({"theme_statement": "Trust requires risk", "thesis_antithesis": "Safety vs trust"}),
+    )];
+    arc_stage.schedule = PlanningSchedule {
+        intensity_targets: vec![PlannedIntensity {
+            book_number: 1,
+            chapter_number: 1,
+            target_intensity: 0.45,
+            recovery_beat: false,
+            note: Some("UNIQUE_SERIES_ARC_INTENSITY_NOTE".into()),
+        }],
+        ..PlanningSchedule::default()
+    };
+    let arc = svc.stage_planning(arc_stage).await.unwrap();
+    accept(&svc, &s, &arc).await;
+
+    let mut book_stage = artifact(&s, "unused");
+    book_stage.level = PlanningLevel::Book;
+    book_stage.parents = BTreeMap::from([
+        (root.id.clone(), root.payload_hash.clone()),
+        (arc.id.clone(), arc.payload_hash.clone()),
+    ]);
+    book_stage.operations = vec![planned(
+        "outline:book",
+        "set_book_outline",
+        json!({
+            "book_id": reference("project:root:book"),
+            "book_number": 1,
+            "content": "UNIQUE_BOOK_OUTLINE_CONTENT: Ada uncovers the forged seal."
+        }),
+    )];
+    book_stage.schedule = PlanningSchedule {
+        intensity_targets: vec![PlannedIntensity {
+            book_number: 1,
+            chapter_number: 1,
+            target_intensity: 0.55,
+            recovery_beat: false,
+            note: Some("UNIQUE_BOOK_INTENSITY_NOTE".into()),
+        }],
+        ..PlanningSchedule::default()
+    };
+    let book = svc.stage_planning(book_stage).await.unwrap();
+    accept(&svc, &s, &book).await;
+
+    let report = svc
+        .advance_planning(AdvancePlanningInput {
+            session_id: s.id.clone(),
+            scope: s.scope.clone(),
+            level: Some(PlanningLevel::Chapter),
+            parents: None,
+            target_range: Some(PlanningTargetRange {
+                book_number: 1,
+                chapter_start: 1,
+                chapter_end: 1,
+                scenes_per_chapter: 1,
+            }),
+            allow_review_backend: None,
+            rating_ceiling: None,
+            budget: None,
+            host_submission: None,
+            retry_key: Some("chapter-dedup-prompt".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        report.outcome,
+        PlanningSessionOutcome::Staged,
+        "{:?}",
+        report.findings
+    );
+    assert_eq!(handle.join().unwrap(), 1);
+
+    let raw_req = captured.lock().unwrap()[0].clone();
+    let req_json: serde_json::Value = serde_json::from_str(&raw_req).expect("request JSON");
+    let req_body = req_json["messages"][1]["content"]
+        .as_str()
+        .expect("user prompt content")
+        .to_string();
+    assert!(
+        req_body.contains("calls=unlimited, input_tokens=unlimited, output_tokens=unlimited, total_tokens=unlimited, max_output_tokens_per_call=8192"),
+        "routed prompt must render unlimited budget ceilings: {req_body}"
+    );
+    let parents_start = req_body
+        .find("accepted_and_staged_parents:\n")
+        .expect("parents section");
+    let parents_end = req_body
+        .find("\nallowed_proposal_refs:\n")
+        .expect("refs section");
+    let parents_section = &req_body[parents_start..parents_end];
+    assert!(
+        parents_section.contains(r#""records_in_scope_digest":true"#),
+        "older applied ancestors must be compacted when already in scope digest: {parents_section}"
+    );
+    assert!(
+        !parents_section.contains("UNIQUE_CASTWORLD_ALIAS_MARKER"),
+        "compacted applied CastWorld ancestor must not dump full character fields: {parents_section}"
+    );
+    assert!(
+        parents_section.contains("UNIQUE_BOOK_OUTLINE_CONTENT"),
+        "immediate parent Book must retain its full outline operation: {parents_section}"
+    );
+    assert!(
+        !parents_section.contains(r#""schedule":"#)
+            && !parents_section.contains("UNIQUE_SERIES_ARC_INTENSITY_NOTE")
+            && !parents_section.contains("UNIQUE_BOOK_INTENSITY_NOTE"),
+        "accepted_and_staged_parents must not duplicate schedules rendered in shared_schedule_context: {parents_section}"
+    );
+
+    let sched_start = req_body
+        .find("shared_schedule_context:\n")
+        .expect("schedule context section");
+    let sched_end = req_body
+        .find("\nexample_shape:\n")
+        .expect("example section");
+    let sched_section = &req_body[sched_start..sched_end];
+    assert!(
+        sched_section.contains("UNIQUE_SERIES_ARC_INTENSITY_NOTE")
+            && sched_section.contains("UNIQUE_BOOK_INTENSITY_NOTE"),
+        "shared_schedule_context must retain all ancestor schedules: {sched_section}"
+    );
 }

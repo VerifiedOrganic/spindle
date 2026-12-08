@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.4 — 2026-12-08
+
+### Fixed
+
+- **Opt-in planning session ceilings:** Made `PlanningBudget` session caps
+  (`max_model_calls`, `max_input_tokens`, `max_output_tokens`,
+  `max_total_tokens`) optional and unlimited (`None`) by default while
+  keeping `max_output_tokens_per_call` (default `8,192`, tolerant of
+  omitted or explicit `null` values) and full session usage/cost telemetry.
+  Existing sessions with persisted caps deserialize cleanly and can clear
+  them by passing `budget: {}`.
+- **Unstuck `retry_key` on pre-dispatch failures:** Stopped locking or
+  replaying `retry_key` for pre-dispatch `BudgetExhausted` and `NeedsRoute`
+  outcomes where no model call ran (`generation_receipt == None`),
+  automatically released legacy pre-dispatch `retry_key` locks on retry,
+  and annotated genuine cached replays with an explicit replay message.
+- **Routed prompt ancestor & schedule deduplication:** Compacted
+  already-applied non-immediate ancestors in `PromptMode::Routed` (whose
+  records are already materialized in `scoped_existing_record_digest`)
+  while preserving full immediate-parent context, removed duplicate
+  `schedule` serialization between `accepted_and_staged_parents` and
+  `shared_schedule_context`, bounded routed `revision_feedback`, and
+  rendered unset session ceilings as `unlimited`.
+
 ## 0.4.3 — 2026-12-07
 
 ### Fixed
