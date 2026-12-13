@@ -1,6 +1,7 @@
 use super::*;
 use spindle_core::canon::*;
 use spindle_core::models::RestoreSavePointInput;
+use spindle_core::subject::{Subject, SubjectTable};
 
 fn resolved(id: &str) -> ClaimEntity {
     ClaimEntity::Resolved { id: id.into() }
@@ -4217,6 +4218,65 @@ async fn restore_promise_save_point(
         .await
         .unwrap();
     assert_eq!(restored.status, "restored");
+}
+
+async fn rewind_promise_projection_status(
+    svc: &SqliteSpindleService,
+    project: &CreateProjectOutput,
+    promise_id: &str,
+) -> String {
+    use spindle_core::subject_snapshot::SubjectKindSpecific;
+
+    let subject = Subject::new(SubjectTable::NarrativePromise, promise_id).unwrap();
+    let view = svc
+        .repository()
+        .get_canon_projected_subject_snapshot(
+            &project.project_id,
+            &project.branch_id,
+            &subject,
+            None,
+        )
+        .await
+        .unwrap();
+    match view.kind_specific() {
+        SubjectKindSpecific::NarrativePromise(promise) => promise.status.clone(),
+        other => panic!("unexpected projection {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn promise_rewind_compatibility_respects_the_typed_decision_tier() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise_id) = promise_rewind_fixture(&svc, "Promise tier").await;
+    record_rewind_promise_status(&svc, &promise_id, "reinforced", 2, None).await;
+    record_rewind_promise_status(&svc, &promise_id, "abandoned", 3, None).await;
+
+    for after_backfill in [false, true] {
+        if after_backfill {
+            svc.backfill_project_canon(&project.project_id)
+                .await
+                .unwrap();
+        }
+        let ratified = svc
+            .canon_state_at(
+                &project.project_id,
+                &project.branch_id,
+                CanonCursorV1::unbounded(),
+                CanonTier::Ratified,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ratified.open_threads[&promise_id].status,
+            PromiseThreadStatus::Reinforced
+        );
+        assert_eq!(
+            rewind_promise_projection_status(&svc, &project, &promise_id).await,
+            "reinforced",
+            "after backfill = {after_backfill}"
+        );
+    }
 }
 
 #[tokio::test]
