@@ -27,6 +27,14 @@ impl ReaderHttpFixture {
     }
 
     pub async fn start() -> Self {
+        Self::start_with_response(|_| None).await
+    }
+
+    /// Override the response for selected chapter prose; `None` uses the default fixture.
+    pub async fn start_with_response(
+        respond: impl Fn(&str) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
+        let respond = Arc::new(respond);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -35,8 +43,9 @@ impl ReaderHttpFixture {
             async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let requests = Arc::clone(&requests);
+                    let respond = Arc::clone(&respond);
                     tokio::spawn(async move {
-                        let _ = serve_reader(stream, &requests).await;
+                        let _ = serve_reader(stream, &requests, respond.as_ref()).await;
                     });
                 }
             }
@@ -76,7 +85,11 @@ agent = "inline-reader-fixture"
     }
 }
 
-async fn serve_reader(stream: TcpStream, requests: &Mutex<Vec<Value>>) -> anyhow::Result<()> {
+async fn serve_reader(
+    stream: TcpStream,
+    requests: &Mutex<Vec<Value>>,
+    respond: &impl Fn(&str) -> Option<Value>,
+) -> anyhow::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut headers = String::new();
     let mut content_length = None;
@@ -98,7 +111,9 @@ async fn serve_reader(stream: TcpStream, requests: &Mutex<Vec<Value>>) -> anyhow
     let chapter = prompt
         .split_once("\nNEXT CHAPTER (scenes in spine order):\n")
         .map_or("", |(_, chapter)| chapter);
-    let output = if chapter.contains("MOCK_READER_MALFORMED") {
+    let output = if let Some(response) = respond(chapter) {
+        response.to_string()
+    } else if chapter.contains("MOCK_READER_MALFORMED") {
         "unparseable fixture response".to_owned()
     } else if chapter.contains("MOCK_READER_NOTES_ECHO") {
         json!({

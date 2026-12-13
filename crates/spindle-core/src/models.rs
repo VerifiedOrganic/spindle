@@ -5090,6 +5090,12 @@ pub struct CheckpointReaderSimChapter {
     pub chapter: i32,
     /// `high` | `steady` | `dipping` | `unparsed` | `skipped`.
     pub engagement: String,
+    /// The simulated reader's stated decision, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ReaderDecision>,
+    /// The simulated reader's stated reason, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<String>,
     #[serde(default)]
     /// Concerns raised by the reader simulation.
     pub concerns: Vec<ReaderSimConcernEntry>,
@@ -9579,15 +9585,18 @@ pub struct AuthoringStatusCheckpoint {
     pub sampled_review_count: Option<usize>,
 }
 
-/// Compact per-chapter reader-simulation engagement summary (`high`, `steady`, `dipping`, `unparsed`, or `skipped`).
-// Surfaced on `authoring_status` (evolution §3.6, R3). Enums/ids only — the
-// reader's notes and concern text stay in the report artifact.
+/// Compact per-chapter reader-simulation engagement and decision for `authoring_status`.
+// Enums/ids only (evolution §3.6, R3). The reader's notes, reasons and concerns
+// stay in the report artifact.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ReaderSimEngagementSummary {
     /// Chapter number (1-based).
     pub chapter: i32,
     /// Engagement level (`high`, `steady`, `dipping`, `unparsed`, or `skipped`).
     pub engagement: String,
+    /// The simulated reader's stated decision, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ReaderDecision>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

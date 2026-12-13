@@ -7096,8 +7096,32 @@ async fn reader_sim_fixture(
     // explicit chapter at checkpoint time.
     swap_review_to: Option<&[&str]>,
 ) -> AutoCheckpointFixture {
+    let reader = spindle_adapters::ai::reader_test_support::ReaderHttpFixture::start().await;
+    reader_sim_fixture_with_reader(
+        checkpoint_policy,
+        chapters,
+        ch1_sentinel,
+        ch2_sentinel,
+        explicit,
+        review_ratings,
+        swap_review_to,
+        &reader,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reader_sim_fixture_with_reader(
+    checkpoint_policy: &str,
+    chapters: i32,
+    ch1_sentinel: &str,
+    ch2_sentinel: &str,
+    explicit: bool,
+    review_ratings: &[&str],
+    swap_review_to: Option<&[&str]>,
+    reader: &spindle_adapters::ai::reader_test_support::ReaderHttpFixture,
+) -> AutoCheckpointFixture {
     use crate::tools::{ToolRouter, ToolSerializationState};
-    use spindle_adapters::ai::reader_test_support::ReaderHttpFixture;
     use spindle_core::models::ConfigureAgentsInput;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
@@ -7110,7 +7134,6 @@ async fn reader_sim_fixture(
     // The draft fixture copies each chapter's sentinel into its prose. The
     // loopback reader uses the sentinel to answer over the real HTTP path.
     let script_path = universal_mock_agent_path();
-    let reader = ReaderHttpFixture::start().await;
     let reader_route = reader.route_config("reader_sim", "fixture-reader", review_ratings);
 
     let review_ratings_toml = review_ratings
@@ -7448,6 +7471,111 @@ async fn reader_sim_memory_flows_across_two_chapters() {
     assert_eq!(engagement.len(), 2);
     assert_eq!(engagement[0]["chapter"].as_i64(), Some(1));
     assert_eq!(engagement[0]["engagement"].as_str(), Some("steady"));
+    assert!(engagement[0].get("decision").is_none());
+    assert!(chs[0].get("decision").is_none());
+    assert!(chs[0].get("decision_reason").is_none());
+
+    auto_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_sim_checkpoint_preserves_decision_without_acting_on_it() {
+    use serde_json::json;
+    use spindle_adapters::ai::reader_test_support::ReaderHttpFixture;
+
+    const STOP_REASON: &str = "I stopped because the toll had no apparent cost.";
+    const UNKNOWN_REASON: &str = "I could not place the ferryman's last question.";
+    let reader = ReaderHttpFixture::start_with_response(|chapter| {
+        let (decision, reason) = if chapter.contains("MOCK_READER_STOP") {
+            ("stop", STOP_REASON)
+        } else if chapter.contains("MOCK_READER_UNKNOWN") {
+            ("undecided", UNKNOWN_REASON)
+        } else {
+            return None;
+        };
+        Some(json!({
+            "engagement": "steady",
+            "notes": "The ferryman asked for a toll.",
+            "concerns": [],
+            "reactions": {"decision": decision, "reason": reason, "observations": []}
+        }))
+    })
+    .await;
+    let fx = reader_sim_fixture_with_reader(
+        "auto_advisory",
+        2,
+        "MOCK_READER_STOP",
+        "MOCK_READER_UNKNOWN",
+        false,
+        &["general"],
+        None,
+        &reader,
+    )
+    .await;
+
+    let final_res = auto_drive_to_block_or_complete(&fx).await;
+    assert_eq!(final_res["status"], "completed", "{final_res:?}");
+    assert_eq!(reader.requests().len(), 2, "one reader call per chapter");
+
+    // The public reader tool reuses the exact readings that the checkpoint recorded.
+    for (chapter, decision, reason) in [(1, Some("stop"), STOP_REASON), (2, None, UNKNOWN_REASON)] {
+        let args =
+            json!({"project_id": fx.project_id, "book_number": 1, "chapter_number": chapter});
+        let result = fx
+            .router
+            .call_tool("read_episode", args.as_object())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(result["memory"]["cached"], true);
+        assert_eq!(result["outcome"]["status"], "read");
+        assert_eq!(result["outcome"]["engagement"], "steady");
+        assert_eq!(
+            result["outcome"]["reactions"]["decision"].as_str(),
+            decision
+        );
+        assert_eq!(result["outcome"]["reactions"]["reason"], reason);
+    }
+
+    let status = auto_status(&fx).await;
+    let cp = &status["checkpoint_reports"][0];
+    assert_eq!(cp["auto_outcome"], "approved");
+    assert_eq!(cp["status"], "reviewed");
+    assert_eq!(cp["sampled_review_status"], "complete");
+    assert_eq!(cp["sampled_review_count"], 2);
+    let report_rel = cp["report_artifact_path"].as_str().unwrap();
+    let report = reader_sim_report_section(&fx, report_rel).await;
+    let chapters = report["chapters"].as_array().unwrap();
+    assert_eq!(
+        chapters.len(),
+        2,
+        "stop must leave later readings advisory and available"
+    );
+    assert_eq!(chapters[0]["engagement"], "steady");
+    assert_eq!(
+        chapters[0]["decision"], "stop",
+        "checkpoint dropped the reader's decision"
+    );
+    assert_eq!(chapters[0]["decision_reason"], STOP_REASON);
+    assert_eq!(chapters[1]["engagement"], "steady");
+    assert!(
+        chapters[1].get("decision").is_none(),
+        "unknown decisions must stay absent"
+    );
+    assert_eq!(chapters[1]["decision_reason"], UNKNOWN_REASON);
+    assert_eq!(
+        cp["reader_sim_engagement"],
+        json!([
+            {"chapter": 1, "engagement": "steady", "decision": "stop"},
+            {"chapter": 2, "engagement": "steady"}
+        ]),
+    );
+    assert_eq!(
+        reader.requests().len(),
+        2,
+        "status and cached reads must not dispatch"
+    );
 
     auto_shutdown(fx).await;
 }
@@ -7553,6 +7681,12 @@ async fn reader_sim_rating_uncovered_chapter_skips_without_dispatching_prose() {
         ch["engagement"].as_str(),
         Some("skipped"),
         "the uncovered chapter's reader-sim is skipped: {ch:?}"
+    );
+    assert!(ch.get("decision").is_none());
+    assert!(ch.get("decision_reason").is_none());
+    assert_eq!(
+        cp["reader_sim_engagement"],
+        serde_json::json!([{"chapter": 1, "engagement": "skipped"}]),
     );
     let reason = ch["skipped_reason"].as_str().expect("skip reason");
     assert!(
@@ -7679,6 +7813,12 @@ async fn reader_sim_malformed_chapter_preserves_notes_and_next_chapter_runs() {
         chs[0]["engagement"].as_str(),
         Some("unparsed"),
         "the malformed chapter records unparsed: {section:?}"
+    );
+    assert!(chs[0].get("decision").is_none());
+    assert!(chs[0].get("decision_reason").is_none());
+    assert_eq!(
+        cp["reader_sim_engagement"][0],
+        serde_json::json!({"chapter": 1, "engagement": "unparsed"}),
     );
     // Chapter 2 still ran (the loop continued past the unparsed chapter).
     assert_eq!(chs[1]["chapter"].as_i64(), Some(2));
