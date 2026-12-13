@@ -107,6 +107,9 @@ pub(super) fn tool_requires_session_serialization(name: &str) -> bool {
         name,
         "list_projects"
             | "use_profile"
+            // A draft agent can select its session while the outer authoring call
+            // holds the project lock. Activation only changes session defaults.
+            | "set_active_project"
             | "planning_begin"
             | "planning_advance"
             | "planning_status"
