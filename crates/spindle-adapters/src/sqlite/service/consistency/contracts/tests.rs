@@ -1,5 +1,7 @@
 use super::*;
 
+mod pacing;
+
 #[tokio::test]
 async fn timeline_graph_mermaid_resource_is_deterministic_and_escapes_labels() {
     let (_tmp, svc) = fresh_service().await;
@@ -3481,7 +3483,7 @@ async fn save_summary_recomputes_pacing_over_budget() {
     .await
     .unwrap();
 
-    // 4 chapters * 0.1 = 0.4 realized > 0.3 book budget -> over budget.
+    // Four independently evidenced chapters consume 0.40 of the arc's 0.30 book budget.
     for chapter in 1..=4 {
         svc.save_summary(SaveSummaryInput {
             project_id: proj.project_id.clone(),
@@ -3493,7 +3495,7 @@ async fn save_summary_recomputes_pacing_over_budget() {
             key_events: Vec::new(),
             character_changes: Vec::new(),
             relationship_shifts: Vec::new(),
-            arc_advances: Vec::new(),
+            arc_advances: vec![arc.character_arc_id.clone()],
             promise_events: Vec::new(),
         })
         .await

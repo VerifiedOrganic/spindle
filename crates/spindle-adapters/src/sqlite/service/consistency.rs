@@ -878,19 +878,22 @@ impl SqliteSpindleService {
             }
         }
 
-        let arcs = self
-            .repository
-            .list_character_arcs_by_project(&project_id)
-            .await?;
-        let trackers = self
-            .repository
-            .list_pacing_trackers_by_project(&project_id)
-            .await?;
-
         if should_run_check(&requested_checks_set, "pacing_budget_audit") {
+            let arcs = self
+                .repository
+                .list_character_arcs_by_project_and_branch(&project_id, &active_branch.id)
+                .await?;
+            let trackers = self
+                .repository
+                .list_pacing_trackers_by_project_and_branch(&project_id, &active_branch.id)
+                .await?;
+            let advances = self
+                .repository
+                .chapter_arc_advances(&project_id, &active_branch.id, None, None)
+                .await?;
             let tracker_by_arc = trackers
                 .iter()
-                .map(|tracker| (tracker.character_arc_id.clone(), tracker))
+                .map(|tracker| (tracker.character_arc_id.as_str(), tracker))
                 .collect::<BTreeMap<_, _>>();
             let pacing_configs = self
                 .repository
@@ -914,9 +917,9 @@ impl SqliteSpindleService {
                 });
             }
 
-            for arc in &arcs {
+            for arc in arcs.iter().filter(|arc| arc.archived_at.is_none()) {
                 let arc_id = arc.id.clone();
-                let Some(tracker) = tracker_by_arc.get(&arc_id) else {
+                let Some(tracker) = tracker_by_arc.get(arc_id.as_str()) else {
                     issues.push(ConsistencyIssue {
                         severity: "error".to_string(),
                         check_type: "pacing_budget_audit".to_string(),
@@ -930,69 +933,77 @@ impl SqliteSpindleService {
                     continue;
                 };
 
-                if tracker.budget_remaining < 0.0 {
-                    issues.push(ConsistencyIssue {
-                        severity: "warning".to_string(),
-                        check_type: "pacing_budget_audit".to_string(),
-                        message: format!(
-                            "arc '{}' is over budget by {:.2}",
-                            tracker.character_arc_id,
-                            tracker.budget_remaining.abs()
-                        ),
-                        entity_ids: vec![tracker.id.clone(), tracker.character_arc_id.clone()],
-                        suggested_action: Some(
-                            "slow the arc or rebalance pacing constraints".to_string(),
-                        ),
-                        evidence: None,
-                    });
+                let chapters = crate::format::evidenced_arc_chapters(
+                    arc,
+                    &advances,
+                    |book, chapter| scope_contains_chapter(&scope, book, chapter),
+                    |placement| {
+                        scope_contains_position(
+                            &scope,
+                            placement.book_number,
+                            placement.chapter_number,
+                            placement.scene_order.unwrap_or(i32::MAX),
+                        )
+                    },
+                );
+                let mut chapters_by_book = BTreeMap::<i32, usize>::new();
+                for (book, _) in chapters {
+                    *chapters_by_book.entry(book).or_default() += 1;
                 }
+                for (book_number, chapter_count) in chapters_by_book {
+                    let tracker = crate::format::evidenced_pacing_tracker(
+                        tracker,
+                        book_number,
+                        chapter_count,
+                    );
+                    if tracker.budget_remaining < 0.0 {
+                        issues.push(ConsistencyIssue {
+                            severity: "warning".to_string(),
+                            check_type: "pacing_budget_audit".to_string(),
+                            message: format!(
+                                "arc '{}' is over budget by {:.2} in book {book_number}",
+                                tracker.character_arc_id,
+                                tracker.budget_remaining.abs()
+                            ),
+                            entity_ids: vec![tracker.id.clone(), tracker.character_arc_id.clone()],
+                            suggested_action: Some(
+                                "slow the arc or rebalance pacing constraints".to_string(),
+                            ),
+                            evidence: None,
+                        });
+                    }
 
-                if tracker.current_progress > 1.0 {
-                    issues.push(ConsistencyIssue {
-                        severity: "warning".to_string(),
-                        check_type: "pacing_budget_audit".to_string(),
-                        message: format!(
-                            "arc '{}' exceeds 100% progress",
-                            tracker.character_arc_id
-                        ),
-                        entity_ids: vec![tracker.id.clone()],
-                        suggested_action: Some(
-                            "recalculate progress or mark the arc complete".to_string(),
-                        ),
-                        evidence: None,
-                    });
-                }
+                    if tracker.current_progress > 1.0 {
+                        issues.push(ConsistencyIssue {
+                            severity: "warning".to_string(),
+                            check_type: "pacing_budget_audit".to_string(),
+                            message: format!(
+                                "arc '{}' exceeds 100% progress in book {book_number}",
+                                tracker.character_arc_id
+                            ),
+                            entity_ids: vec![tracker.id.clone()],
+                            suggested_action: Some(
+                                "recalculate progress or mark the arc complete".to_string(),
+                            ),
+                            evidence: None,
+                        });
+                    }
 
-                if tracker.status == "behind" || tracker.status == "stalled" {
-                    issues.push(ConsistencyIssue {
-                        severity: "warning".to_string(),
-                        check_type: "pacing_budget_audit".to_string(),
-                        message: format!(
-                            "arc '{}' tracker status is '{}'",
-                            tracker.character_arc_id, tracker.status
-                        ),
-                        entity_ids: vec![tracker.id.clone()],
-                        suggested_action: Some(
-                            "accelerate the arc or update pacing constraints".to_string(),
-                        ),
-                        evidence: None,
-                    });
-                }
-
-                if tracker.status == "ahead" {
-                    issues.push(ConsistencyIssue {
-                        severity: "info".to_string(),
-                        check_type: "pacing_budget_audit".to_string(),
-                        message: format!(
-                            "arc '{}' is ahead of its planned pacing",
-                            tracker.character_arc_id
-                        ),
-                        entity_ids: vec![tracker.id.clone()],
-                        suggested_action: Some(
-                            "consider cooling the arc before the next milestone".to_string(),
-                        ),
-                        evidence: None,
-                    });
+                    if tracker.status == "ahead" {
+                        issues.push(ConsistencyIssue {
+                            severity: "info".to_string(),
+                            check_type: "pacing_budget_audit".to_string(),
+                            message: format!(
+                                "arc '{}' is ahead of its planned pacing in book {book_number}",
+                                tracker.character_arc_id
+                            ),
+                            entity_ids: vec![tracker.id.clone()],
+                            suggested_action: Some(
+                                "consider cooling the arc before the next milestone".to_string(),
+                            ),
+                            evidence: None,
+                        });
+                    }
                 }
             }
 

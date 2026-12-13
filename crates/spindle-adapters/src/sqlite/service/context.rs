@@ -1428,7 +1428,7 @@ impl SqliteSpindleService {
             filter_relevant_world_rules, fit_voice_samples, format_writing_packet_markdown,
             future_knowledge_briefing_item, future_knowledge_summary, knowledge_fact_briefing_item,
             narrative_promise_due_summary, non_truncatable_prefix_tokens_scene_context,
-            pacing_directives_for_characters, story_index, story_index_from_placement,
+            pacing_directives_for_scene_characters, story_index, story_index_from_placement,
             system_overlay_summary, timeline_event_summary_at_or_before,
         };
         use spindle_core::models::{
@@ -1733,7 +1733,7 @@ impl SqliteSpindleService {
         };
 
         let pacing_directives = if want_pacing_directives && !ids.is_empty() {
-            pacing_directives_for_characters(
+            pacing_directives_for_scene_characters(
                 &self
                     .repository
                     .list_character_arcs_by_project_and_branch(&input.project_id, &active_branch.id)
@@ -1745,7 +1745,17 @@ impl SqliteSpindleService {
                         &active_branch.id,
                     )
                     .await?,
+                &self
+                    .repository
+                    .chapter_arc_advances(
+                        &input.project_id,
+                        &active_branch.id,
+                        Some(input.book_number),
+                        Some(input.chapter_number),
+                    )
+                    .await?,
                 &ids,
+                (input.book_number, input.chapter_number, input.scene_order),
             )
         } else {
             Vec::new()

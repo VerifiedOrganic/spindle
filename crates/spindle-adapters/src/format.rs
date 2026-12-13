@@ -10,7 +10,7 @@
 //!
 //! Nothing in this module touches the database; everything is pure.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use spindle_core::context_bundle::{estimate_json_tokens, estimate_text_tokens};
 use spindle_core::models::{
@@ -2463,33 +2463,161 @@ pub(crate) fn realized_intensity_trend_directive(
     Some(truncate_at_chars(&directive, 300))
 }
 
+/// A summary contributes only when its dedicated arc_advances field contains
+/// the exact stored arc record ID. The chapter key preserves the book boundary.
+pub(crate) type ChapterArcAdvances = BTreeMap<String, BTreeSet<(i32, i32)>>;
+
+pub(crate) fn evidenced_arc_chapters(
+    arc: &CharacterArc,
+    advances: &ChapterArcAdvances,
+    summary_in_scope: impl Fn(i32, i32) -> bool,
+    milestone_in_scope: impl Fn(&StoredStoryPlacement) -> bool,
+) -> BTreeSet<(i32, i32)> {
+    let mut chapters = advances
+        .get(&arc.id)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&(book, chapter)| summary_in_scope(book, chapter))
+        .collect::<BTreeSet<_>>();
+    chapters.extend(
+        arc.milestones
+            .iter()
+            .filter_map(|milestone| milestone.reached_at.as_ref())
+            .filter(|placement| valid_reached_placement(placement) && milestone_in_scope(placement))
+            .map(|placement| (placement.book_number, placement.chapter_number)),
+    );
+    chapters
+}
+
+fn valid_reached_placement(placement: &StoredStoryPlacement) -> bool {
+    placement.book_number > 0
+        && placement.chapter_number > 0
+        && placement
+            .scene_order
+            .is_none_or(|scene_order| scene_order > 0)
+}
+
+pub(crate) fn next_pending_arc_milestone(
+    arc: &CharacterArc,
+    reached_in_scope: impl Fn(&StoredStoryPlacement) -> bool,
+) -> Option<String> {
+    arc.milestones
+        .iter()
+        .find(|milestone| {
+            !milestone.reached_at.as_ref().is_some_and(|placement| {
+                valid_reached_placement(placement) && reached_in_scope(placement)
+            })
+        })
+        .map(|milestone| milestone.label.clone())
+}
+
+pub(crate) fn evidenced_pacing_tracker(
+    tracker: &PacingTracker,
+    book_number: i32,
+    evidenced_chapters: usize,
+) -> PacingTracker {
+    let mut projected = tracker.clone();
+    let realized = evidenced_chapters as f64 * tracker.max_progress_per_chapter.unwrap_or(0.1);
+    projected.current_progress = realized.min(1.5);
+    projected.budget_remaining = tracker
+        .per_book_budget
+        .get(&book_number.to_string())
+        .map_or(1.0, |budget| {
+            let remaining = budget - realized;
+            if remaining.abs() <= f64::EPSILON * budget.abs().max(realized.abs()) {
+                0.0
+            } else {
+                remaining
+            }
+        });
+    projected.status = if projected.budget_remaining < 0.0 {
+        "ahead"
+    } else {
+        "on_track"
+    }
+    .into();
+    projected
+}
+
+/// Format the saved tracker projection for callers without a story cursor.
 pub fn pacing_directives_for_characters(
     arcs: &[CharacterArc],
     trackers: &[PacingTracker],
     character_ids: &[String],
 ) -> Vec<PacingDirectiveSummary> {
+    collect_pacing_directives(arcs, trackers, character_ids, |arc, tracker| {
+        pacing_directive_summary(arc, tracker, next_pending_arc_milestone(arc, |_| true))
+    })
+}
+
+pub(crate) fn pacing_directives_for_scene_characters(
+    arcs: &[CharacterArc],
+    trackers: &[PacingTracker],
+    advances: &ChapterArcAdvances,
+    character_ids: &[String],
+    cursor: (i32, i32, i32),
+) -> Vec<PacingDirectiveSummary> {
+    // A chapter-only milestone is available after its whole chapter. A
+    // scene-level milestone is available to scenes that follow it.
+    let reached_before_cursor = |placement: &StoredStoryPlacement| {
+        (
+            placement.book_number,
+            placement.chapter_number,
+            placement.scene_order.unwrap_or(i32::MAX),
+        ) < cursor
+    };
+    collect_pacing_directives(arcs, trackers, character_ids, |arc, tracker| {
+        let chapters = evidenced_arc_chapters(
+            arc,
+            advances,
+            |book, chapter| book == cursor.0 && chapter < cursor.1,
+            |placement| placement.book_number == cursor.0 && reached_before_cursor(placement),
+        );
+        let tracker = evidenced_pacing_tracker(tracker, cursor.0, chapters.len());
+        pacing_directive_summary(
+            arc,
+            &tracker,
+            next_pending_arc_milestone(arc, reached_before_cursor),
+        )
+    })
+}
+
+fn collect_pacing_directives(
+    arcs: &[CharacterArc],
+    trackers: &[PacingTracker],
+    character_ids: &[String],
+    directive: impl Fn(&CharacterArc, &PacingTracker) -> PacingDirectiveSummary,
+) -> Vec<PacingDirectiveSummary> {
     let tracker_by_arc = trackers
         .iter()
-        .map(|tracker| (tracker.character_arc_id.clone(), tracker))
-        .collect::<std::collections::BTreeMap<_, _>>();
-
+        .map(|tracker| (tracker.character_arc_id.as_str(), tracker))
+        .collect::<BTreeMap<_, _>>();
     arcs.iter()
-        .filter(|arc| character_ids.contains(&arc.character_id))
+        .filter(|arc| arc.archived_at.is_none() && character_ids.contains(&arc.character_id))
         .filter_map(|arc| {
-            let tracker = tracker_by_arc.get(&arc.id)?;
-            Some(PacingDirectiveSummary {
-                character_arc_id: arc.id.clone(),
-                tracker_id: tracker.id.clone(),
-                character_id: arc.character_id.clone(),
-                status: tracker.status.clone(),
-                current_progress: tracker.current_progress,
-                budget_remaining: tracker.budget_remaining,
-                velocity: tracker.velocity.clone(),
-                next_milestone: tracker.next_milestone.clone(),
-                warnings: tracker.warnings.clone(),
-            })
+            let tracker = tracker_by_arc.get(arc.id.as_str())?;
+            Some(directive(arc, tracker))
         })
         .collect()
+}
+
+fn pacing_directive_summary(
+    arc: &CharacterArc,
+    tracker: &PacingTracker,
+    next_milestone: Option<String>,
+) -> PacingDirectiveSummary {
+    PacingDirectiveSummary {
+        character_arc_id: arc.id.clone(),
+        tracker_id: tracker.id.clone(),
+        character_id: arc.character_id.clone(),
+        status: tracker.status.clone(),
+        current_progress: tracker.current_progress,
+        budget_remaining: tracker.budget_remaining,
+        velocity: tracker.velocity.clone(),
+        next_milestone,
+        warnings: tracker.warnings.clone(),
+    }
 }
 
 /// How urgently an open narrative promise needs attention at a given story

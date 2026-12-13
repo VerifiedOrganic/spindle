@@ -2140,3 +2140,68 @@ async fn assert_legacy_fact_audit_distinguishes(
         assert!(issue.message.contains(value), "{}", issue.message);
     }
 }
+
+#[tokio::test]
+async fn commit_scene_pacing_updates_with_summary_once_and_only_on_commit() {
+    use spindle_core::models::{CreateCharacterArcInput, SetArcPacingConstraintsInput};
+    use std::collections::BTreeMap;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "atomic-arc-evidence").await;
+    let character_id = character(&svc, &project.project_id, "Mara").await;
+    let arc = svc
+        .create_character_arc(CreateCharacterArcInput {
+            project_id: project.project_id.clone(),
+            character_id,
+            arc_type: "growth".into(),
+            starting_state: "Withdrawn".into(),
+            ending_state: "Committed".into(),
+            milestones: Vec::new(),
+            thematic_purpose: "Responsibility".into(),
+            connected_theme_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    svc.set_arc_pacing_constraints(SetArcPacingConstraintsInput {
+        project_id: project.project_id.clone(),
+        character_arc_id: arc.character_arc_id.clone(),
+        per_book_budget: BTreeMap::from([("1".into(), 0.25)]),
+        max_progress_per_chapter: Some(0.125),
+        milestone_spacing: None,
+        sprint_allowance: None,
+        regression_budget: None,
+    })
+    .await
+    .unwrap();
+    let mut input = base_commit(&project.project_id, "Mara answered before the council.");
+    input.chapter_summary = Some(CommitSceneChapterSummary {
+        summary: "Mara took responsibility.".into(),
+        arc_advances: vec![arc.character_arc_id],
+        ..Default::default()
+    });
+    input.idempotency_key = Some("chapter-1-arc-evidence".into());
+    input.dry_run = true;
+    assert!(svc.commit_scene(input.clone()).await.unwrap().dry_run);
+    let preview = svc
+        .repository()
+        .get_pacing_tracker(&arc.pacing_tracker_id)
+        .await
+        .unwrap();
+    assert_eq!(preview.current_progress, 0.0);
+
+    input.dry_run = false;
+    assert!(
+        svc.commit_scene(input.clone())
+            .await
+            .unwrap()
+            .chapter_summary_saved
+    );
+    assert!(svc.commit_scene(input).await.unwrap().idempotent_replay);
+    let committed = svc
+        .repository()
+        .get_pacing_tracker(&arc.pacing_tracker_id)
+        .await
+        .unwrap();
+    assert_eq!(committed.current_progress, 0.125);
+    assert_eq!(committed.budget_remaining, 0.125);
+}

@@ -674,6 +674,12 @@ impl CanonTransaction<'_> {
                 now,
             ],
         )?;
+        super::plans::recompute_pacing_for_book_in_conn(
+            self.raw_tx(),
+            project_id,
+            branch_id,
+            book_number,
+        )?;
         Ok(id)
     }
 

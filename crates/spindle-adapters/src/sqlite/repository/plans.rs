@@ -1,4 +1,9 @@
 use super::*;
+use crate::format::{
+    ChapterArcAdvances, evidenced_arc_chapters, evidenced_pacing_tracker,
+    next_pending_arc_milestone,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Repository {
     // ── Plan amendments (ADR 0003 — living-outline replanning) ────────────────
@@ -703,63 +708,96 @@ impl Repository {
             .await
     }
 
-    /// Recompute realized pacing for every arc tracker on the branch from the
-    /// number of chapter summaries in `book_number`. Each chapter advances the
-    /// arc by `max_progress_per_chapter`; when realized progress exceeds the
-    /// book's `per_book_budget` the tracker goes over budget (surfaced by
-    /// `pacing_budget_audit`). Deterministic and idempotent; trackers without a
-    /// budget for this book are left untouched.
+    /// Refresh the compatibility tracker rows from the evidence in this book.
+    /// Book-aware reads derive their own projection from the same sources.
     pub async fn recompute_pacing_for_book(
         &self,
         project_id: &str,
         branch_id: &str,
         book_number: i32,
     ) -> Result<()> {
-        let chapter_count = {
-            let project_id = project_id.to_string();
-            let branch_id = branch_id.to_string();
-            self.inner
-                .pool
-                .read(move |conn| {
-                    let count: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM chapter_summary \
-                         WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3",
-                        rusqlite::params![&project_id, &branch_id, book_number],
-                        |r| r.get(0),
-                    )?;
-                    Ok(count)
-                })
-                .await?
-        };
-        let trackers = self
-            .list_pacing_trackers_by_project_and_branch(project_id, branch_id)
-            .await?;
-        let book_key = book_number.to_string();
-        for tracker in trackers
-            .iter()
-            .filter(|tracker| tracker.branch_id == branch_id)
-        {
-            let Some(book_budget) = tracker.per_book_budget.get(&book_key).copied() else {
-                continue;
-            };
-            let rate = tracker.max_progress_per_chapter.unwrap_or(0.1);
-            let realized = chapter_count as f64 * rate;
-            let budget_remaining = book_budget - realized;
-            let current_progress = realized.min(1.5);
-            let status = if budget_remaining < 0.0 {
-                "ahead"
-            } else {
-                "on_track"
-            };
-            self.update_pacing_tracker_progress(
-                &tracker.id,
-                current_progress,
-                budget_remaining,
-                status,
-            )
-            .await?;
-        }
-        Ok(())
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        self.inner
+            .pool
+            .write(move |conn| {
+                let tx = conn.savepoint()?;
+                recompute_pacing_for_book_in_conn(&tx, &project_id, &branch_id, book_number)?;
+                tx.commit()
+            })
+            .await
+    }
+
+    pub(crate) async fn recompute_pacing_for_arc(
+        &self,
+        arc: CharacterArc,
+        previous_reached_book: Option<i32>,
+    ) -> Result<()> {
+        let id = arc.id.clone();
+        self.inner
+            .pool
+            .write(move |conn| {
+                let Some(tracker) = conn
+                    .query_row(
+                        &format!(
+                            "SELECT {PACING_TRACKER_COLUMNS} FROM pacing_tracker
+                             WHERE character_arc_id = ?1 AND project_id = ?2 AND branch_id = ?3"
+                        ),
+                        rusqlite::params![id, &arc.project_id, &arc.branch_id],
+                        |row| PacingTracker::try_from(row),
+                    )
+                    .optional_inner()?
+                else {
+                    return Ok(());
+                };
+                let lineage =
+                    resolve_branch_lineage_in_conn(conn, Some(&arc.project_id), &arc.branch_id)?;
+                let advances =
+                    chapter_arc_advances_in_conn(conn, &arc.project_id, &lineage, None, None)?;
+                let chapters = evidenced_arc_chapters(&arc, &advances, |_, _| true, |_| true);
+                let book_number = chapters
+                    .last()
+                    .map(|&(book_number, _)| book_number)
+                    .or(previous_reached_book)
+                    .or_else(|| {
+                        tracker
+                            .per_book_budget
+                            .keys()
+                            .filter_map(|book| book.parse().ok())
+                            .min()
+                    })
+                    .unwrap_or(1);
+                let chapter_count = chapters
+                    .iter()
+                    .filter(|&&(book, _)| book == book_number)
+                    .count();
+                write_pacing_projection(conn, &arc, &tracker, book_number, chapter_count)
+            })
+            .await
+    }
+
+    pub(crate) async fn chapter_arc_advances(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        book_number: Option<i32>,
+        before_chapter: Option<i32>,
+    ) -> Result<ChapterArcAdvances> {
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        self.inner
+            .pool
+            .read(move |conn| {
+                let lineage = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
+                chapter_arc_advances_in_conn(
+                    conn,
+                    &project_id,
+                    &lineage,
+                    book_number,
+                    before_chapter,
+                )
+            })
+            .await
     }
 
     pub async fn list_pacing_trackers_by_project_and_branch(
@@ -967,6 +1005,7 @@ impl Repository {
                         ],
                     )?;
 
+                    recompute_pacing_for_book_in_conn(&tx, &project_id, &branch_id, book_number)?;
                     tx.commit()?;
                     Ok(())
                 }
@@ -1666,6 +1705,129 @@ impl Repository {
             })
             .await
     }
+}
+
+/// Scan just the evidence column. A nearer branch's summary supersedes
+/// the whole chapter summary even when it supplies no arc advances.
+fn chapter_arc_advances_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    lineage: &[String],
+    book_number: Option<i32>,
+    before_chapter: Option<i32>,
+) -> rusqlite::Result<ChapterArcAdvances> {
+    let filter = if book_number.is_some() {
+        " AND book_number = ?3 AND chapter_number < ?4"
+    } else {
+        ""
+    };
+    // Keep the book predicate usable by the chapter-summary key index when
+    // recomputing a write or preparing a scene.
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT book_number, chapter_number, arc_advances
+         FROM chapter_summary WHERE project_id = ?1 AND branch_id = ?2{filter}"
+    ))?;
+    let mut advances = ChapterArcAdvances::new();
+    let mut seen = BTreeSet::new();
+    for branch in lineage {
+        let mut rows = if let Some(book) = book_number {
+            let chapter_limit = before_chapter.map_or(i64::MAX, i64::from);
+            stmt.query(rusqlite::params![project_id, branch, book, chapter_limit])?
+        } else {
+            stmt.query(rusqlite::params![project_id, branch])?
+        };
+        while let Some(row) = rows.next()? {
+            let chapter = (row.get::<_, i32>(0)?, row.get::<_, i32>(1)?);
+            if chapter.0 <= 0 || chapter.1 <= 0 || !seen.insert(chapter) {
+                continue;
+            }
+            for arc_id in crate::sqlite::row::json::<Vec<String>>(row, 2)? {
+                if arc_id.starts_with("character_arc:") {
+                    advances.entry(arc_id).or_default().insert(chapter);
+                }
+            }
+        }
+    }
+    Ok(advances)
+}
+
+pub(super) fn recompute_pacing_for_book_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    book_number: i32,
+) -> rusqlite::Result<()> {
+    let mut tracker_stmt = conn.prepare_cached(&format!(
+        "SELECT {PACING_TRACKER_COLUMNS} FROM pacing_tracker WHERE project_id = ?1 AND branch_id = ?2"
+    ))?;
+    let trackers = tracker_stmt
+        .query_map(rusqlite::params![project_id, branch_id], |row| {
+            PacingTracker::try_from(row)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if trackers.is_empty() {
+        return Ok(());
+    }
+    let lineage = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
+    let advances =
+        chapter_arc_advances_in_conn(conn, project_id, &lineage, Some(book_number), None)?;
+    let mut arc_stmt = conn.prepare_cached(&format!(
+        "SELECT {CHARACTER_ARC_COLUMNS} FROM character_arc
+         WHERE project_id = ?1 AND archived_at IS NULL AND id IN (
+             SELECT character_arc_id FROM pacing_tracker WHERE project_id = ?1 AND branch_id = ?2
+         )"
+    ))?;
+    let arcs = arc_stmt
+        .query_map(rusqlite::params![project_id, branch_id], |row| {
+            CharacterArc::try_from(row)
+        })?
+        .map(|arc| arc.map(|arc| (arc.id.clone(), arc)))
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    for tracker in trackers {
+        let Some(arc) = arcs
+            .get(&tracker.character_arc_id)
+            .filter(|arc| lineage.contains(&arc.branch_id))
+        else {
+            continue;
+        };
+        let chapters = evidenced_arc_chapters(
+            arc,
+            &advances,
+            |book, _| book == book_number,
+            |placement| placement.book_number == book_number,
+        );
+        write_pacing_projection(conn, arc, &tracker, book_number, chapters.len())?;
+    }
+    Ok(())
+}
+
+fn write_pacing_projection(
+    conn: &rusqlite::Connection,
+    arc: &CharacterArc,
+    tracker: &PacingTracker,
+    book_number: i32,
+    chapter_count: usize,
+) -> rusqlite::Result<()> {
+    let projected = evidenced_pacing_tracker(tracker, book_number, chapter_count);
+    let next = next_pending_arc_milestone(arc, |_| true);
+    let mut stmt = conn.prepare_cached(
+        "UPDATE pacing_tracker
+         SET current_progress = ?1, budget_remaining = ?2, status = ?3,
+             next_milestone = ?4, updated_at = ?5
+         WHERE id = ?6 AND (
+            current_progress IS NOT ?1 OR budget_remaining IS NOT ?2
+            OR status IS NOT ?3 OR next_milestone IS NOT ?4
+         )",
+    )?;
+    stmt.execute(rusqlite::params![
+        projected.current_progress,
+        projected.budget_remaining,
+        projected.status,
+        next,
+        timestamp_to_micros(chrono::Utc::now()),
+        &tracker.id,
+    ])?;
+    Ok(())
 }
 
 fn effective_chapter_plan_revision_in_conn(

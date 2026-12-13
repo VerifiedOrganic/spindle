@@ -123,9 +123,19 @@ impl SqliteSpindleService {
             );
         }
         if !changes.is_empty() || (rename_report.is_none() && !reader_contract_updated) {
-            self.repository
-                .update_entity_fields(&entity_type, &entity_id, changes)
-                .await?;
+            if entity_type == "character_arc" && changes.contains_key("milestones") {
+                let write = || self.update_arc_milestones_and_pacing(&entity_id, changes);
+                let pool = self.repository.pool();
+                if pool.in_application_transaction() {
+                    write().await?;
+                } else {
+                    pool.application_transaction(true, write).await?;
+                }
+            } else {
+                self.repository
+                    .update_entity_fields(&entity_type, &entity_id, changes)
+                    .await?;
+            }
         }
         if let Some((project_id, branch_id, cache_ids)) = cache_target {
             match branch_id {
@@ -145,6 +155,27 @@ impl SqliteSpindleService {
             rename_report,
             warnings,
         })
+    }
+
+    async fn update_arc_milestones_and_pacing(
+        &self,
+        arc_id: &str,
+        changes: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Result<()> {
+        let previous = self.repository.get_character_arc(arc_id).await?;
+        let previous_reached_book = previous
+            .milestones
+            .iter()
+            .filter_map(|milestone| milestone.reached_at.as_ref())
+            .map(|placement| placement.book_number)
+            .max();
+        self.repository
+            .update_entity_fields("character_arc", arc_id, changes)
+            .await?;
+        let updated = self.repository.get_character_arc(arc_id).await?;
+        self.repository
+            .recompute_pacing_for_arc(updated, previous_reached_book)
+            .await
     }
 
     /// Partial-merge update of `project.reader_contract` — the only write path
@@ -423,6 +454,17 @@ impl SqliteSpindleService {
         if label.is_empty() {
             anyhow::bail!("update_arc_milestone requires a non-empty label");
         }
+        self.repository
+            .pool()
+            .application_transaction(true, || self.patch_arc_milestone(input))
+            .await
+    }
+
+    async fn patch_arc_milestone(
+        &self,
+        input: UpdateArcMilestoneInput,
+    ) -> Result<UpdateArcMilestoneOutput> {
+        let label = input.label.trim();
         let arc = self.repository.get_character_arc(&input.arc_id).await?;
         let mut milestones = arc.milestones.clone();
         let milestone = milestones
@@ -452,9 +494,11 @@ impl SqliteSpindleService {
         }
         let updated = milestone.clone();
         let milestones_json = serde_json::to_value(&milestones)?;
-        self.repository
-            .update_entity_field("character_arc", &arc.id, "milestones", milestones_json)
-            .await?;
+        self.update_arc_milestones_and_pacing(
+            &arc.id,
+            std::collections::BTreeMap::from([("milestones".into(), milestones_json)]),
+        )
+        .await?;
         Ok(UpdateArcMilestoneOutput {
             arc_id: arc.id,
             milestone: updated.into_core(),

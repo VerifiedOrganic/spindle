@@ -356,11 +356,6 @@ impl SqliteSpindleService {
             .repository
             .save_summary_on_branch(branch_id, &input)
             .await?;
-        // Recompute realized arc pacing for the affected book so the previously
-        // inert pacing_budget_audit reflects actual chapter throughput.
-        self.repository
-            .recompute_pacing_for_book(&input.project_id, branch_id, input.book_number)
-            .await?;
         Ok(SaveSummaryOutput {
             chapter_summary_id: summary.id,
         })

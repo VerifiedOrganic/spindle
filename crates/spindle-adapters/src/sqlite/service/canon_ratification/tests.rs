@@ -1035,7 +1035,7 @@ mod ratify {
     }
 
     #[tokio::test]
-    async fn apply_arc_milestone_reached_sets_reached_at_by_label() {
+    async fn apply_arc_milestone_reached_sets_reached_at_and_recomputes_pacing() {
         let (_tmp, svc) = fresh_service_local().await;
         let (project, scene_id, _) = project_with_scene(&svc, "Ratify Arc").await;
         let hero = make_character(&svc, &project.project_id, "Kael").await;
@@ -1068,6 +1068,18 @@ mod ratify {
             .await
             .unwrap();
 
+        svc.set_arc_pacing_constraints(spindle_core::models::SetArcPacingConstraintsInput {
+            project_id: project.project_id.clone(),
+            character_arc_id: arc.character_arc_id.clone(),
+            per_book_budget: std::collections::BTreeMap::from([("1".into(), 0.4)]),
+            max_progress_per_chapter: Some(0.125),
+            milestone_spacing: None,
+            sprint_allowance: None,
+            regression_budget: None,
+        })
+        .await
+        .unwrap();
+
         let delta_id = stage(
             &svc,
             &project.project_id,
@@ -1080,6 +1092,16 @@ mod ratify {
             }),
         )
         .await;
+
+        let staged = svc
+            .repository()
+            .get_pacing_tracker(&arc.pacing_tracker_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.current_progress, 0.0,
+            "staged proposals do not count"
+        );
 
         svc.decide_canon_deltas(DecideCanonDeltasInput {
             project_id: project.project_id.clone(),
@@ -1112,6 +1134,14 @@ mod ratify {
             .unwrap();
         let stamp = reckoning.reached_at.as_ref().expect("milestone reached");
         assert_eq!(stamp.chapter_number, 1);
+        let tracker = svc
+            .repository()
+            .get_pacing_tracker(&arc.pacing_tracker_id)
+            .await
+            .unwrap();
+        assert_eq!(tracker.current_progress, 0.125);
+        assert_eq!(tracker.budget_remaining, 0.275);
+        assert_eq!(tracker.next_milestone.as_deref(), Some("first blood"));
     }
 
     #[tokio::test]
