@@ -5688,6 +5688,7 @@ mod tests {
     #[test]
     fn agency_writer_prompts_keep_prepared_quiet_turns_advisory() {
         let purpose = spindle_core::models::PrepareScenePurpose {
+            chapter_placement: None,
             chapter_synopsis: None,
             scene_title: None,
             scene_summary: Some("Dave listens in silence while the room empties.".into()),
