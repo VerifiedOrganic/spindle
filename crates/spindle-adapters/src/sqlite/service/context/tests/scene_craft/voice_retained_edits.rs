@@ -409,6 +409,14 @@ async fn scene_craft_voice_retention_anchor_allows_shared_words_without_a_quote_
             "The chalk mark read “3.5” before the match.",
             "Inez saw “3.5” on the jar beside the door.",
         ),
+        (
+            "Hold fast above the flooded lock.",
+            "Hold fast until the other boat reaches shore.",
+        ),
+        (
+            "Mara whispered “Hold fast” while the crew disembarked.",
+            "Hold fast as the day boats turn toward the locks.",
+        ),
     ] {
         let id = narrator_anchor(&f, original).await;
         assert_eq!(
@@ -417,4 +425,96 @@ async fn scene_craft_voice_retention_anchor_allows_shared_words_without_a_quote_
         );
         assert!(draft_packet(&f, None).await.contains(replacement));
     }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_unpunctuated_example_inside_quotes() {
+    assert_short_quote_retention(
+        "Hold fast",
+        "Mara whispered “Hold fast” before the lighthouse went dark.",
+        "Hold fast",
+        "Inez called “Hold faster” from the prow.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_unpunctuated_quote_as_entire_example() {
+    assert_short_quote_retention(
+        "Mara whispered “Hold fast” before the lighthouse went dark.",
+        "Hold fast",
+        "Hold fast",
+        "Mara whispered “Hold faster” before taking the lead.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_unpunctuated_quote_across_wrappers() {
+    assert_short_quote_retention(
+        "The mate said «Hold fast» as the lamp went out.",
+        "Inez answered ‘Hold fast’ and checked the knot.",
+        "Hold fast",
+        "A steward cried ‘Hold faster’ from below.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_quote_before_outside_possessive() {
+    for quoted in [
+        "The slate read ‘Go! Pass’ over the sailors’—rather than the captain’s—berths.",
+        "The slate read 'Go! Pass' over the sailors'—rather than the captain's—berths.",
+    ] {
+        assert_short_quote_retention("“Go! Pass”", quoted, "Go! Pass", "“Go! Past”").await;
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_quote_removed_from_outside_possessive() {
+    assert_short_quote_retention(
+        "The slate read ‘Go! Pass’ over the sailors’—rather than the captain’s—berths.",
+        "Go! Pass",
+        "Go! Pass",
+        "The clerk crossed out ‘Go! Past’ on another chalkboard.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_exact_quote_after_internal_possessive() {
+    assert_short_quote_retention(
+        "“Dogs’ beds”",
+        "A note read ‘Dogs’ beds’ over the kennel.",
+        "Dogs’ beds",
+        "Inez erased ‘Dogs’ sheds’ while the clouds gathered.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_allows_shared_ambiguous_quote_prefix() {
+    let f = CraftFixture::new().await;
+    let original = "At trial, ‘Stop! Bells’ owners refused to testify.";
+    let replacement = "Later, ‘Stop! Bells’ makers charged extra.";
+    let id = narrator_anchor(&f, original).await;
+    assert_eq!(
+        edit_anchor(&f, &id, replacement).await,
+        ContentRating::General
+    );
+    assert!(draft_packet(&f, None).await.contains(replacement));
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_allows_internal_possessives_before_asides() {
+    let f = CraftFixture::new().await;
+    let original = "Alix said ‘Red flags’—not blue pennants’—owners scattered’, with a sigh.";
+    let replacement =
+        "Mara recalled ‘Red flags’—rather than yellow banners’—makers charged extra’.";
+    let id = narrator_anchor(&f, original).await;
+    assert_eq!(
+        edit_anchor(&f, &id, replacement).await,
+        ContentRating::General
+    );
+    assert!(draft_packet(&f, None).await.contains(replacement));
 }

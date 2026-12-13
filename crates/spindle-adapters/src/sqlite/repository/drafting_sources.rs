@@ -83,17 +83,21 @@ fn complete_voice_sentences(text: &str) -> impl Iterator<Item = &str> {
         .filter(|sentence| sentence.chars().any(voice_word_char))
 }
 
-fn quoted_voice_passages(text: &str, opener: char, closer: char) -> impl Iterator<Item = &str> {
+enum VoiceQuote<'a> {
+    Complete(&'a str),
+    Possible(&'a str),
+}
+
+fn quoted_voice_passages(
+    text: &str,
+    opener: char,
+    closer: char,
+) -> impl Iterator<Item = VoiceQuote<'_>> {
     let single_quoted = matches!(closer, '\'' | '’');
     let mut start = None;
-    let mut possible_end = None;
+    let mut saw_possible_end = false;
     text.match_indices([opener, closer])
-        .map(Some)
-        .chain(std::iter::once(None))
-        .filter_map(move |mark| {
-            let Some((at, mark)) = mark else {
-                return start.take().zip(possible_end.take());
-            };
+        .filter_map(move |(at, mark)| {
             let end = at + mark.len();
             let before = &text[..at];
             let after = &text[end..];
@@ -103,7 +107,7 @@ fn quoted_voice_passages(text: &str, opener: char, closer: char) -> impl Iterato
                 return None;
             }
 
-            let starts_another_quote = possible_end.is_some()
+            let starts_another_quote = saw_possible_end
                 && (precedes_word
                     || before.ends_with(char::is_whitespace)
                         && after
@@ -114,41 +118,95 @@ fn quoted_voice_passages(text: &str, opener: char, closer: char) -> impl Iterato
             let opens_quote = mark.starts_with(opener)
                 && (opener != closer || !follows_word && (start.is_none() || starts_another_quote));
             if opens_quote {
-                return start.replace(end).zip(possible_end.take());
+                start = Some(end);
+                saw_possible_end = false;
+                return None;
             }
 
             let opening = start?;
+            let passage = text[opening..at].trim();
             if single_quoted
                 && before.ends_with(['s', 'S'])
-                && after.trim_start().starts_with(voice_word_char)
+                && after
+                    .trim_start()
+                    .starts_with(|ch| voice_word_char(ch) || matches!(ch, '-' | '–' | '—'))
             {
-                // This mark can also be a plural possessive. A clear closer
-                // takes precedence. Otherwise use the first possible end at
-                // the next opener or the end of the cue.
-                possible_end.get_or_insert(at);
-                return None;
+                // This may close the quote or mark a plural possessive.
+                // Keep scanning for the full quote and keep this alternative.
+                saw_possible_end = true;
+                return Some(VoiceQuote::Possible(passage));
             }
             start = None;
-            possible_end = None;
-            Some((opening, at))
+            saw_possible_end = false;
+            Some(VoiceQuote::Complete(passage))
         })
-        .map(|(start, end)| text[start..end].trim())
 }
 
-fn multi_sentence_voice_quotes(text: &str) -> impl Iterator<Item = &str> {
+fn voice_quotes(text: &str) -> impl Iterator<Item = VoiceQuote<'_>> {
     // Track each delimiter pair independently so an inner quote can use
-    // another style. Each pass yields disjoint slices of the cue.
+    // another style. Complete quotes for each pair are disjoint.
     SENTENCE_WRAPPERS
         .iter()
         .copied()
         .filter(|(opener, _)| !matches!(opener, '(' | '['))
         .flat_map(move |(opener, closer)| quoted_voice_passages(text, opener, closer))
-        .filter(|passage| {
-            complete_voice_sentences(passage)
-                .next()
-                .and_then(|first_sentence| passage.split_once(first_sentence))
-                .is_some_and(|(_, rest)| rest.chars().any(voice_word_char))
+}
+
+fn is_voice_passage(text: &str) -> bool {
+    // A lone unpunctuated word or number may just be a title or label.
+    text.split_whitespace()
+        .filter(|word| word.chars().any(voice_word_char))
+        .nth(1)
+        .is_some()
+        || complete_voice_sentences(text).next().is_some()
+}
+
+#[derive(Default)]
+struct ExactVoicePassages<'a> {
+    exact: BTreeMap<usize, HashSet<&'a str>>,
+    possible: Vec<&'a str>,
+}
+
+impl<'a> ExactVoicePassages<'a> {
+    fn from_examples(examples: &'a BTreeSet<String>) -> Self {
+        let mut passages = Self::default();
+        for example in examples {
+            passages
+                .exact
+                .entry(example.len())
+                .or_default()
+                .insert(example.as_str());
+            for quote in voice_quotes(example) {
+                match quote {
+                    VoiceQuote::Complete(text) if is_voice_passage(text) => {
+                        passages.exact.entry(text.len()).or_default().insert(text);
+                    }
+                    VoiceQuote::Possible(text) => passages.possible.push(text),
+                    VoiceQuote::Complete(_) => {}
+                }
+            }
+        }
+        passages
+    }
+
+    fn shares_exact_passage(&self, other: &Self) -> bool {
+        self.exact.iter().any(|(length, passages)| {
+            other
+                .exact
+                .get(length)
+                .is_some_and(|other| !passages.is_disjoint(other))
         })
+    }
+
+    fn confirms_possible_passage(&self, other: &Self) -> bool {
+        // Possible boundaries can form overlapping prefixes. Hash only
+        // those whose length matches an independently exact passage.
+        other.possible.iter().any(|&text| {
+            self.exact
+                .get(&text.len())
+                .is_some_and(|passages| passages.contains(text) && is_voice_passage(text))
+        })
+    }
 }
 
 fn substantial_voice_phrases(text: &str) -> impl Iterator<Item = &str> {
@@ -196,10 +254,8 @@ fn substantial_voice_phrases(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn voice_fragments(text: &str) -> impl Iterator<Item = &str> {
-    // An entire bare cue can reappear inside a quoted passage.
     std::iter::once(text)
         .chain(complete_voice_sentences(text))
-        .chain(multi_sentence_voice_quotes(text))
         .chain(substantial_voice_phrases(text))
 }
 
@@ -214,14 +270,23 @@ pub(super) fn retains_voice_text(previous: &BTreeSet<String>, edited: &BTreeSet<
     // The inputs already normalize whitespace. Index borrowed slices from
     // one version so we compare both directions without scanning every pair
     // of cues. Fragments preserve case and interior punctuation.
-    let previous: HashSet<_> = previous
+    let previous_fragments: HashSet<_> = previous
         .iter()
         .flat_map(|text| voice_fragments(text))
         .collect();
-    edited
+    if edited
         .iter()
         .flat_map(|text| voice_fragments(text))
-        .any(|fragment| previous.contains(fragment))
+        .any(|fragment| previous_fragments.contains(fragment))
+    {
+        return true;
+    }
+
+    let previous = ExactVoicePassages::from_examples(previous);
+    let edited = ExactVoicePassages::from_examples(edited);
+    previous.shares_exact_passage(&edited)
+        || previous.confirms_possible_passage(&edited)
+        || edited.confirms_possible_passage(&previous)
 }
 
 const MAX_STATE_OBSERVATIONS: usize = 64;
