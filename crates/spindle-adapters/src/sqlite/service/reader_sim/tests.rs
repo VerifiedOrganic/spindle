@@ -1,5 +1,146 @@
 use super::*;
 
+#[tokio::test]
+async fn reader_sim_builtin_stub_does_not_create_a_read_receipt() {
+    use spindle_core::book_review::{
+        BookReviewEntry, BookReviewReadingState, PrepareBookReviewInput,
+    };
+    use spindle_core::serial::ReadEpisodeInput;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, scene, _) = project_with_scene(&svc, "No configured reader").await;
+    set_scene_prose(&svc, &scene, "Mara waited by the station clock while the porter unlatched the gate, then counted the brass keys he placed in her hand.").await;
+    let result = svc
+        .read_episode(ReadEpisodeInput {
+            project_id: project.project_id.clone(),
+            branch_id: None,
+            book_number: 1,
+            chapter_number: 1,
+            force: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.status, "skipped", "{result:?}");
+    assert!(result.memory.stored_memory_id.is_none());
+    let review = svc
+        .prepare_book_review(PrepareBookReviewInput {
+            project_id: project.project_id,
+            book_number: 1,
+            branch_id: None,
+            page_size: None,
+            continuation: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(review.coverage.model_read_chapters, 0);
+    assert!(
+        review
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, BookReviewEntry::Chapter(chapter)
+        if chapter.reading_state == BookReviewReadingState::Unreviewed))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reader_sim_never_starts_an_agentic_reader_or_review_fallback() {
+    use spindle_core::models::{ConfigureAgentsInput, ReaderSimChapterInput};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene, _) = project_with_scene(&svc, "Agentic reader").await;
+    let executable = tmp.path().join("agentic-reader");
+    let launched = tmp.path().join("launched");
+    std::fs::write(&executable, format!(
+        "#!/bin/sh\ntouch '{}'\nprintf '%s\\n' '{{\"text\":\"{{\\\"engagement\\\":\\\"high\\\"}}\",\"stopReason\":\"EndTurn\"}}'\n",
+        launched.display()
+    )).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = tmp.path().join("reader.toml");
+    for route in ["reader_sim", "review"] {
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[health_check]
+enabled = false
+[[agents]]
+id = "agentic-reader"
+name = "Agentic Reader"
+provider = "grok-cli"
+endpoint = "{}"
+model = "fixture"
+ratings = ["general"]
+allow_tools = ["mcp__spindle__search_bible"]
+[[routing]]
+route = "{route}"
+agent = "agentic-reader"
+"#,
+                executable.display()
+            ),
+        )
+        .unwrap();
+        svc.configure_agents(ConfigureAgentsInput {
+            config_path: Some(config.display().to_string()),
+        })
+        .unwrap();
+        let result = svc
+            .reader_sim_chapter(ReaderSimChapterInput {
+                project_id: project.project_id.clone(),
+                scene_ids: vec![scene.clone()],
+                rating: Some("general".into()),
+                prior_notes: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(!launched.exists(), "{route} started a tool-capable reader");
+        assert_eq!(result.status, "skipped");
+    }
+}
+
+#[tokio::test]
+async fn reader_sim_http_rejects_tool_options_and_preserves_text_settings() {
+    use crate::ai::reader_test_support::ReaderHttpFixture;
+    use spindle_core::models::{ConfigureAgentsInput, ReaderSimChapterInput};
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene, _) = project_with_scene(&svc, "Reader request configuration").await;
+    let reader = ReaderHttpFixture::start().await;
+    let route = reader.route_config("reader_sim", "local-reader", &["general"]);
+    let path = tmp.path().join("reader-options.toml");
+    let configure = |extra: &str| {
+        std::fs::write(
+            &path,
+            format!("[health_check]\nenabled = false\n{route}\n[routing.extra_body]\n{extra}"),
+        )
+        .unwrap();
+        svc.configure_agents(ConfigureAgentsInput {
+            config_path: Some(path.display().to_string()),
+        })
+        .unwrap();
+    };
+    let input = ReaderSimChapterInput {
+        project_id: project.project_id,
+        scene_ids: vec![scene],
+        rating: Some("general".into()),
+        prior_notes: String::new(),
+    };
+    configure(r#"tools = [{ type = "web_search" }]"#);
+    let blocked = svc.reader_sim_chapter(input.clone()).await.unwrap();
+    assert_eq!(blocked.status, "skipped");
+    assert!(reader.requests().is_empty());
+
+    configure("top_k = 40\nresponse_format = { type = 'json_object' }");
+    let read = svc.reader_sim_chapter(input).await.unwrap();
+    assert_eq!(read.status, "read");
+    let requests = reader.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["top_k"], 40);
+    assert_eq!(requests[0]["response_format"]["type"], "json_object");
+    assert!(requests[0].get("tools").is_none());
+}
+
 // ── Reader-simulation chapter pass (evolution §3.6, P3.4) ───────────────
 
 #[tokio::test]
@@ -10,7 +151,13 @@ async fn reader_sim_chapter_reads_prose_and_carries_prior_notes() {
     // MOCK_READER_NOTES_ECHO, so a landed PRIOR: proves the prior-notes block
     // reached the model.
     use spindle_core::models::ReaderSimChapterInput;
-    let (_tmp, svc) = fresh_service_local().await;
+    let (tmp, svc) = fresh_service_local().await;
+    crate::ai::reader_test_support::ReaderHttpFixture::install(
+        svc.repository().model_router(),
+        tmp.path(),
+        "review",
+    )
+    .await;
     let (project, scene_id, _) = project_with_scene(&svc, "Reader Echo").await;
     set_scene_prose(
         &svc,
@@ -32,6 +179,12 @@ async fn reader_sim_chapter_reads_prose_and_carries_prior_notes() {
 
     assert_eq!(out.status, "read", "parseable read: {out:?}");
     assert_eq!(out.engagement, "steady");
+    let provenance = out
+        .provenance
+        .as_ref()
+        .expect("configured reader provenance");
+    assert_eq!(provenance.route, "review");
+    assert_eq!(provenance.model, "fixture-reader");
     assert!(
         out.notes.contains("PRIOR:"),
         "notes must echo the prior-notes marker so memory flow is provable: {}",
@@ -51,7 +204,13 @@ async fn reader_sim_chapter_dip_surfaces_warning_concern() {
     // Test 2 (dip, service half): MOCK_READER_DIP → dipping + one warning
     // concern about the retread.
     use spindle_core::models::ReaderSimChapterInput;
-    let (_tmp, svc) = fresh_service_local().await;
+    let (tmp, svc) = fresh_service_local().await;
+    crate::ai::reader_test_support::ReaderHttpFixture::install(
+        svc.repository().model_router(),
+        tmp.path(),
+        "reader_sim",
+    )
+    .await;
     let (project, scene_id, _) = project_with_scene(&svc, "Reader Dip").await;
     set_scene_prose(
         &svc,
@@ -72,6 +231,7 @@ async fn reader_sim_chapter_dip_surfaces_warning_concern() {
 
     assert_eq!(out.status, "read");
     assert_eq!(out.engagement, "dipping");
+    assert_eq!(out.provenance.as_ref().unwrap().route, "reader_sim");
     assert_eq!(out.concerns.len(), 1, "one warning concern: {out:?}");
     assert_eq!(out.concerns[0].severity, "warning");
     assert!(
@@ -88,27 +248,13 @@ async fn reader_sim_chapter_skips_when_rating_uncovered() {
     // skipped with a route+rating reason, and NO prose is dispatched.
     use spindle_core::models::{ConfigureAgentsInput, ContentRating, ReaderSimChapterInput};
     let (tmp, svc) = fresh_service_local().await;
-    let config_path = tmp.path().join("reader-routes.toml");
-    std::fs::write(
-        &config_path,
-        r#"
-[health_check]
-enabled = false
-
-[[agents]]
-id = "review-safe"
-name = "Review Safe"
-provider = "local"
-endpoint = "local"
-model = "review-safe"
-ratings = ["general", "teen", "mature"]
-
-[[routing]]
-route = "review"
-agent = "review-safe"
-"#,
-    )
-    .unwrap();
+    let fixture = crate::ai::reader_test_support::ReaderHttpFixture::start().await;
+    let config_path = fixture.write_config(
+        tmp.path(),
+        "review",
+        "fixture-reader",
+        &["general", "teen", "mature"],
+    );
     svc.configure_agents(ConfigureAgentsInput {
         config_path: Some(config_path.display().to_string()),
     })

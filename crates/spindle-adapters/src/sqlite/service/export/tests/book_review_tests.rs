@@ -377,7 +377,13 @@ async fn book_review_pages_are_read_only_and_stop_at_a_new_source() {
 #[tokio::test]
 async fn book_review_requires_a_current_successful_reader_receipt() {
     use spindle_core::serial::ReadEpisodeInput;
-    let (_tmp, svc) = fresh_service_local().await;
+    let (tmp, svc) = fresh_service_local().await;
+    crate::ai::reader_test_support::ReaderHttpFixture::install(
+        svc.repository().model_router(),
+        tmp.path(),
+        "review",
+    )
+    .await;
     let project = publication_project(&svc, "Reader evidence").await;
     let id = &project.project_id;
     for chapter in 1..=2 {
@@ -425,6 +431,28 @@ async fn book_review_requires_a_current_successful_reader_receipt() {
     assert_eq!(
         item(&out, "chapter", 2, None)["reader_memory_id"],
         receipt_id
+    );
+
+    let removed_id = receipt_id.clone();
+    svc.repository().pool().write(move |conn| {
+        conn.execute(
+            "UPDATE reader_memory SET payload = json_remove(payload, '$.outcome.provenance') WHERE id = ?1",
+            [removed_id],
+        )?;
+        Ok(())
+    }).await.unwrap();
+    let legacy =
+        serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
+    assert_eq!(
+        item(&legacy, "chapter", 2, None)["reading_state"],
+        "unknown"
+    );
+    assert!(item(&legacy, "chapter", 2, None)["reader_memory_id"].is_null());
+    let refreshed = svc.read_episode(episode(2)).await.unwrap();
+    assert!(!refreshed.memory.cached);
+    assert_ne!(
+        refreshed.memory.stored_memory_id.as_deref(),
+        Some(receipt_id.as_str())
     );
 
     publication_draft(&svc, id, 1, 1, 1, PUBLICATION_SECOND_PROSE).await;

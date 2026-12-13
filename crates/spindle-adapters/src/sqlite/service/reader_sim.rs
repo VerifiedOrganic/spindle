@@ -1,5 +1,7 @@
 use super::*;
-use spindle_core::models::{ReaderContract, ReaderObservation, ReaderReactions};
+use spindle_core::models::{
+    ReaderContract, ReaderModelProvenance, ReaderObservation, ReaderReactions,
+};
 
 impl SqliteSpindleService {
     /// Run the cumulative reader-simulation pass for a single chapter (evolution
@@ -102,6 +104,7 @@ impl SqliteSpindleService {
                     concerns: Vec::new(),
                     skip_reason: Some("no prose".to_string()),
                     reactions: None,
+                    provenance: None,
                 },
                 None,
             ));
@@ -132,54 +135,40 @@ impl SqliteSpindleService {
         // Fallback ladder (§2.3): reader_sim → review (on NoRoute) → skip. The
         // chokepoint inside complete() gates the rating for the uncleared case,
         // so no prose leaves for an uncleared agent.
-        let response = match self
-            .repository
-            .model_router()
-            .complete(&ModelRequest {
-                route: "reader_sim".to_string(),
-                prompt: prompt.clone(),
-                rating: rating.clone(),
-                context: Some(crate::ai::RequestContext {
-                    project_id: Some(project_id.to_owned()),
-                    scene_id: available.first().map(|s| s.id.clone()),
-                    ..Default::default()
-                }),
-            })
-            .await
+        let router = self.repository.model_router();
+        let mut request = ModelRequest {
+            route: "reader_sim".into(),
+            prompt,
+            rating,
+            context: Some(crate::ai::RequestContext {
+                project_id: Some(project_id.to_owned()),
+                scene_id: available.first().map(|s| s.id.clone()),
+                ..Default::default()
+            }),
+        };
+        let mut result = router.complete_inline_reader(&request).await;
+        if let Err(err) = &result
+            && matches!(
+                err.downcast_ref::<RouteClearanceError>(),
+                Some(RouteClearanceError::NoRoute { .. })
+            )
         {
+            request.route = "review".into();
+            result = router.complete_inline_reader(&request).await;
+        }
+        let response = match result {
             Ok(response) => response,
             Err(err) => {
-                let is_no_route = matches!(
-                    err.downcast_ref::<RouteClearanceError>(),
-                    Some(RouteClearanceError::NoRoute { .. })
-                );
-                if is_no_route {
-                    // Retry via the review route (same rating).
-                    match self
-                        .repository
-                        .model_router()
-                        .complete(&ModelRequest {
-                            route: "review".to_string(),
-                            prompt: prompt.clone(),
-                            rating: rating.clone(),
-                            context: Some(crate::ai::RequestContext {
-                                project_id: Some(project_id.to_owned()),
-                                scene_id: available.first().map(|s| s.id.clone()),
-                                ..Default::default()
-                            }),
-                        })
-                        .await
-                    {
-                        Ok(response) => response,
-                        Err(review_err) => {
-                            return Ok((reader_sim_skip_outcome(&review_err, "review"), None));
-                        }
-                    }
-                } else {
-                    return Ok((reader_sim_skip_outcome(&err, "reader_sim"), None));
-                }
+                return Ok((reader_sim_skip_outcome(&err, &request.route), None));
             }
         };
+        let provenance = Some(ReaderModelProvenance {
+            route: request.route,
+            model: response
+                .provider_model
+                .unwrap_or_else(|| response.model_name.clone()),
+            agent_id: response.model_name,
+        });
 
         // Strict parse; malformed → keep prior notes, engagement "unparsed",
         // never guess (I8). The reader loses no memory.
@@ -196,6 +185,7 @@ impl SqliteSpindleService {
                     concerns: parsed.concerns,
                     skip_reason: None,
                     reactions: parsed.reactions.map(|raw| bind_reactions(raw, &available)),
+                    provenance,
                 },
                 parsed.safe_plot_questions,
             )),
@@ -208,6 +198,7 @@ impl SqliteSpindleService {
                     concerns: Vec::new(),
                     skip_reason: None,
                     reactions: None,
+                    provenance,
                 },
                 None,
             )),

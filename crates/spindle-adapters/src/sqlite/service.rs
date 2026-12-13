@@ -4006,9 +4006,14 @@ fn reader_sim_skip_outcome(
         Some(crate::ai::RouteClearanceError::RatingNotCovered { route, rating, .. }) => format!(
             "reader simulation SKIPPED: the `{route}` route is not cleared for rating `{rating}`"
         ),
-        _ => format!(
-            "reader simulation SKIPPED: no usable `{attempted_route}` route (the model call failed)"
-        ),
+        _ => match err.downcast_ref::<crate::ai::InlineReaderUnavailable>() {
+            Some(reason) => {
+                format!("reader simulation SKIPPED on `{attempted_route}` because {reason}")
+            }
+            None => format!(
+                "reader simulation SKIPPED: no usable `{attempted_route}` route (the model call failed)"
+            ),
+        },
     };
     spindle_core::models::ReaderSimChapterOutcome {
         open_questions: None,
@@ -4018,6 +4023,7 @@ fn reader_sim_skip_outcome(
         concerns: Vec::new(),
         skip_reason: Some(skip_reason),
         reactions: None,
+        provenance: None,
     }
 }
 

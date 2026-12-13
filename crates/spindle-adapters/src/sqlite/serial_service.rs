@@ -1296,7 +1296,7 @@ fn resolve_reader_source(
     let records = reader_memory_rows(conn, input, &source.branch_id)?;
     let mut hash = sha2::Sha256::new();
     hash.update(serde_json::to_vec(&(
-        "reader-memory-v2",
+        "reader-memory-v3",
         &input.project_id,
         &source.branch_id,
         &source.style,
@@ -1388,6 +1388,15 @@ fn resolve_reader_source(
                 || (record.book_number, record.chapter_number) != position
                 || record.source_hash != source_hash
                 || record.outcome.status != expected_status
+                || !record
+                    .outcome
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|provenance| {
+                        READER_ROUTES.contains(&provenance.route.as_str())
+                            && !provenance.agent_id.trim().is_empty()
+                            && !provenance.model.trim().is_empty()
+                    })
                 || !matches!(
                     record.outcome.engagement.as_str(),
                     "high" | "steady" | "dipping"
@@ -1714,6 +1723,7 @@ fn episode_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::{ModelRouter, reader_test_support::ReaderHttpFixture};
     use spindle_core::models::*;
 
     async fn service() -> (tempfile::TempDir, SqliteSpindleService, String) {
@@ -1721,10 +1731,12 @@ mod tests {
         let pool = super::super::SqlitePool::open(&tmp.path().join("serial.db"))
             .await
             .unwrap();
+        let router = ModelRouter::local_only();
+        ReaderHttpFixture::install(&router, tmp.path(), "reader_sim").await;
         let svc = SqliteSpindleService::new(super::super::Repository::with_model_router(
             pool,
             tmp.path().into(),
-            crate::ai::ModelRouter::local_only(),
+            router,
         ));
         let project = svc
             .create_project(CreateProjectInput {
@@ -1973,11 +1985,9 @@ mod tests {
     async fn reader_sim_episode_invalidated_on_repointed_model() {
         let (tmp, svc, project_id) = service().await;
         draft(&svc, &project_id, 1, 1, "Mara examined the brass key in the market and returned it to the guard without saying why the lock on the gate was broken.").await;
-        let config = tmp.path().join("repointed-reader.toml");
+        let fixture = ReaderHttpFixture::start().await;
         let configure = |model: &str| {
-            std::fs::write(&config, format!(
-                "[health_check]\nenabled = false\n[[agents]]\nid = \"reader\"\nname = \"Reader\"\nprovider = \"local\"\nendpoint = \"local\"\nmodel = \"{model}\"\nratings = [\"general\"]\n[[routing]]\nroute = \"review\"\nagent = \"reader\"\n"
-            )).unwrap();
+            let config = fixture.write_config(tmp.path(), "reader_sim", model, &["general"]);
             svc.configure_agents(ConfigureAgentsInput {
                 config_path: Some(config.display().to_string()),
             })
@@ -2362,10 +2372,14 @@ mod tests {
         let pool = super::super::SqlitePool::open(&tmp.path().join("serial.db"))
             .await
             .unwrap();
+        let router = ModelRouter::local_only();
+        router
+            .configure(tmp.path().join("inline-reader-fixture.toml").to_str())
+            .unwrap();
         let reopened = SqliteSpindleService::new(super::super::Repository::with_model_router(
             pool,
             tmp.path().into(),
-            crate::ai::ModelRouter::local_only(),
+            router,
         ));
         let log = reopened
             .repository()

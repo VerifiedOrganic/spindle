@@ -5108,17 +5108,17 @@ mod secret_knowledge_gating {
         use spindle_core::models::{
             ContentRating, ContextFormat, CreateChapterInput, CreateLocationInput,
             GetSceneContextInput, PlanChapterInput, PlanChapterSceneInput, PrepareSceneInput,
-            ReaderSimChapterOutcome,
+            ReaderModelProvenance, ReaderSimChapterOutcome,
         };
         use spindle_core::serial::ReaderMemoryRecord;
 
         // Keep the staged answers below, but take each cumulative source
         // hash from a real local reading at the corresponding rating.
-        async fn reading_hash(
+        async fn reading_source(
             svc: &SqliteSpindleService,
             project_id: &str,
             content_rating: ContentRating,
-        ) -> String {
+        ) -> (String, Option<ReaderModelProvenance>) {
             svc.save_scene_draft(spindle_core::models::SaveSceneDraftInput {
                 project_id: project_id.into(),
                 book_number: 1,
@@ -5140,10 +5140,16 @@ mod secret_knowledge_gating {
                 .await
                 .unwrap();
             assert!(!episode.memory.source_hash.is_empty());
-            episode.memory.source_hash
+            (episode.memory.source_hash, episode.outcome.provenance)
         }
 
-        let (_tmp, svc) = fresh_service_local().await;
+        let (tmp, svc) = fresh_service_local().await;
+        crate::ai::reader_test_support::ReaderHttpFixture::install(
+            svc.repository().model_router(),
+            tmp.path(),
+            "reader_sim",
+        )
+        .await;
         let proj = svc
             .create_project(CreateProjectInput {
                 name: "ReaderThreadCarryover".into(),
@@ -5221,13 +5227,15 @@ mod secret_knowledge_gating {
         .unwrap();
 
         // Insert a general reader_memory row for chapter 1.
+        let (source_hash, provenance) =
+            reading_source(&svc, &proj.project_id, ContentRating::General).await;
         let general_record = ReaderMemoryRecord {
             id: "reader_memory:gen_ch1".to_string(),
             project_id: proj.project_id.clone(),
             branch_id: branch.id.clone(),
             book_number: 1,
             chapter_number: 1,
-            source_hash: reading_hash(&svc, &proj.project_id, ContentRating::General).await,
+            source_hash,
             chapters_read: vec!["1:1".to_string()],
             open_questions: vec!["Who sabotaged the relay lock?".to_string()],
             safe_open_questions: Vec::new(),
@@ -5240,6 +5248,7 @@ mod secret_knowledge_gating {
                 concerns: vec![],
                 skip_reason: None,
                 reactions: None,
+                provenance,
             },
         };
         let pid = proj.project_id.clone();
@@ -5306,13 +5315,15 @@ mod secret_knowledge_gating {
         );
 
         // Replace with an explicit reader_memory row for chapter 1 -> withheld on General, visible on Explicit.
+        let (source_hash, provenance) =
+            reading_source(&svc, &proj.project_id, ContentRating::Explicit).await;
         let explicit_record = ReaderMemoryRecord {
             id: "reader_memory:exp_ch1".to_string(),
             project_id: proj.project_id.clone(),
             branch_id: branch.id.clone(),
             book_number: 1,
             chapter_number: 1,
-            source_hash: reading_hash(&svc, &proj.project_id, ContentRating::Explicit).await,
+            source_hash,
             chapters_read: vec!["1:1".to_string()],
             open_questions: vec![
                 "EXPLICIT_QUESTION_SECRET: Did Vesper keep the collar key?".into(),
@@ -5332,6 +5343,7 @@ mod secret_knowledge_gating {
                 concerns: vec![],
                 skip_reason: None,
                 reactions: None,
+                provenance,
             },
         };
         let pid2 = proj.project_id.clone();

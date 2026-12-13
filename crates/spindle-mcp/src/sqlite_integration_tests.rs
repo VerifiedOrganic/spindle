@@ -2605,6 +2605,10 @@ EOF
   # a reader-sim fixture steers each chapter's committed prose purely via data in
   # the DB (this shared script is the single process-stable CLI command).
   READER=$(echo "$PROMPT" | grep -oE 'MOCK_READER_[A-Z_]+' | head -1)
+  READER_TAIL=""
+  if [ -n "$READER" ]; then
+    READER_TAIL=" The porter waited outside with the ledger open and waited for him to sign his name."
+  fi
   # Copy any per-scene sentinel the chapter synopsis carries into the prose. This
   # lets a fixture give one chapter DISTINCT committed prose (e.g. to prove an
   # explicit scene's prose is never dispatched to a review route) without the
@@ -2613,7 +2617,7 @@ EOF
   SCENE=$(echo "$PROMPT" | grep -oE 'MOCK_SCENE_[A-Z_]+' | head -1)
   cat <<EOF
 {
-  "full_text": "The grey-eyed stranger crossed the hall. MOCK_CANON_MINE $READER $SCENE as the door swung wide.",
+  "full_text": "The grey-eyed stranger crossed the hall. MOCK_CANON_MINE $READER $SCENE as the door swung wide.$READER_TAIL",
   "summary": "Stranger crosses",
   "tone": "$TONE",
   "character_states": [],
@@ -7074,6 +7078,7 @@ async fn reader_sim_fixture(
     swap_review_to: Option<&[&str]>,
 ) -> AutoCheckpointFixture {
     use crate::tools::{ToolRouter, ToolSerializationState};
+    use spindle_adapters::ai::reader_test_support::ReaderHttpFixture;
     use spindle_core::models::ConfigureAgentsInput;
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
@@ -7083,10 +7088,11 @@ async fn reader_sim_fixture(
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
 
-    // Reuse the shared universal mock via this fixture’s configured endpoint. The
-    // universal draft branch copies any MOCK_READER_* sentinel from the synopsis
-    // into the prose, and its review branch handles the reader-sim JSON.
+    // The draft fixture copies each chapter's sentinel into its prose. The
+    // loopback reader uses the sentinel to answer over the real HTTP path.
     let script_path = universal_mock_agent_path();
+    let reader = ReaderHttpFixture::start().await;
+    let reader_route = reader.route_config("reader_sim", "fixture-reader", review_ratings);
 
     let review_ratings_toml = review_ratings
         .iter()
@@ -7100,6 +7106,9 @@ async fn reader_sim_fixture(
     };
     let config_content = format!(
         r#"
+[health_check]
+enabled = false
+
 [[agents]]
 id = "cli-agent-draft"
 name = "CLI Agent Draft"
@@ -7123,6 +7132,8 @@ agent = "cli-agent-draft"
 [[routing]]
 route = "review"
 agent = "cli-agent-review"
+
+{reader_route}
 "#,
         script = script_path.display(),
     );
@@ -7275,8 +7286,12 @@ agent = "cli-agent-review"
             .map(|r| format!("\"{r}\""))
             .collect::<Vec<_>>()
             .join(", ");
+        let reader_route = reader.route_config("reader_sim", "fixture-reader", new_ratings);
         let swapped = format!(
             r#"
+[health_check]
+enabled = false
+
 [[agents]]
 id = "cli-agent-draft"
 name = "CLI Agent Draft"
@@ -7300,6 +7315,8 @@ agent = "cli-agent-draft"
 [[routing]]
 route = "review"
 agent = "cli-agent-review"
+
+{reader_route}
 "#,
             script = script_path.display(),
         );
@@ -16128,8 +16145,10 @@ async fn ownerless_legacy_scene_package_requires_deliberate_recovery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interleaved_book_and_branch_runs_reopen_with_their_own_review_artifacts() {
-    use spindle_adapters::ai::DispatchRecord;
+    use spindle_adapters::ai::{DispatchRecord, reader_test_support::ReaderHttpFixture};
 
+    let reader = ReaderHttpFixture::start().await;
+    let reader_route = reader.route_config("reader_sim", "fixture-reader", &["general"]);
     let extra = format!(
         r#"
 [[agents]]
@@ -16143,6 +16162,8 @@ ratings = ["general"]
 [[routing]]
 route = "review"
 agent = "a1-review"
+
+{reader_route}
 "#,
         universal_mock_agent_path().display()
     );
@@ -16157,8 +16178,8 @@ agent = "a1-review"
         .await
         .unwrap();
     let main_branch = repo.get_active_branch(&fx.project_id).await.unwrap().id;
-    let red = "MOCK_READER_DIP. Mara returns to the market with the red key.";
-    let green = "MOCK_READER_NOTES_ECHO. Soren tends the green lamp on the bridge.";
+    let red = "MOCK_READER_DIP. Mara returns to the market with the red key. She waits until the shopkeeper returns from the gate before telling him what the key opens.";
+    let green = "MOCK_READER_NOTES_ECHO. Soren tends the green lamp on the bridge. He lowers it toward the water so the crew can see where to tie up their boat.";
     host_draft_and_save_scene_1(&fx, red).await;
     assert!(
         execute_next(&fx).await["executed_action"]

@@ -10676,6 +10676,17 @@ pub struct ReaderReactions {
     pub observations: Vec<ReaderObservation>,
 }
 
+/// Attribution for a configured model's isolated reading of supplied text.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReaderModelProvenance {
+    /// The `reader_sim` route or its configured `review` fallback.
+    pub route: String,
+    /// ID of the configured agent that handled the request.
+    pub agent_id: String,
+    /// The provider-reported model, or the configured model when omitted.
+    pub model: String,
+}
+
 // Input to the per-chapter cumulative reader-simulation pass (evolution §3.6).
 // The service resolves the ordered scenes by id, concatenates their prose in
 // spine order, builds the persona + prior-notes prompt, dispatches through the
@@ -10732,6 +10743,10 @@ pub struct ReaderSimChapterOutcome {
     /// concerns and notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reactions: Option<ReaderReactions>,
+    /// Attribution when a configured text-only model returned a response.
+    /// Legacy feedback and skipped attempts may omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ReaderModelProvenance>,
 }
 
 /// An inclusive chapter span within a single book, used to scope a

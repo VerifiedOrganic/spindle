@@ -1,4 +1,6 @@
 mod packet;
+#[cfg(any(test, feature = "test-support"))]
+pub mod reader_test_support;
 mod tokenization;
 
 use std::collections::BTreeMap;
@@ -538,6 +540,16 @@ pub fn infer_prompt_template(
 #[derive(Debug, thiserror::Error)]
 #[error("independent extraction requires a non-agentic HTTP route")]
 pub struct UnsupportedExtractionAdapter;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InlineReaderUnavailable {
+    #[error("a configured inference model is required")]
+    LocalStub,
+    #[error("the route does not support isolated text-only HTTP completion")]
+    UnsupportedAdapter,
+    #[error("the route has provider options outside the text-only reader contract")]
+    UnsupportedOptions,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("independent extraction timed out")]
@@ -1820,6 +1832,16 @@ impl ModelRouter {
             .await
     }
 
+    /// Read only the supplied text through a configured HTTP completion.
+    /// Resolve clearance and validate the adapter from the same runtime we dispatch.
+    pub(crate) async fn complete_inline_reader(
+        &self,
+        request: &ModelRequest,
+    ) -> anyhow::Result<ModelResponse> {
+        self.complete_with_limits(request, None, None, HttpCompletionPath::InlineReader, false)
+            .await
+    }
+
     /// Complete with the dispatcher's resolved run scope, including an absent run.
     pub(crate) async fn complete_for_generation(
         &self,
@@ -1961,16 +1983,7 @@ impl ModelRouter {
         // and rating-None requests pass straight through.
         let route = match resolve_cleared_route(&runtime, &request.route, request.rating.as_deref())
         {
-            Ok(route) => {
-                #[cfg(any(test, feature = "test-support"))]
-                self.record_dispatch(DispatchRecord::Dispatch {
-                    route: request.route.clone(),
-                    agent: dispatch_agent_label(&runtime, route),
-                    rating: request.rating.clone(),
-                    prompt: request.prompt.clone(),
-                })?;
-                route
-            }
+            Ok(route) => route,
             Err(err) => {
                 #[cfg(any(test, feature = "test-support"))]
                 self.record_dispatch(DispatchRecord::Rejection {
@@ -1981,6 +1994,17 @@ impl ModelRouter {
                 return Err(anyhow::Error::new(err));
             }
         };
+
+        if path == HttpCompletionPath::InlineReader {
+            validate_inline_reader_route(route)?;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        self.record_dispatch(DispatchRecord::Dispatch {
+            route: request.route.clone(),
+            agent: dispatch_agent_label(&runtime, route),
+            rating: request.rating.clone(),
+            prompt: request.prompt.clone(),
+        })?;
 
         let mut bounded_route = route.clone();
         if let Some(limit) = max_tokens_override {
@@ -3271,9 +3295,55 @@ fn http_completion_body(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HttpCompletionPath {
     Initial,
+    InlineReader,
     Acknowledgment,
     Continuation,
     Planning,
+}
+
+fn validate_inline_reader_route(route: &ModelRoute) -> Result<(), InlineReaderUnavailable> {
+    match route.adapter_kind.as_str() {
+        "local" => return Err(InlineReaderUnavailable::LocalStub),
+        "http" => {}
+        _ => return Err(InlineReaderUnavailable::UnsupportedAdapter),
+    }
+    // Extra provider fields are otherwise arbitrary. Admit only fields that
+    // control sampling or format for the existing plain chat request.
+    let text_only_options = route
+        .extra_body
+        .iter()
+        .all(|(key, value)| match key.as_str() {
+            "frequency_penalty"
+            | "max_completion_tokens"
+            | "min_p"
+            | "n"
+            | "presence_penalty"
+            | "repetition_penalty"
+            | "seed"
+            | "temperature"
+            | "top_k"
+            | "top_logprobs"
+            | "top_p" => value.is_number(),
+            "logprobs" => value.is_boolean(),
+            "logit_bias" => value
+                .as_object()
+                .is_some_and(|bias| bias.values().all(serde_json::Value::is_number)),
+            "response_format" => matches!(
+                value.get("type").and_then(serde_json::Value::as_str),
+                Some("text" | "json_object" | "json_schema")
+            ),
+            "stop" => {
+                value.is_string()
+                    || value
+                        .as_array()
+                        .is_some_and(|all| all.iter().all(serde_json::Value::is_string))
+            }
+            _ => false,
+        });
+    if !text_only_options {
+        return Err(InlineReaderUnavailable::UnsupportedOptions);
+    }
+    Ok(())
 }
 
 #[derive(PartialEq, Eq)]
@@ -3384,7 +3454,9 @@ fn decode_http_completion(
     let missing_required_text = match path {
         HttpCompletionPath::Planning => output.is_none(),
         HttpCompletionPath::Acknowledgment => false,
-        HttpCompletionPath::Initial | HttpCompletionPath::Continuation => {
+        HttpCompletionPath::Initial
+        | HttpCompletionPath::InlineReader
+        | HttpCompletionPath::Continuation => {
             finish == ProseFinish::Complete && output.is_none_or(|text| text.trim().is_empty())
         }
     };
