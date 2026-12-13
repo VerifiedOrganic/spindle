@@ -5239,6 +5239,7 @@ mod secret_knowledge_gating {
                 notes: "Hooked by the relay lock mystery.".to_string(),
                 concerns: vec![],
                 skip_reason: None,
+                reactions: None,
             },
         };
         let pid = proj.project_id.clone();
@@ -5330,6 +5331,7 @@ mod secret_knowledge_gating {
                 notes: "Explicit chapter 1 notes.".to_string(),
                 concerns: vec![],
                 skip_reason: None,
+                reactions: None,
             },
         };
         let pid2 = proj.project_id.clone();

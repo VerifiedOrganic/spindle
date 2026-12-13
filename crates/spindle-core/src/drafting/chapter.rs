@@ -184,10 +184,15 @@ impl ChapterConcernDimension {
 /// Exact scene/hash/UTF-8 anchor for a chapter concern.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ChapterConcernAnchorV1 {
+    /// Stable identifier of the source scene.
     pub scene_id: String,
+    /// SHA-256 of the full source scene as read.
     pub text_sha256: String,
+    /// First UTF-8 byte of the quoted passage, inclusive.
     pub start_byte: usize,
+    /// Last UTF-8 byte boundary of the quoted passage, exclusive.
     pub end_byte: usize,
+    /// Exact passage at the specified byte range.
     pub exact_quote: String,
 }
 

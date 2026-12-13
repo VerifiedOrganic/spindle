@@ -384,23 +384,39 @@ async fn book_review_requires_a_current_successful_reader_receipt() {
         publication_plan(&svc, id, 1, chapter, &[1]).await;
         publication_draft(&svc, id, 1, chapter, 1, PUBLICATION_PROSE).await;
     }
-    let actual = svc
-        .read_episode(ReadEpisodeInput {
-            project_id: id.clone(),
-            book_number: 1,
-            chapter_number: 2,
-            branch_id: None,
-            force: false,
-        })
-        .await
-        .unwrap();
+    let episode = |chapter_number| ReadEpisodeInput {
+        project_id: id.clone(),
+        book_number: 1,
+        chapter_number,
+        branch_id: None,
+        force: false,
+    };
+    let out_of_order = svc.read_episode(episode(2)).await.unwrap();
+    assert_eq!(out_of_order.outcome.status, "read");
+    assert_eq!(out_of_order.memory.unread_prior_chapters, ["1:1"]);
+    let gap =
+        serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
+    assert_eq!(
+        item(&gap, "chapter", 1, None)["reading_state"],
+        "unreviewed"
+    );
+    assert_eq!(item(&gap, "chapter", 2, None)["reading_state"], "unknown");
+    assert!(item(&gap, "chapter", 2, None)["reader_memory_id"].is_null());
+
+    let opening = svc.read_episode(episode(1)).await.unwrap();
+    let actual = svc.read_episode(episode(2)).await.unwrap();
     assert_eq!(actual.outcome.status, "read");
+    assert_eq!(
+        actual.memory.loaded_memory_id,
+        opening.memory.stored_memory_id
+    );
+    assert!(actual.memory.unread_prior_chapters.is_empty());
     let receipt_id = actual.memory.stored_memory_id.unwrap();
     let out =
         serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
     assert_eq!(
         item(&out, "chapter", 1, None)["reading_state"],
-        "unreviewed"
+        "model_read"
     );
     assert_eq!(
         item(&out, "chapter", 2, None)["reading_state"],

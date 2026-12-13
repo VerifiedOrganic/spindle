@@ -702,6 +702,7 @@ mod embedding_generations;
 mod entities;
 mod export;
 pub(crate) use export::ManuscriptSnapshot;
+pub(super) use export::load_manuscript;
 mod generation;
 pub(crate) use generation::{GenerationParent, GenerationScope};
 mod imports;

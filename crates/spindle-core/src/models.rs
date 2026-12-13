@@ -10617,6 +10617,62 @@ pub struct ReaderSimConcern {
     pub description: String,
 }
 
+/// Whether the simulated reader would continue from the prose it received.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderDecision {
+    /// The reader would turn the page now.
+    Continue,
+    /// The reader would put the book down for now.
+    Pause,
+    /// The reader would stop reading the book.
+    Stop,
+}
+
+/// The reading experience a reported observation describes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderObservationKind {
+    /// A productive question the reader wants answered.
+    Curiosity,
+    /// A question that impedes the reader's understanding.
+    Confusion,
+    /// An expectation the prose established for the reader.
+    Setup,
+    /// An expectation the reader thinks the prose fulfilled.
+    Payoff,
+}
+
+/// A simulated impression that may have an exact supporting passage.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReaderObservation {
+    /// Kind of reaction the reader reported.
+    pub kind: ReaderObservationKind,
+    /// The simulated reader's own description.
+    pub description: String,
+    /// The scene order the reader cited, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_order: Option<i32>,
+    /// Present when the quotation occurs once in the stated scene as read.
+    /// The span verifies the text and its location, while the interpretation remains advisory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::drafting::ChapterConcernAnchorV1>,
+}
+
+/// Optional structured feedback from the simulated reader.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReaderReactions {
+    /// The reader's stated decision, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ReaderDecision>,
+    /// The simulated reader's reason for the decision, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Reported reactions, which may be ungrounded when evidence is absent.
+    #[serde(default)]
+    pub observations: Vec<ReaderObservation>,
+}
+
 // Input to the per-chapter cumulative reader-simulation pass (evolution §3.6).
 // The service resolves the ordered scenes by id, concatenates their prose in
 // spine order, builds the persona + prior-notes prompt, dispatches through the
@@ -10643,13 +10699,6 @@ pub struct ReaderSimChapterInput {
     pub prior_notes: String,
 }
 
-// Outcome of one chapter's reader-simulation pass (evolution §3.6). `status` is
-// one of `read` (the model returned parseable JSON — `engagement`/`notes`/
-// `concerns` are populated), `unparsed` (the model output was malformed;
-// `engagement` is `"unparsed"`, `notes` echoes the caller's prior notes so the
-// reader loses no memory, and `concerns` is empty), or `skipped` (no cleared
-// route / transport error / no prose — `skip_reason` names why, never prose).
-// A skip or an unparsed read never reads as a clean pass (evolution I8).
 /// Outcome of one chapter's reader-simulation pass.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ReaderSimChapterOutcome {
@@ -10657,24 +10706,29 @@ pub struct ReaderSimChapterOutcome {
     /// array means all previous questions were answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_questions: Option<Vec<String>>,
-    /// `read` | `unparsed` | `skipped`.
+    /// `read` for a complete chapter response, `partial` for a response to available
+    /// passages with chapter gaps, `unparsed` for malformed output, or `skipped`.
     pub status: String,
     /// The reader's engagement verdict: `high` | `steady` | `dipping` on a
-    /// parsed read; `"unparsed"` when the output was malformed; `"skipped"` when
-    /// the pass was skipped.
+    /// parsed full or partial read, `"unparsed"` when the output was malformed,
+    /// or `"skipped"` when the pass was skipped.
     pub engagement: String,
-    /// The cumulative, self-contained replacement notes the reader emitted (on
-    /// `read`), or the preserved prior notes (on `unparsed`), or empty (on
-    /// `skipped`). This is the reader's own craft memory, not committed prose.
+    /// The model's replacement notes on a full or partial read, preserved prior
+    /// notes on `unparsed`, or empty on `skipped`. Partial notes stay advisory
+    /// and do not become cumulative reader memory.
     #[serde(default)]
     pub notes: String,
-    /// Concerns the reader raised this chapter (empty unless `status == "read"`).
+    /// Concerns the reader raised on a full or partial read.
     #[serde(default)]
     pub concerns: Vec<ReaderSimConcern>,
     /// Present only when `status == "skipped"`; names the route+rating that was
     /// uncleared, the transport failure, or "no prose". Never carries prose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<String>,
+    /// Optional advisory reactions. Older responses may contain only engagement,
+    /// concerns and notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<ReaderReactions>,
 }
 
 /// An inclusive chapter span within a single book, used to scope a

@@ -64,27 +64,16 @@ fn read_receipts(
         let chapter_number = row.get::<_, i32>(1)?;
         let payload = row.get_ref(2)?.as_str()?;
         let position = (input.book_number, chapter_number);
-        let current_key = format!("{}:{chapter_number}", input.book_number);
-        let parsed = serde_json::from_str::<ReaderMemoryRecord>(payload).ok();
-        let current = parsed.filter(|record| {
-            record.outcome.status == "read"
-                && record.chapters_read.contains(&current_key)
-                && reader_memory_matches(
-                    record,
-                    &id,
-                    position,
-                    &input.project_id,
-                    &source.branch_id,
-                    &source.hashes,
-                    &source.chapter_ratings,
-                )
-        });
+        let current = source
+            .readings
+            .get(&position)
+            .filter(|_| source.full_readings.contains(&position));
         receipts.insert(
             chapter_number,
             BookReviewReceipt {
                 current: current.map(|record| VerifiedBookReviewReceipt {
-                    id: record.id,
-                    source_hash: record.source_hash,
+                    id: record.id.clone(),
+                    source_hash: record.source_hash.clone(),
                 }),
                 record_digest: format!(
                     "{:x}",

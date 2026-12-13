@@ -3858,16 +3858,25 @@ fn build_reader_sim_prompt(
          Style you were promised: {style}\n\
          Boundaries you were promised: {boundaries}\n\
          {lens_block}\
-         You read chapters IN ORDER and you REMEMBER. Below are your cumulative \
-         notes from everything you have read so far, then the next chapter's prose \
-         in spine order. Read the new chapter as this reader, update your memory, \
-         and report your engagement and any craft concerns.\n\n\
+         Below are your notes from the chapters you actually read, followed by \
+         the available prose from this chapter in spine order. Read only this \
+         material. Treat missing scenes and chapters as unknown. Report what \
+         happened to your attention while reading the supplied prose.\n\n\
          YOUR PRIOR NOTES:\n{prior}\n\n\
          NEXT CHAPTER (scenes in spine order):\n{prose}\n\n\
-         Return strict JSON only, this exact shape:\n\
+         Return strict JSON only:\n\
          {{\"engagement\":\"high|steady|dipping\",\"notes\":\"<your cumulative, \
          self-contained replacement notes — compress if long>\",\"concerns\":\
-         [{{\"severity\":\"info|warning\",\"description\":\"<a craft observation>\"}}]}}\n\
+         [{{\"severity\":\"info|warning\",\"description\":\"<a craft observation>\"}}],\
+         \"reactions\":{{\"decision\":\"continue|pause|stop\",\"reason\":\"<why>\",\
+         \"observations\":[{{\"kind\":\"curiosity|confusion|setup|payoff\",\
+         \"description\":\"<what you experienced>\",\"scene_order\":1,\
+         \"quote\":\"<exact passage from the stated scene>\"}}]}}}}\n\
+         Distinguish a productive question from confusion that obstructs reading. \
+         Describe setup and payoff only as you encountered them in the prose. \
+         Quote an exact, distinctive passage from the stated scene of this chapter \
+         when possible. Omit the quote if you cannot supply one. A quiet ending can \
+         be satisfying; say whether and why you would voluntarily keep reading.\n\
          `notes` REPLACES your prior notes (self-contained, not a diff). Raise a \
          concern only for a real craft signal (engagement dip, retread, unpaid \
          setup); an empty concerns array is fine. Also return `open_questions` (up to 12 \
@@ -3899,6 +3908,28 @@ struct RawReaderSimOutput {
     notes: String,
     #[serde(default)]
     concerns: Vec<RawReaderSimConcern>,
+    #[serde(default)]
+    reactions: Option<serde_json::Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawReaderReactions {
+    #[serde(default)]
+    decision: Option<serde_json::Value>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    observations: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawReaderObservation {
+    kind: spindle_core::models::ReaderObservationKind,
+    description: String,
+    #[serde(default)]
+    scene_order: Option<i32>,
+    #[serde(default)]
+    quote: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -3915,14 +3946,14 @@ struct ParsedReaderSim {
     engagement: String,
     notes: String,
     concerns: Vec<spindle_core::models::ReaderSimConcern>,
+    reactions: Option<RawReaderReactions>,
 }
 
 /// Strict-parse the reader-sim model output (evolution §3.6). Tolerates code
 /// fences / surrounding prose via [`extract_json_object`], normalizes the
 /// engagement to one of `high`/`steady`/`dipping` and each concern severity to
-/// `info`/`warning` (an out-of-vocabulary value is coerced to the safe end:
-/// unknown engagement → `dipping`, unknown severity → `info`). Returns `None`
-/// on unparseable output so the caller keeps prior notes and never guesses (I8).
+/// `info`/`warning`. Returns `None` for malformed output or an unknown
+/// engagement, so the caller keeps prior notes.
 fn parse_reader_sim_output(output: &str) -> Option<ParsedReaderSim> {
     let trimmed = output.trim();
     if trimmed.is_empty() {
@@ -3937,9 +3968,8 @@ fn parse_reader_sim_output(output: &str) -> Option<ParsedReaderSim> {
     let engagement = match raw.engagement.trim().to_ascii_lowercase().as_str() {
         "high" => "high",
         "steady" => "steady",
-        // Any other value reads as the reader disengaging — coerce to the
-        // signal-bearing end so an odd label never silently reads as fine.
-        _ => "dipping",
+        "dipping" => "dipping",
+        _ => return None,
     }
     .to_string();
     let concerns = raw
@@ -3959,6 +3989,9 @@ fn parse_reader_sim_output(output: &str) -> Option<ParsedReaderSim> {
         engagement,
         notes: raw.notes,
         concerns,
+        reactions: raw
+            .reactions
+            .and_then(|value| serde_json::from_value(value).ok()),
     })
 }
 
@@ -3984,6 +4017,7 @@ fn reader_sim_skip_outcome(
         notes: String::new(),
         concerns: Vec::new(),
         skip_reason: Some(skip_reason),
+        reactions: None,
     }
 }
 

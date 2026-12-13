@@ -187,9 +187,81 @@ fn reader_sim_parse_rejects_malformed_and_normalizes_valid() {
     // Out-of-vocabulary severity coerces to the safe (info) end.
     assert_eq!(parsed.concerns[1].severity, "info");
 
-    // Unknown engagement coerces to the signal-bearing (dipping) end.
-    let odd = super::parse_reader_sim_output(r#"{"engagement":"meh","notes":""}"#).expect("parses");
-    assert_eq!(odd.engagement, "dipping");
+    // An unknown label must not manufacture a dip, or replace prior memory.
+    assert!(super::parse_reader_sim_output(r#"{"engagement":"meh","notes":""}"#).is_none());
+}
+
+#[tokio::test]
+async fn reader_sim_reactions_verify_only_unique_quotes_in_the_stated_scene() {
+    use serde_json::json;
+    use spindle_core::models::{ConfigureAgentsInput, ReaderSimChapterInput};
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "Reader evidence").await;
+    set_scene_prose(
+        &svc,
+        &scene_id,
+        "Éva found a brass key. The bell rang. She waited beneath the station clock until the porter returned. The bell rang.",
+    )
+    .await;
+    let prompted = json!({
+        "engagement": "steady",
+        "notes": "The key seems important.",
+        "reactions": {
+            "decision": "pause",
+            "reason": "I want to remember where Éva found the key.",
+            "observations": [
+                {"kind": "curiosity", "description": "What does it open?", "scene_order": 1, "quote": "Éva found a brass key."},
+                {"kind": "confusion", "description": "Which bell?", "scene_order": 1, "quote": "The bell rang."},
+                {"kind": "setup", "description": "The next scene introduces a locked safe.", "scene_order": 2, "quote": "A locked safe blocked the stairs."},
+                {"kind": "payoff", "description": "The porter explains the key.", "scene_order": 1, "quote": "The porter said it opened a safe."}
+            ]
+        }
+    });
+    let response = json!({
+        "choices": [{"message": {"content": prompted.to_string()}, "finish_reason": "stop"}]
+    });
+    let (endpoint, server) = spawn_json_response_server(vec![(200, response.to_string())]);
+    let config_path = tmp.path().join("reader-reactions.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[health_check]\nenabled = false\n[[agents]]\nid = \"reader\"\nname = \"Reader\"\nprovider = \"openai-compatible\"\nendpoint = \"{endpoint}\"\nmodel = \"reader-test\"\nratings = [\"general\"]\n[[routing]]\nroute = \"reader_sim\"\nagent = \"reader\"\n"
+        ),
+    )
+    .unwrap();
+    svc.configure_agents(ConfigureAgentsInput {
+        config_path: Some(config_path.display().to_string()),
+    })
+    .unwrap();
+
+    let out = svc
+        .reader_sim_chapter(ReaderSimChapterInput {
+            project_id: project.project_id,
+            scene_ids: vec![scene_id.clone()],
+            rating: Some("general".into()),
+            prior_notes: String::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(server.join().unwrap(), 1);
+    assert_eq!(out.status, "read");
+    let value = serde_json::to_value(out).unwrap();
+    assert_eq!(value["reactions"]["decision"], "pause");
+    let observations = value["reactions"]["observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 4);
+    let passage = &observations[0]["evidence"];
+    assert_eq!(passage["scene_id"], scene_id);
+    assert_eq!(passage["start_byte"], 0);
+    assert_eq!(passage["end_byte"], "Éva found a brass key.".len());
+    assert_eq!(passage["exact_quote"], "Éva found a brass key.");
+    for (observation, kind) in observations[1..]
+        .iter()
+        .zip(["confusion", "setup", "payoff"])
+    {
+        assert_eq!(observation["kind"], kind);
+        assert!(observation["evidence"].is_null(), "{observation}");
+    }
 }
 
 #[tokio::test]

@@ -213,6 +213,45 @@ pub struct ReaderMemoryRecord {
     pub outcome: crate::models::ReaderSimChapterOutcome,
 }
 
+/// Why a scene slot could not support a complete chapter read.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderSceneGapKind {
+    /// The effective chapter plan has a slot with no saved scene.
+    Missing,
+    /// A saved scene has no prose.
+    Empty,
+    /// A scene has placeholder text or falls below the project's prose floor.
+    Unreadable,
+}
+
+/// A gap in the target chapter's effective scene spine.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReaderSceneGap {
+    /// Scene order in the target chapter.
+    pub scene_order: i32,
+    /// Why the scene could not support full coverage.
+    pub kind: ReaderSceneGapKind,
+}
+
+/// Prose availability in the target chapter before the model call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReaderChapterCoverage {
+    /// Number of saved or planned slots.
+    pub scene_slots: usize,
+    /// Number of slots with prose available to submit, including short passages.
+    pub available_scenes: usize,
+    /// Planned, empty, or unreadable positions that prevent full coverage.
+    pub gaps: Vec<ReaderSceneGap>,
+}
+
+impl ReaderChapterCoverage {
+    /// Whether the supplied prose covers the entire known chapter spine.
+    pub fn is_complete(&self) -> bool {
+        self.scene_slots > 0 && self.available_scenes == self.scene_slots && self.gaps.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ReaderMemoryTrace {
     /// Prior reader memory used.
@@ -227,6 +266,9 @@ pub struct ReaderMemoryTrace {
     pub stale_records_ignored: usize,
     /// Missing earlier readings as `book:chapter` pairs.
     pub unread_prior_chapters: Vec<String>,
+    /// Prose availability for the requested chapter, when evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_coverage: Option<ReaderChapterCoverage>,
     /// Why memory could not be saved.
     pub persistence_note: Option<String>,
 }

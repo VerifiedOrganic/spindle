@@ -64,20 +64,25 @@ impl Repository {
                     start_chapter,
                     end_chapter,
                     branch_id.as_deref(),
+                    None,
                 ))
             })
             .await?
     }
 }
 
-fn load_manuscript(
+/// Load manuscript evidence in the caller's snapshot, optionally stopping at
+/// an inclusive reader cursor across books.
+pub(in crate::sqlite) fn load_manuscript(
     conn: &rusqlite::Connection,
     project_id: &str,
     book_number: Option<i32>,
     start_chapter: Option<i32>,
     end_chapter: Option<i32>,
     branch_id: Option<&str>,
+    through: Option<(i32, i32)>,
 ) -> Result<ManuscriptSnapshot> {
+    let (through_book, through_chapter) = through.unzip();
     let (project_name, min_scene_word_count, active_branch_id) = conn
         .query_row(
             "SELECT name, min_scene_word_count, active_branch_id FROM project WHERE id = ?1",
@@ -108,28 +113,40 @@ fn load_manuscript(
     let mut books = conn
         .prepare_cached(
             "SELECT book_number, id, title FROM book
-             WHERE project_id = ?1 AND (?2 IS NULL OR book_number = ?2)",
+             WHERE project_id = ?1 AND (?2 IS NULL OR book_number = ?2)
+               AND (?3 IS NULL OR book_number <= ?3)",
         )?
-        .query_map(rusqlite::params![project_id, book_number], |row| {
-            Ok((
-                row.get(0)?,
-                ManuscriptBook {
-                    id: Some(row.get(1)?),
-                    title: row.get(2)?,
-                    ..Default::default()
-                },
-            ))
-        })?
+        .query_map(
+            rusqlite::params![project_id, book_number, through_book],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    ManuscriptBook {
+                        id: Some(row.get(1)?),
+                        title: row.get(2)?,
+                        ..Default::default()
+                    },
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<BTreeMap<i32, ManuscriptBook>>>()?;
 
     let mut chapters = conn.prepare_cached(
         "SELECT b.book_number, c.chapter_number, c.id, c.title FROM chapter AS c
          JOIN book AS b ON b.id = c.book_id
          WHERE b.project_id = ?1 AND (?2 IS NULL OR b.book_number = ?2)
-           AND (?3 IS NULL OR c.chapter_number >= ?3) AND (?4 IS NULL OR c.chapter_number <= ?4)",
+           AND (?3 IS NULL OR c.chapter_number >= ?3) AND (?4 IS NULL OR c.chapter_number <= ?4)
+           AND (?5 IS NULL OR (b.book_number, c.chapter_number) <= (?5, ?6))",
     )?;
     for row in chapters.query_map(
-        rusqlite::params![project_id, book_number, start_chapter, end_chapter],
+        rusqlite::params![
+            project_id,
+            book_number,
+            start_chapter,
+            end_chapter,
+            through_book,
+            through_chapter
+        ],
         |row| Ok((row.get::<_, i32>(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )? {
         let (book, chapter, id, title) = row?;
@@ -149,6 +166,7 @@ fn load_manuscript(
         "SELECT {SCENE_COLUMNS} FROM scene
          WHERE project_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR book_number = ?3)
            AND (?4 IS NULL OR chapter_number >= ?4) AND (?5 IS NULL OR chapter_number <= ?5)
+           AND (?6 IS NULL OR (book_number, chapter_number) <= (?6, ?7))
          ORDER BY book_number, chapter_number, scene_order, id"
     ))?;
     for row in scenes.query_map(
@@ -157,7 +175,9 @@ fn load_manuscript(
             &branch_id,
             book_number,
             start_chapter,
-            end_chapter
+            end_chapter,
+            through_book,
+            through_chapter,
         ],
         |row| Scene::try_from(row),
     )? {
@@ -175,7 +195,8 @@ fn load_manuscript(
     let mut plans = conn.prepare_cached(&format!(
         "SELECT {CHAPTER_PLAN_COLUMNS} FROM chapter_plan
          WHERE project_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR book_number = ?3)
-           AND (?4 IS NULL OR chapter_number >= ?4) AND (?5 IS NULL OR chapter_number <= ?5)",
+           AND (?4 IS NULL OR chapter_number >= ?4) AND (?5 IS NULL OR chapter_number <= ?5)
+           AND (?6 IS NULL OR (book_number, chapter_number) <= (?6, ?7))",
     ))?;
     for candidate in resolve_branch_lineage_in_conn(conn, Some(project_id), &branch_id)? {
         for row in plans.query_map(
@@ -184,7 +205,9 @@ fn load_manuscript(
                 candidate,
                 book_number,
                 start_chapter,
-                end_chapter
+                end_chapter,
+                through_book,
+                through_chapter,
             ],
             |row| ChapterPlan::try_from(row),
         )? {
