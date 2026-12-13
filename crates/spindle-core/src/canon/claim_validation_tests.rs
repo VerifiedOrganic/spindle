@@ -3903,6 +3903,49 @@ fn speech_scope_keeps_if_open_across_a_finite_temporal_adjunct() {
 }
 
 #[test]
+fn speech_scope_restarts_after_a_finite_temporal_adjunct_and_unmarked_command() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    for command in [
+        "If after King Alfred spoke we ever need help say “Wait!”",
+        "If before Captain Aïcha returned you suddenly lose power shout \"Stand by!\"",
+    ] {
+        let prose = format!("{command} {report}");
+        assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
+    }
+}
+
+#[test]
+fn speech_scope_keeps_a_quoted_command_inside_a_finite_temporal_adjunct() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    for adjunct in [
+        "after King Alfred heard you say “Wait!”",
+        "after King Alfred told you to ask for help and say “Wait!”",
+        "after King Alfred heard the guard whom you promised a reward shout “Wait!”",
+        "after King Alfred discovered that you need help and must say “Wait!”",
+        "after King Alfred heard you need help and must say “Wait!”",
+        "after King Alfred spoke we need only say “Wait!”",
+        "after King Alfred spoke we hear the guards say “Wait!”",
+        "after King Alfred spoke we would probably say “Wait!”",
+    ] {
+        let prose = format!("If {adjunct} {report} and withdrew, we will change it.");
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+}
+
+#[test]
+fn speech_scope_keeps_an_imagined_command_with_its_qualification() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    let prose = format!("Suppose after King Alfred spoke we need help say “Wait!” {report}");
+    assert_recipient_dialogue_checks(&prose, &cast, None);
+}
+
+#[test]
 fn speech_scope_keeps_perhaps_open_across_an_introductory_quotation() {
     let cast = recipient_dialogue_cast();
     let quote = "The signal is silver acorn.";

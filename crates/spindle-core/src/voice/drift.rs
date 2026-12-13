@@ -319,15 +319,18 @@ const REPORTING_NAME_PART: &str =
     r"\p{Lu}[\p{L}\p{M}]*(?:['’\x{2010}\x{2011}-]\p{L}[\p{L}\p{M}]*)*";
 
 fn opens_temporal_introduction(narration: &str) -> bool {
-    CONDITIONAL_TAIL
+    let condition = CONDITIONAL_TAIL
         .find(narration)
-        .filter(|condition| condition.start() == 0)
+        .filter(|condition| condition.start() == 0);
+    condition
         .or_else(|| LEADING_REPORTING_HEDGE.find(narration))
         .or_else(|| LEADING_HYPOTHETICAL_REPORT.find(narration))
-        .is_some_and(|qualifier| opens_temporal_adjunct(&narration[qualifier.end()..]))
+        .is_some_and(|qualifier| {
+            opens_temporal_adjunct(&narration[qualifier.end()..], condition.is_some())
+        })
 }
 
-fn opens_temporal_adjunct(adjunct: &str) -> bool {
+fn opens_temporal_adjunct(adjunct: &str, conditional: bool) -> bool {
     static PARTICIPIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(&format!(r"^{TEMPORAL_PREPOSITION}{TEMPORAL_PARTICIPLE}"))
             .expect("static participial temporal introduction")
@@ -350,7 +353,39 @@ fn opens_temporal_adjunct(adjunct: &str) -> bool {
     }
     FINITE.find(adjunct).is_some_and(|intro| {
         let clause = &adjunct[intro.end()..];
-        finite_clause(clause).is_some() && !has_temporal_consequence(clause)
+        finite_clause(clause).is_some_and(|(_, predicate)| {
+            !(has_temporal_consequence(clause)
+                || conditional && has_unmarked_temporal_command(predicate))
+        })
+    })
+}
+
+fn has_unmarked_temporal_command(predicate: &str) -> bool {
+    // An intransitive time-clause predicate can be followed by an outer
+    // subject, a complete condition, and a bare command. A verb that takes
+    // a clause or bare infinitive leaves the quotation's scope ambiguous.
+    const ADVERB: &str =
+        r"\p{L}+ly|again|already|also|always|even|ever|just|never|often|once|only|still|sometimes";
+    static COMMAND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"(?ix)^\s+(?:\p{{L}}+ly\s+)*
+                (?:arriv(?:ed|es?)|depart(?:ed|s)?|return(?:ed|s)?|speak(?:s)?|spoke|vanish(?:ed|es?))\s+
+                (?:i|you|he|she|it|we|they)\s+(?:(?:{ADVERB})\s+)*
+                (?:lack|lose|need|require|risk|seek|want)s?\s+
+                (?:(?:a|an|the|any|some|his|her|our|their|your)\s+)?(?P<object>\p{{L}}+)
+                \s+(?:say|shout|yell|call|repeat|cry|scream|whisper)\s*:?\s*$",
+        ))
+        .expect("static completed finite condition with an unmarked command")
+    });
+    static NON_OBJECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r"(?i)^(?:{ADVERB}|aloud|first|next|not|now|out|then)$"
+        ))
+        .expect("static modifier before a quoted verb complement")
+    });
+    COMMAND.captures(predicate).is_some_and(|command| {
+        let object = &command["object"];
+        !FUNCTION_WORD.is_match(object) && !NON_OBJECT.is_match(object)
     })
 }
 
@@ -472,6 +507,7 @@ impl ReportingNarration {
                             coordination.name("bare").is_some()
                                 || opens_temporal_adjunct(
                                     &narration[coordination.get(0).unwrap().end()..],
+                                    open_condition,
                                 )
                         })
             };

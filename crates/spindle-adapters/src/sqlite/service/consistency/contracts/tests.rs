@@ -4983,6 +4983,14 @@ mod secret_leak_audit {
             ),
             (format!("After Anne-Marie called “Stop!” {report}"), true),
             (
+                format!("If after King Alfred spoke we ever need help say “Wait!” {report}"),
+                true,
+            ),
+            (
+                format!("If after King Alfred heard you say “Wait!” {report}, we will change it."),
+                false,
+            ),
+            (
                 format!("Perhaps after D’Arcy shouted “Stop!” {report}"),
                 false,
             ),
