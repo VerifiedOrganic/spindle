@@ -5,12 +5,14 @@ The host gets the request on stdout. Only the coordinator handles the private
 run directory. No provider calls or user workspaces are required.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -24,7 +26,8 @@ PROTOCOL = {
         "contract. Use prior prose for continuity. Realize the current chapter only. "
         "Return manuscript prose without a heading and a separate short factual summary. "
         "Use one draft, with no other tools for creative input. Count words by splitting "
-        "on whitespace. The fifth chapter ends the story."
+        "on whitespace. The fifth chapter ends the story. Return a JSON object with the "
+        "request_sha256, writer_id, model and effort exactly as supplied, plus text and summary."
     ),
 }
 
@@ -105,19 +108,17 @@ def seed(call, brief):
     return {"project_id": project, "character_ids": cast, "location_id": location}
 
 
-def start(run, binary, arm, brief, model, effort):
+def start(run, binary, arm, brief, model, effort, writer_id):
     binary = binary.resolve(strict=True)
-    if not all(v.strip() for v in (arm, model, effort)):
-        raise ValueError("arm, model and effort are required")
+    if not all(v.strip() for v in (arm, model, effort, writer_id)):
+        raise ValueError("arm, model, effort and independent writer ID are required")
     run.mkdir(mode=0o700)
     state = {"run_id": secrets.token_hex(16), "binary": str(binary),
              "binary_sha256": sha(binary.read_bytes()), "arm": arm, "brief": brief,
              "model": model, "effort": effort, "token_usage": None, "protocol": PROTOCOL,
-             "records": []}
-    with session(binary, run) as call:
-        state["setup"] = seed(call, brief)
-        save(run, state)
-        return next_request(call, run, state)
+             "writer_id": writer_id.strip(), "records": []}
+    save(run, state)
+    return advance(run)
 
 
 def next_request(call, run, state):
@@ -141,8 +142,9 @@ def next_request(call, run, state):
             or packet.get("scene_id") or packet.get("existing_prose")):
         raise ValueError("unexpected preparation target or occupied slot")
     request = {"protocol": PROTOCOL, "title": brief["title"], "chapter_number": n,
-               "outline": [chapter["summary"] for chapter in brief["chapters"]],
-               "preparation": packet}
+               "writer_id": state["writer_id"], "model": state["model"], "effort": state["effort"],
+               "genre": brief["genre"], "audience": brief["audience"],
+               "outline": brief["chapters"], "preparation": packet}
     request["request_sha256"] = fingerprint([state["run_id"], request])
     state["request"] = request
     save(run, state)
@@ -155,16 +157,21 @@ def completion(state):
 
 
 def validate_response(state, response):
-    if (response.get("request_sha256") != state["request"]["request_sha256"]
+    if (not isinstance(response, dict) or response.get("writer_id") != state["writer_id"]
+            or response.get("request_sha256") != state["request"]["request_sha256"]
             or response.get("model") != state["model"]
             or response.get("effort") != state["effort"]):
-        raise ValueError("response does not match pending request, model and effort")
+        raise ValueError("response does not match pending request, writer, model and effort")
     summary, text = response.get("summary"), response.get("text")
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("missing scene summary")
     if (not isinstance(text, str)
             or not PROTOCOL["min_words"] <= len(text.split()) <= PROTOCOL["max_words"]):
         raise ValueError("scene outside the fixed word budget")
+    if re.search(r"^[ \t]*#{1,6}(?:\s|$)", text, flags=re.MULTILINE):
+        raise ValueError("remove the Markdown heading before submission")
+    if any(row["response"]["text"].split() == text.split() for row in state["records"]):
+        raise ValueError("this complete chapter was already used")
 
 
 def commit(call, run, state):
@@ -184,11 +191,22 @@ def commit(call, run, state):
             or not receipt["scene_id"] or not receipt["operation_id"]):
         raise ValueError("scene commit receipt disagrees with the accepted response")
     state["records"].append({"request": state.pop("request"), "response": state.pop("pending"),
-                             "receipt": receipt})
+                             "response_sha256": fingerprint(response), "receipt": receipt})
     save(run, state)
 
 
 def advance(run, response=None):
+    # A process-scoped SQLite lock covers the first read through the final
+    # rename, including callbacks into MCP. A process crash releases the lock.
+    with closing(sqlite3.connect(run / "coordinator.sqlite", timeout=0)) as lock:
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as error:
+            raise RuntimeError("experiment in use or unavailable, retry resume") from error
+        return advance_locked(run, response)
+
+
+def advance_locked(run, response):
     """Once accepted, always replay a pending write before preparing the next scene."""
     state = load(run)
     if response is not None:
@@ -201,7 +219,19 @@ def advance(run, response=None):
         return completion(state)
     if "request" in state and "pending" not in state:
         return state["request"]
-    with session(Path(state["binary"]), run) as call:
+    # Before the first request, an interrupted setup can safely restart in
+    # a fresh directory. Never re-seed a database with partial project data.
+    if "setup" not in state:
+        workspace = Path(tempfile.mkdtemp(prefix="workspace-", dir=run))
+        with session(Path(state["binary"]), workspace) as (call, info):
+            state["server_info"] = info
+            state["workspace"] = workspace.name
+            state["setup"] = seed(call, state["brief"])
+            save(run, state)
+            return next_request(call, run, state)
+    with session(Path(state["binary"]), run / state["workspace"]) as (call, info):
+        if info != state["server_info"]:
+            raise ValueError("server identity changed since setup")
         call("set_active_project", project_id=state["setup"]["project_id"])
         if "pending" in state:
             commit(call, run, state)
@@ -218,6 +248,7 @@ def book(run):
     check_manuscript(state["compiled"], chapters)
     return {
         "arm": state["arm"], "brief_id": brief["id"], "audience": brief["audience"],
+        "writer_id": state["writer_id"], "server_info": state["server_info"],
         "model": state["model"], "effort": state["effort"],
         "binary_sha256": state["binary_sha256"], "brief_sha256": fingerprint(brief),
         "protocol_sha256": fingerprint(PROTOCOL), "receipt_sha256": fingerprint(state),
@@ -239,6 +270,8 @@ def manifest(runs):
         raise ValueError("each arm must use a single, distinct binary")
     if len({b["receipt_sha256"] for b in books}) != len(books):
         raise ValueError("duplicate receipt")
+    if len({b["writer_id"].casefold() for b in books}) != len(books):
+        raise ValueError("use a fresh writer ID for each manuscript")
     return {"schema_version": 1, "arms": arms, "books": books}
 
 
@@ -305,12 +338,12 @@ def session(binary, root):
                                    if block["type"] == "text"))
 
         try:
-            rpc(process, {"id": 1, "method": "initialize", "params": {
+            hello = rpc(process, {"id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2024-11-05", "capabilities": {},
                 "clientInfo": {"name": "spindle-book-evaluation", "version": "1"},
             }})
             rpc(process, {"method": "notifications/initialized", "params": {}})
-            yield call
+            yield call, hello["serverInfo"]
         finally:
             try:
                 process.stdin.close()
@@ -331,26 +364,21 @@ def main(argv=None):
     export = commands.add_parser("manifest", help="write the coordinator-only comparison manifest")
     for cmd in (begin, resume, submit):
         cmd.add_argument("run", type=Path)
-    for cmd in (begin, submit):
-        cmd.add_argument("--model", required=True)
-        cmd.add_argument("--effort", required=True)
+    begin.add_argument("--model", required=True)
+    begin.add_argument("--effort", required=True)
+    begin.add_argument("--writer-id", required=True, help="opaque ID for the fresh host writer")
     begin.add_argument("--binary", type=Path, required=True)
     begin.add_argument("--brief", required=True, choices=[b["id"] for b in briefs()])
     begin.add_argument("--arm", required=True)
-    submit.add_argument("--request", required=True, help="request_sha256 from this chapter")
-    submit.add_argument("--text", type=Path, required=True, help="UTF-8 manuscript file")
-    submit.add_argument("--summary", required=True, help="short factual scene summary")
+    submit.add_argument("--reply", type=Path, required=True, help="unchanged writer JSON reply")
     export.add_argument("output", type=Path)
     export.add_argument("runs", type=Path, nargs="+")
     args = parser.parse_args(argv)
     if args.action == "start":
         brief = next(b for b in briefs() if b["id"] == args.brief)
-        result = start(args.run, args.binary, args.arm, brief, args.model, args.effort)
+        result = start(args.run, args.binary, args.arm, brief, args.model, args.effort, args.writer_id)
     elif args.action == "submit":
-        result = advance(args.run, {
-            "request_sha256": args.request, "model": args.model, "effort": args.effort,
-            "text": args.text.read_bytes().decode("utf-8"), "summary": args.summary,
-        })
+        result = advance(args.run, json.loads(args.reply.read_bytes()))
     elif args.action == "resume":
         result = advance(args.run)
     else:

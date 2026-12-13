@@ -144,7 +144,7 @@
     "setting": {
       "name": "The converted post office",
       "kind": "radio studio",
-      "summary": "A volunteer station has a booth, an open talkback hatch and a manual board. Its single broadcast phone line has a hold key. An isolated cart player airs prerecorded spots over the program bus."
+      "summary": "A volunteer station has a booth, an open talkback hatch and a manual board. Its single broadcast phone line has a hold key. Twin fader caps control the phone and a cart player. Raising the cart fader starts its cued spot on the program bus."
     },
     "cast": [
       {
@@ -236,8 +236,8 @@
         "turn": "Noor promises the ninth caller on the prize line will get a year of pies for naming a favourite."
       },
       {
-        "summary": "At the ninth call Noor throws the phone fader up. Over the air Dolly gives her name and names a pie. The real Dolly stands at the hatch with both hands stuck to donor labels.",
-        "purpose": "Create a clean puzzle. Establish what the host actually touched, the two matching fader caps and the lit hold key.",
+        "summary": "At the ninth call Noor raises the fader she thinks controls the phone. Over the air Dolly gives her name and names a pie. The real Dolly stands at the hatch with both hands stuck to donor labels.",
+        "purpose": "Create a clean puzzle. Show which of the two matching fader caps the host touched and the lit hold key, without identifying the mix-up.",
         "turn": "Dolly hears Noor announce her as the winner."
       },
       {

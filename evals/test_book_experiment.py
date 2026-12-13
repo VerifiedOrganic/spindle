@@ -45,10 +45,11 @@ class FixtureServer:
         self.calls = []
         self.saved = {}
         self.lost_reply = False
+        self.info = {"name": "spindle", "version": "test"}
 
     @contextmanager
     def session(self, binary, root):
-        yield self.call
+        yield self.call, self.info
 
     def call(self, name, /, **data):
         self.calls.append((name, data))
@@ -106,10 +107,10 @@ class BookExperimentTest(unittest.TestCase):
         self.addCleanup(replacement.stop)
         self.brief = experiment.briefs()[0]
         self.request = experiment.start(self.run, self.binary, "private-arm", self.brief,
-                                        "writer", "high")
+                                        "writer", "high", "W1")
 
     def response(self, request):
-        return {"request_sha256": request["request_sha256"], "model": "writer",
+        return {"request_sha256": request["request_sha256"], "writer_id": "W1", "model": "writer",
                 "effort": "high", "text": f"Day {request['chapter_number']}.\n\n" + "parole " * 501 + "fin.",
                 "summary": "The rain began again."}
 
@@ -159,7 +160,7 @@ class BookExperimentTest(unittest.TestCase):
 
     def test_changed_binary_and_existing_directory_are_refused(self):
         with self.assertRaises(FileExistsError):
-            experiment.start(self.run, self.binary, "private-arm", self.brief, "writer", "high")
+            experiment.start(self.run, self.binary, "private-arm", self.brief, "writer", "high", "W1")
         self.binary.write_bytes(b"a replacement")
         with self.assertRaisesRegex(ValueError, "binary"):
             experiment.advance(self.run, self.response(self.request))
@@ -172,6 +173,83 @@ class BookExperimentTest(unittest.TestCase):
         path.write_text(content.replace("rain", "mist"), encoding="utf-8")
         with self.assertRaises(ValueError):
             experiment.advance(self.run)
+
+    def test_another_submission_cannot_replace_an_interrupted_save(self):
+        original = experiment.save
+        response = self.response(self.request)
+        other = {**response, "text": "Ignored. " + response["text"]}
+
+        def overlap(run, state):
+            if state.get("pending") == response:
+                with self.assertRaisesRegex(RuntimeError, "in use"):
+                    experiment.advance(self.run, other)
+            return original(run, state)
+
+        self.server.lost_reply = True
+        with patch.object(experiment, "save", overlap):
+            with self.assertRaises(TimeoutError):
+                experiment.advance(self.run, response)
+        self.assertEqual(next(iter(self.server.saved.values()))["full_text"], response["text"])
+        self.assertEqual(experiment.advance(self.run)["chapter_number"], 2)
+        self.assertEqual(next(iter(self.server.saved.values()))["full_text"], response["text"])
+
+    def test_incomplete_setup_is_not_reseeded_in_the_same_database(self):
+        folder = self.root / "retry"
+        original = self.server.call
+        started = []
+
+        @contextmanager
+        def fail_first(binary, root):
+            started.append(root)
+            def fail(name, /, **args):
+                if len(started) == 1 and name == "set_active_project":
+                    raise TimeoutError("interrupted setup")
+                return original(name, **args)
+            yield fail, self.server.info
+
+        with patch.object(experiment, "session", fail_first):
+            with self.assertRaises(TimeoutError):
+                experiment.start(folder, self.binary, "another", self.brief, "writer", "high", "W1")
+            request = experiment.advance(folder)
+        self.assertEqual(request["chapter_number"], 1)
+        self.assertEqual(len(started), 2)
+        self.assertNotEqual(started[0], started[1])
+        self.assertTrue(all(workspace.is_relative_to(folder) for workspace in started))
+
+    def test_chapter_headers_and_reused_chapters_are_not_drafts(self):
+        first = self.response(self.request)
+        for heading in ("## Chapter 88\n\n", "# Interlude\n", "### Scene 4.2\n\n"):
+            with self.subTest(heading=heading), self.assertRaisesRegex(ValueError, "heading"):
+                experiment.advance(self.run, {**first, "text": heading + first["text"]})
+        self.assertFalse(self.server.saved)
+
+    def test_different_response_id_does_not_authorize_the_same_text(self):
+        first = self.response(self.request)
+        second = self.response(experiment.advance(self.run, first))
+        for text in (first["text"], "  ".join(first["text"].split())):
+            with self.assertRaisesRegex(ValueError, "already used"):
+                experiment.advance(self.run, {**second, "text": text})
+        self.assertEqual(len(self.server.saved), 1)
+        self.assertEqual(experiment.advance(self.run, second)["chapter_number"], 3)
+
+    def test_server_identity_is_preserved_privately_and_checked_on_resume(self):
+        self.assertNotIn("server_info", self.request)
+        self.assertEqual(experiment.load(self.run)["server_info"], self.server.info)
+        self.server.info["version"] = "different"
+        with self.assertRaisesRegex(ValueError, "server identity"):
+            experiment.advance(self.run, self.response(self.request))
+        self.assertFalse(self.server.saved)
+
+    def test_reply_must_identify_the_assigned_writer(self):
+        response = self.response(self.request)
+        with self.assertRaisesRegex(ValueError, "writer"):
+            experiment.advance(self.run, {**response, "writer_id": "another"})
+        self.assertFalse(self.server.saved)
+
+    def test_radio_mystery_identifies_the_apparent_fader_before_the_reveal(self):
+        radio = next(b for b in experiment.briefs() if b["id"] == "signal")
+        self.assertIn("fader", radio["setting"]["summary"])
+        self.assertIn("thinks", radio["chapters"][1]["summary"])
 
 
     def test_same_setup_and_independent_identity_for_different_runs(self):
@@ -191,10 +269,19 @@ class BookExperimentTest(unittest.TestCase):
         self.assertEqual(len(planned), 5)
         self.assertEqual(planned[0]["scenes"][0]["purpose"], self.brief["chapters"][0]["purpose"])
         other = experiment.start(self.root / "other", self.binary, "another", self.brief,
-                                 "writer", "high")
+                                 "writer", "high", "W1")
         self.assertNotEqual(self.request["request_sha256"], other["request_sha256"])
         with self.assertRaises(ValueError):
             experiment.advance(self.run, self.response(other))
+
+    def test_fixed_outline_and_audience_are_independent_of_product_context(self):
+        # A release may lose a chapter turn in its scene preparation. All
+        # writers still need the same assignment for a matched-outline trial.
+        packet = self.request["preparation"]
+        self.assertNotIn(self.brief["chapters"][0]["turn"], json.dumps(packet))
+        self.assertEqual(self.request["outline"], self.brief["chapters"])
+        self.assertEqual(self.request["audience"], self.brief["audience"])
+        self.assertEqual(self.request["genre"], self.brief["genre"])
 
 
     def test_bad_commit_and_wrong_preparation_stop_before_export(self):
@@ -256,7 +343,8 @@ for line in sys.stdin:
                 "SPINDLE_AGENT_CONFIG": "outside", "EXPERIMENT_SENTINEL": "outside",
         }), patch("subprocess.Popen", side_effect=launch):
             root = Path(folder).resolve()
-            with experiment.session(Path(sys.executable), root) as call:
+            with experiment.session(Path(sys.executable), root) as (call, info):
+                self.assertEqual(info["version"], "test")
                 result = call("list_skills")
                 env = result["env"]
                 for name in ("HOME", "USERPROFILE", "SPINDLE_DATA_DIR", "SPINDLE_CONFIG", "TMPDIR"):
@@ -277,7 +365,7 @@ class ManifestTest(unittest.TestCase):
             "arm": arm, "brief_id": brief["id"], "brief_sha256": experiment.fingerprint(brief),
             "binary_sha256": digest(arm), "model": "writer", "effort": "high",
             "protocol_sha256": experiment.fingerprint(experiment.PROTOCOL),
-            "receipt_sha256": digest(arm + brief["id"]),
+            "receipt_sha256": digest(arm + brief["id"]), "writer_id": arm + brief["id"],
         } for arm in ("alpha", "beta", "gamma") for brief in experiment.briefs()]
         with patch.object(experiment, "book", side_effect=lambda row: row):
             manifest = experiment.manifest(rows)
@@ -286,6 +374,7 @@ class ManifestTest(unittest.TestCase):
             for damaged in (rows[:-1], rows + rows[:1], rows[1:] + rows[-1:],
                             [{**r, "binary_sha256": digest("same")} for r in rows],
                             [{**r, "receipt_sha256": digest("same")} for r in rows],
+                            [{**r, "writer_id": "same"} for r in rows],
                             [{**rows[0], "model": "another"}] + rows[1:],
                             [{**rows[0], "binary_sha256": digest("new")}] + rows[1:],
                             [{**rows[0], "brief_sha256": digest("edited")}] + rows[1:]):
@@ -309,14 +398,16 @@ class CommandTest(unittest.TestCase):
             with patch.object(experiment, "session", server.session), contextlib.redirect_stdout(result):
                 experiment.main(["start", str(target), "--binary", str(binary),
                                  "--brief", experiment.briefs()[0]["id"], "--arm", "stock",
-                                 "--model", "host", "--effort", "high"])
+                                 "--model", "host", "--effort", "high", "--writer-id", "A1"])
                 first = json.loads(result.getvalue())
                 text = root / "scene.txt"
                 manuscript = "Fog.\n\n" + "word " * 499 + "rose.\n"
                 text.write_text(manuscript, encoding="utf-8")
-                experiment.main(["submit", str(target), "--request", first["request_sha256"],
-                                 "--text", str(text), "--summary", "The fog.",
-                                 "--model", "host", "--effort", "high"])
+                reply = root / "reply.json"
+                payload = {k: first[k] for k in ("request_sha256", "writer_id", "model", "effort")}
+                payload.update(text=manuscript, summary="The fog.")
+                reply.write_text(json.dumps(payload), encoding="utf-8")
+                experiment.main(["submit", str(target), "--reply", str(reply)])
                 self.assertEqual(next(iter(server.saved.values()))["full_text"], manuscript)
                 with patch.object(experiment, "manifest", return_value={"example": 1}):
                     with self.assertRaises(FileExistsError):

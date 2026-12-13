@@ -574,8 +574,9 @@ voluntarily keep reading. Three original fixed outlines cover a family story,
 a comic mystery and speculative fiction. Each story has five chapters with one
 scene per chapter. Each chapter gets one host-written draft of 450–600 words
 and a `prepare_scene` budget of 6,500 tokens. The ordinary preparation can
-vary with the binary and the host's earlier prose. The host also sees the
-same short outline for each version. The study isolates that drafting path.
+vary with the binary and the host's earlier prose. Each version gets the same
+audience, genre and complete outline, including scene purposes and chapter
+turns, even if its own preparation omits a turn. The study isolates that drafting path.
 It cannot measure automatic planning, whole-book editing or the effect of a
 particular fix in isolation.
 
@@ -586,39 +587,43 @@ three different local Spindle executables and record the release or source
 commit and checksum for each. Choose a single host model and reasoning
 setting for the study. The runner makes no model calls. It starts a local
 MCP process in each study directory with its own project, home and empty
-configuration. Use a new run directory per combination, and one coordinator
-at a time. The example assumes `$STUDY` exists and the other shell variables
-are set to your binary path, host model and effort.
+configuration. Use a new run directory and a unique, opaque writer ID for each
+combination. The example assumes `$STUDY` exists and the other shell variables
+are set to your binary path, host model, effort and writer ID.
 
 ```sh
 python3 evals/book_experiment.py start "$STUDY/a-lane" \
   --binary "$BINARY" --arm a --brief lane --model "$MODEL" --effort "$EFFORT" \
-  > "$STUDY/request.json"
+  --writer-id "$WRITER" > "$STUDY/request.json"
 ```
 
 Give the writer only the request. Use a fresh writer per book who cannot see
 another version. Keep the same writer for its five chapters. The writer
-returns an unheaded UTF-8 text file and a short factual summary. Submit the
-`request_sha256` from that request with the exact text.
+returns a JSON object with `request_sha256`, `writer_id`, `model` and `effort`
+copied from that request, plus `text` (the unheaded manuscript) and `summary`
+(a short factual account of that scene). Submit the original reply unchanged.
 
 ```sh
 python3 evals/book_experiment.py submit "$STUDY/a-lane" \
-  --request "$REQUEST_SHA256" --model "$MODEL" --effort "$EFFORT" \
-  --text "$STUDY/scene.txt" --summary "$SUMMARY" > "$STUDY/next.json"
+  --reply "$STUDY/reply.json" > "$STUDY/next.json"
 ```
 
 Repeat for each next request until `complete` is true. After a lost reply,
 run `python3 evals/book_experiment.py resume "$STUDY/a-lane"` to recover the
 open request, retry a pending save with its original operation key or recover
-a completion receipt. A changed binary or changed state fails verification.
+a completion receipt. If setup stopped before the first request, resume
+seeds a fresh isolated workspace inside the run. An interrupted manifest
+export can be repeated to a new file. A changed binary or edited state fails verification.
 Use the original binary to resume. Retain incomplete runs and report any
 departures from the protocol. A run fails the completeness check if Spindle
 reports even one stub or missing scene, a changed word count or different
 text in the compiled chapter sequence.
 
 Repeat with the briefs `lane`, `signal` and `orchard` for each arm `a`, `b`
-and `c`. The writer identity and effort are declarations. Retain external
-receipts for these where available. This study fixes word allowances and
+and `c`. The run records the server identity, binary fingerprint, exact
+preparations, writer requests, replies and accepted scene receipts. The
+writer identity and effort are declarations. Keep independent evidence of
+writer assignments and the binary-to-release mapping. The study fixes word allowances and
 rounds. It cannot verify host token usage or a provider's hidden settings.
 
 ### Assign blinded readings
