@@ -124,11 +124,15 @@ stay bounded and rating-gated.
 
 When you edit an anchor or change examples with `set_character_voice_profile`,
 check the result with `prepare_scene` at the intended rating. A reused line
-can keep its earlier rating even when you change the words around it. If an
-apostrophe could end a quotation or mark a plural possessive, Spindle can
-keep a whole saved example out of a lower-rated draft. Review the wording
-yourself when punctuation is ambiguous or you paraphrase a passage. Text
-matching alone cannot judge whether a rewrite suits the audience.
+can keep its earlier rating even when you change the words around it.
+
+An apostrophe can end a quotation or mark a plural possessive. When two
+marks give competing endings and the other version confirms an exact
+quotation, Spindle keeps the more restrictive rating. That can withhold a
+new line that shares the opening words. If both versions are ambiguous,
+a possible prefix alone is insufficient to establish a match. Review the
+wording yourself, especially when you paraphrase a passage. Text matching
+alone cannot judge whether a rewrite suits the audience.
 
 ### `scene_negatives`
 

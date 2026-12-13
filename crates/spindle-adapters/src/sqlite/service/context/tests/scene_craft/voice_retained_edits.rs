@@ -590,7 +590,7 @@ async fn scene_craft_voice_retention_anchor_distinguishes_a_possessive_prefix_fr
  {
     for (prefix, line) in [
         (
-            "The clerk wrote ‘Stop! Bells’ owners turned towards the shipmates’, and shut the ledger.",
+            "The clerk wrote ‘Stop! Bells’ owners turned towards the shipmate’, and shut the ledger.",
             "A mate painted “Stop! Bells” on the hull.",
         ),
         (
@@ -680,4 +680,68 @@ async fn scene_craft_voice_retention_anchor_accepts_changed_text_after_a_definit
     let new = "The coach wrote ‘Take turns’ duration into account’, then handed back the pen.";
     assert_eq!(edit_anchor(&f, &id, new).await, ContentRating::General);
     assert!(draft_packet(&f, None).await.contains(new));
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_protects_contextual_dialogue_beside_a_genitive() {
+    for edit in [
+        "The words ‘Go! Pass’ had always been my parents’.",
+        "The slogan 'Go! Pass' really was the competitors', by all accounts.",
+        "She copied ‘Go! Pass’ below the deckhands’.",
+        "The stencil ‘Go! Pass’ hung beside the swimmers’.",
+    ] {
+        assert_short_quote_retention(
+            "One buoy displayed “Go! Pass” as a warning.",
+            edit,
+            "Go! Pass",
+            "The chalkboard now said ‘Go! Past’ along the bottom.",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_prioritizes_an_exact_quote_at_competing_plural_endings()
+{
+    // The text can also be read as one longer quote containing a
+    // possessive. With two possible closes, the separate exact quotation
+    // supplies evidence for the earlier one. Compare the singular ending
+    // in the definite-closer test, where there is no competing genitive.
+    for (a, b) in [
+        (
+            "The clerk wrote ‘Stop! Bells’ owners turned towards the shipmates’, and shut the ledger.",
+            "A mate painted “Stop! Bells” on the hull.",
+        ),
+        (
+            "The words ‘Go! Pass’ had always been my parents’.",
+            "One buoy displayed “Go! Pass” as a warning.",
+        ),
+        (
+            "The slogan 'Go! Pass' really was the competitors', by all accounts.",
+            "One buoy displayed “Go! Pass” as a warning.",
+        ),
+    ] {
+        for (original, edited) in [(a, b), (b, a)] {
+            let f = CraftFixture::new().await;
+            let explicit = f.save_scene(9, ContentRating::Explicit).await;
+            let id = narrator_anchor(&f, original).await;
+            assert_eq!(edit_anchor(&f, &id, edited).await, ContentRating::Explicit);
+            assert!(!draft_packet(&f, None).await.contains(edited));
+            assert!(draft_packet(&f, Some(&explicit)).await.contains(edited));
+        }
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_requires_exact_evidence_for_a_possible_genitive() {
+    let original = "One buoy displayed “Go! Pass” as a warning.";
+    for changed in [
+        "The words ‘Go! Past’ had always been my parents’.",
+        "The slogan 'Go! Past' really was the competitors', by all accounts.",
+    ] {
+        let f = CraftFixture::new().await;
+        let id = narrator_anchor(&f, original).await;
+        assert_eq!(edit_anchor(&f, &id, changed).await, ContentRating::General);
+        assert!(draft_packet(&f, None).await.contains(changed));
+    }
 }
