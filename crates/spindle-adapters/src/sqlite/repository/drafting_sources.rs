@@ -86,6 +86,20 @@ fn complete_voice_sentences(text: &str) -> impl Iterator<Item = &str> {
 enum VoiceQuote<'a> {
     Complete(&'a str),
     Possible(&'a str),
+    StandaloneOnly(&'a str),
+}
+
+// A plural possessive can introduce a noun phrase, but not an immediately
+// following finite form of English "be". In this case the quote has ended.
+fn followed_by_finite_be(after: &str) -> bool {
+    let next = after
+        .trim_start()
+        .split(|ch| !voice_word_char(ch))
+        .next()
+        .unwrap_or_default();
+    ["am", "is", "are", "was", "were"]
+        .iter()
+        .any(|verb| next.eq_ignore_ascii_case(verb))
 }
 
 fn finish_voice_alternatives<'a>(possible: &mut Vec<&'a str>, quotes: &mut Vec<VoiceQuote<'a>>) {
@@ -119,14 +133,13 @@ fn quoted_voice_passages(
             continue;
         }
 
+        // After a candidate closer, an opening mark can introduce more
+        // dialogue, including a parenthetical quote starting in punctuation.
         let starts_another_quote = !possible.is_empty()
             && (precedes_word
-                || before.ends_with(char::is_whitespace)
-                    && after
-                        .trim_start_matches(|ch| {
-                            SENTENCE_WRAPPERS.iter().any(|&(opener, _)| opener == ch)
-                        })
-                        .starts_with(voice_word_char));
+                || before.ends_with(|ch: char| {
+                    ch.is_whitespace() || SENTENCE_WRAPPERS.iter().any(|&(open, _)| open == ch)
+                }) && after.starts_with(|ch: char| !ch.is_whitespace()));
         let opens_quote = mark.starts_with(opener)
             && (opener != closer || !follows_word && (start.is_none() || starts_another_quote));
         if opens_quote {
@@ -139,18 +152,24 @@ fn quoted_voice_passages(
             continue;
         };
         let passage = text[opening..at].trim();
-        if single_quoted
-            && before.ends_with(['s', 'S'])
+        let after_s = single_quoted && before.ends_with(['s', 'S']);
+        if after_s
             && after
                 .trim_start()
                 .starts_with(|ch| voice_word_char(ch) || matches!(ch, '-' | '–' | '—'))
+            && !followed_by_finite_be(after)
         {
             possible.push(passage);
             continue;
         }
-        // An unambiguous closer resolves earlier apostrophes inside
-        // this quote. Do not promote its prefixes to separate quotes.
-        possible.clear();
+        // Even a punctuation-adjacent apostrophe can be an independent
+        // genitive. Protect a whole saved line at an earlier boundary,
+        // without treating an embedded prefix as another complete quote.
+        if after_s {
+            quotes.extend(possible.drain(..).map(VoiceQuote::StandaloneOnly));
+        } else {
+            possible.clear();
+        }
         quotes.push(VoiceQuote::Complete(passage));
         start = None;
     }
@@ -180,13 +199,21 @@ fn is_voice_passage(text: &str) -> bool {
 #[derive(Default)]
 struct ExactVoicePassages<'a> {
     exact: BTreeMap<usize, HashSet<&'a str>>,
+    standalone: HashSet<&'a str>,
     possible: Vec<&'a str>,
+    standalone_only: Vec<&'a str>,
 }
 
 impl<'a> ExactVoicePassages<'a> {
     fn from_examples(examples: &'a BTreeSet<String>) -> Self {
         let mut passages = Self::default();
         for example in examples {
+            let standalone = SENTENCE_WRAPPERS
+                .iter()
+                .find_map(|&(open, close)| example.strip_prefix(open)?.strip_suffix(close))
+                .unwrap_or(example)
+                .trim();
+            passages.standalone.insert(standalone);
             passages
                 .exact
                 .entry(example.len())
@@ -198,6 +225,7 @@ impl<'a> ExactVoicePassages<'a> {
                         passages.exact.entry(text.len()).or_default().insert(text);
                     }
                     VoiceQuote::Possible(text) => passages.possible.push(text),
+                    VoiceQuote::StandaloneOnly(text) => passages.standalone_only.push(text),
                     VoiceQuote::Complete(_) => {}
                 }
             }
@@ -217,11 +245,16 @@ impl<'a> ExactVoicePassages<'a> {
     fn confirms_possible_passage(&self, other: &Self) -> bool {
         // Possible boundaries can form overlapping prefixes. Hash only
         // those whose length matches an independently exact passage.
-        other.possible.iter().any(|&text| {
+        let confirmed = |&text: &&str| {
             self.exact
                 .get(&text.len())
                 .is_some_and(|passages| passages.contains(text) && is_voice_passage(text))
-        })
+        };
+        other.possible.iter().any(confirmed)
+            || other
+                .standalone_only
+                .iter()
+                .any(|text| confirmed(text) && self.standalone.contains(text))
     }
 }
 

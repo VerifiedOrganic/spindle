@@ -609,3 +609,75 @@ async fn scene_craft_voice_retention_anchor_distinguishes_a_possessive_prefix_fr
         }
     }
 }
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_a_quote_before_an_independent_genitive() {
+    for edit in [
+        "The words ‘Go! Pass’ were my parents’.",
+        "Those words 'Go! Pass' were the contestants', of course.",
+        "Chalked on the tiller, ‘Go! Pass’ was once the old pilots’ motto.",
+    ] {
+        assert_short_quote_retention(
+            "One buoy displayed “Go! Pass” as a warning.",
+            edit,
+            "Go! Pass",
+            "The sign ‘Go! Past’ is now the club's.",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_keeps_reframed_dialogue_before_a_second_possessive() {
+    let original = "One buoy displayed “Go! Pass” as a warning.";
+    let edited = "The slogan 'Go! Pass' is the competitors', by all accounts.";
+    for (first, second) in [(original, edited), (edited, original)] {
+        let f = CraftFixture::new().await;
+        let id = narrator_anchor(&f, first).await;
+        assert_eq!(edit_anchor(&f, &id, second).await, ContentRating::Explicit);
+        assert!(!draft_packet(&f, None).await.contains("Go! Pass"));
+        assert_eq!(
+            edit_anchor(&f, &id, "Their sign read ‘Go! Past’ by the quay.").await,
+            ContentRating::General
+        );
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_a_cue_before_parenthesized_ellipses() {
+    for edit in [
+        "He wrote 'Go! Pass' in blue ('...if you must' in pencil).",
+        "She wrote 'Go! Pass' in blue ('…if you must' below).",
+        "He wrote 'Go! Pass' in blue ('with care' in pencil).",
+    ] {
+        assert_short_quote_retention(
+            "One buoy displayed “Go! Pass” as a warning.",
+            edit,
+            "Go! Pass",
+            "A child wrote 'Go! Past' on the wall.",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_protects_an_entire_cue_at_an_ambiguous_plural_close() {
+    let contextual = "She painted ‘Take turns’ below her cousins’.";
+    for standalone in ["Take turns", "“Take turns”"] {
+        for (original, edit) in [(standalone, contextual), (contextual, standalone)] {
+            let f = CraftFixture::new().await;
+            let id = narrator_anchor(&f, original).await;
+            assert_eq!(edit_anchor(&f, &id, edit).await, ContentRating::Explicit);
+            assert!(!draft_packet(&f, None).await.contains("Take turns"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_accepts_changed_text_after_a_definite_possessive() {
+    let f = CraftFixture::new().await;
+    let id = narrator_anchor(&f, "“Take turns”").await;
+    let new = "The coach wrote ‘Take turns’ duration into account’, then handed back the pen.";
+    assert_eq!(edit_anchor(&f, &id, new).await, ContentRating::General);
+    assert!(draft_packet(&f, None).await.contains(new));
+}

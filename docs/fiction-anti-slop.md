@@ -122,6 +122,14 @@ follows (`do_rules`, `prompt_snippet`, narrator notes). As with style profiles,
 third-party corpora are never bulk-stored; curated anchors and packet samples
 stay bounded and rating-gated.
 
+When you edit an anchor or change examples with `set_character_voice_profile`,
+check the result with `prepare_scene` at the intended rating. A reused line
+can keep its earlier rating even when you change the words around it. If an
+apostrophe could end a quotation or mark a plural possessive, Spindle can
+keep a whole saved example out of a lower-rated draft. Review the wording
+yourself when punctuation is ambiguous or you paraphrase a passage. Text
+matching alone cannot judge whether a rewrite suits the audience.
+
 ### `scene_negatives`
 
 Compact "don't repeat this" examples from curated `anti_example` voice anchors,
