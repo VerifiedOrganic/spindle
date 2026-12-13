@@ -4536,6 +4536,340 @@ async fn scene_craft_voice_retention_short_standalone_sentence_keeps_declared_ra
 }
 
 #[tokio::test]
+async fn t54_clean_merge_keeps_target_replay_history_without_reviving_superseded_state() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::Explicit).await;
+    let restricted = "Inez remembers the exact restricted target-branch commitment.";
+    let accepted = "Inez coils the rope on the landing at sunrise.";
+    review_commit_marker(&f, target.clone(), restricted).await;
+
+    let mut explicit = f.prepare_input(9);
+    explicit.scene_id = Some(f.save_scene(9, ContentRating::Explicit).await);
+    explicit.character_ids = vec![f.inez.clone()];
+    let before = f.svc.prepare_scene(explicit.clone()).await.unwrap();
+    assert!(
+        serde_json::to_string(&before.scene.characters)
+            .unwrap()
+            .contains(restricted)
+    );
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+
+    t54_merge_state(&f, accepted, ContentRating::General).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+
+    let mut at_source = f.prepare_input(2);
+    at_source.scene_id = Some(target.clone());
+    at_source.character_ids = vec![f.inez.clone()];
+    let at_source = f.svc.prepare_scene(at_source).await.unwrap();
+    let entry = serde_json::to_string(&at_source.scene.characters).unwrap();
+    assert!(!entry.contains(accepted) && !entry.contains(restricted));
+
+    let after = f.svc.prepare_scene(explicit.clone()).await.unwrap();
+    let state = serde_json::to_string(&after.scene.characters).unwrap();
+    assert!(state.contains(accepted) && !state.contains(restricted));
+
+    review_commit_marker(&f, target.clone(), restricted).await;
+    let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let state = serde_json::to_string(&general.scene.characters).unwrap();
+    assert_eq!(
+        (state.contains(restricted), state.contains(accepted)),
+        (false, true)
+    );
+
+    let replay = f.svc.prepare_scene(explicit).await.unwrap();
+    assert!(
+        serde_json::to_string(&replay.scene.characters)
+            .unwrap()
+            .contains(restricted)
+    );
+
+    let edited = "Inez plans to visit the lighthouse after breakfast.";
+    review_commit_marker(&f, target, edited).await;
+    let edit = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&edit.scene.characters)
+            .unwrap()
+            .contains(edited)
+    );
+}
+
+#[tokio::test]
+async fn t54_clean_merge_preserves_independently_cleared_public_state() {
+    let f = CraftFixture::new().await;
+    let original = f.save_scene(2, ContentRating::Explicit).await;
+    let marker = "Inez takes independent responsibility for the floodgate.";
+    review_commit_marker(&f, original.clone(), marker).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, original);
+
+    t54_merge_state(&f, marker, ContentRating::General).await;
+    let merged = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&merged.scene.characters)
+            .unwrap()
+            .contains(marker)
+    );
+
+    let later = f.save_scene(3, ContentRating::General).await;
+    review_commit_marker(&f, later, marker).await;
+    let later = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&later.scene.characters)
+            .unwrap()
+            .contains(marker)
+    );
+}
+
+#[tokio::test]
+async fn t54_clean_merge_keeps_superseded_public_state_out_of_live_continuity() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::General).await;
+    let superseded = "Inez reports the missing luggage to the clerk.";
+    let accepted = "Inez hides the letter beneath a loose stair.";
+    review_commit_marker(&f, target.clone(), superseded).await;
+
+    t54_merge_state(&f, accepted, ContentRating::Explicit).await;
+    let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let state = serde_json::to_string(&general.scene.characters).unwrap();
+    assert!(!state.contains(superseded) && !state.contains(accepted));
+
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+    review_commit_marker(&f, target, superseded).await;
+    let replay = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let state = serde_json::to_string(&replay.scene.characters).unwrap();
+    assert!(state.contains(superseded) && !state.contains(accepted));
+}
+
+#[tokio::test]
+async fn t54_clean_merge_replay_can_use_an_independently_authored_later_scene() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::Explicit).await;
+    let restricted = "Inez takes responsibility for the floodgate.";
+    review_commit_marker(&f, target.clone(), restricted).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+
+    t54_merge_state(&f, "Inez coils the rope.", ContentRating::General).await;
+    review_commit_marker(&f, target, restricted).await;
+    let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&general.scene.characters)
+            .unwrap()
+            .contains(restricted)
+    );
+
+    let separate = f.save_scene(3, ContentRating::General).await;
+    review_commit_marker(&f, separate, restricted).await;
+    let later = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&later.scene.characters)
+            .unwrap()
+            .contains(restricted)
+    );
+}
+
+async fn t54_child_branch(f: &CraftFixture, name: &str) -> String {
+    use spindle_core::models::CreateBranchInput;
+
+    f.svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            name: name.into(),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap()
+        .branch_id
+}
+
+async fn t54_switch_branch(f: &CraftFixture, branch_id: &str) {
+    f.svc
+        .switch_branch(spindle_core::models::SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: branch_id.into(),
+        })
+        .await
+        .unwrap();
+}
+
+async fn t54_merge_branch(f: &CraftFixture, branch: String, applied_scenes: usize) {
+    t54_switch_branch(f, &f.project.branch_id).await;
+    let merged = f
+        .svc
+        .merge_branch(spindle_core::models::MergeBranchInput {
+            project_id: f.project.project_id.clone(),
+            source_branch_id: branch,
+            target_branch_id: Some(f.project.branch_id.clone()),
+            merge_type: "fast_forward".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!merged.has_conflicts);
+    assert_eq!(
+        (merged.applied_scenes, merged.applied_character_states),
+        (applied_scenes, 1)
+    );
+}
+
+async fn t54_merge_state(f: &CraftFixture, marker: &str, rating: ContentRating) {
+    let child = t54_child_branch(f, "Independent public continuity").await;
+    t54_switch_branch(f, &child).await;
+    let source = f.save_scene(2, rating).await;
+    let scenes = f
+        .svc
+        .repository()
+        .list_scenes_resolved_for_branch(&f.project.project_id, &f.project.branch_id)
+        .await
+        .unwrap();
+    assert_ne!(
+        scenes
+            .iter()
+            .find(|scene| scene.scene_order == 2)
+            .unwrap()
+            .id,
+        source
+    );
+    review_commit_marker(f, source, marker).await;
+    t54_merge_branch(f, child, 1).await;
+}
+
+#[tokio::test]
+async fn t54_clean_merge_keeps_legacy_public_fields_in_an_accepted_child_patch() {
+    use spindle_core::models::CommitCharacterStateInput;
+
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::General).await;
+    let legacy = "Inez has a key to the clerk's office.";
+    review_commit_marker(&f, target.clone(), legacy).await;
+    let legacy_source = target.clone();
+    f.svc.repository().pool().write(move |conn| {
+        conn.execute(
+            "UPDATE character_state SET drafting_source = NULL, authored_fields = NULL WHERE scene_id = ?1",
+            [&legacy_source],
+        )?;
+        Ok(())
+    }).await.unwrap();
+
+    let child = t54_child_branch(&f, "State-only child patch").await;
+    t54_switch_branch(&f, &child).await;
+    let public_status = "Inez is ready to deliver the receipt.";
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(target),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: None,
+                status: Some(vec![public_status.into()]),
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+    t54_merge_branch(&f, child, 0).await;
+
+    let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let state = serde_json::to_string(&general.scene.characters).unwrap();
+    assert!(state.contains(legacy) && state.contains(public_status));
+}
+
+#[tokio::test]
+async fn t54_clean_merge_preserves_replay_history_for_preexisting_child_state() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::Explicit).await;
+    let restricted = "Inez remembers the letter she hid.";
+    review_commit_marker(&f, target.clone(), restricted).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+
+    let child = t54_child_branch(&f, "Existing child state").await;
+    t54_switch_branch(&f, &child).await;
+    review_commit_marker(&f, target, restricted).await;
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&before.scene.characters)
+            .unwrap()
+            .contains(restricted)
+    );
+
+    t54_switch_branch(&f, &f.project.branch_id).await;
+    t54_merge_state(&f, "Inez folds the blank receipt.", ContentRating::General).await;
+    t54_switch_branch(&f, &child).await;
+    let after = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&after.scene.characters)
+            .unwrap()
+            .contains(restricted)
+    );
+}
+
+#[tokio::test]
+async fn t54_clean_merge_keeps_observations_newer_than_the_incoming_state() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::General).await;
+    let child = t54_child_branch(&f, "First public branch").await;
+    t54_switch_branch(&f, &child).await;
+    let source = f.save_scene(2, ContentRating::General).await;
+    let public = "Inez folds the receipt.";
+    review_commit_marker(&f, source, public).await;
+
+    t54_switch_branch(&f, &f.project.branch_id).await;
+    assert_eq!(f.save_scene(2, ContentRating::Explicit).await, target);
+    for marker in ["Hidden motive.", "Hidden instruction.", "Hidden location."] {
+        review_commit_marker(&f, target.clone(), marker).await;
+    }
+    let restricted = "Inez owes the captain a hidden favor.";
+    review_commit_marker(&f, target.clone(), restricted).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+
+    t54_merge_branch(&f, child, 1).await;
+    review_commit_marker(&f, target, restricted).await;
+    let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let state = serde_json::to_string(&general.scene.characters).unwrap();
+    assert!(state.contains(public) && !state.contains(restricted));
+}
+
+#[tokio::test]
+async fn t54_clean_merge_withholds_unrecorded_replays_when_history_fills() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::Explicit).await;
+    // Each exact patch records a distinct emotional field and goal, so the
+    // delayed replay below falls after the first 64 distinct observations.
+    for index in 0..35 {
+        review_commit_marker(&f, target.clone(), &format!("Private clue number {index}.")).await;
+    }
+    let restricted = "Inez owes the harbor master a hidden favor.";
+    review_commit_marker(&f, target.clone(), restricted).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+
+    t54_merge_state(
+        &f,
+        "Inez leaves the ferry at sunrise.",
+        ContentRating::General,
+    )
+    .await;
+    let states = f
+        .svc
+        .repository()
+        .list_character_states_by_project_and_branch(&f.project.project_id, &f.project.branch_id)
+        .await
+        .unwrap();
+    let accepted = states.iter().find(|state| state.scene_order == 2).unwrap();
+    let evidence = serde_json::to_string(&accepted.drafting_source).unwrap();
+    assert!(evidence.len() < 24_000);
+    assert!(!evidence.contains(restricted) && !evidence.contains("Private clue number"));
+
+    review_commit_marker(&f, target, restricted).await;
+    let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&general.scene.characters)
+            .unwrap()
+            .contains(restricted)
+    );
+}
+
+#[tokio::test]
 async fn t21_29_review_replayed_character_state_keeps_same_scene_binding() {
     let f = CraftFixture::new().await;
     let source = f.save_scene(2, ContentRating::Explicit).await;

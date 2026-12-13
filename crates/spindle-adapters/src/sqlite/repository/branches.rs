@@ -716,6 +716,35 @@ impl Repository {
                 let mut accepted_revisions = Vec::new();
                 let mut accepted_scene_ids = BTreeMap::new();
 
+                // A legacy link may only know its scene's old ratings. Capture
+                // the target's observations before replacing that scene.
+                let mut replaced_state_history = BTreeMap::new();
+                let mut previous_states = tx.prepare_cached(&format!(
+                    "SELECT {CHARACTER_STATE_COLUMNS} FROM character_state
+                     WHERE project_id = ?1 AND branch_id = ?2 AND character_id = ?3
+                       AND book_number = ?4 AND chapter_number = ?5 AND scene_order = ?6
+                     ORDER BY rowid"
+                ))?;
+                for state in &states_owned {
+                    let position = (state.book_number, state.chapter_number, state.scene_order);
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        replaced_state_history.entry((&state.character_id, position))
+                    {
+                        let previous = previous_states.query_map(
+                            rusqlite::params![
+                                &project_id,
+                                &target_branch_id,
+                                &state.character_id,
+                                position.0,
+                                position.1,
+                                position.2,
+                            ],
+                            |row| CharacterState::try_from(row),
+                        )?;
+                        entry.insert(super::drafting_sources::collect_replaced_state_history(tx, previous)?);
+                    }
+                }
+
                 // Existing target slots keep their identity, location and origin.
                 // New slots have their own identity and retain the source location.
                 for source in scenes_owned {
@@ -783,18 +812,26 @@ impl Repository {
                     accepted_revisions.push(accepted);
                 }
 
+                // SQLite can reuse rowids when deleting the latest snapshots.
+                // Keep chronology monotonic across the replacement writes.
+                let mut state_rowid: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM character_state",
+                    [],
+                    |row| row.get(0),
+                )?;
                 let mut state_counts = BTreeMap::new();
                 for state in &states_owned {
                     let position = (state.book_number, state.chapter_number, state.scene_order);
                     let count = state_counts.entry((&state.character_id, position)).or_insert(0i64);
-                    // Replace the target slot with all accepted observations.
-                    if *count == 0 {
+                    // The incoming snapshots replace the live slot. Keep its
+                    // earlier observations in the incoming state's provenance.
+                    let target_history = if *count == 0 {
                         tx.execute(
-                            "DELETE FROM character_state \
-                             WHERE branch_id = ?1 AND character_id = ?2 \
-                               AND book_number = ?3 AND chapter_number = ?4 \
-                           AND scene_order = ?5",
+                            "DELETE FROM character_state
+                             WHERE project_id = ?1 AND branch_id = ?2 AND character_id = ?3
+                               AND book_number = ?4 AND chapter_number = ?5 AND scene_order = ?6",
                             rusqlite::params![
+                                &project_id,
                                 &target_branch_id,
                                 &state.character_id,
                                 state.book_number,
@@ -802,7 +839,10 @@ impl Repository {
                                 state.scene_order,
                             ],
                         )?;
-                    }
+                        replaced_state_history.remove(&(&state.character_id, position))
+                    } else {
+                        None
+                    };
                     *count += 1;
                     let mut scene_id = state.scene_id.as_deref();
                     let mut source = state.drafting_source.clone();
@@ -816,15 +856,21 @@ impl Repository {
                         scene_id = Some(accepted);
                         source = Some(rehomed);
                     }
+                    if let Some(history) = target_history {
+                        source = DraftingCueSource::with_replaced_state_history(source, scene_id, history);
+                    }
                     let drafting_source = source.as_ref().map(serde_json::to_string).transpose()?;
                     let new_id = mint_id_local("character_state");
+                    state_rowid = state_rowid
+                        .checked_add(1)
+                        .context("character_state rowid exhausted")?;
                     let inserted = tx.execute(
                         "INSERT INTO character_state (id, project_id, branch_id, \
                          character_id, scene_id, book_number, chapter_number, \
                          scene_order, emotional_state, goals, status, notes, \
-                         source_summary, created_at, drafting_source, authored_fields) \
+                         source_summary, created_at, drafting_source, authored_fields, rowid) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
-                                 ?13, ?14, ?15, ?16)",
+                                 ?13, ?14, ?15, ?16, ?17)",
                         rusqlite::params![
                             &new_id,
                             &project_id,
@@ -842,6 +888,7 @@ impl Repository {
                             now,
                             drafting_source,
                             state.authored_fields,
+                            state_rowid,
                         ],
                     )?;
                     let copied: bool = tx.query_row(
@@ -849,7 +896,7 @@ impl Repository {
                             id = ?6 AND project_id = ?7 AND scene_id IS ?8
                             AND emotional_state = ?9 AND goals = ?10 AND status = ?11
                             AND notes = ?12 AND source_summary IS ?13 AND created_at = ?14
-                            AND drafting_source IS ?15 AND authored_fields IS ?16
+                            AND drafting_source IS ?15 AND authored_fields IS ?16 AND rowid = ?18
                          ), 0) = 1 FROM character_state
                          WHERE branch_id = ?1 AND character_id = ?2
                            AND book_number = ?3 AND chapter_number = ?4 AND scene_order = ?5",
@@ -858,7 +905,7 @@ impl Repository {
                             state.chapter_number, state.scene_order, &new_id, &project_id,
                             scene_id, &state.emotional_json, &state.goals_json,
                             &state.status_json, &state.notes_json, &state.source_summary, now,
-                            drafting_source, state.authored_fields, *count,
+                            drafting_source, state.authored_fields, *count, state_rowid,
                         ],
                         |row| row.get(0),
                     )?;

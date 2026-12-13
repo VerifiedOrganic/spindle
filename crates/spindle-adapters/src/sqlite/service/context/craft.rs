@@ -1,9 +1,10 @@
 use super::{parse_content_rating_str, truncate_chars};
 use crate::sqlite::records::{
-    AuthoredCharacterStateFields, CharacterEmotionalProfile, CharacterState, CharacterVoiceProfile,
-    Scene,
+    CharacterEmotionalProfile, CharacterState, CharacterVoiceProfile, Scene,
 };
-use crate::sqlite::repository::{DraftingCueRevision, DraftingCueSource, Repository};
+use crate::sqlite::repository::{
+    DraftingCueRevision, DraftingCueSource, ObservedStateField, Repository,
+};
 use spindle_core::models::{
     CharacterEmotionalProfileData, CharacterVoiceProfileData, ContentRating,
 };
@@ -164,6 +165,7 @@ impl DraftingEvidenceScope<'_> {
             revisions: revisions_by_position,
             branch_depth,
             eligible,
+            rating: self.rating,
         };
         let mut visible = BTreeMap::new();
         for ((id, _, _, _), revisions) in &state_history.revisions {
@@ -182,7 +184,7 @@ impl DraftingEvidenceScope<'_> {
                     prior,
                     &history,
                     |s| &s.emotional_state,
-                    |f| f.emotional_state,
+                    ObservedStateField::EmotionalState,
                 );
                 state_history.retain_eligible_field(
                     &mut entry.goals,
@@ -190,7 +192,7 @@ impl DraftingEvidenceScope<'_> {
                     prior,
                     &history,
                     |s| &s.goals,
-                    |f| f.goals,
+                    ObservedStateField::Goals,
                 );
                 state_history.retain_eligible_field(
                     &mut entry.status,
@@ -198,7 +200,7 @@ impl DraftingEvidenceScope<'_> {
                     prior,
                     &history,
                     |s| &s.status,
-                    |f| f.status,
+                    ObservedStateField::Status,
                 );
                 state_history.retain_eligible_field(
                     &mut entry.notes,
@@ -206,7 +208,7 @@ impl DraftingEvidenceScope<'_> {
                     prior,
                     &history,
                     |s| &s.notes,
-                    |f| f.notes,
+                    ObservedStateField::Notes,
                 );
                 state_history.retain_eligible_field(
                     &mut entry.source_summary,
@@ -214,7 +216,7 @@ impl DraftingEvidenceScope<'_> {
                     prior,
                     &history,
                     |s| &s.source_summary,
-                    |f| f.source_summary,
+                    ObservedStateField::SourceSummary,
                 );
                 visible.insert(*id, entry);
             }
@@ -283,9 +285,10 @@ impl DraftingEvidenceScope<'_> {
 
 type StatePosition<'a> = (&'a str, i32, i32, i32);
 
-struct StateHistory<'a, 'branch> {
+struct StateHistory<'a, 'scope> {
     revisions: BTreeMap<StatePosition<'a>, Vec<&'a CharacterState>>,
-    branch_depth: BTreeMap<&'branch str, usize>,
+    branch_depth: BTreeMap<&'scope str, usize>,
+    rating: Option<&'scope ContentRating>,
     eligible: BTreeSet<&'a str>,
 }
 
@@ -322,53 +325,102 @@ impl StateHistory<'_, '_> {
         history
     }
 
-    fn precedes(&self, prior: &CharacterState, state: &CharacterState) -> bool {
-        prior.rowid < state.rowid
-            && self
-                .branch_depth
-                .get(state.branch_id.as_str())
-                .is_some_and(|depth| {
-                    self.branch_depth
-                        .get(prior.branch_id.as_str())
-                        .is_some_and(|prior| prior >= depth)
-                })
+    fn visible_to(&self, prior: &CharacterState, state: &CharacterState) -> bool {
+        self.branch_depth
+            .get(state.branch_id.as_str())
+            .is_some_and(|depth| {
+                self.branch_depth
+                    .get(prior.branch_id.as_str())
+                    .is_some_and(|prior| prior >= depth)
+            })
     }
 
-    fn retain_eligible_field<T: PartialEq + Clone + Default>(
+    fn precedes(&self, prior: &CharacterState, state: &CharacterState) -> bool {
+        prior.rowid < state.rowid && self.visible_to(prior, state)
+    }
+
+    fn first_field_observation<T: PartialEq + serde::Serialize>(
+        &self,
+        state: &CharacterState,
+        value: &impl Fn(&CharacterState) -> &T,
+        field: ObservedStateField,
+        include_live: bool,
+    ) -> Option<bool> {
+        let scene_id = state.scene_id.as_deref()?;
+        let key = (
+            state.character_id.as_str(),
+            state.book_number,
+            state.chapter_number,
+            state.scene_order,
+        );
+        let state_origin = state
+            .drafting_source
+            .as_ref()
+            .and_then(|source| source.authored_state_scene_id.as_deref());
+        let fingerprint = std::cell::OnceCell::new();
+        // The metadata can be carried by a newer ancestor snapshot. Order it
+        // by when the observation was written, rather than its carrier's row.
+        self.revisions[&key]
+            .iter()
+            .copied()
+            .filter(|prior| self.visible_to(prior, state))
+            .flat_map(|prior| {
+                let archived = prior
+                    .drafting_source
+                    .as_ref()
+                    .map(|source| &source.state_replay_history)
+                    .filter(|history| !history.is_empty())
+                    .and_then(|history| {
+                        let fingerprint = fingerprint
+                            .get_or_init(|| ObservedStateField::fingerprint(value(state)));
+                        match fingerprint {
+                            Ok(fingerprint) => {
+                                history.replay_clearance(state, field, fingerprint, |rating| {
+                                    parse_content_rating_str(rating)
+                                        .is_some_and(|rating| rating_clears(&rating, self.rating))
+                                })
+                            }
+                            Err(_) => Some((state.rowid, false)),
+                        }
+                    });
+                let live = (include_live
+                    && prior.rowid < state.rowid
+                    && prior.scene_id.as_deref() == Some(scene_id)
+                    && state_origin.is_none_or(|id| {
+                        prior
+                            .drafting_source
+                            .as_ref()
+                            .and_then(|source| source.authored_state_scene_id.as_deref())
+                            .or(prior.scene_id.as_deref())
+                            == Some(id)
+                    })
+                    && prior
+                        .authored_fields
+                        .is_none_or(|fields| field.authored(fields))
+                    && value(prior) == value(state))
+                .then(|| (prior.rowid, self.eligible.contains(prior.id.as_str())));
+                archived.into_iter().chain(live)
+            })
+            .min()
+            .map(|(_, clears)| clears)
+    }
+
+    fn retain_eligible_field<T: PartialEq + Clone + Default + serde::Serialize>(
         &self,
         field: &mut T,
         state: &CharacterState,
         prior: Option<&CharacterState>,
         history: &[&CharacterState],
         value: impl Fn(&CharacterState) -> &T,
-        was_authored: impl Fn(AuthoredCharacterStateFields) -> bool,
+        observed_field: ObservedStateField,
     ) {
-        let allows_authorship = |source: &CharacterState| {
-            if source.scene_id.is_none() {
-                return true;
-            }
-            let key = (
-                source.character_id.as_str(),
-                source.book_number,
-                source.chapter_number,
-                source.scene_order,
-            );
-            // A same-scene replay does not establish an unchanged field under
-            // a new rating, even after a different value was written in between.
-            self.revisions[&key]
-                .iter()
-                .copied()
-                .filter(|earlier| {
-                    earlier.scene_id == source.scene_id
-                        && self.precedes(earlier, source)
-                        && earlier.authored_fields.is_none_or(&was_authored)
-                        && value(earlier) == value(source)
-                })
-                .min_by_key(|earlier| earlier.rowid)
-                .is_none_or(|origin| self.eligible.contains(origin.id.as_str()))
+        let was_authored = |fields| observed_field.authored(fields);
+        let allows_authorship = |state: &CharacterState| {
+            self.first_field_observation(state, &value, observed_field, true)
+                .unwrap_or(true)
         };
         let fallback = || prior.map(&value).cloned().unwrap_or_default();
-        if state.authored_fields.is_some_and(&was_authored) {
+        if state.authored_fields.is_some_and(was_authored) {
             if !allows_authorship(state) {
                 *field = fallback();
             }
@@ -381,7 +433,7 @@ impl StateHistory<'_, '_> {
                 return;
             }
             has_witness = true;
-            if source.authored_fields.is_some_and(&was_authored) {
+            if source.authored_fields.is_some_and(was_authored) {
                 if !allows_authorship(source) {
                     *field = fallback();
                 }
@@ -390,7 +442,10 @@ impl StateHistory<'_, '_> {
         }
         // A modern patch that omitted this field proves the merged snapshot
         // alone cannot establish it when no inherited observation survives.
-        if state.authored_fields.is_some() && !has_witness {
+        if state.authored_fields.is_some()
+            && !has_witness
+            && self.first_field_observation(state, &value, observed_field, false) != Some(true)
+        {
             *field = fallback();
         }
     }

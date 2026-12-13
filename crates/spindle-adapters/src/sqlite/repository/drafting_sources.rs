@@ -1,5 +1,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const MAX_RETAINED_VOICE_SOURCES: usize = 7;
@@ -130,6 +131,151 @@ pub(super) fn retains_voice_text(previous: &BTreeSet<String>, edited: &BTreeSet<
         .any(|fragment| previous.contains(fragment))
 }
 
+const MAX_STATE_OBSERVATIONS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ObservedStateField {
+    EmotionalState,
+    Goals,
+    Status,
+    Notes,
+    SourceSummary,
+}
+
+impl ObservedStateField {
+    pub(crate) fn authored(self, fields: AuthoredCharacterStateFields) -> bool {
+        match self {
+            Self::EmotionalState => fields.emotional_state,
+            Self::Goals => fields.goals,
+            Self::Status => fields.status,
+            Self::Notes => fields.notes,
+            Self::SourceSummary => fields.source_summary,
+        }
+    }
+
+    pub(crate) fn fingerprint(value: &impl Serialize) -> serde_json::Result<String> {
+        fn normalize(value: &mut Value) {
+            match value {
+                Value::Array(items) => items.iter_mut().for_each(normalize),
+                Value::Object(items) => {
+                    items.sort_keys();
+                    items.values_mut().for_each(normalize);
+                }
+                // Signed zero compares equal in serde_json.
+                Value::Number(number)
+                    if number
+                        .as_f64()
+                        .is_some_and(|n| n == 0.0 && n.is_sign_negative()) =>
+                {
+                    *value = serde_json::json!(0.0);
+                }
+                _ => (),
+            }
+        }
+        let mut value = serde_json::to_value(value)?;
+        normalize(&mut value);
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StateObservation {
+    rowid: i64,
+    scene_id: String,
+    authored_scene_id: String,
+    field: ObservedStateField,
+    fingerprint: String,
+    rating: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StateReplayHistory {
+    observations: Vec<StateObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    truncated_at: Option<i64>,
+}
+
+impl StateReplayHistory {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.observations.is_empty() && self.truncated_at.is_none()
+    }
+
+    fn push(&mut self, observation: StateObservation) {
+        if let Some(existing) = self.observations.iter_mut().find(|existing| {
+            existing.scene_id == observation.scene_id
+                && existing.authored_scene_id == observation.authored_scene_id
+                && existing.field == observation.field
+                && existing.fingerprint == observation.fingerprint
+        }) {
+            if observation.rowid < existing.rowid {
+                *existing = observation;
+            }
+        } else if self.observations.len() == MAX_STATE_OBSERVATIONS {
+            self.truncated_at = Some(
+                self.truncated_at
+                    .map_or(observation.rowid, |rowid| rowid.min(observation.rowid)),
+            );
+        } else {
+            self.observations.push(observation);
+        }
+    }
+
+    fn extend(&mut self, history: &Self) {
+        for observation in &history.observations {
+            self.push(observation.clone());
+        }
+        self.truncated_at = self
+            .truncated_at
+            .into_iter()
+            .chain(history.truncated_at)
+            .min();
+    }
+
+    pub(crate) fn replay_clearance(
+        &self,
+        state: &CharacterState,
+        field: ObservedStateField,
+        fingerprint: &str,
+        clears: impl Fn(&str) -> bool,
+    ) -> Option<(i64, bool)> {
+        let scene_id = state.scene_id.as_deref()?;
+        let authored_scene_id = state
+            .drafting_source
+            .as_ref()
+            .and_then(|source| source.authored_state_scene_id.as_deref());
+        self.observations
+            .iter()
+            .filter(|observation| {
+                observation.rowid <= state.rowid
+                    && observation.scene_id == scene_id
+                    && authored_scene_id.is_none_or(|id| observation.authored_scene_id == id)
+                    && observation.field == field
+                    && observation.fingerprint == fingerprint
+            })
+            .map(|observation| {
+                (
+                    observation.rowid,
+                    observation.rating.as_deref().is_some_and(&clears),
+                )
+            })
+            .chain(
+                self.truncated_at
+                    .filter(|rowid| *rowid <= state.rowid)
+                    .map(|rowid| (rowid, false)),
+            )
+            .min()
+    }
+
+    fn rehome(&mut self, original: &str, accepted: &str) {
+        for observation in &mut self.observations {
+            if observation.scene_id == original {
+                observation.scene_id = accepted.to_owned();
+            }
+        }
+    }
+}
+
 /// Source revision recorded with the cue at write time. A missing revision is
 /// a legacy link, whose source rating must be checked conservatively.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +292,12 @@ pub(crate) struct DraftingCueSource {
     // this rating is still the one under which the state was authored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) merged_state_rating: Option<String>,
+    // A copied state's physical scene is the merge target. Its authorship
+    // remains independent of observations native to that target identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authored_state_scene_id: Option<String>,
+    #[serde(default, skip_serializing_if = "StateReplayHistory::is_empty")]
+    pub(crate) state_replay_history: StateReplayHistory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +315,24 @@ impl DraftingCueSource {
             retained: Vec::new(),
             unresolved: false,
             merged_state_rating: None,
+            authored_state_scene_id: None,
+            state_replay_history: StateReplayHistory::default(),
         }
+    }
+
+    pub(super) fn with_replaced_state_history(
+        source: Option<Self>,
+        scene_id: Option<&str>,
+        mut history: StateReplayHistory,
+    ) -> Option<Self> {
+        if history.is_empty() {
+            return source;
+        }
+        let mut source =
+            source.unwrap_or_else(|| Self::new(scene_id.unwrap_or_default().into(), None));
+        history.extend(&source.state_replay_history);
+        source.state_replay_history = history;
+        Some(source)
     }
 
     pub(super) fn from_previous(scene_id: Option<&str>, recorded: Option<Self>) -> Option<Self> {
@@ -255,13 +424,12 @@ pub(super) fn drafting_cue_source_json_in_conn(
         .map_err(Into::into)
 }
 
-pub(super) fn rehome_character_state_source_in_conn(
+fn character_state_source_rating_in_conn(
     conn: &rusqlite::Connection,
     source_id: &str,
-    target_id: &str,
     position: (i32, i32, i32),
     prior: Option<&DraftingCueSource>,
-) -> Result<Option<DraftingCueSource>> {
+) -> Result<Option<String>> {
     if prior.is_some_and(|prior| {
         prior.scene_id != source_id || prior.unresolved || !prior.retained.is_empty()
     }) {
@@ -317,10 +485,25 @@ pub(super) fn rehome_character_state_source_in_conn(
                 UNION ALL
                 SELECT v.content_rating FROM scene_version v JOIN scene s ON s.id = v.scene_id
                 AND s.project_id = v.project_id AND s.branch_id = v.branch_id WHERE v.scene_id = ?1
-             ) ORDER BY CASE rating WHEN 'Explicit' THEN 3 WHEN 'Mature' THEN 2 WHEN 'Teen' THEN 1 ELSE 0 END DESC LIMIT 1",
+             ) ORDER BY CASE LOWER(TRIM(rating)) WHEN 'explicit' THEN 3 WHEN 'mature' THEN 2 WHEN 'teen' THEN 1 WHEN 'general' THEN 0 ELSE 4 END DESC LIMIT 1",
             [source_id],
             |row| row::text(row, 0),
         )?
+    };
+    Ok(Some(effective_rating))
+}
+
+pub(super) fn rehome_character_state_source_in_conn(
+    conn: &rusqlite::Connection,
+    source_id: &str,
+    target_id: &str,
+    position: (i32, i32, i32),
+    prior: Option<&DraftingCueSource>,
+) -> Result<Option<DraftingCueSource>> {
+    let Some(effective_rating) =
+        character_state_source_rating_in_conn(conn, source_id, position, prior)?
+    else {
+        return Ok(None);
     };
     let accepted = drafting_cue_source_in_conn(conn, Some(target_id))?;
     Ok(accepted
@@ -332,8 +515,70 @@ pub(super) fn rehome_character_state_source_in_conn(
         })
         .map(|mut source| {
             source.merged_state_rating = Some(effective_rating);
+            source.authored_state_scene_id = Some(
+                prior
+                    .and_then(|prior| prior.authored_state_scene_id.clone())
+                    .unwrap_or_else(|| source_id.to_owned()),
+            );
+            if let Some(prior) = prior {
+                source.state_replay_history = prior.state_replay_history.clone();
+                source.state_replay_history.rehome(source_id, target_id);
+            }
             source
         }))
+}
+
+/// Collect the first observations of each exact authored value before
+/// replacing a slot. Keep the clearance and value fingerprints without
+/// retaining the replaced snapshots as continuity candidates.
+pub(super) fn collect_replaced_state_history(
+    conn: &rusqlite::Connection,
+    states: impl IntoIterator<Item = rusqlite::Result<CharacterState>>,
+) -> Result<StateReplayHistory> {
+    let mut history = StateReplayHistory::default();
+    for state in states {
+        let state = state?;
+        let source = state.drafting_source.as_ref();
+        if let Some(source) = source {
+            history.extend(&source.state_replay_history);
+        }
+        let Some(scene_id) = state.scene_id.as_deref() else {
+            continue;
+        };
+        let authored_scene_id = source
+            .and_then(|source| source.authored_state_scene_id.as_deref())
+            .unwrap_or(scene_id);
+        let position = (state.book_number, state.chapter_number, state.scene_order);
+        let rating = character_state_source_rating_in_conn(conn, scene_id, position, source)?;
+        let mut record = |field: ObservedStateField, fingerprint: String| {
+            if state
+                .authored_fields
+                .is_none_or(|fields| field.authored(fields))
+            {
+                history.push(StateObservation {
+                    rowid: state.rowid,
+                    scene_id: scene_id.to_owned(),
+                    authored_scene_id: authored_scene_id.to_owned(),
+                    field,
+                    fingerprint,
+                    rating: rating.clone(),
+                });
+            }
+        };
+        use ObservedStateField::*;
+        record(
+            EmotionalState,
+            ObservedStateField::fingerprint(&state.emotional_state)?,
+        );
+        record(Goals, ObservedStateField::fingerprint(&state.goals)?);
+        record(Status, ObservedStateField::fingerprint(&state.status)?);
+        record(Notes, ObservedStateField::fingerprint(&state.notes)?);
+        record(
+            SourceSummary,
+            ObservedStateField::fingerprint(&state.source_summary)?,
+        );
+    }
+    Ok(history)
 }
 
 pub(super) fn voice_cue_source_json_in_conn(

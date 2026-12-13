@@ -701,7 +701,7 @@ mod memory;
 pub(crate) use canon_policy::{legacy_claim, legacy_snapshot_claim};
 mod characters;
 mod drafting_sources;
-pub(crate) use drafting_sources::{DraftingCueRevision, DraftingCueSource};
+pub(crate) use drafting_sources::{DraftingCueRevision, DraftingCueSource, ObservedStateField};
 mod embedding_generations;
 mod entities;
 mod export;
