@@ -1,4 +1,5 @@
 """Probe tests use fake stdio servers; no user database or model routes."""
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -6,7 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from profile_snapshot_probe import check_budget, check_unknown_profile_rejected, compact, measure, probe
+from profile_snapshot_probe import (
+    ROOT, SNAPSHOTS, check_budget, check_unknown_profile_rejected, compact, measure, probe,
+)
 
 
 class ProbeTests(unittest.TestCase):
@@ -22,6 +25,37 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(inputs, len(compact([{k: tool[k] for k in ('name', 'description', 'inputSchema')}])))
         self.assertGreater(full - inputs, 5000)
+
+    def test_documented_profile_measurements_match_snapshots(self):
+        budgets = json.loads((ROOT / 'tools/profile-budgets.json').read_text(encoding='utf-8'))
+        budget_profiles = set(budgets['compatibility']) - {'default'}
+        snapshot_profiles = {
+            path.stem for path in SNAPSHOTS.glob('*.json') if path.is_file()
+        } - {'default', 'unknown-profile'}
+        self.assertEqual(snapshot_profiles, budget_profiles, 'Named snapshot and compatibility budget inventories differ')
+
+        documentation = (ROOT / 'docs/tool-profiles.md').read_text(encoding='utf-8')
+        profile_section = documentation.partition('\n## Profiles\n')[2]
+        table_lines = profile_section.strip().split('\n\n', 1)[0].splitlines()
+        self.assertTrue(table_lines, 'Profiles table is missing')
+        columns = [cell.strip() for cell in table_lines[0].strip().strip('|').split('|')]
+        self.assertEqual(
+            columns,
+            ['Profile', 'Enabled work', 'Tools', 'Input bytes', 'Input tokens', 'Full bytes', 'Full tokens'],
+            'Profiles table columns must match the measurement order',
+        )
+
+        rows = []
+        for line in table_lines[2:]:
+            profile, _, *numbers = (cell.strip() for cell in line.strip().strip('|').split('|'))
+            rows.append((profile.strip('`'), tuple(int(value.replace(',', '')) for value in numbers)))
+
+        self.assertCountEqual([profile for profile, _ in rows], snapshot_profiles)
+        for profile, documented in rows:
+            with self.subTest(profile=profile):
+                snapshot = json.loads((SNAPSHOTS / f'{profile}.json').read_text(encoding='utf-8'))
+                count, inputs, full = measure(snapshot['tools'])
+                self.assertEqual(documented, (count, inputs, (inputs + 3) // 4, full, (full + 3) // 4))
 
     def test_budget_rejects_input_and_output_growth_independently(self):
         tool = dict(name='small', description='A useful operation.', inputSchema={})

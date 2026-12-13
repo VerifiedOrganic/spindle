@@ -29,7 +29,7 @@ untouched.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -39,6 +39,11 @@ import sys
 import tempfile
 import time
 from typing import Any
+
+from continuity_scoring import (
+    CURRENT, LEGACY, adverse, assign_findings, matches_position, matches_subject, scorer,
+    unlocated_quantity_findings,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +68,9 @@ class PlantedContradiction:
     description: str
     expected_check_types: tuple[str, ...]
     match_tokens: tuple[str, ...]
+    scene_id: str | None = None
+    book_number: int = 1
+    scene_order: int = 1
 
 
 def resolve_agent_config(
@@ -1341,7 +1349,9 @@ def seed_ashfall_manuscript(client: McpClient, plant_contradictions: bool) -> tu
             match_tokens=("caelen dravos", "obsidiancrown", scene_ids[17]),
         ),
     ]
-    return project_id, (planted if plant_contradictions else [])
+    return project_id, [
+        replace(item, scene_id=scene_ids[item.chapter_number]) for item in planted
+    ] if plant_contradictions else []
 
 
 def seed_veridian_manuscript(client: McpClient, plant_contradictions: bool) -> tuple[str, list[PlantedContradiction]]:
@@ -1935,10 +1945,36 @@ def seed_veridian_manuscript(client: McpClient, plant_contradictions: bool) -> t
             match_tokens=("kira sato", "heliosseven", scene_ids[17]),
         ),
     ]
-    return project_id, (planted if plant_contradictions else [])
+    return project_id, [
+        replace(item, scene_id=scene_ids[item.chapter_number]) for item in planted
+    ] if plant_contradictions else []
+
+
+def location_matches(issue: dict[str, Any], planted: PlantedContradiction) -> bool:
+    scene = planted.scene_id or next((token for token in planted.match_tokens
+                                      if token.startswith("scene:")), None)
+    return matches_position(issue, scene_id=scene, chapter=planted.chapter_number,
+                            book=planted.book_number, order=planted.scene_order)
 
 
 def issue_matches_contradiction(issue: dict[str, Any], planted: PlantedContradiction) -> bool:
+    if scorer.get() == LEGACY:
+        return _legacy_match(issue, planted)
+    if issue.get("check_type") not in planted.expected_check_types or not adverse(issue):
+        return False
+    if not location_matches(issue, planted):
+        return False
+
+    tokens = [t for t in planted.match_tokens
+              if not t.startswith(("scene:", "chapter "))]
+    if planted.contradiction_type == "dead_character_acting" and tokens:
+        # Status words describe the check, rather than identifying its subject.
+        tokens = [t for t in tokens if t.lower() not in {"dead", "deceased", "killed", "slain"}]
+        return matches_subject(issue, tokens)
+    return not tokens or matches_subject(issue, tokens)
+
+
+def _legacy_match(issue: dict[str, Any], planted: PlantedContradiction) -> bool:
     """Return True if a ConsistencyIssue detects the given planted contradiction."""
     check_type = issue.get("check_type", "")
     if check_type not in planted.expected_check_types:
@@ -1984,10 +2020,8 @@ def score_manuscript(
         ct: {"planted": 0, "detected": 0} for ct in CONTRADICTION_TYPES
     }
 
-    for item in planted_contradictions:
-        matching = [
-            issue for issue in planted_issues if issue_matches_contradiction(issue, item)
-        ]
+    assigned = assign_findings(planted_issues, planted_contradictions, issue_matches_contradiction)
+    for item, matching in zip(planted_contradictions, assigned, strict=True):
         detected = len(matching) > 0
         per_type_counts[item.contradiction_type]["planted"] += 1
         if detected:
@@ -2028,6 +2062,7 @@ def score_manuscript(
         "control_false_positives_by_check_type": dict(sorted(control_fp_by_check.items())),
         "control_issues": control_issues,
         "planted_issue_count": len(planted_issues),
+        "unlocated_quantity_findings": unlocated_quantity_findings(planted_issues),
         "per_type": per_type_summary,
         "contradictions": per_item_results,
     }
@@ -2886,6 +2921,8 @@ def main() -> int:
         help="Run only the generated-accepted-prose continuity fixture against spindle-mcp",
     )
     for p in (parser, run_parser, held_out_parser, held_out_2_parser, held_out_3_parser, held_out_4_parser, verify_prose_parser):
+        p.add_argument("--scorer", choices=(CURRENT, LEGACY), default=argparse.SUPPRESS,
+                       help="Use the current localized scorer or reproduce historical recall")
         p.add_argument("--binary", help="Explicit benchmark artifact (bypasses automatic build)")
         p.add_argument("--no-build", action="store_true", default=argparse.SUPPRESS, help="Use an existing binary without building (may be stale)")
         p.add_argument("--output", help="Write JSON report to this file path")
@@ -2919,6 +2956,17 @@ def main() -> int:
         run_self_test()
         return 0
 
+    version = getattr(args, "scorer", CURRENT)
+    if version == LEGACY and getattr(args, "semantic", "off") != "off":
+        parser.error("Historical scoring is only defined for the non-semantic runner")
+    token = scorer.set(version)
+    try:
+        return _run(args)
+    finally:
+        scorer.reset(token)
+
+
+def _run(args: argparse.Namespace) -> int:
     binary = resolve_binary(args.binary, no_build=getattr(args, "no_build", False))
     agent_config = Path(args.agent_config).expanduser().resolve() if args.agent_config else None
     accepted_dir = (
@@ -3003,6 +3051,7 @@ def main() -> int:
             agent_config=agent_config,
             accepted_artifacts_dir=accepted_dir,
         )
+    report["scorer_version"] = scorer.get()
     rendered = json.dumps(report, indent=2) + "\n"
     if args.output:
         out_path = Path(args.output)

@@ -495,6 +495,19 @@ impl SqliteSpindleService {
     ) -> Result<serde_json::Value> {
         use serde_json::{Value, json};
         let project_id = project_id.to_string();
+        if let Some(path) = resource_path.strip_prefix("draft-save-receipts/") {
+            let (branch_id, operation_id) =
+                path.split_once('/').context("missing draft operation ID")?;
+            anyhow::ensure!(
+                !operation_id.is_empty() && !operation_id.contains('/'),
+                "invalid draft operation ID"
+            );
+            return Ok(serde_json::to_value(
+                self.repository
+                    .draft_save_receipt(&project_id, branch_id, operation_id)
+                    .await?,
+            )?);
+        }
         if let Some(page) = parse_project_resource_page_request(resource_path)? {
             return Ok(match page.kind {
                 PaginatedProjectResourceKind::ResearchLog => {
@@ -1453,7 +1466,10 @@ impl SqliteSpindleService {
             .split_once(':')
             .ok_or_else(|| anyhow::anyhow!("expected `table:id` format, got `{record_id_str}`"))?;
         if table == "scene" {
-            let scene = self.repository.get_scene(record_id_str).await?;
+            let (scene, draft_source_revision) = self
+                .repository
+                .get_scene_draft_source(record_id_str)
+                .await?;
             let word_count = scene.full_text.split_whitespace().count();
             return Ok(serde_json::json!({
                 "id": scene.id,
@@ -1471,6 +1487,7 @@ impl SqliteSpindleService {
                 "tone": scene.tone,
                 "draft_origin": scene.draft_origin,
                 "word_count": word_count,
+                "draft_source_revision": draft_source_revision,
                 "created_at": scene.created_at.to_rfc3339(),
                 "updated_at": scene.updated_at.to_rfc3339(),
             }));

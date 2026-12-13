@@ -1,26 +1,31 @@
 use super::*;
+use crate::sqlite::repository::ManuscriptSnapshot;
+use std::collections::BTreeMap;
 
 impl SqliteSpindleService {
-    /// Run the pre-publish sanity check used before `export_epub` /
-    /// `export_bible`. Returns a structured list of blocking issues
-    /// (missing scenes, duplicate scene_order, empty scene text) and
-    /// warnings (missing chapter title). Mirrors the reference contract
-    /// exactly so MCP clients see identical issue codes and severities.
+    /// Run the EPUB publication preflight. Missing planned slots and
+    /// incomplete prose are blocking, while missing titles are warnings.
     pub async fn preflight_book_export(
         &self,
         input: spindle_core::models::PreflightBookExportInput,
     ) -> Result<spindle_core::models::PreflightBookExportOutput> {
         use spindle_core::models::PreflightBookExportOutput;
 
-        self.repository.get_project(&input.project_id).await?;
         let chapter_scope = resolve_export_chapter_scope(
             input.book_number,
             input.start_chapter_number,
             input.end_chapter_number,
         )?;
-        let issues = self
-            .validate_book_for_export(&input.project_id, input.book_number, chapter_scope)
+        let manuscript = self
+            .repository
+            .manuscript_snapshot(
+                &input.project_id,
+                input.book_number,
+                chapter_scope.map(|scope| scope.start_chapter_number),
+                chapter_scope.map(|scope| scope.end_chapter_number),
+            )
             .await?;
+        let issues = Self::validate_book_for_export(&manuscript)?;
         Ok(PreflightBookExportOutput {
             project_id: input.project_id,
             book_number: input.book_number,
@@ -30,83 +35,70 @@ impl SqliteSpindleService {
         })
     }
 
-    /// Shared book-export validator. Returns the structured issue list
-    /// used by both `preflight_book_export` (which surfaces it directly)
-    /// and `export_epub` / `export_bible` (which gate publishing on the
-    /// presence of any Blocking entries). Mirrors the SurrealDB reference
-    /// `validate_book_for_export` at services/mod.rs:1023..1139 in 705b835^.
-    pub(super) async fn validate_book_for_export(
-        &self,
-        project_id: &str,
-        book_number: Option<i32>,
-        chapter_scope: Option<ExportChapterScope>,
+    /// The preflight and EPUB renderer work from the same captured manuscript.
+    fn validate_book_for_export(
+        manuscript: &ManuscriptSnapshot,
     ) -> Result<Vec<spindle_core::models::ExportIssue>> {
         use spindle_core::models::{ExportIssue, ExportIssueSeverity};
         use std::collections::BTreeSet;
 
-        let project = self.repository.get_project(project_id).await?;
-        let min_scene_words = project
-            .min_scene_word_count
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_MIN_SCENE_WORD_COUNT);
-
-        let all_books = self.repository.list_books_by_project(project_id).await?;
-        let books_to_export: Vec<_> = match book_number {
-            Some(number) => all_books
-                .iter()
-                .filter(|book| book.book_number == number)
-                .collect(),
-            None => all_books.iter().collect(),
-        };
-        if books_to_export.is_empty() {
+        let Some((&first_book_number, _)) = manuscript.books.first_key_value() else {
             anyhow::bail!("no books found for export");
+        };
+        if manuscript
+            .books
+            .values()
+            .all(|book| book.chapters.is_empty())
+        {
+            anyhow::bail!(
+                "no chapters found for export in book {first_book_number} for the requested range"
+            );
         }
 
-        let active_branch = self.repository.get_active_branch(project_id).await?;
-        let all_scenes = self
-            .repository
-            .list_scenes_by_project_and_branch(project_id, &active_branch.id)
-            .await?;
+        let min_scene_words = manuscript_min_scene_words(manuscript);
         let mut issues = Vec::new();
-
-        for book in books_to_export {
-            let chapters = self
-                .repository
-                .list_chapters_by_book(&book.id)
-                .await?
-                .into_iter()
-                .filter(|chapter| {
-                    export_scope_contains_chapter(chapter_scope, chapter.chapter_number)
-                })
-                .collect::<Vec<_>>();
-
-            if chapters.is_empty() {
-                anyhow::bail!(
-                    "no chapters found for export in book {} for the requested range",
-                    book.book_number
-                );
+        for (&book_number, book) in &manuscript.books {
+            if book.chapters.is_empty() {
+                issues.push(ExportIssue {
+                    severity: ExportIssueSeverity::Blocking,
+                    code: "book_without_chapters".into(),
+                    message: format!("Book {book_number} has no chapters."),
+                    book_number: Some(book_number),
+                    chapter_number: None,
+                    scene_order: None,
+                });
             }
 
-            for chapter in chapters {
-                let chapter_scenes: Vec<_> = all_scenes
+            for (&chapter_number, chapter) in &book.chapters {
+                let drafted = chapter
+                    .scenes
                     .iter()
-                    .filter(|scene| {
-                        scene.book_number == book.book_number
-                            && scene.chapter_number == chapter.chapter_number
-                    })
-                    .collect();
+                    .filter(|scene| !scene.full_text.trim().is_empty())
+                    .map(|scene| scene.scene_order)
+                    .collect::<Vec<_>>();
+                for scene_order in missing_planned_slots(&chapter.planned_slots, &drafted) {
+                    issues.push(ExportIssue {
+                        severity: ExportIssueSeverity::Blocking,
+                        code: "missing_planned_scene".into(),
+                        message: format!(
+                            "Book {book_number} chapter {chapter_number} planned scene {scene_order} has not been drafted."
+                        ),
+                        book_number: Some(book_number),
+                        chapter_number: Some(chapter_number),
+                        scene_order: Some(scene_order),
+                    });
+                }
 
-                if chapter_scenes.is_empty() {
+                if chapter.scenes.is_empty() {
                     issues.push(ExportIssue {
                         severity: ExportIssueSeverity::Blocking,
                         code: "chapter_without_scenes".to_string(),
                         message: format!(
                             "Book {} chapter {} has no scenes.",
-                            book.book_number, chapter.chapter_number
+                            book_number, chapter_number
                         ),
-                        book_number: Some(book.book_number),
-                        chapter_number: Some(chapter.chapter_number),
+                        book_number: Some(book_number),
+                        chapter_number: Some(chapter_number),
                         scene_order: None,
                     });
                     continue;
@@ -123,26 +115,26 @@ impl SqliteSpindleService {
                         code: "chapter_missing_title".to_string(),
                         message: format!(
                             "Book {} chapter {} does not have a title.",
-                            book.book_number, chapter.chapter_number
+                            book_number, chapter_number
                         ),
-                        book_number: Some(book.book_number),
-                        chapter_number: Some(chapter.chapter_number),
+                        book_number: Some(book_number),
+                        chapter_number: Some(chapter_number),
                         scene_order: None,
                     });
                 }
 
                 let mut seen_scene_orders = BTreeSet::new();
-                for scene in chapter_scenes {
+                for scene in &chapter.scenes {
                     if !seen_scene_orders.insert(scene.scene_order) {
                         issues.push(ExportIssue {
                             severity: ExportIssueSeverity::Blocking,
                             code: "duplicate_scene_order".to_string(),
                             message: format!(
                                 "Book {} chapter {} has duplicate scene_order {}.",
-                                book.book_number, chapter.chapter_number, scene.scene_order
+                                book_number, chapter_number, scene.scene_order
                             ),
-                            book_number: Some(book.book_number),
-                            chapter_number: Some(chapter.chapter_number),
+                            book_number: Some(book_number),
+                            chapter_number: Some(chapter_number),
                             scene_order: Some(scene.scene_order),
                         });
                     }
@@ -152,10 +144,10 @@ impl SqliteSpindleService {
                             code: "scene_empty_text".to_string(),
                             message: format!(
                                 "Book {} chapter {} scene {} has empty text.",
-                                book.book_number, chapter.chapter_number, scene.scene_order
+                                book_number, chapter_number, scene.scene_order
                             ),
-                            book_number: Some(book.book_number),
-                            chapter_number: Some(chapter.chapter_number),
+                            book_number: Some(book_number),
+                            chapter_number: Some(chapter_number),
                             scene_order: Some(scene.scene_order),
                         });
                     } else if let Some(reason) =
@@ -171,17 +163,16 @@ impl SqliteSpindleService {
                             code: "scene_stub_text".to_string(),
                             message: format!(
                                 "Book {} chapter {} scene {} looks like a stub: {reason}.",
-                                book.book_number, chapter.chapter_number, scene.scene_order
+                                book_number, chapter_number, scene.scene_order
                             ),
-                            book_number: Some(book.book_number),
-                            chapter_number: Some(chapter.chapter_number),
+                            book_number: Some(book_number),
+                            chapter_number: Some(chapter_number),
                             scene_order: Some(scene.scene_order),
                         });
                     }
                 }
             }
         }
-
         Ok(issues)
     }
 
@@ -240,8 +231,7 @@ impl SqliteSpindleService {
     /// strings (matching the SurrealDB reference output shape) rather than
     /// raw unix-microsecond integers. The downstream restore path
     /// (`restore_branch_snapshot`) parses those RFC-3339 strings back into
-    /// integer micros via `JsonParam::from_value_for_column`, so save-point
-    /// round-trips still work.
+    /// integer micros for columns declared as INTEGER in legacy save points.
     pub(super) async fn build_project_export_payload(
         &self,
         project_id: &str,
@@ -795,25 +785,24 @@ impl SqliteSpindleService {
         use crate::export::{EpubBook, EpubChapter, EpubSource, build_epub};
         use spindle_core::models::{ExportEpubOutput, ExportIssueSeverity};
 
-        let project = self.repository.get_project(&input.project_id).await?;
         let chapter_scope = resolve_export_chapter_scope(
             input.book_number,
             input.start_chapter_number,
             input.end_chapter_number,
         )?;
-        let preflight_issues = self
-            .validate_book_for_export(&input.project_id, input.book_number, chapter_scope)
+        let manuscript = self
+            .repository
+            .manuscript_snapshot(
+                &input.project_id,
+                input.book_number,
+                chapter_scope.map(|scope| scope.start_chapter_number),
+                chapter_scope.map(|scope| scope.end_chapter_number),
+            )
             .await?;
-        let preflight_warnings = preflight_issues
-            .iter()
-            .filter(|issue| matches!(issue.severity, ExportIssueSeverity::Warning))
-            .cloned()
-            .collect::<Vec<_>>();
-        let blocking_issues = preflight_issues
-            .iter()
-            .filter(|issue| matches!(issue.severity, ExportIssueSeverity::Blocking))
-            .cloned()
-            .collect::<Vec<_>>();
+        let (blocking_issues, preflight_warnings): (Vec<_>, Vec<_>) =
+            Self::validate_book_for_export(&manuscript)?
+                .into_iter()
+                .partition(|issue| matches!(issue.severity, ExportIssueSeverity::Blocking));
         if !blocking_issues.is_empty() {
             anyhow::bail!(
                 "book export preflight failed:\n{}",
@@ -821,86 +810,43 @@ impl SqliteSpindleService {
             );
         }
 
-        let all_books = self
-            .repository
-            .list_books_by_project(&input.project_id)
-            .await?;
-        let books_to_export: Vec<_> = match input.book_number {
-            Some(n) => all_books.iter().filter(|b| b.book_number == n).collect(),
-            None => all_books.iter().collect(),
-        };
-        if books_to_export.is_empty() {
-            anyhow::bail!("no books found for export");
-        }
-
-        let active_branch = self.repository.get_active_branch(&input.project_id).await?;
-        let all_scenes = self
-            .repository
-            .list_scenes_by_project_and_branch(&input.project_id, &active_branch.id)
-            .await?;
-
         let mut total_scenes = 0usize;
         let mut total_chapters = 0usize;
         let mut epub_books = Vec::new();
 
-        for book in &books_to_export {
-            let chapters = self
-                .repository
-                .list_chapters_by_book(&book.id)
-                .await?
-                .into_iter()
-                .filter(|chapter| {
-                    export_scope_contains_chapter(chapter_scope, chapter.chapter_number)
-                })
-                .collect::<Vec<_>>();
-
+        for (&book_number, book) in &manuscript.books {
             let mut epub_chapters = Vec::new();
-            for chapter in &chapters {
-                let chapter_scenes: Vec<_> = all_scenes
-                    .iter()
-                    .filter(|s| {
-                        s.book_number == book.book_number
-                            && s.chapter_number == chapter.chapter_number
-                    })
-                    .collect();
-                if chapter_scenes.is_empty() {
-                    continue;
-                }
-                total_scenes += chapter_scenes.len();
-                let body = chapter_scenes
+            for (&chapter_number, chapter) in &book.chapters {
+                total_scenes += chapter.scenes.len();
+                let body = chapter
+                    .scenes
                     .iter()
                     .map(|s| s.full_text.as_str())
                     .collect::<Vec<_>>()
                     .join("\n\n");
                 epub_chapters.push(EpubChapter {
-                    number: chapter.chapter_number,
+                    number: chapter_number,
                     title: chapter.title.clone(),
                     body,
                 });
             }
-            if !epub_chapters.is_empty() {
-                total_chapters += epub_chapters.len();
-                epub_books.push(EpubBook {
-                    number: book.book_number,
-                    title: book.title.clone(),
-                    chapters: epub_chapters,
-                });
-            }
-        }
-
-        if epub_books.is_empty() {
-            anyhow::bail!("no scenes found for export — nothing to publish");
+            total_chapters += epub_chapters.len();
+            epub_books.push(EpubBook {
+                number: book_number,
+                title: book.title.clone(),
+                chapters: epub_chapters,
+            });
         }
 
         let source = EpubSource {
-            title: project.name.clone(),
+            title: manuscript.project_name.clone(),
             author: input.author,
             language: "en".to_string(),
             books: epub_books,
         };
 
         let epub_bytes = build_epub(&source)?;
-        let slug = project.name.to_lowercase().replace(' ', "-");
+        let slug = manuscript.project_name.to_lowercase().replace(' ', "-");
         let filename = match (input.book_number, chapter_scope) {
             (Some(n), Some(scope)) => format!(
                 "{slug}-book-{n}-chapters-{}-{}.epub",
@@ -919,21 +865,17 @@ impl SqliteSpindleService {
             .await
             .unwrap_or_default();
         if !source_links.is_empty() {
-            let scene_map: std::collections::BTreeMap<String, &crate::sqlite::records::Scene> =
-                all_scenes.iter().map(|s| (s.id.clone(), s)).collect();
+            let scene_map: BTreeMap<_, _> = manuscript
+                .books
+                .values()
+                .flat_map(|book| book.chapters.values())
+                .flat_map(|chapter| &chapter.scenes)
+                .map(|scene| (scene.id.as_str(), scene))
+                .collect();
             for link in &source_links {
-                let Some(scene) = scene_map.get(&link.scene_id) else {
+                let Some(scene) = scene_map.get(link.scene_id.as_str()) else {
                     continue;
                 };
-                let in_book_scope = match input.book_number {
-                    Some(n) => scene.book_number == n,
-                    None => true,
-                };
-                if !in_book_scope
-                    || !export_scope_contains_chapter(chapter_scope, scene.chapter_number)
-                {
-                    continue;
-                }
                 if let Some(observation) =
                     crate::sqlite::source_bridge::evaluate_scene_divergence(link, scene)
                 {
@@ -979,72 +921,20 @@ impl SqliteSpindleService {
     ) -> Result<spindle_core::models::CompileManuscriptOutput> {
         use spindle_core::models::CompileManuscriptOutput;
 
-        let project = self.repository.get_project(&input.project_id).await?;
-        let min_scene_words = project
-            .min_scene_word_count
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_MIN_SCENE_WORD_COUNT);
-        let active_branch = self.repository.get_active_branch(&input.project_id).await?;
-
-        // Chapters of the requested book, in order, filtered to the (optional)
-        // inclusive range. Absent book → empty chapter set → structured empty.
-        let chapters = match self
+        let manuscript = self
             .repository
-            .find_book_by_number(&input.project_id, input.book_number)
-            .await?
-        {
-            Some(book) => self
-                .repository
-                .list_chapters_by_book(&book.id)
-                .await?
-                .into_iter()
-                .filter(|chapter| {
-                    input
-                        .start_chapter
-                        .is_none_or(|start| chapter.chapter_number >= start)
-                        && input
-                            .end_chapter
-                            .is_none_or(|end| chapter.chapter_number <= end)
-                })
-                .collect::<Vec<_>>(),
-            None => Vec::new(),
-        };
-
-        // Active-branch scenes for this book, indexed by (chapter, scene_order).
-        let scenes = self
-            .repository
-            .list_scenes_by_project_and_branch(&input.project_id, &active_branch.id)
+            .manuscript_snapshot(
+                &input.project_id,
+                Some(input.book_number),
+                input.start_chapter,
+                input.end_chapter,
+            )
             .await?;
-        let mut scene_by_position: std::collections::BTreeMap<
-            (i32, i32),
-            &crate::sqlite::records::Scene,
-        > = std::collections::BTreeMap::new();
-        for scene in &scenes {
-            if scene.book_number == input.book_number {
-                scene_by_position.insert((scene.chapter_number, scene.scene_order), scene);
-            }
-        }
-
-        // Chapter-plan spines (active-branch scoped) keyed by chapter number, so
-        // a planned scene with no persisted prose is enumerated as a gap.
-        let plans = self
-            .repository
-            .list_chapter_plans_by_project(&input.project_id)
-            .await?;
-        let plan_orders_by_chapter: std::collections::BTreeMap<i32, Vec<i32>> = plans
-            .into_iter()
-            .filter(|plan| plan.book_number == input.book_number)
-            .map(|plan| {
-                (
-                    plan.chapter_number,
-                    plan.scenes
-                        .iter()
-                        .map(|scene| scene.scene_order)
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
+        let min_scene_words = manuscript_min_scene_words(&manuscript);
+        let chapters = manuscript
+            .books
+            .get(&input.book_number)
+            .map(|book| &book.chapters);
 
         let mut markdown = String::new();
         let mut prose_parts: Vec<String> = Vec::new();
@@ -1052,8 +942,7 @@ impl SqliteSpindleService {
         let mut missing_scenes: Vec<String> = Vec::new();
         let mut stub_scenes: Vec<String> = Vec::new();
 
-        for chapter in &chapters {
-            let chapter_number = chapter.chapter_number;
+        for (&chapter_number, chapter) in chapters.into_iter().flatten() {
             match chapter.title.as_deref().map(str::trim) {
                 Some(title) if !title.is_empty() => {
                     markdown.push_str(&format!("## Chapter {chapter_number}: {title}\n\n"));
@@ -1061,23 +950,27 @@ impl SqliteSpindleService {
                 _ => markdown.push_str(&format!("## Chapter {chapter_number}\n\n")),
             }
 
-            // Union of persisted scene_orders and plan-spine scene_orders for
-            // this chapter, ascending, deduplicated.
-            let mut orders: std::collections::BTreeSet<i32> = scene_by_position
-                .keys()
-                .filter(|(ch, _)| *ch == chapter_number)
-                .map(|(_, order)| *order)
+            let mut scenes_by_order: BTreeMap<_, _> = chapter
+                .scenes
+                .iter()
+                .map(|scene| {
+                    (
+                        scene.scene_order,
+                        Some(scene).filter(|scene| !scene.full_text.trim().is_empty()),
+                    )
+                })
                 .collect();
-            if let Some(plan_orders) = plan_orders_by_chapter.get(&chapter_number) {
-                orders.extend(plan_orders.iter().copied());
+            let drafted = scenes_by_order
+                .iter()
+                .filter_map(|(&order, scene)| scene.map(|_| order))
+                .collect::<Vec<_>>();
+            for scene_order in missing_planned_slots(&chapter.planned_slots, &drafted) {
+                scenes_by_order.entry(scene_order).or_insert(None);
             }
 
-            for scene_order in orders {
+            for (scene_order, scene) in scenes_by_order {
                 markdown.push_str(&format!("### Scene {chapter_number}.{scene_order}\n\n"));
-                let drafted = scene_by_position
-                    .get(&(chapter_number, scene_order))
-                    .filter(|scene| !scene.full_text.trim().is_empty());
-                match drafted {
+                match scene {
                     Some(scene) => {
                         markdown.push_str(&scene.full_text);
                         markdown.push_str("\n\n");
@@ -1110,11 +1003,11 @@ impl SqliteSpindleService {
             std::fs::create_dir_all(&artifacts_dir)?;
             let start = input
                 .start_chapter
-                .or_else(|| chapters.first().map(|chapter| chapter.chapter_number))
+                .or_else(|| chapters.and_then(|chapters| chapters.keys().next().copied()))
                 .unwrap_or(0);
             let end = input
                 .end_chapter
-                .or_else(|| chapters.last().map(|chapter| chapter.chapter_number))
+                .or_else(|| chapters.and_then(|chapters| chapters.keys().next_back().copied()))
                 .unwrap_or(start);
             let filename = format!("book-{}-ch{start}-{end}.md", input.book_number);
             let file_path = artifacts_dir.join(&filename);
@@ -1586,4 +1479,12 @@ impl SqliteSpindleService {
             artifact_path,
         })
     }
+}
+
+fn manuscript_min_scene_words(manuscript: &ManuscriptSnapshot) -> usize {
+    manuscript
+        .min_scene_word_count
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MIN_SCENE_WORD_COUNT)
 }

@@ -1,5 +1,6 @@
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -77,6 +78,37 @@ pub struct SceneSeed {
     pub explicit_query: Option<String>,
 }
 
+/// On-disk revision observed by this instance of the standalone state.
+#[derive(Debug, Default)]
+pub struct StatePublication {
+    observed: Mutex<Option<(PathBuf, String)>>,
+    temporary: bool,
+}
+
+impl StatePublication {
+    /// MCP scratch state has a unique path per operation and one writer.
+    pub fn temporary() -> Self {
+        Self {
+            observed: Mutex::new(None),
+            temporary: true,
+        }
+    }
+}
+
+impl Clone for StatePublication {
+    fn clone(&self) -> Self {
+        Self {
+            observed: Mutex::new(
+                self.observed
+                    .lock()
+                    .expect("state publication lock")
+                    .clone(),
+            ),
+            temporary: self.temporary,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessState {
     pub project_id: String,
@@ -87,6 +119,10 @@ pub struct HarnessState {
     pub last_checkpoint_end_chapter: i32,
     #[serde(default = "default_artifacts_dir")]
     pub artifacts_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_run_id: Option<String>,
+    #[serde(skip)]
+    pub state_publication: StatePublication,
     #[serde(default)]
     pub editorial_directives: Vec<String>,
     /// Canon-mining policy for this run (evolution §3.1). `None` (pre-upgrade
@@ -167,6 +203,7 @@ impl HarnessState {
                 .unwrap_or(seed.replan_policy);
         let draft_mode = spindle_core::models::validate_draft_mode(seed.draft_mode.as_deref())
             .unwrap_or(seed.draft_mode);
+        let artifact_run_id = crate::artifacts::new_artifact_run_id();
         let mut state = Self {
             project_id: seed.project_id,
             active_branch_id,
@@ -174,7 +211,12 @@ impl HarnessState {
             range: seed.range.clone(),
             checkpoint_interval: seed.checkpoint_interval,
             last_checkpoint_end_chapter: seed.range.start_chapter - 1,
-            artifacts_dir: default_artifacts_dir(),
+            artifacts_dir: crate::artifacts::run_artifacts_dir(
+                &default_artifacts_dir(),
+                &artifact_run_id,
+            ),
+            artifact_run_id: Some(artifact_run_id),
+            state_publication: StatePublication::default(),
             editorial_directives: seed.editorial_directives,
             mining_policy,
             max_revise_attempts,
@@ -204,6 +246,7 @@ impl HarnessState {
                             source_path: scene.source_path,
                             phase: ScenePhase::Pending,
                             scene_id: None,
+                            replacement_for_revision: None,
                             scene_artifact_path: None,
                             draft_diagnostics: None,
                             blocked_reason: None,
@@ -242,6 +285,13 @@ impl HarnessState {
             .with_context(|| format!("failed to read harness state {}", path.display()))?;
         let mut state: Self = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse harness state {}", path.display()))?;
+        state.state_publication = StatePublication {
+            observed: Mutex::new(Some((
+                state_publication_path(path)?,
+                crate::artifacts::content_digest(raw.as_bytes()),
+            ))),
+            temporary: false,
+        };
         state.normalize();
         Ok(state)
     }
@@ -249,17 +299,80 @@ impl HarnessState {
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut normalized = self.clone();
         normalized.normalize();
-        let json = serde_json::to_string_pretty(&normalized)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create parent directory {}", parent.display())
-            })?;
+        normalized
+            .artifact_run_id
+            .get_or_insert_with(|| crate::artifacts::legacy_artifact_run_id(path));
+        if self.state_publication.temporary {
+            return crate::artifacts::write_json_atomic(path, &normalized);
         }
-        fs::write(path, json)
+        let path = state_publication_path(path)?;
+        let parent = path
+            .parent()
+            .context("state path has no parent directory")?;
+        fs::create_dir_all(parent)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(parent.join(format!(
+                ".spindle-state-{}.lock",
+                crate::artifacts::content_digest(path.as_os_str().as_encoded_bytes())
+            )))?;
+        lock.lock()?;
+        let mut expected = self
+            .state_publication
+            .observed
+            .lock()
+            .expect("state publication lock");
+        if let Some((observed_path, observed_hash)) = expected.as_ref()
+            && observed_path == &path
+        {
+            let current = fs::read(&path)
+                .with_context(|| format!("state {} changed since it was loaded", path.display()))?;
+            anyhow::ensure!(
+                &crate::artifacts::content_digest(&current) == observed_hash,
+                "state {} changed since it was loaded; reopen it and retry",
+                path.display()
+            );
+        }
+        crate::artifacts::write_json_atomic(&path, &normalized)
             .with_context(|| format!("failed to write harness state {}", path.display()))?;
+        *expected = Some((
+            path,
+            crate::artifacts::content_digest(&serde_json::to_vec_pretty(&normalized)?),
+        ));
         Ok(())
+    }
+
+    /// Adopt only generations that this operation finished publishing.
+    pub fn save_with_artifacts(
+        &mut self,
+        path: &Path,
+        store: &crate::artifacts::ArtifactStore,
+    ) -> Result<()> {
+        self.adopt_artifact_generations(store);
+        self.save(path)
+    }
+
+    pub fn adopt_artifact_generations(&mut self, store: &crate::artifacts::ArtifactStore) {
+        let adopt = |pointer: &mut Option<String>| {
+            if let Some(generation) = pointer
+                .as_deref()
+                .and_then(|path| store.published_path(path))
+            {
+                *pointer = Some(generation);
+            }
+        };
+        for chapter in &mut self.chapters {
+            adopt(&mut chapter.summary_artifact_path);
+            for scene in &mut chapter.scenes {
+                adopt(&mut scene.scene_artifact_path);
+            }
+        }
+        for checkpoint in &mut self.checkpoint_history {
+            adopt(&mut checkpoint.report_artifact_path);
+        }
     }
 
     pub fn normalize(&mut self) {
@@ -327,17 +440,19 @@ pub struct ChapterState {
 
 impl ChapterState {
     pub fn recompute_status(&mut self) {
-        self.status = if self.summary_saved {
+        self.status = self.computed_status();
+    }
+
+    pub fn computed_status(&self) -> ChapterStatus {
+        if self.summary_saved {
             ChapterStatus::Complete
-        } else if self
-            .scenes
-            .iter()
-            .any(|scene| scene.phase != ScenePhase::Pending)
-        {
+        } else if self.scenes.iter().any(|scene| {
+            scene.phase != ScenePhase::Pending || scene.replacement_for_revision.is_some()
+        }) {
             ChapterStatus::InProgress
         } else {
             ChapterStatus::Pending
-        };
+        }
     }
 }
 
@@ -363,6 +478,9 @@ pub struct SceneState {
     pub phase: ScenePhase,
     #[serde(default)]
     pub scene_id: Option<String>,
+    /// Manuscript revision retained while an explicit replacement is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_for_revision: Option<i32>,
     #[serde(default)]
     pub scene_artifact_path: Option<String>,
     #[serde(default)]
@@ -472,7 +590,15 @@ pub struct SceneDraftDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_plan_revision: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_plan: Option<spindle_core::models::AuthoringHandoffPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_draft_plan: Option<spindle_core::models::AuthoringDraftPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_handoff_plan_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_revision_handoff: Option<spindle_core::models::HostRevisionHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_draft_save: Option<spindle_core::models::SelectedDraftSave>,
 }
 
 pub fn load_seed(path: &Path) -> Result<HarnessSeed> {
@@ -526,6 +652,23 @@ pub fn load_seed(path: &Path) -> Result<HarnessSeed> {
     seed.resolve_editorial_settings()
         .map_err(|error| anyhow::anyhow!("{error} in {}", path.display()))?;
     Ok(seed)
+}
+
+fn state_publication_path(path: &Path) -> Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let path = std::path::absolute(path)?;
+            let parent = path
+                .parent()
+                .context("state path has no parent directory")?;
+            fs::create_dir_all(parent)?;
+            Ok(parent
+                .canonicalize()?
+                .join(path.file_name().context("state path has no filename")?))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn default_artifacts_dir() -> String {

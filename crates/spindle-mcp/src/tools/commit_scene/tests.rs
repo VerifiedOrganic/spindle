@@ -295,6 +295,7 @@ fn authoring_scene(
             verify_detail: None,
             revise_attempts: 0,
             last_finding_fingerprint: None,
+            replacement_for_revision: None,
         },
     )
 }
@@ -718,4 +719,345 @@ async fn commit_scene_replay_reconciles_a_pending_run_scene() {
         .unwrap()
         .unwrap();
     assert_eq!(scenes[0].phase, "beats_annotated");
+}
+
+mod generation_run_scope {
+    use super::*;
+
+    const ORIGINAL_PROSE: &str = "Mara saw the bridge.";
+    const COMMITTED_PROSE: &str = "Mara paused at the bridge.";
+    const PARENT_GENERATION_ID: &str = "model_generation:bridge_parent";
+    const GENERATION_ID: &str = "model_generation:bridge_continuation";
+    const KEY: &str = "commit-run-generation";
+
+    fn padded_run(run: &str) -> String {
+        format!(" \t{run}\n ")
+    }
+
+    async fn commit_fixture(legacy_padding: bool) -> (ToolRouter, Value, String) {
+        let router = router().await;
+        let project_id = prepare_run_project(&router, "Scoped generation commit").await;
+        let saved = invoke_json(
+            &router,
+            "save_scene_draft",
+            json!({
+                "project_id": project_id,
+                "book_number": 1,
+                "chapter_number": 1,
+                "scene_order": 1,
+                "full_text": ORIGINAL_PROSE,
+                "summary": "Mara sees the bridge.",
+                "content_rating": "general"
+            }),
+        )
+        .await;
+        let scene_id = saved["scene_id"].as_str().unwrap().to_owned();
+        let owner_run = install_run(&router, &project_id, "draft_saved").await;
+        let other_run = install_run(&router, &project_id, "draft_saved").await;
+        let repo = router.service.repository();
+        let scene = repo.get_scene(&scene_id).await.unwrap();
+        let model_run_id = if legacy_padding {
+            padded_run(&owner_run)
+        } else {
+            owner_run.clone()
+        };
+        let (owner, other) = (owner_run.clone(), other_run.clone());
+
+        // Attach both run slots to the existing scene and seed the linked
+        // provider outputs. Publication still goes through the MCP tool.
+        repo.pool()
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE authoring_run_scene SET scene_id = ?1 WHERE authoring_run_id IN (?2, ?3)",
+                    [&scene.id, &owner, &other],
+                )?;
+                let now = chrono::Utc::now();
+                let created_at = now.timestamp_micros().to_string();
+                let expires_at = (now + chrono::Duration::hours(1)).timestamp_micros().to_string();
+                for (generation, parent, call, tokens, prose, hash) in [
+                    (
+                        PARENT_GENERATION_ID,
+                        None,
+                        "model_call:bridge_parent",
+                        17,
+                        "Mara paused.",
+                        "ceb8993e86e3216b8e07081ecf415c25ddbd743b407b01d510165d42427c87f2",
+                    ),
+                    (
+                        GENERATION_ID,
+                        Some(PARENT_GENERATION_ID),
+                        "model_call:bridge_continuation",
+                        23,
+                        COMMITTED_PROSE,
+                        "544cfdbf64a050b4189651452f51532c749c36984bde9dd8a910463089080171",
+                    ),
+                ] {
+                    let call_payload = json!({
+                        "id": call,
+                        "project_id": scene.project_id,
+                        "run_id": model_run_id,
+                        "route": "draft",
+                        "model_name": "fixture-agent",
+                        "outcome": "complete",
+                        "usage": {"input_tokens": tokens, "output_tokens": 5},
+                        "elapsed_ms": 1,
+                        "recorded_at": now.to_rfc3339()
+                    });
+                    tx.execute(
+                        "INSERT INTO model_call (id, project_id, run_id, route, recorded_at, payload)
+                         VALUES (?1, ?2, ?3, 'draft', ?4, ?5)",
+                        [call, &scene.project_id, &model_run_id, &created_at, &call_payload.to_string()],
+                    )?;
+                    let calls = json!([call]).to_string();
+                    tx.execute(
+                        "INSERT INTO generation_receipt
+                         (id, project_id, branch_id, run_id, scene_id, route, agent_id, rating,
+                          output_text, output_sha256, created_at, expires_at, parent_generation_id,
+                          model_call_ids)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'draft', 'fixture-agent', 'general',
+                                 ?6, ?7, ?8, ?9, ?10, ?11)",
+                        [
+                            Some(generation), Some(&scene.project_id), Some(&scene.branch_id),
+                            Some(&model_run_id), Some(&scene.id), Some(prose), Some(hash), Some(&created_at),
+                            Some(&expires_at), parent, Some(&calls),
+                        ],
+                    )?;
+                }
+                tx.commit()
+            })
+            .await
+            .unwrap();
+
+        let payload = json!({
+            "project_id": project_id,
+            "scene_id": scene_id,
+            "expected_scene_version": 1,
+            "run_id": owner_run,
+            "expected_phase": "draft_saved",
+            "idempotency_key": KEY,
+            "generation_receipt": GENERATION_ID,
+            "full_text": COMMITTED_PROSE,
+            "summary": "Mara pauses at the bridge.",
+            "content_rating": "general",
+            "authorship": "assistant",
+            "continuity": {
+                "canonical_facts": [{
+                    "subject_table": "project",
+                    "predicate": "bridge_gate",
+                    "value_text": "open",
+                    "value_kind": "string"
+                }]
+            },
+            "beat_annotations": [{"beat_type": "approach", "summary": "Mara pauses."}],
+            "chapter_summary": {
+                "summary": "Mara approaches the bridge.",
+                "key_events": [],
+                "character_changes": [],
+                "relationship_shifts": [],
+                "arc_advances": [],
+                "promise_events": []
+            }
+        });
+        (router, payload, other_run)
+    }
+
+    async fn commit_state(router: &ToolRouter) -> Vec<(&'static str, Vec<Vec<String>>)> {
+        let path = router.service.repository().pool().db_path();
+        SqlitePool::open(path)
+            .await
+            .unwrap()
+            .read(|conn| {
+                // Include row contents to catch replacements, alongside insertions
+                // and deletions, in this otherwise empty disposable workspace.
+                [
+                    "scene",
+                    "scene_version",
+                    "canonical_fact",
+                    "scene_beat_annotation",
+                    "chapter_summary",
+                    "writer_position",
+                    "scene_commit_receipt",
+                    "scene_commit_handoff",
+                    "generation_receipt",
+                    "model_call",
+                    "authoring_run",
+                    "authoring_run_chapter",
+                    "authoring_run_scene",
+                    "authoring_scene_revision",
+                    "authoring_scene_replacement_clock",
+                    "session_activity",
+                ]
+                .into_iter()
+                .map(|table| {
+                    let mut statement =
+                        conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;
+                    let column_count = statement.column_count();
+                    let rows = statement
+                        .query_map([], |row| {
+                            (0..column_count)
+                                .map(|column| Ok(format!("{:?}", row.get_ref(column)?)))
+                                .collect()
+                        })?
+                        .collect::<Result<_, _>>()?;
+                    Ok((table, rows))
+                })
+                .collect()
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn assert_commit_and_replay(
+        router: &ToolRouter,
+        payload: &Value,
+        owner: &str,
+        other: &str,
+        model_run_id: &str,
+    ) {
+        let committed = invoke_json(router, "commit_scene", payload.clone()).await;
+        let output: CommitSceneOutput = serde_json::from_value(committed.clone()).unwrap();
+        let scene_id = payload["scene_id"].as_str().unwrap();
+        assert_eq!(output.scene_id, scene_id);
+        assert_eq!((output.blocking_count, output.version_number), (0, 2));
+        assert!(!output.dry_run && !output.idempotent_replay);
+        assert_eq!(output.applied.canonical_fact_ids.len(), 1);
+        assert_eq!(output.beat_count, 1);
+        assert!(output.chapter_summary_saved);
+
+        let repo = router.service.repository();
+        let scene = repo.get_scene(scene_id).await.unwrap();
+        assert_eq!(scene.full_text, COMMITTED_PROSE);
+        assert_eq!(scene.draft_origin.as_deref(), Some("agent:fixture-agent"));
+        let versions = repo.list_scene_versions(scene_id).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].full_text, ORIGINAL_PROSE);
+        let (_, receipt) = repo.find_scene_commit_receipt(KEY).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&receipt).unwrap(), committed);
+
+        for (run_id, phase) in [(owner, "beats_annotated"), (other, "draft_saved")] {
+            let (_, _, scenes, _) = repo.get_authoring_run(run_id).await.unwrap().unwrap();
+            assert_eq!(scenes[0].phase, phase);
+            assert_eq!(scenes[0].scene_id.as_deref(), Some(scene_id));
+        }
+        let usage = invoke_json(
+            router,
+            "get_model_usage",
+            json!({"project_id": scene.project_id, "scene_id": scene_id, "run_id": model_run_id}),
+        )
+        .await;
+        assert_eq!(usage["total_calls"], 2);
+        assert_eq!(usage["known_input_tokens"], 40);
+        let mut calls: Vec<_> = usage["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| {
+                assert_eq!(call["scene_id"], scene_id);
+                assert_eq!(call["run_id"], model_run_id);
+                call["id"].as_str().unwrap()
+            })
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(
+            calls,
+            ["model_call:bridge_continuation", "model_call:bridge_parent"]
+        );
+
+        for generation in [GENERATION_ID, PARENT_GENERATION_ID] {
+            let receipt = repo
+                .get_generation_receipt(generation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.run_id.as_deref(), Some(model_run_id));
+            assert_eq!(receipt.scene_id.as_deref(), Some(scene_id));
+            assert_eq!(
+                receipt.claimed_scene_key,
+                Some(format!("{}|1|1|1", scene.project_id))
+            );
+        }
+
+        let after_commit = commit_state(router).await;
+        let replay = invoke_json(router, "commit_scene", payload.clone()).await;
+        let mut expected_replay = committed;
+        expected_replay["idempotent_replay"] = json!(true);
+        assert_eq!(replay, expected_replay);
+        assert_eq!(commit_state(router).await, after_commit);
+    }
+
+    async fn assert_commit_refused(router: &ToolRouter, payload: &Value, message: &str) {
+        let before = commit_state(router).await;
+        let refusal = router
+            .call_tool("commit_scene", payload.as_object())
+            .await
+            .unwrap();
+        assert_eq!(refusal.is_error, Some(true));
+        assert!(
+            format!("{:?}", refusal.content).contains(message),
+            "{refusal:?}"
+        );
+        assert_eq!(commit_state(router).await, before);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn commit_claims_linked_generation_for_a_padded_run_id() {
+        let (router, mut payload, other) = commit_fixture(false).await;
+        let owner = payload["run_id"].as_str().unwrap().to_owned();
+        payload["run_id"] = json!(padded_run(&owner));
+        assert_commit_and_replay(&router, &payload, &owner, &other, &owner).await;
+
+        payload["run_id"] = json!(owner);
+        assert_commit_refused(&router, &payload, "different commit payload").await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn commit_accepts_an_exact_legacy_padded_generation_run_scope() {
+        let (router, mut payload, other) = commit_fixture(true).await;
+        let owner = payload["run_id"].as_str().unwrap().to_owned();
+        assert_commit_refused(&router, &payload, "different scene scope").await;
+
+        let padded = padded_run(&owner);
+        payload["run_id"] = json!(padded);
+        assert_commit_and_replay(&router, &payload, &owner, &other, &padded).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn commit_rejects_a_different_run_and_releases_the_key() {
+        let (router, mut payload, other) = commit_fixture(false).await;
+        let owner = payload["run_id"].as_str().unwrap().to_owned();
+        payload["run_id"] = json!(padded_run(&other));
+        for _ in 0..2 {
+            assert_commit_refused(&router, &payload, "different scene scope").await;
+        }
+
+        let mut blank = payload.clone();
+        blank["run_id"] = json!(" \t ");
+        blank.as_object_mut().unwrap().remove("expected_phase");
+        assert_commit_refused(&router, &blank, "different scene scope").await;
+
+        payload["run_id"] = json!(owner);
+        assert_commit_and_replay(&router, &payload, &owner, &other, &owner).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn commit_rejects_mixed_generation_run_owners() {
+        let (router, mut payload, other) = commit_fixture(false).await;
+        let owner = payload["run_id"].as_str().unwrap().to_owned();
+        payload["run_id"] = json!(padded_run(&owner));
+        router
+            .service
+            .repository()
+            .pool()
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE generation_receipt SET run_id = ?1 WHERE id = ?2",
+                    [&other, PARENT_GENERATION_ID],
+                )
+            })
+            .await
+            .unwrap();
+
+        assert_commit_refused(&router, &payload, "different generation scope").await;
+    }
 }

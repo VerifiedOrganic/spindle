@@ -27,7 +27,10 @@ impl ToolRouter {
             // cannot strand a pending run scene; an already-advanced run is
             // left untouched.
             if let Some(run_id) = run_id.as_deref() {
-                self.reconcile_commit_scene_run(run_id, &replay).await?;
+                self.service
+                    .repository()
+                    .advance_run_for_scene_commit(run_id, &replay)
+                    .await?;
             }
             return Ok(replay);
         }
@@ -45,7 +48,10 @@ impl ToolRouter {
             && output.blocking_count == 0
             && let Some(run_id) = run_id.as_deref()
         {
-            self.reconcile_commit_scene_run(run_id, &output).await?;
+            self.service
+                .repository()
+                .advance_run_for_scene_commit(run_id, &output)
+                .await?;
         }
         Ok(output)
     }
@@ -134,6 +140,10 @@ impl ToolRouter {
                 )
             })?;
         let current = &state.chapters[chapter_index].scenes[scene_index];
+        anyhow::ensure!(
+            current.replacement_for_revision.is_none(),
+            "authoring scene has a pending replacement; call authoring_execute_next before committing"
+        );
         if let Some(expected) = expected_phase {
             let actual = serde_json::to_value(current.phase)?
                 .as_str()
@@ -149,70 +159,6 @@ impl ToolRouter {
                 );
             }
         }
-        Ok(())
-    }
-
-    async fn reconcile_commit_scene_run(
-        &self,
-        run_id: &str,
-        output: &CommitSceneOutput,
-    ) -> anyhow::Result<()> {
-        let repo = self.service.repository();
-        let (run, chapters, scenes, checkpoints) = repo
-            .get_authoring_run(run_id)
-            .await?
-            .with_context(|| format!("authoring run {run_id} not found"))?;
-        // A completed, paused, or cancelled run is not reactivated by a replay.
-        if matches!(run.status.as_str(), "completed" | "paused" | "cancelled") {
-            return Ok(());
-        }
-        if output.branch_id != run.active_branch_id {
-            anyhow::bail!(
-                "committed scene branch {} does not match authoring run {run_id}'s branch {}",
-                output.branch_id,
-                run.active_branch_id
-            );
-        }
-        let mut state = map_records_to_harness(&run, &chapters, &scenes, &checkpoints);
-        let mut found = false;
-        // A first commit on a planned run scene has no stored scene id yet, so
-        // locate it by the committed placement before stamping the id.
-        if let Some(cursor) = output.writer_cursor.as_ref()
-            && let Some((chapter_index, scene_index)) =
-                authoring_scene_indices(&state, cursor.chapter_number, cursor.scene_order)
-        {
-            let scene = &mut state.chapters[chapter_index].scenes[scene_index];
-            if scene.phase != ScenePhase::BeatsAnnotated {
-                scene.phase = ScenePhase::BeatsAnnotated;
-                scene.blocked_reason = None;
-            }
-            scene.scene_id = Some(output.scene_id.clone());
-            found = true;
-        }
-        if !found {
-            for chapter in &mut state.chapters {
-                for scene in &mut chapter.scenes {
-                    if scene.scene_id.as_deref() == Some(output.scene_id.as_str()) {
-                        if scene.phase != ScenePhase::BeatsAnnotated {
-                            scene.phase = ScenePhase::BeatsAnnotated;
-                            scene.blocked_reason = None;
-                        }
-                        found = true;
-                    }
-                }
-            }
-        }
-        if !found {
-            anyhow::bail!(
-                "committed scene {} is not part of authoring run {}; run phase was not advanced",
-                output.scene_id,
-                run_id
-            );
-        }
-        let (updated_run, updated_ch, updated_sc, updated_cp) =
-            map_harness_to_records(run_id, &state, &run.status, Some(run.created_at));
-        repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-            .await?;
         Ok(())
     }
 }

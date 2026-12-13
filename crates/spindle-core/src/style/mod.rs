@@ -23,6 +23,9 @@
 //! cheap, always-on first line, not the whole defense.
 
 pub mod antislop;
+mod intent;
+#[cfg(test)]
+mod intent_tests;
 pub mod profile;
 pub mod scanner;
 
@@ -173,7 +176,7 @@ fn is_negated_before(haystack: &str, match_pos: usize) -> bool {
     clause
         .split_whitespace()
         .rev()
-        .take(5)
+        .take_while(|word| !matches!(*word, "during" | "within" | "while"))
         .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-'))
         .any(|word| {
             matches!(
@@ -193,18 +196,6 @@ fn is_negated_before(haystack: &str, match_pos: usize) -> bool {
                     | "anti"
             )
         })
-}
-
-fn contains_unnegated(haystack: &str, needle: &str) -> bool {
-    let mut offset = 0usize;
-    while let Some(rel) = haystack[offset..].find(needle) {
-        let abs = offset + rel;
-        if !is_negated_before(haystack, abs) {
-            return true;
-        }
-        offset = abs + needle.len();
-    }
-    false
 }
 
 fn is_qualified_tonal_humor(haystack: &str, match_pos: usize) -> bool {
@@ -247,20 +238,6 @@ fn is_qualified_tonal_humor(haystack: &str, match_pos: usize) -> bool {
                     | "zero"
             )
         })
-}
-
-fn contains_primary_comedy_humor(haystack: &str) -> bool {
-    ["humor", "humour"].iter().any(|needle| {
-        let mut offset = 0usize;
-        while let Some(rel) = haystack[offset..].find(needle) {
-            let abs = offset + rel;
-            if !is_qualified_tonal_humor(haystack, abs) {
-                return true;
-            }
-            offset = abs + needle.len();
-        }
-        false
-    })
 }
 
 impl StyleDirective {
@@ -331,161 +308,7 @@ impl StyleDirective {
 
     /// Derive the [`StyleIntent`] flags from the directive's text.
     pub fn intent(&self) -> StyleIntent {
-        let haystack = self.intent_haystack();
-        let has_any = |needles: &[&str]| needles.iter().any(|needle| haystack.contains(needle));
-
-        let wants_comedy = has_any(&[
-            "comedy",
-            "comedic",
-            "funny",
-            "raunchy",
-            "laugh",
-            "satire",
-            "farce",
-            "rom-com",
-            "romcom",
-            "slapstick",
-            "hilar",
-            "absurd",
-        ]) || contains_primary_comedy_humor(&haystack);
-        let wants_fast_pacing = has_any(&[
-            "punchy",
-            "snappy",
-            "fast pac",
-            "page-turner",
-            "pageturner",
-            "fast-pac",
-        ]);
-        let ending = self
-            .narrator_voice
-            .as_ref()
-            .and_then(|voice| voice.chapter_ending_style.as_deref())
-            .unwrap_or("")
-            .to_lowercase();
-        // Distribution format and fast pacing do not require cliffhangers.
-        // Explicit ending direction takes precedence over broad style language.
-        let ending_text = if ending.is_empty() {
-            &haystack
-        } else {
-            &ending
-        };
-        let declines_hooks = [
-            "no cliffhang",
-            "without cliffhang",
-            "avoid cliffhang",
-            "no hook",
-            "without hook",
-            "not every",
-            "quiet",
-            "reflective",
-            "resolution",
-        ]
-        .iter()
-        .any(|phrase| ending_text.contains(phrase));
-        let wants_hook_endings = !declines_hooks
-            && ["hook", "cliffhang"]
-                .iter()
-                .any(|phrase| ending_text.contains(phrase));
-
-        let wants_progression = has_any(&[
-            "progression",
-            "cultivation",
-            "leveling",
-            "power fantasy",
-            "power-fantasy",
-            "ascension",
-            "rank up",
-            "rank-up",
-            "advancement",
-            "breakthrough",
-            "zero to hero",
-        ]);
-        let wants_litrpg = has_any(&[
-            "litrpg",
-            "lit-rpg",
-            "gamelit",
-            "game-lit",
-            "stat sheet",
-            "status window",
-            "skill tree",
-            "gacha",
-            "system apocalypse",
-            "dungeon core",
-            "level-up",
-            "level up",
-        ]);
-        let wants_scifi = has_any(&[
-            "sci-fi",
-            "scifi",
-            "science fiction",
-            "cyberpunk",
-            "space opera",
-            "hard sf",
-            "mecha",
-            "starship",
-            "orbital",
-            "cybernetic",
-            "post-human",
-        ]);
-        let has_unnegated_any = |needles: &[&str]| {
-            needles
-                .iter()
-                .any(|needle| contains_unnegated(&haystack, needle))
-        };
-        let declines_explicit = has_unnegated_any(&[
-            "fade to black",
-            "fade-to-black",
-            "closed door",
-            "closed-door",
-        ]) || has_any(&["clean romance", "no explicit", "no nsfw"]);
-        let wants_explicit_nsfw = !declines_explicit
-            && has_any(&[
-                "nsfw", "erotica", "erotic", "explicit", "smut", "porn", "spice", "spicy", "harem",
-                "steamy",
-            ]);
-        let is_webseries = has_any(&[
-            "webnovel",
-            "web novel",
-            "webseries",
-            "web series",
-            "webserial",
-            "serial",
-            "episodic",
-            "royal road",
-            "patreon",
-        ]);
-
-        // Only treat the project as deliberately literary when it says so AND
-        // it is not also asking for comedy/fast pacing/genre-pulp payoff (a
-        // literary comedy still wants the comedy heuristics to run).
-        let is_literary = !wants_comedy
-            && !wants_fast_pacing
-            && !wants_progression
-            && !wants_litrpg
-            && !wants_explicit_nsfw
-            && has_any(&[
-                "literary fiction",
-                "literary",
-                "prestige",
-                "prose poem",
-                "contemplative",
-                "meditative",
-                "elegiac",
-                "lyrical",
-            ]);
-
-        StyleIntent {
-            wants_comedy,
-            wants_fast_pacing,
-            wants_hook_endings,
-            declines_hooks,
-            wants_progression,
-            wants_litrpg,
-            wants_scifi,
-            wants_explicit_nsfw,
-            is_webseries,
-            is_literary,
-        }
+        intent::resolve(&self.intent_haystack(), self.narrator_voice.as_ref())
     }
 
     /// Derive crisp, one-line Target Reader questions from this contract's intent.
@@ -978,5 +801,48 @@ mod tests {
             None,
         );
         assert!(comedy_humorous.intent().wants_comedy);
+    }
+
+    #[test]
+    fn negative_style_boundaries_do_not_generate_positive_craft_mandates() {
+        let directive = StyleDirective::assemble(
+            "Horror",
+            "novel",
+            "Dread builds slowly around a failing lighthouse.",
+            vec![],
+            vec!["No comedy.".to_string(), "Avoid fast pacing.".to_string()],
+            vec![],
+            None,
+        );
+        let intent = directive.intent();
+        assert!(!intent.wants_comedy);
+        assert!(!intent.wants_fast_pacing);
+        let rendered = directive.render_markdown().expect("rendered");
+        assert!(rendered.contains("No comedy."));
+        assert!(rendered.contains("Avoid fast pacing."));
+        assert!(!rendered.contains("If the scene is not funny"));
+        assert!(!rendered.contains("Keep the pacing punchy"));
+    }
+
+    #[test]
+    fn quiet_opening_does_not_override_explicit_chapter_ending_hooks() {
+        let directive = StyleDirective::assemble(
+            "Thriller",
+            "novel",
+            "Every chapter ends on a hook.",
+            vec!["Open each chapter with a quiet moment.".to_string()],
+            vec![],
+            vec![],
+            None,
+        );
+        let intent = directive.intent();
+        assert!(!intent.declines_hooks);
+        assert!(intent.wants_hook_endings);
+        assert!(
+            directive
+                .target_reader_questions()
+                .iter()
+                .any(|question| question.starts_with("Hook ending:"))
+        );
     }
 }

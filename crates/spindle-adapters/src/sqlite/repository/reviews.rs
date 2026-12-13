@@ -1,4 +1,5 @@
 use super::*;
+use crate::sqlite::records::SCENE_REVISION_FINGERPRINT_PREFIX;
 
 impl Repository {
     // =========================================================================
@@ -76,19 +77,27 @@ impl Repository {
             .ok_or_else(|| anyhow!("dual_persona_review vanished after upsert"))
     }
 
-    /// Stable fingerprint over the scene fields that drive review staleness.
-    /// Must stay in lockstep with the service-layer copy used to key jobs.
+    /// Stable identity over the exact fields consumed by scene review.
     pub(crate) fn scene_revision_fingerprint(scene: &Scene) -> String {
         use sha2::{Digest, Sha256};
+
+        let tone = scene.tone.as_deref();
         let mut hasher = Sha256::new();
-        hasher.update(scene.summary.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(scene.full_text.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(scene.content_rating.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(scene.tone.clone().unwrap_or_default().as_bytes());
-        format!("{:x}", hasher.finalize())
+        hasher.update(b"spindle-scene-revision:");
+        hasher.update(SCENE_REVISION_FINGERPRINT_PREFIX.as_bytes());
+        hasher.update([u8::from(tone.is_some())]);
+        for field in [
+            scene.summary.as_str(),
+            scene.full_text.as_str(),
+            scene.content_rating.as_str(),
+            tone.unwrap_or_default(),
+        ] {
+            // Summary and prose can contain newlines, so every field needs a
+            // length prefix. Tagged digests cannot match legacy review rows.
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field.as_bytes());
+        }
+        format!("{SCENE_REVISION_FINGERPRINT_PREFIX}{:x}", hasher.finalize())
     }
 
     pub async fn get_dual_persona_review(
@@ -112,6 +121,71 @@ impl Repository {
                 .optional_inner()
             })
             .await
+    }
+
+    /// Read the review and its live scene in a single SQLite snapshot.
+    pub async fn get_current_dual_persona_review(
+        &self,
+        branch_id: &str,
+        scene_id: &str,
+        minimum_rounds: usize,
+    ) -> Result<Option<DualPersonaReview>> {
+        let branch_id = branch_id.to_string();
+        let scene_id = scene_id.to_string();
+        self.inner
+            .pool
+            .read(move |conn| {
+                let tx = conn.savepoint()?;
+                Self::current_dual_persona_review_in_conn(
+                    &tx,
+                    &branch_id,
+                    &scene_id,
+                    minimum_rounds,
+                )
+            })
+            .await
+    }
+
+    pub(super) fn current_dual_persona_review_in_conn(
+        conn: &rusqlite::Connection,
+        branch_id: &str,
+        scene_id: &str,
+        minimum_rounds: usize,
+    ) -> rusqlite::Result<Option<DualPersonaReview>> {
+        let review_sql = format!(
+            "SELECT {DUAL_PERSONA_REVIEW_COLUMNS} FROM dual_persona_review
+             WHERE branch_id = ?1 AND scene_id = ?2 AND status = 'current' AND rounds_completed >= ?3"
+        );
+        let Some(review) = conn
+            .prepare_cached(&review_sql)?
+            .query_row(
+                rusqlite::params![branch_id, scene_id, minimum_rounds],
+                |row| DualPersonaReview::try_from(row),
+            )
+            .optional_inner()?
+        else {
+            return Ok(None);
+        };
+        let scene_sql =
+            format!("SELECT {SCENE_COLUMNS} FROM scene WHERE branch_id = ?1 AND id = ?2");
+        let scene = conn
+            .prepare_cached(&scene_sql)?
+            .query_row(rusqlite::params![branch_id, scene_id], |row| {
+                Scene::try_from(row)
+            })
+            .optional_inner()?;
+        Ok(scene
+            .filter(|scene| {
+                Self::scene_revision_fingerprint(scene) == review.scene_revision_fingerprint
+            })
+            .filter(|_| {
+                review
+                    .review_rounds
+                    .get("rounds")
+                    .and_then(|rounds| rounds.as_array())
+                    .is_some_and(|rounds| rounds.len() >= minimum_rounds)
+            })
+            .map(|_| review))
     }
 
     pub async fn list_dual_persona_reviews_by_project(

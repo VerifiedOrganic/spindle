@@ -1293,11 +1293,9 @@ mod plan_ratify {
             .join(&pre_amendment_rel);
         std::fs::create_dir_all(pre_amendment_file.parent().unwrap()).unwrap();
         std::fs::create_dir_all(alternate_root_file.parent().unwrap()).unwrap();
-        std::fs::write(
-            &pre_amendment_file,
-            r#"{"chapter_number":2,"scene_order":1,"prompt":"stale pre-amendment prompt"}"#,
-        )
-        .unwrap();
+        let legacy_document =
+            r#"{"chapter_number":2,"scene_order":1,"prompt":"stale pre-amendment prompt"}"#;
+        std::fs::write(&pre_amendment_file, legacy_document).unwrap();
         std::fs::write(
             &unowned_scene2_file,
             r#"{"chapter_number":2,"scene_order":2,"prompt":"unrecorded artifact"}"#,
@@ -1370,6 +1368,7 @@ mod plan_ratify {
                         verify_detail: None,
                         revise_attempts: 0,
                         last_finding_fingerprint: None,
+                        replacement_for_revision: None,
                     },
                     AuthoringRunScene {
                         authoring_run_id: run_id.clone(),
@@ -1394,6 +1393,7 @@ mod plan_ratify {
                         verify_detail: None,
                         revise_attempts: 0,
                         last_finding_fingerprint: None,
+                        replacement_for_revision: None,
                     },
                 ],
                 Vec::new(),
@@ -1401,7 +1401,7 @@ mod plan_ratify {
             .await
             .unwrap();
 
-        // 1. synopsis_update (revision 2): invalidates pre-amendment artifact and assigns -r2 paths
+        // 1. synopsis_update (revision 1): detach the pre-amendment artifact
         let syn_id = stage(
             &svc,
             &project.project_id,
@@ -1411,16 +1411,17 @@ mod plan_ratify {
         )
         .await;
         apply_one(&svc, &project.project_id, &syn_id).await;
-        let (_, chs, scs, _) = svc
+        let (_, chs, scs, _, _, plan_revisions) = svc
             .repository()
-            .get_authoring_run(&run_id)
+            .get_authoring_run_with_plan_revisions(&run_id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(chs[0].synopsis, "the updated future");
-        assert!(
-            !pre_amendment_file.exists(),
-            "run-owned pre-amendment scene artifact in resolved runtime root must be removed when reseeding"
+        assert_eq!(
+            std::fs::read_to_string(&pre_amendment_file).unwrap(),
+            legacy_document,
+            "reseed must detach the pointer but preserve the ambiguous shared legacy file"
         );
         assert!(
             alternate_root_file.exists(),
@@ -1430,14 +1431,9 @@ mod plan_ratify {
             unowned_scene2_file.exists(),
             "unrecorded legacy filename for scene with scene_artifact_path=None must survive"
         );
-        assert_eq!(
-            scs[0].scene_artifact_path.as_deref(),
-            Some("scenes/chapter-0002/scene-001-r1.json")
-        );
-        assert_eq!(
-            scs[1].scene_artifact_path.as_deref(),
-            Some("scenes/chapter-0002/scene-002-r1.json")
-        );
+        assert_eq!(plan_revisions.get(&2), Some(&1));
+        assert_eq!(scs.len(), 2);
+        assert!(scs.iter().all(|scene| scene.scene_artifact_path.is_none()));
 
         // 2. scene_add (omitting location_id and content_rating; inherits from neighbor)
         let add_id = stage(

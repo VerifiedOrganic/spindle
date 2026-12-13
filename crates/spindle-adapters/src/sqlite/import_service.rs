@@ -313,17 +313,21 @@ pub fn import_review_item_summary(
     })
 }
 
+/// Summarize raw records without asserting completion. Only a persisted
+/// extraction receipt can prove that an entire scene finished. Use the
+/// import status API to retrieve completed segment IDs.
 pub fn entity_extraction_report_from_records(
     mentions: &[ImportEntityMention],
     review_items: &[ImportReviewItem],
 ) -> ImportEntityExtractionReport {
-    use std::collections::BTreeSet;
-    let completed_segment_ids = mentions
-        .iter()
-        .map(|mention| mention.segment_id.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    entity_extraction_report_with_receipts(mentions, review_items, Vec::new())
+}
+
+pub(crate) fn entity_extraction_report_with_receipts(
+    mentions: &[ImportEntityMention],
+    review_items: &[ImportReviewItem],
+    completed_segment_ids: Vec<String>,
+) -> ImportEntityExtractionReport {
     let mentions = mentions
         .iter()
         .cloned()

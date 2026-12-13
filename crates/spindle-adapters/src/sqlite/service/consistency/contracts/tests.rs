@@ -1557,15 +1557,16 @@ async fn style_enforcement_pipeline_flags_offgenre_comedy_scene() {
     );
 
     // (7) Dual-persona review evaluates genre compliance via Target Reader.
-    let review = svc
-        .run_dual_persona_review(RunDualPersonaReviewInput {
+    let review = super::reviews::completed_review(
+        &svc,
+        RunDualPersonaReviewInput {
             project_id: proj.project_id.clone(),
             branch_id: None,
             scene_id: literary.scene_id.clone(),
             rounds: Some(1),
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     let round = &review.review_rounds[0];
     assert_eq!(round.genre_reader.persona, "target_reader");
     assert!(

@@ -14,16 +14,18 @@ use std::collections::BTreeSet;
 
 use spindle_core::context_bundle::{estimate_json_tokens, estimate_text_tokens};
 use spindle_core::models::{
-    ActiveThreadSummary, AgencyCheckSummary, BookOutline, BranchSummary, CanonicalFactReadModel,
-    ChapterBriefingSceneSeed, ChapterOutline, ChapterPlanBriefing, ChapterProseExcerpt,
-    ChapterSummaryBriefing, CharacterStateSummary, ConsistencyScope, ContextFormat, EconomySummary,
-    FutureKnowledgeSummary, GetSceneDeleteImpactOutput, GetSceneMoveImpactOutput, HardConstraint,
-    KnowledgeBriefingItem, LocationSummary, NarrativePromiseDueSummary, PacingDirectiveSummary,
-    PreviousSceneTail, ReaderContract, RecentSceneSummary, RelationshipSummary,
-    SceneContextNovelLayer, SceneContextOutput, SceneContextSceneLayer, SceneDeleteImpactGroup,
-    SceneMoveImpactGroup, SearchBibleResultItem, SystemOverlaySummary, TimelineEventSummary,
+    ActiveThreadSummary, AgencyCheckSummary, BookOutline, BranchSummary, CanonicalFactEntry,
+    CanonicalFactReadModel, CanonicalFactScope, ChapterBriefingSceneSeed, ChapterOutline,
+    ChapterPlanBriefing, ChapterProseExcerpt, ChapterSummaryBriefing, CharacterStateSummary,
+    ConsistencyScope, ContextFormat, EconomySummary, FutureKnowledgeSummary,
+    GetSceneDeleteImpactOutput, GetSceneMoveImpactOutput, HardConstraint, KnowledgeBriefingItem,
+    LocationSummary, NarrativePromiseDueSummary, PacingDirectiveSummary, PreviousSceneTail,
+    ReaderContract, RecentSceneSummary, RelationshipSummary, SceneContextNovelLayer,
+    SceneContextOutput, SceneContextSceneLayer, SceneDeleteImpactGroup, SceneMoveImpactGroup,
+    SearchBibleResultItem, StoryPlacement, SystemOverlaySummary, TimelineEventSummary,
     WorldStateSummary, WriterIntent, WriterState, WriterStateOmission,
 };
+use spindle_core::style::antislop::VoiceSample;
 use spindle_core::subject_snapshot::{RenderDepth, SubjectSnapshot as SnapshotSubject};
 
 use crate::sqlite::json_records::StoredStoryPlacement;
@@ -32,6 +34,7 @@ use crate::sqlite::records::{
     FutureKnowledge, KnowledgeFact, Location, NarrativePromise, PacingTracker, PlotLine, Scene,
     SceneBeatAnnotation, SystemOverlay, TimelineEvent, WorldRule,
 };
+use crate::sqlite::repository::CreateCanonicalFactParams;
 
 // =============================================================================
 // Constants shared with the service layer.
@@ -1107,6 +1110,24 @@ pub fn format_scene_context_markdown_with_packet(
     voice_samples: &[spindle_core::style::antislop::VoiceSample],
     scene_negatives: &[spindle_core::style::antislop::SceneNegative],
 ) -> String {
+    let packet_markdown =
+        format_writing_packet_markdown(compact_shelf_digest, voice_samples, scene_negatives);
+    format_scene_context_markdown_with_rendered_packet(
+        standards,
+        hard_constraints,
+        novel,
+        scene,
+        &packet_markdown,
+    )
+}
+
+pub(crate) fn format_scene_context_markdown_with_rendered_packet(
+    standards: Option<&str>,
+    hard_constraints: &[HardConstraint],
+    novel: &SceneContextNovelLayer,
+    scene: &SceneContextSceneLayer,
+    packet_markdown: &str,
+) -> String {
     let mut lines = vec!["# Scene context".to_string()];
 
     lines.push(format_scene_context_hard_constraints_markdown(
@@ -1124,8 +1145,6 @@ pub fn format_scene_context_markdown_with_packet(
         lines.push(directive);
     }
 
-    let packet_markdown =
-        format_writing_packet_markdown(compact_shelf_digest, voice_samples, scene_negatives);
     if !packet_markdown.is_empty() {
         lines.push(format!("\n{packet_markdown}"));
     }
@@ -3355,18 +3374,59 @@ pub fn estimate_scene_context_tokens(
     novel: &SceneContextNovelLayer,
     scene: &SceneContextSceneLayer,
 ) -> usize {
+    estimate_scene_context_tokens_with_packet(format, hard_constraints, novel, scene, "")
+}
+
+pub(crate) fn estimate_scene_context_tokens_with_packet(
+    format: ContextFormat,
+    hard_constraints: &[HardConstraint],
+    novel: &SceneContextNovelLayer,
+    scene: &SceneContextSceneLayer,
+    packet_markdown: &str,
+) -> usize {
     match format {
         ContextFormat::Json => estimate_json_tokens(&json!({
             "hard_constraints": hard_constraints,
             "novel": novel,
             "scene": scene,
-        })),
-        ContextFormat::Markdown => estimate_text_tokens(&format_scene_context_markdown(
-            None,
-            hard_constraints,
-            novel,
-            scene,
-        )),
+        }))
+        .saturating_add(estimate_text_tokens(packet_markdown)),
+        ContextFormat::Markdown => {
+            estimate_text_tokens(&format_scene_context_markdown_with_rendered_packet(
+                None,
+                hard_constraints,
+                novel,
+                scene,
+                packet_markdown,
+            ))
+        }
+    }
+}
+
+pub(crate) struct VoiceSampleFit {
+    pub kept: Vec<VoiceSample>,
+    pub estimated_tokens: usize,
+    pub omitted: usize,
+}
+
+/// Keep the highest-priority complete excerpts and charge their rendered cost.
+/// `measure` can include an existing narrative context in the estimate.
+pub(crate) fn fit_voice_samples(
+    mut samples: Vec<VoiceSample>,
+    budget: usize,
+    measure: impl Fn(&[VoiceSample]) -> usize,
+) -> VoiceSampleFit {
+    let total = samples.len();
+    loop {
+        let estimated_tokens = measure(&samples);
+        if estimated_tokens <= budget || samples.is_empty() {
+            return VoiceSampleFit {
+                omitted: total - samples.len(),
+                kept: samples,
+                estimated_tokens,
+            };
+        }
+        samples.pop();
     }
 }
 
@@ -3857,9 +3917,8 @@ pub struct FactContradiction {
     pub values: Vec<String>,
 }
 
-/// Build the canonical `subject_table:subject_id:predicate` grouping key. A
-/// missing subject id collapses to the project-level `project` sentinel, matching
-/// how facts are grouped elsewhere.
+/// Format the supplied subject key for display and literal-key comparison.
+/// An omitted ID uses the project sentinel.
 pub fn contradiction_subject_key(
     subject_table: &str,
     subject_id: Option<&str>,
@@ -3873,10 +3932,50 @@ pub fn contradiction_subject_key(
     )
 }
 
+/// Resolve the project-wide shorthand and an explicit id of the owning project
+/// to one key while preserving the original subject id on the stored record.
+pub(crate) fn canonical_fact_subject_id<'a>(
+    subject_table: &str,
+    subject_id: Option<&'a str>,
+    project_id: Option<&str>,
+) -> Option<&'a str> {
+    subject_id.map(str::trim).filter(|id| {
+        !(id.is_empty() || (subject_table.trim() == "project" && Some(*id) == project_id))
+    })
+}
+
+type CanonicalFactIdentity<'a> = (&'a str, Option<&'a str>, &'a str);
+
+pub(crate) fn canonical_fact_identity<'a>(
+    table: &'a str,
+    id: Option<&'a str>,
+    predicate: &'a str,
+    project_id: Option<&str>,
+) -> CanonicalFactIdentity<'a> {
+    (
+        table.trim(),
+        canonical_fact_subject_id(table, id, project_id),
+        predicate.trim(),
+    )
+}
+
+struct FactParticipant<'a, V: ?Sized> {
+    id: &'a str,
+    from_index: Option<i64>,
+    until_index: Option<i64>,
+    supersedes: Option<&'a str>,
+    value: &'a V,
+    history_only: bool,
+    global_invariant: bool,
+}
+
 /// Half-open `[from, until)` overlap test, treating `None` as unbounded. Adjacent
 /// windows (`a.until == b.from`) do NOT overlap, so consecutive evolving states
 /// are not flagged.
-fn validity_windows_overlap(a: &ContradictionCandidate, b: &ContradictionCandidate) -> bool {
+fn validity_windows_overlap<V: ?Sized>(
+    a: &FactParticipant<'_, V>,
+    b: &FactParticipant<'_, V>,
+) -> bool {
     let a_starts_before_b_ends = match (a.from_index, b.until_index) {
         (Some(a_from), Some(b_until)) => a_from < b_until,
         _ => true,
@@ -3895,44 +3994,88 @@ fn validity_windows_overlap(a: &ContradictionCandidate, b: &ContradictionCandida
 /// reported — this replaces the previous behavior that treated any two differing
 /// active facts as a contradiction regardless of their validity windows.
 pub fn detect_fact_contradictions(candidates: &[ContradictionCandidate]) -> Vec<FactContradiction> {
-    let mut by_key: std::collections::BTreeMap<&str, Vec<&ContradictionCandidate>> =
-        std::collections::BTreeMap::new();
-    for candidate in candidates {
-        by_key
-            .entry(candidate.key.as_str())
-            .or_default()
-            .push(candidate);
+    detect_fact_contradictions_by(
+        candidates.iter().map(|candidate| {
+            (
+                candidate.key.as_str(),
+                FactParticipant {
+                    id: &candidate.id,
+                    from_index: candidate.from_index,
+                    until_index: candidate.until_index,
+                    supersedes: candidate.supersedes.as_deref(),
+                    value: candidate.value.as_str(),
+                    history_only: false,
+                    global_invariant: false,
+                },
+            )
+        }),
+        str::to_owned,
+        str::eq,
+        str::to_owned,
+    )
+}
+
+pub(crate) fn detect_continuity_fact_contradictions(
+    candidates: &[ContinuityFactCandidate<'_>],
+) -> Vec<FactContradiction> {
+    detect_fact_contradictions_by(
+        candidates.iter().map(|candidate| {
+            (
+                candidate.identity,
+                FactParticipant {
+                    id: &candidate.id,
+                    from_index: candidate.from_index,
+                    until_index: candidate.until_index,
+                    supersedes: candidate.supersedes,
+                    value: &candidate.value,
+                    history_only: candidate.history_only,
+                    global_invariant: candidate.global_invariant,
+                },
+            )
+        }),
+        |(table, id, predicate)| contradiction_subject_key(table, id, predicate),
+        ContinuityFactValue::matches,
+        ContinuityFactValue::diagnostic,
+    )
+}
+
+fn detect_fact_contradictions_by<'a, K: Ord, V: ?Sized + 'a>(
+    candidates: impl Iterator<Item = (K, FactParticipant<'a, V>)>,
+    render_key: impl Fn(K) -> String,
+    values_match: impl Fn(&V, &V) -> bool,
+    render_value: impl Fn(&V) -> String,
+) -> Vec<FactContradiction> {
+    let mut by_key = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (key, candidate) in candidates {
+        by_key.entry(key).or_default().push(candidate);
     }
 
     let mut contradictions = Vec::new();
     for (key, group) in by_key {
-        if group.len() < 2 {
-            continue;
-        }
-        let mut conflicting_ids: BTreeSet<String> = BTreeSet::new();
-        let mut values: BTreeSet<String> = BTreeSet::new();
-        for i in 0..group.len() {
-            for j in (i + 1)..group.len() {
-                let (a, b) = (group[i], group[j]);
-                if a.value == b.value {
-                    continue;
-                }
-                if a.supersedes.as_deref() == Some(b.id.as_str())
-                    || b.supersedes.as_deref() == Some(a.id.as_str())
+        let mut conflicting_ids = BTreeSet::new();
+        let mut values = BTreeSet::new();
+        for (index, a) in group.iter().enumerate() {
+            for b in &group[index + 1..] {
+                if (a.history_only && !b.global_invariant)
+                    || (b.history_only && !a.global_invariant)
+                    || values_match(a.value, b.value)
                 {
                     continue;
                 }
+                if a.supersedes == Some(b.id) || b.supersedes == Some(a.id) {
+                    continue;
+                }
                 if validity_windows_overlap(a, b) {
-                    conflicting_ids.insert(a.id.clone());
-                    conflicting_ids.insert(b.id.clone());
-                    values.insert(a.value.clone());
-                    values.insert(b.value.clone());
+                    conflicting_ids.insert(a.id.to_owned());
+                    conflicting_ids.insert(b.id.to_owned());
+                    values.insert(render_value(a.value));
+                    values.insert(render_value(b.value));
                 }
             }
         }
-        if values.len() >= 2 {
+        if !conflicting_ids.is_empty() {
             contradictions.push(FactContradiction {
-                composite_key: key.to_string(),
+                composite_key: render_key(key),
                 conflicting_ids: conflicting_ids.into_iter().collect(),
                 values: values.into_iter().collect(),
             });
@@ -3941,35 +4084,147 @@ pub fn detect_fact_contradictions(candidates: &[ContradictionCandidate]) -> Vec<
     contradictions
 }
 
-/// Canonicalize a stored fact's value: prefer text, then number, then JSON, else
-/// the `<unset>` sentinel.
-pub fn canonical_fact_value(fact: &crate::sqlite::records::CanonicalFact) -> String {
-    if let Some(value) = fact.value_text.clone().filter(|value| !value.is_empty()) {
-        return value;
-    }
-    if let Some(value) = fact
-        .value_number
-        .map(|value| value.to_string())
-        .filter(|value| !value.is_empty())
-    {
-        return value;
-    }
-    if let Some(value) = fact
-        .value_json
-        .as_ref()
-        .map(serde_json::Value::to_string)
-        .filter(|value| !value.is_empty())
-    {
-        return value;
-    }
-    "<unset>".to_string()
+/// Canonicalize a stored fact's legacy value display.
+pub fn canonical_fact_value(fact: &CanonicalFact) -> String {
+    legacy_fact_value(
+        fact.value_text.as_deref(),
+        fact.value_number,
+        fact.value_json.as_ref(),
+    )
 }
 
-/// Reduce a stored canonical fact to a [`ContradictionCandidate`]. Active facts
-/// carry no supersedes link (they are the survivors), so `supersedes` is None.
-pub fn candidate_from_canonical_fact(
-    fact: &crate::sqlite::records::CanonicalFact,
-) -> ContradictionCandidate {
+fn legacy_fact_value(text: Option<&str>, number: Option<f64>, json: Option<&JsonValue>) -> String {
+    text.filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| number.map(|value| value.to_string()))
+        .or_else(|| json.map(JsonValue::to_string))
+        .unwrap_or_else(|| "<unset>".to_string())
+}
+
+#[derive(PartialEq)]
+enum ContinuityFactValue<'a> {
+    Text(&'a str),
+    Number {
+        amount: f64,
+        unit: Option<&'a str>,
+    },
+    Json(&'a JsonValue),
+    Legacy {
+        display: String,
+        unit: Option<&'a str>,
+    },
+}
+
+impl<'a> ContinuityFactValue<'a> {
+    fn from_columns(
+        kind: &str,
+        text: Option<&'a str>,
+        number: Option<f64>,
+        unit: Option<&'a str>,
+        json: Option<&'a JsonValue>,
+    ) -> Self {
+        let kind = kind.trim();
+        let unit = unit.map(str::trim).filter(|unit| !unit.is_empty());
+        let typed = match kind {
+            "string" | "text" => text.map(Self::Text),
+            "number" => number
+                .filter(|value| value.is_finite())
+                .map(|amount| Self::Number { amount, unit }),
+            "json" => json.map(Self::Json),
+            _ => None,
+        };
+        typed.unwrap_or_else(|| Self::Legacy {
+            display: legacy_fact_value(text, number, json),
+            unit: if kind == "number" { unit } else { None },
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Legacy {
+                    display: left,
+                    unit: left_unit,
+                },
+                Self::Legacy {
+                    display: right,
+                    unit: right_unit,
+                },
+            ) => {
+                let units_match =
+                    left_unit.is_none() || right_unit.is_none() || left_unit == right_unit;
+                left == right && units_match
+            }
+            (Self::Legacy { display, unit }, typed) | (typed, Self::Legacy { display, unit }) => {
+                // A legacy text amount can still carry a known numeric unit.
+                let unit_matches = unit.is_none_or(|known| match typed {
+                    Self::Number { unit, .. } => *unit == Some(known),
+                    _ => false,
+                });
+                unit_matches && *display == typed.compatibility_display()
+            }
+            _ => self == other,
+        }
+    }
+
+    fn compatibility_display(&self) -> String {
+        match self {
+            Self::Text(text) => (*text).to_owned(),
+            Self::Number { amount, .. } if *amount == 0.0 => "0".into(),
+            Self::Number { amount, .. } => amount.to_string(),
+            Self::Json(value) => value.to_string(),
+            Self::Legacy { display, .. } => display.clone(),
+        }
+    }
+
+    fn diagnostic(&self) -> String {
+        match self {
+            Self::Text(value) => format!("{value:?}"),
+            Self::Number {
+                unit: Some(unit), ..
+            } => format!("{} {unit}", self.compatibility_display()),
+            // Legacy amounts and units can both contain spaces. Delimit
+            // and escape each value so different pairs stay distinct.
+            Self::Legacy {
+                display,
+                unit: Some(unit),
+            } => format!("{display:?} {unit:?}"),
+            Self::Legacy {
+                display,
+                unit: None,
+            } => format!("{display:?}"),
+            Self::Json(value) => format!("JSON {value}"),
+            _ => self.compatibility_display(),
+        }
+    }
+}
+
+pub(crate) struct ContinuityFactCandidate<'a> {
+    identity: CanonicalFactIdentity<'a>,
+    id: String,
+    from_index: Option<i64>,
+    until_index: Option<i64>,
+    supersedes: Option<&'a str>,
+    value: ContinuityFactValue<'a>,
+    history_only: bool,
+    global_invariant: bool,
+}
+
+impl<'a> From<&'a CanonicalFact> for ContinuityFactValue<'a> {
+    fn from(fact: &'a CanonicalFact) -> Self {
+        Self::from_columns(
+            &fact.value_kind,
+            fact.value_text.as_deref(),
+            fact.value_number,
+            fact.unit.as_deref(),
+            fact.value_json.as_ref(),
+        )
+    }
+}
+
+/// Reduce a stored fact to a display candidate using the supplied key fields.
+/// This key convention also applies to [`candidate_from_commit_entry`].
+pub fn candidate_from_canonical_fact(fact: &CanonicalFact) -> ContradictionCandidate {
     ContradictionCandidate {
         id: fact.id.clone(),
         key: contradiction_subject_key(
@@ -3977,64 +4232,259 @@ pub fn candidate_from_canonical_fact(
             fact.subject_id.as_deref(),
             &fact.predicate,
         ),
-        value: canonical_fact_value(fact),
+        value: ContinuityFactValue::from(fact).compatibility_display(),
         from_index: fact.valid_from.as_ref().map(story_index_from_placement),
         until_index: fact.valid_until.as_ref().map(story_index_from_placement),
         supersedes: None,
     }
 }
 
-/// Canonicalize an inbound commit fact entry's value (mirrors
-/// [`canonical_fact_value`], with the legacy `value` string as a final fallback).
-fn commit_entry_value(entry: &spindle_core::models::CanonicalFactEntry) -> String {
-    if let Some(value) = entry.value_text.clone().filter(|value| !value.is_empty()) {
-        return value;
+pub(crate) fn continuity_candidate_from_canonical_fact(
+    fact: &CanonicalFact,
+) -> ContinuityFactCandidate<'_> {
+    ContinuityFactCandidate {
+        identity: canonical_fact_identity(
+            &fact.subject_table,
+            fact.subject_id.as_deref(),
+            &fact.predicate,
+            Some(&fact.project_id),
+        ),
+        id: fact.id.clone(),
+        from_index: fact.valid_from.as_ref().map(story_index_from_placement),
+        until_index: fact.valid_until.as_ref().map(story_index_from_placement),
+        supersedes: None,
+        value: ContinuityFactValue::from(fact),
+        history_only: false,
+        global_invariant: fact.scope == "invariant"
+            && fact.valid_from.is_none()
+            && fact.valid_until.is_none(),
     }
-    if let Some(value) = entry
-        .value_number
-        .map(|value| value.to_string())
-        .filter(|value| !value.is_empty())
-    {
-        return value;
-    }
-    if let Some(value) = entry
-        .value_json
-        .as_ref()
-        .map(serde_json::Value::to_string)
-        .filter(|value| !value.is_empty())
-    {
-        return value;
-    }
-    if let Some(value) = entry.value.clone().filter(|value| !value.is_empty()) {
-        return value;
-    }
-    "<unset>".to_string()
 }
 
-/// Reduce a prospective commit fact entry to a [`ContradictionCandidate`]. Only
-/// typed entries (explicit `subject_table` plus `predicate`/`key`) can be keyed
-/// the same way stored facts are; untyped/legacy entries return None and are not
-/// checked for contradictions here.
+pub(crate) fn continuity_candidate_from_evolution_history(
+    fact: &CanonicalFact,
+) -> ContinuityFactCandidate<'_> {
+    let mut candidate = continuity_candidate_from_canonical_fact(fact);
+    candidate.history_only = true;
+    candidate
+}
+
+fn commit_fact_story_index(placement: &StoryPlacement) -> i64 {
+    story_index(
+        placement.book_number,
+        placement.chapter_number,
+        placement.scene_order.unwrap_or(0),
+    )
+}
+
+/// A scene fact with its legacy shorthand resolved before validation or storage.
+pub(crate) struct NormalizedFact {
+    pub(crate) fact_type: String,
+    pub(crate) key: String,
+    pub(crate) subject_table: String,
+    pub(crate) subject_id: Option<String>,
+    pub(crate) predicate: String,
+    value_kind: String,
+    value_text: Option<String>,
+    value_number: Option<f64>,
+    value_unit: Option<String>,
+    value_json: Option<JsonValue>,
+    aliases: Vec<String>,
+    pub(crate) scope: CanonicalFactScope,
+    pub(crate) valid_from: Option<StoryPlacement>,
+    pub(crate) valid_until: Option<StoryPlacement>,
+    pub(crate) supersedes_fact_id: Option<String>,
+}
+
+impl TryFrom<CanonicalFactEntry> for NormalizedFact {
+    type Error = anyhow::Error;
+
+    fn try_from(entry: CanonicalFactEntry) -> anyhow::Result<Self> {
+        let predicate = entry
+            .predicate
+            .as_deref()
+            .or(entry.key.as_deref())
+            .map(str::trim)
+            .filter(|predicate| !predicate.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("predicate or key is required"))?
+            .to_owned();
+        let subject_table = entry.subject_table.as_deref().unwrap_or("project").trim();
+        anyhow::ensure!(
+            !subject_table.is_empty(),
+            "canonical fact subject_table cannot be empty"
+        );
+        let subject_id = entry
+            .subject_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let value_kind = entry
+            .value_kind
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_else(|| {
+                if entry.value_number.is_some() {
+                    "number"
+                } else if entry.value_json.is_some() {
+                    "json"
+                } else {
+                    "string"
+                }
+            });
+        let value_text = entry.value_text.or(entry.value);
+        let (value_text, value_number, value_json) = match value_kind {
+            "number" => {
+                anyhow::ensure!(
+                    entry.value_number.is_some_and(f64::is_finite),
+                    "number facts require a finite value_number"
+                );
+                (None, entry.value_number, None)
+            }
+            "string" | "text" => {
+                anyhow::ensure!(
+                    value_text.is_some(),
+                    "text facts require value_text or value"
+                );
+                (value_text, None, None)
+            }
+            "json" => {
+                anyhow::ensure!(entry.value_json.is_some(), "JSON facts require value_json");
+                (None, None, entry.value_json)
+            }
+            // Existing kinds such as enum carry both text and structured metadata.
+            kind => {
+                anyhow::ensure!(
+                    !kind.is_empty(),
+                    "canonical fact value_kind cannot be empty"
+                );
+                anyhow::ensure!(
+                    entry.value_number.is_none_or(f64::is_finite),
+                    "canonical fact value_number must be finite"
+                );
+                anyhow::ensure!(
+                    value_text.is_some()
+                        || entry.value_number.is_some()
+                        || entry.value_json.is_some(),
+                    "canonical fact value is required"
+                );
+                (value_text, entry.value_number, entry.value_json)
+            }
+        };
+        Ok(Self {
+            fact_type: entry
+                .fact_type
+                .or(entry.predicate)
+                .unwrap_or_else(|| "typed_fact".into()),
+            key: entry.key.unwrap_or_else(|| predicate.clone()),
+            subject_table: subject_table.to_owned(),
+            subject_id,
+            predicate,
+            value_kind: value_kind.to_owned(),
+            value_text,
+            value_number,
+            value_unit: entry.value_unit,
+            value_json,
+            aliases: entry.aliases,
+            scope: entry.scope.unwrap_or(CanonicalFactScope::Invariant),
+            valid_from: entry.valid_from,
+            valid_until: entry.valid_until,
+            supersedes_fact_id: entry.supersedes_fact_id,
+        })
+    }
+}
+
+impl NormalizedFact {
+    pub(crate) fn candidate(
+        &self,
+        project_id: Option<&str>,
+        pending_id: String,
+    ) -> ContinuityFactCandidate<'_> {
+        ContinuityFactCandidate {
+            identity: canonical_fact_identity(
+                &self.subject_table,
+                self.subject_id.as_deref(),
+                &self.predicate,
+                project_id,
+            ),
+            id: pending_id,
+            from_index: self.valid_from.as_ref().map(commit_fact_story_index),
+            until_index: self.valid_until.as_ref().map(commit_fact_story_index),
+            supersedes: self.supersedes_fact_id.as_deref(),
+            value: self.continuity_value(),
+            history_only: false,
+            global_invariant: self.scope == CanonicalFactScope::Invariant
+                && self.valid_from.is_none()
+                && self.valid_until.is_none(),
+        }
+    }
+
+    fn continuity_value(&self) -> ContinuityFactValue<'_> {
+        ContinuityFactValue::from_columns(
+            &self.value_kind,
+            self.value_text.as_deref(),
+            self.value_number,
+            self.value_unit.as_deref(),
+            self.value_json.as_ref(),
+        )
+    }
+
+    pub(crate) fn is_auto_superseding_evolving(&self) -> bool {
+        self.scope == CanonicalFactScope::Evolving
+            && self.supersedes_fact_id.is_none()
+            && self.valid_from.is_none()
+            && self.valid_until.is_none()
+    }
+
+    pub(crate) fn create_params(&self, scene: &Scene) -> CreateCanonicalFactParams {
+        let scope = match self.scope {
+            CanonicalFactScope::Invariant => "invariant",
+            CanonicalFactScope::Evolving => "evolving",
+            CanonicalFactScope::Conditional => "conditional",
+        };
+        CreateCanonicalFactParams {
+            project_id: scene.project_id.clone(),
+            branch_id: scene.branch_id.clone(),
+            scene_id: Some(scene.id.clone()),
+            book_number: scene.book_number,
+            chapter_number: scene.chapter_number,
+            subject_table: self.subject_table.clone(),
+            subject_id: self.subject_id.clone(),
+            predicate: self.predicate.clone(),
+            value_kind: self.value_kind.clone(),
+            value_text: self.value_text.clone(),
+            value_number: self.value_number,
+            unit: self.value_unit.clone(),
+            value_json: self.value_json.clone(),
+            aliases: self.aliases.clone(),
+            scope: scope.into(),
+            valid_from: self.valid_from.clone(),
+            valid_until: self.valid_until.clone(),
+            legacy_untyped: false,
+            secret: false,
+            concealment_note: None,
+        }
+    }
+}
+
+/// Reduce a prospective commit fact to a [`ContradictionCandidate`] after
+/// applying the same defaults and validation as a scene commit.
 pub fn candidate_from_commit_entry(
-    entry: &spindle_core::models::CanonicalFactEntry,
+    entry: &CanonicalFactEntry,
     pending_id: String,
 ) -> Option<ContradictionCandidate> {
-    let subject_table = entry.subject_table.as_deref()?;
-    let predicate = entry.predicate.as_deref().or(entry.key.as_deref())?;
-    let placement_index = |placement: &spindle_core::models::StoryPlacement| {
-        story_index(
-            placement.book_number,
-            placement.chapter_number,
-            placement.scene_order.unwrap_or(0),
-        )
-    };
+    let normalized = NormalizedFact::try_from(entry.clone()).ok()?;
     Some(ContradictionCandidate {
         id: pending_id,
-        key: contradiction_subject_key(subject_table, entry.subject_id.as_deref(), predicate),
-        value: commit_entry_value(entry),
-        from_index: entry.valid_from.as_ref().map(placement_index),
-        until_index: entry.valid_until.as_ref().map(placement_index),
-        supersedes: entry.supersedes_fact_id.clone(),
+        key: contradiction_subject_key(
+            entry.subject_table.as_deref().unwrap_or("project"),
+            entry.subject_id.as_deref(),
+            entry.predicate.as_deref().or(entry.key.as_deref())?,
+        ),
+        value: normalized.continuity_value().compatibility_display(),
+        from_index: normalized.valid_from.as_ref().map(commit_fact_story_index),
+        until_index: normalized.valid_until.as_ref().map(commit_fact_story_index),
+        supersedes: normalized.supersedes_fact_id,
     })
 }
 

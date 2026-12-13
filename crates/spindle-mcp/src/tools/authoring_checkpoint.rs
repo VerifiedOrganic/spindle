@@ -1,4 +1,8 @@
 use super::*;
+use spindle_adapters::sqlite::{records::DualPersonaReview, repository::CheckpointKey};
+use spindle_harness::execution::{publish_checkpoint_report, sample_checkpoint_scene_ids};
+
+pub(super) const CHECKPOINT_REVIEW_ROUNDS: usize = 2;
 
 /// The sampled scene ids recorded on a checkpoint, for the `checkpoint_created`
 /// payload. Recomputed from the after-state the same way the checkpoint report
@@ -252,37 +256,7 @@ pub(super) fn authoring_sample_checkpoint_scene_ids(
     start_chapter: i32,
     end_chapter: i32,
 ) -> anyhow::Result<Vec<String>> {
-    let selected_chapters = [
-        start_chapter,
-        start_chapter + ((end_chapter - start_chapter) / 2),
-        end_chapter,
-    ];
-    let mut seen = BTreeSet::new();
-    let mut candidates = Vec::new();
-    for chapter_number in selected_chapters {
-        if !seen.insert(chapter_number) {
-            continue;
-        }
-        let chapter = state
-            .chapters
-            .iter()
-            .find(|chapter| chapter.chapter_number == chapter_number)
-            .with_context(|| format!("checkpoint chapter {} missing from state", chapter_number))?;
-        let scene = if chapter_number == end_chapter {
-            chapter.scenes.last()
-        } else {
-            chapter.scenes.first()
-        }
-        .with_context(|| format!("checkpoint chapter {} has no scenes", chapter_number))?;
-        let scene_id = scene.scene_id.clone().with_context(|| {
-            format!(
-                "checkpoint chapter {} scene {} has no scene_id",
-                chapter_number, scene.scene_order
-            )
-        })?;
-        candidates.push(scene_id);
-    }
-    Ok(candidates)
+    sample_checkpoint_scene_ids(state, start_chapter, end_chapter)
 }
 
 /// Map a run's persisted `checkpoint_policy` to the auto policy in force, or
@@ -330,6 +304,7 @@ pub(super) fn auto_checkpoint_block(
         finding_counts: std::collections::BTreeMap::new(),
         blocked_reason: Some(reason.to_string()),
         pending_manual_scene_ids,
+        sampled_review_fingerprints: Vec::new(),
     }
 }
 
@@ -380,14 +355,10 @@ pub(super) fn auto_checkpoint_severity_counts(
 /// reader-sim section (manual policy, or an older report) — a best-effort read
 /// that never fails status. Enums/ids only, never prose (I8).
 pub(super) fn read_reader_sim_engagement(
-    artifacts_root: &Path,
+    store: &ArtifactStore,
     report_rel: &str,
 ) -> Vec<spindle_core::models::ReaderSimEngagementSummary> {
-    let report_path = artifacts_root.join(report_rel);
-    let Ok(raw) = std::fs::read_to_string(&report_path) else {
-        return Vec::new();
-    };
-    let Ok(report) = serde_json::from_str::<CheckpointReportArtifact>(&raw) else {
+    let Ok(report) = store.load_json::<CheckpointReportArtifact>(report_rel) else {
         return Vec::new();
     };
     report
@@ -406,12 +377,12 @@ pub(super) fn read_reader_sim_engagement(
 }
 
 pub(super) fn read_checkpoint_sampled_review_summary(
-    artifacts_root: &Path,
+    store: &ArtifactStore,
     report_rel: &str,
 ) -> Option<(Option<String>, Option<usize>)> {
-    let report_path = artifacts_root.join(report_rel);
-    let raw = std::fs::read_to_string(&report_path).ok()?;
-    let report = serde_json::from_str::<CheckpointReportArtifact>(&raw).ok()?;
+    let report = store
+        .load_json::<CheckpointReportArtifact>(report_rel)
+        .ok()?;
     Some((
         Some(report.sampled_review_status),
         Some(report.sampled_reviews.len()),
@@ -436,66 +407,40 @@ pub(super) fn auto_checkpoint_error_is_rating_not_covered(error: &anyhow::Error)
 /// shape (evolution §3.3 K3.1: "call the service/handler internals, not a new
 /// persistence shape"). `deep_consistency` is the serialized deep output.
 pub(super) fn authoring_record_checkpoint_deep_audit(
-    harness_state: &spindle_harness::state::HarnessState,
+    harness_state: &mut HarnessState,
     state_path: &Path,
     start_chapter: i32,
     end_chapter: i32,
     deep_consistency: serde_json::Value,
 ) -> anyhow::Result<()> {
-    let report_path =
-        checkpoint_report_path(harness_state, state_path, start_chapter, end_chapter)?;
-    let raw_report = std::fs::read_to_string(&report_path).with_context(|| {
-        format!(
-            "failed to read checkpoint report artifact {}",
-            report_path.display()
-        )
-    })?;
-    let mut report: spindle_harness::artifacts::CheckpointReportArtifact =
-        serde_json::from_str(&raw_report).with_context(|| {
-            format!(
-                "failed to parse checkpoint report artifact {}",
-                report_path.display()
-            )
-        })?;
+    let store = ArtifactStore::for_state(state_path, harness_state);
+    let relative = checkpoint_report_relative(harness_state, start_chapter, end_chapter)?;
+    let mut report: CheckpointReportArtifact = store.load_json(relative)?;
     report.deep_consistency = Some(deep_consistency);
     report.deep_consistency_status = "complete".to_string();
     report.deep_consistency_instruction =
         "Deep consistency audit recorded by the auto-checkpoint automation (evolution §3.3)."
             .to_string();
-    let report_json = serde_json::to_string_pretty(&report)?;
-    std::fs::write(&report_path, report_json).with_context(|| {
-        format!(
-            "failed to update checkpoint report artifact {}",
-            report_path.display()
-        )
-    })?;
+    store.save_json(relative, &report)?;
+    harness_state.adopt_artifact_generations(&store);
     Ok(())
 }
 
 pub(super) fn authoring_record_checkpoint_sampled_reviews(
-    harness_state: &spindle_harness::state::HarnessState,
+    harness_state: &mut HarnessState,
     state_path: &Path,
     start_chapter: i32,
     end_chapter: i32,
-    sampled_reviews: Vec<serde_json::Value>,
+    sampled_reviews: &[DualPersonaReview],
     pending_manual: &[String],
 ) -> anyhow::Result<()> {
-    let report_path =
-        checkpoint_report_path(harness_state, state_path, start_chapter, end_chapter)?;
-    let raw_report = std::fs::read_to_string(&report_path).with_context(|| {
-        format!(
-            "failed to read checkpoint report artifact {}",
-            report_path.display()
-        )
-    })?;
-    let mut report: spindle_harness::artifacts::CheckpointReportArtifact =
-        serde_json::from_str(&raw_report).with_context(|| {
-            format!(
-                "failed to parse checkpoint report artifact {}",
-                report_path.display()
-            )
-        })?;
-    report.sampled_reviews = sampled_reviews;
+    let store = ArtifactStore::for_state(state_path, harness_state);
+    let relative = checkpoint_report_relative(harness_state, start_chapter, end_chapter)?;
+    let mut report: CheckpointReportArtifact = store.load_json(relative)?;
+    report.sampled_reviews = sampled_reviews
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()?;
     if pending_manual.is_empty() {
         report.sampled_review_status = "complete".to_string();
         report.sampled_review_instruction =
@@ -508,84 +453,53 @@ pub(super) fn authoring_record_checkpoint_sampled_reviews(
             pending_manual.join(", ")
         );
     }
-    let report_json = serde_json::to_string_pretty(&report)?;
-    std::fs::write(&report_path, report_json).with_context(|| {
-        format!(
-            "failed to update checkpoint report artifact {}",
-            report_path.display()
-        )
-    })?;
+    store.save_json(relative, &report)?;
+    harness_state.adopt_artifact_generations(&store);
     Ok(())
 }
 
 pub(super) fn authoring_record_checkpoint_sampled_reviews_failed(
-    harness_state: &spindle_harness::state::HarnessState,
+    harness_state: &mut HarnessState,
     state_path: &Path,
     start_chapter: i32,
     end_chapter: i32,
-    sampled_reviews: Vec<serde_json::Value>,
+    sampled_reviews: &[DualPersonaReview],
     unreviewed_scenes: &[String],
 ) -> anyhow::Result<()> {
-    let report_path =
-        checkpoint_report_path(harness_state, state_path, start_chapter, end_chapter)?;
-    let raw_report = std::fs::read_to_string(&report_path).with_context(|| {
-        format!(
-            "failed to read checkpoint report artifact {}",
-            report_path.display()
-        )
-    })?;
-    let mut report: spindle_harness::artifacts::CheckpointReportArtifact =
-        serde_json::from_str(&raw_report).with_context(|| {
-            format!(
-                "failed to parse checkpoint report artifact {}",
-                report_path.display()
-            )
-        })?;
-    report.sampled_reviews = sampled_reviews;
+    let store = ArtifactStore::for_state(state_path, harness_state);
+    let relative = checkpoint_report_relative(harness_state, start_chapter, end_chapter)?;
+    let mut report: CheckpointReportArtifact = store.load_json(relative)?;
+    report.sampled_reviews = sampled_reviews
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()?;
     report.sampled_review_status = "incomplete".to_string();
     report.sampled_review_instruction = format!(
-        "Auto-checkpoint sampled dual-persona review failed during dispatch; unreviewed scenes: {}.",
+        "Auto-checkpoint is awaiting current sampled dual-persona reviews for: {}.",
         unreviewed_scenes.join(", ")
     );
-    let report_json = serde_json::to_string_pretty(&report)?;
-    std::fs::write(&report_path, report_json).with_context(|| {
-        format!(
-            "failed to update checkpoint report artifact {}",
-            report_path.display()
-        )
-    })?;
+    store.save_json(relative, &report)?;
+    harness_state.adopt_artifact_generations(&store);
     Ok(())
 }
 
-pub(super) fn checkpoint_report_path(
-    state: &spindle_harness::state::HarnessState,
-    state_path: &Path,
+fn checkpoint_report_relative(
+    state: &HarnessState,
     start_chapter: i32,
     end_chapter: i32,
-) -> anyhow::Result<PathBuf> {
-    let checkpoint = state
+) -> anyhow::Result<&str> {
+    state
         .checkpoint_history
         .iter()
         .find(|checkpoint| {
             checkpoint.start_chapter == start_chapter && checkpoint.end_chapter == end_chapter
         })
+        .with_context(|| format!("checkpoint {start_chapter}-{end_chapter} not found in run"))?
+        .report_artifact_path
+        .as_deref()
         .with_context(|| {
-            format!(
-                "checkpoint {}-{} not found in authoring run",
-                start_chapter, end_chapter
-            )
-        })?;
-    let report_artifact_path = checkpoint.report_artifact_path.clone().with_context(|| {
-        format!(
-            "checkpoint {}-{} has no report artifact path",
-            start_chapter, end_chapter
-        )
-    })?;
-    let artifacts_root = state_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(&state.artifacts_dir);
-    Ok(artifacts_root.join(report_artifact_path))
+            format!("checkpoint {start_chapter}-{end_chapter} has no report artifact path")
+        })
 }
 
 impl ToolRouter {
@@ -593,129 +507,42 @@ impl ToolRouter {
         &self,
         state_path: &Path,
         mut state: HarnessState,
+        run_id: &str,
         start_chapter: i32,
         end_chapter: i32,
-    ) -> anyhow::Result<ExecutionResult> {
-        let artifact_store = ArtifactStore::new(authoring_artifacts_root(state_path, &state));
-        let consistency = self
-            .service
-            .check_consistency(CheckConsistencyInput {
-                deep_scan_offset: None,
-                project_id: state.project_id.clone(),
-                scope: ConsistencyScopeInput::chapter_range(
-                    state.book_number,
-                    start_chapter,
-                    state.book_number,
-                    end_chapter,
-                ),
-                checks: Vec::new(),
-                severity_filter: vec![],
-                deep_check: Some(false),
-                semantic_mode: None,
-                semantic_host_reports: Vec::new(),
-                subjects: vec![],
-                format: None,
-                budget_tokens: None,
-            })
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to run consistency check for chapters {start_chapter}-{end_chapter}"
-                )
-            })?;
-
+    ) -> anyhow::Result<(ExecutionResult, CheckpointKey)> {
+        let store = ArtifactStore::for_state(state_path, &state);
         let sampled_scene_ids =
             authoring_sample_checkpoint_scene_ids(&state, start_chapter, end_chapter)?;
-
-        let pacing_overview = self
+        let (prepared, key) = self
             .service
-            .read_project_resource(&state.project_id, "pacing/overview")
+            .prepare_checkpoint(
+                CreateSavePointInput {
+                    project_id: state.project_id.clone(),
+                    name: format!(
+                        "checkpoint-b{}-ch{}-{}",
+                        state.book_number, start_chapter, end_chapter
+                    ),
+                    description: Some(format!(
+                        "Before editorial decision for book {} chapters {}-{}",
+                        state.book_number, start_chapter, end_chapter
+                    )),
+                },
+                StandaloneCheckpoint {
+                    run_id: run_id.to_owned(),
+                    branch_id: state.active_branch_id.clone(),
+                    book_number: state.book_number,
+                    start_chapter,
+                    end_chapter,
+                    sampled_scene_ids: Some(sampled_scene_ids),
+                },
+            )
             .await?;
-        let chapter_summaries = self
-            .service
-            .read_project_resource(&state.project_id, "chapter-summaries")
-            .await?;
-        let narrative_promises = self
-            .service
-            .read_project_resource(&state.project_id, "narrative-promises")
-            .await?;
-
-        let report_path = ArtifactStore::checkpoint_relative_path(start_chapter, end_chapter);
-        let save_point = self
-            .service
-            .create_save_point(CreateSavePointInput {
-                project_id: state.project_id.clone(),
-                name: format!(
-                    "checkpoint-b{}-ch{}-{}",
-                    state.book_number, start_chapter, end_chapter
-                ),
-                description: Some(format!(
-                    "Before editorial decision for book {} chapters {}-{}",
-                    state.book_number, start_chapter, end_chapter
-                )),
-            })
-            .await
-            .with_context(|| {
-                format!("failed to create save point for checkpoint {start_chapter}-{end_chapter}")
-            })?;
-
-        state.checkpoint_history.push(CheckpointRecord {
-            start_chapter,
-            end_chapter,
-            save_point_id: save_point.save_point_id.clone(),
-            status: CheckpointStatus::PendingReview,
-            report_artifact_path: Some(report_path.clone()),
-            auto_outcome: None,
-            pending_manual_scene_ids: Vec::new(),
-        });
-        state.last_checkpoint_end_chapter = end_chapter;
-        state.save(state_path)?;
-
-        let sampled_review_instruction = format!(
-            "Run dual-persona review for sampled scenes [{}], inspect this checkpoint report, \
-             revise any fixable local craft/continuity/system-UI findings before approval, \
-             then call authoring_review_checkpoint with operator directives. Do not ask \
-             'revise or approve?' unless the finding requires an operator plot, canon, \
-             content-boundary, relationship-direction, or author-intent decision.",
-            sampled_scene_ids.join(", ")
-        );
-        let deep_consistency_instruction = format!(
-            "Run check_consistency for project {} over book {} chapters {}-{} with deep_check=true, \
-             then call authoring_record_checkpoint_audit with the returned consistency payload.",
-            state.project_id, state.book_number, start_chapter, end_chapter
-        );
-
-        artifact_store.save_json(
-            &report_path,
-            &CheckpointReportArtifact {
-                version: 1,
-                start_chapter,
-                end_chapter,
-                save_point: save_point.clone(),
-                consistency: serde_json::to_value(consistency)?,
-                deep_consistency: None,
-                deep_consistency_status: "pending_deep_consistency".to_string(),
-                deep_consistency_instruction: deep_consistency_instruction.clone(),
-                sampled_reviews: Vec::new(),
-                sampled_review_status: "pending_dual_persona_review".to_string(),
-                sampled_review_instruction: sampled_review_instruction.clone(),
-                pacing_overview,
-                chapter_summaries,
-                narrative_promises,
-                sampled_scene_ids,
-                // Reader-sim runs later, inside the auto-checkpoint automation
-                // (evolution §3.6); the report is created with no section.
-                reader_sim: None,
-            },
-        )?;
-
-        Ok(ExecutionResult {
-            state,
-            message: format!(
-                "Created checkpoint for chapters {start_chapter}-{end_chapter}; awaiting deep consistency and sampled dual-persona review ({}) before operator checkpoint review. {} {}",
-                save_point.save_point_id, deep_consistency_instruction, sampled_review_instruction
-            ),
-        })
+        let report = prepared
+            .checkpoint_report
+            .context("checkpoint preparation returned no bound report")?;
+        let message = publish_checkpoint_report(&mut state, &store, &report)?;
+        Ok((ExecutionResult { state, message }, key))
     }
 
     pub(super) async fn handle_authoring_record_checkpoint_audit(
@@ -741,25 +568,10 @@ impl ToolRouter {
         let data_dir = repo.data_dir();
         let state_path = authoring_state_path(data_dir, &run_id);
 
-        let report_path = checkpoint_report_path(
-            &harness_state,
-            &state_path,
-            input.start_chapter,
-            input.end_chapter,
-        )?;
-        let raw_report = std::fs::read_to_string(&report_path).with_context(|| {
-            format!(
-                "failed to read checkpoint report artifact {}",
-                report_path.display()
-            )
-        })?;
-        let mut report: spindle_harness::artifacts::CheckpointReportArtifact =
-            serde_json::from_str(&raw_report).with_context(|| {
-                format!(
-                    "failed to parse checkpoint report artifact {}",
-                    report_path.display()
-                )
-            })?;
+        let store = ArtifactStore::for_state(&state_path, &harness_state);
+        let previous =
+            checkpoint_report_relative(&harness_state, input.start_chapter, input.end_chapter)?;
+        let mut report: CheckpointReportArtifact = store.load_json(previous)?;
 
         if deep_consistency_in_progress(&input.deep_consistency) {
             let job = input
@@ -781,13 +593,22 @@ impl ToolRouter {
         report.deep_consistency_instruction =
             "Deep consistency audit recorded from a separate check_consistency(deep_check=true) call.".to_string();
 
-        let report_json = serde_json::to_string_pretty(&report)?;
-        std::fs::write(&report_path, report_json).with_context(|| {
-            format!(
-                "failed to update checkpoint report artifact {}",
-                report_path.display()
+        store.save_json(previous, &report)?;
+        let published = store
+            .published_path(previous)
+            .context("checkpoint report was not published")?;
+        if !repo
+            .publish_authoring_checkpoint_report(
+                &run_id,
+                input.start_chapter,
+                input.end_chapter,
+                previous,
+                &published,
             )
-        })?;
+            .await?
+        {
+            anyhow::bail!("checkpoint report changed while recording the audit; reload and retry");
+        }
 
         Ok(AuthoringRecordCheckpointAuditOutput {
             run_id,
@@ -814,34 +635,19 @@ impl ToolRouter {
                 .context("No active or latest authoring run found for project")?,
         };
 
-        let (run, chapters, scenes, checkpoints) = repo
-            .get_authoring_run(&run_id)
+        let (run, chapters, scenes, checkpoints, revision, plan_revisions) = repo
+            .get_authoring_run_with_plan_revisions(&run_id)
             .await?
             .with_context(|| format!("Authoring run {} not found", run_id))?;
 
         let mut harness_state = map_records_to_harness(&run, &chapters, &scenes, &checkpoints);
 
         let data_dir = repo.data_dir();
-        let state_path = authoring_state_path(data_dir, &run_id);
-        let report_path = checkpoint_report_path(
-            &harness_state,
-            &state_path,
-            input.start_chapter,
-            input.end_chapter,
-        )?;
-        let raw_report = std::fs::read_to_string(&report_path).with_context(|| {
-            format!(
-                "failed to read checkpoint report artifact {}",
-                report_path.display()
-            )
-        })?;
-        let mut report: spindle_harness::artifacts::CheckpointReportArtifact =
-            serde_json::from_str(&raw_report).with_context(|| {
-                format!(
-                    "failed to parse checkpoint report artifact {}",
-                    report_path.display()
-                )
-            })?;
+        let state_path = temporary_authoring_state_path(data_dir, &run_id);
+        let store = ArtifactStore::for_state(&state_path, &harness_state);
+        let previous =
+            checkpoint_report_relative(&harness_state, input.start_chapter, input.end_chapter)?;
+        let mut report: CheckpointReportArtifact = store.load_json(previous)?;
 
         if report.deep_consistency_status == "pending_deep_consistency"
             || report.deep_consistency_status == "pending"
@@ -856,20 +662,32 @@ impl ToolRouter {
         }
 
         let mut sampled_reviews = Vec::new();
+        let mut sampled_review_fingerprints = Vec::new();
         let mut missing_reviews = Vec::new();
         for scene_id in &report.sampled_scene_ids {
             match repo
-                .get_dual_persona_review(&harness_state.active_branch_id, scene_id)
+                .get_current_dual_persona_review(
+                    &harness_state.active_branch_id,
+                    scene_id,
+                    CHECKPOINT_REVIEW_ROUNDS,
+                )
                 .await?
             {
-                Some(review) if review.status == "current" && review.rounds_completed >= 2 => {
+                Some(review) => {
+                    sampled_review_fingerprints
+                        .push((scene_id.clone(), review.scene_revision_fingerprint.clone()));
                     sampled_reviews.push(serde_json::to_value(review)?);
                 }
-                Some(review) => missing_reviews.push(format!(
-                    "{} (status={}, rounds={})",
-                    scene_id, review.status, review.rounds_completed
-                )),
-                None => missing_reviews.push(format!("{scene_id} (missing)")),
+                None => match repo
+                    .get_dual_persona_review(&harness_state.active_branch_id, scene_id)
+                    .await?
+                {
+                    Some(review) => missing_reviews.push(format!(
+                        "{} (status={}, rounds={})",
+                        scene_id, review.status, review.rounds_completed
+                    )),
+                    None => missing_reviews.push(format!("{scene_id} (missing)")),
+                },
             }
         }
         if !missing_reviews.is_empty() {
@@ -887,13 +705,8 @@ impl ToolRouter {
             report.sampled_review_status = "complete".to_string();
             report.sampled_review_instruction =
                 "Sampled dual-persona reviews verified from the local Spindle database before operator checkpoint review.".to_string();
-            let report_json = serde_json::to_string_pretty(&report)?;
-            std::fs::write(&report_path, report_json).with_context(|| {
-                format!(
-                    "failed to update checkpoint report artifact {}",
-                    report_path.display()
-                )
-            })?;
+            store.save_json(previous, &report)?;
+            harness_state.adopt_artifact_generations(&store);
         }
 
         if let Some(unresolved) = authoring_unresolved_checkpoint_directive(&input.directives) {
@@ -923,8 +736,23 @@ impl ToolRouter {
 
         let (updated_run, updated_ch, updated_sc, updated_cp) =
             map_harness_to_records(&run_id, &harness_state, final_status, Some(run.created_at));
-        repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-            .await?;
+        if !repo
+            .try_save_authoring_checkpoint_review(
+                updated_run,
+                updated_ch,
+                updated_sc,
+                updated_cp,
+                revision,
+                plan_revisions,
+                sampled_review_fingerprints,
+                CHECKPOINT_REVIEW_ROUNDS,
+            )
+            .await?
+        {
+            anyhow::bail!(
+                "authoring run or sampled reviews changed while publishing checkpoint review; reload before retrying"
+            );
+        }
 
         // Journal (ADR D2): the operator review completed and persisted. Emit
         // `checkpoint_reviewed`, then the actual run-status transition it caused
@@ -985,13 +813,10 @@ impl ToolRouter {
     ///    checkpoint's chapter range (full default check set, as the manual flow
     ///    instructs operators), recorded into the report artifact the SAME way
     ///    `authoring_record_checkpoint_audit` records it.
-    /// 2. Sampled dual-persona reviews (rounds=2) via `run_dual_persona_review`,
-    ///    the exact service path the manual flow uses. Explicit-manual-fallback
-    ///    (I3): a scene whose review dispatch fails `RatingNotCovered` (surfaced
-    ///    from the chokepoint, NOT pre-checked) is marked pending-manual and is
-    ///    dispatched NOWHERE else; if any scene is pending-manual the checkpoint
-    ///    BLOCKS listing exactly those scenes — the rest of the automation still
-    ///    completed and is recorded.
+    /// 2. Ensure two current dual-persona review rounds per sampled scene.
+    ///    Rating clearance failures mark the affected scene pending manual
+    ///    without dispatching its prose to another route. The checkpoint
+    ///    remains pending and records the scenes requiring manual review.
     /// 3. Verdict from the deep-consistency severity counts: `auto_advisory`
     ///    approves iff zero findings ≥ `warning` (info allowed); `auto_strict`
     ///    iff zero findings of ANY severity. Approve takes the SAME path
@@ -1019,7 +844,7 @@ impl ToolRouter {
     ) -> anyhow::Result<AutoCheckpointOutcome> {
         let repo = self.service.repository();
         let data_dir = repo.data_dir();
-        let state_path = authoring_state_path(data_dir, run_id);
+        let state_path = temporary_authoring_state_path(data_dir, run_id);
 
         // ── Step 1: deep consistency over the checkpoint range ──
         // Any transport error here blocks the checkpoint honestly (I8) — the
@@ -1109,109 +934,76 @@ impl ToolRouter {
             ));
         }
 
-        // ── Step 2: sampled dual-persona reviews (rounds=2) ──
+        // ── Step 2: sampled dual-persona reviews ──
         let sampled_scene_ids =
             authoring_sample_checkpoint_scene_ids(harness_state, start_chapter, end_chapter)?;
-        let mut sampled_reviews: Vec<serde_json::Value> = Vec::new();
-        let mut pending_manual: Vec<String> = Vec::new();
+        let mut sampled_reviews = Vec::new();
+        let mut pending_manual = Vec::new();
         for (idx, scene_id) in sampled_scene_ids.iter().enumerate() {
-            match self
+            let reason = match self
                 .service
-                .run_dual_persona_review(spindle_core::models::RunDualPersonaReviewInput {
-                    project_id: harness_state.project_id.clone(),
-                    branch_id: Some(harness_state.active_branch_id.clone()),
-                    scene_id: scene_id.clone(),
-                    rounds: Some(2),
-                })
+                .ensure_review_rounds(
+                    spindle_core::models::RunDualPersonaReviewInput {
+                        project_id: harness_state.project_id.clone(),
+                        branch_id: Some(harness_state.active_branch_id.clone()),
+                        scene_id: scene_id.clone(),
+                        rounds: None,
+                    },
+                    CHECKPOINT_REVIEW_ROUNDS,
+                )
                 .await
             {
-                Ok(review_output) => {
-                    if sampled_review_in_progress(&review_output.status) {
-                        tracing::warn!(
-                            run_id,
-                            step = "dual_persona_review",
+                Ok(output) if sampled_review_in_progress(&output.status) => {
+                    "sampled_review_in_progress"
+                }
+                Ok(output)
+                    if output.status == "current"
+                        && output.rounds_completed >= CHECKPOINT_REVIEW_ROUNDS =>
+                {
+                    if let Some(review) = repo
+                        .get_current_dual_persona_review(
+                            &harness_state.active_branch_id,
                             scene_id,
-                            rounds_completed = review_output.rounds_completed,
-                            "auto-checkpoint sampled review is still running; blocking checkpoint to rejoin"
-                        );
-                        return Ok(auto_checkpoint_block(
-                            harness_state,
-                            start_chapter,
-                            end_chapter,
-                            "sampled_review_in_progress",
-                            pending_manual,
-                        ));
-                    }
-                    let review_value = match self
-                        .service
-                        .repository()
-                        .get_dual_persona_review(&harness_state.active_branch_id, scene_id)
+                            CHECKPOINT_REVIEW_ROUNDS,
+                        )
                         .await?
                     {
-                        Some(stored) => serde_json::to_value(stored)?,
-                        None => serde_json::to_value(&review_output)?,
-                    };
-                    sampled_reviews.push(review_value);
+                        sampled_reviews.push(review);
+                        continue;
+                    }
+                    "sampled_review_changed"
+                }
+                Ok(_) => "sampled_review_changed",
+                Err(error) if auto_checkpoint_error_is_rating_not_covered(&error) => {
+                    pending_manual.push(scene_id.clone());
+                    continue;
                 }
                 Err(error) => {
-                    // Explicit-manual-fallback (I3): a RatingNotCovered rejection
-                    // from the dispatch chokepoint means the `review` route's
-                    // agent is not cleared for THIS scene's rating. That scene's
-                    // prose was never dispatched anywhere (the chokepoint rejects
-                    // before any model call); mark it pending-manual and DO NOT
-                    // route it elsewhere. Any OTHER error is a transport failure:
-                    // block the checkpoint naming the failed step (I8), never
-                    // faking completion.
-                    if auto_checkpoint_error_is_rating_not_covered(&error) {
-                        pending_manual.push(scene_id.clone());
-                    } else {
-                        let mut unreviewed_scenes = pending_manual.clone();
-                        unreviewed_scenes.extend(sampled_scene_ids[idx..].iter().cloned());
-                        let _ = authoring_record_checkpoint_sampled_reviews_failed(
-                            harness_state,
-                            &state_path,
-                            start_chapter,
-                            end_chapter,
-                            sampled_reviews,
-                            &unreviewed_scenes,
-                        );
-                        tracing::warn!(
-                            run_id,
-                            step = "dual_persona_review",
-                            scene_id,
-                            error = format!("{error:#}"),
-                            "auto-checkpoint review failed at transport; blocking checkpoint (I8)"
-                        );
-                        return Ok(auto_checkpoint_block(
-                            harness_state,
-                            start_chapter,
-                            end_chapter,
-                            "review_dispatch_failed",
-                            pending_manual,
-                        ));
-                    }
+                    tracing::warn!(
+                        run_id,
+                        step = "dual_persona_review",
+                        scene_id,
+                        error = format!("{error:#}"),
+                        "auto-checkpoint review dispatch failed"
+                    );
+                    "review_dispatch_failed"
                 }
-            }
-        }
-        if let Err(error) = authoring_record_checkpoint_sampled_reviews(
-            harness_state,
-            &state_path,
-            start_chapter,
-            end_chapter,
-            sampled_reviews,
-            &pending_manual,
-        ) {
-            tracing::warn!(
-                run_id,
-                step = "record_sampled_reviews",
-                error = format!("{error:#}"),
-                "auto-checkpoint sampled review record failed; blocking checkpoint (I8)"
+            };
+            let mut unreviewed_scenes = pending_manual.clone();
+            unreviewed_scenes.extend_from_slice(&sampled_scene_ids[idx..]);
+            let _ = authoring_record_checkpoint_sampled_reviews_failed(
+                harness_state,
+                &state_path,
+                start_chapter,
+                end_chapter,
+                &sampled_reviews,
+                &unreviewed_scenes,
             );
             return Ok(auto_checkpoint_block(
                 harness_state,
                 start_chapter,
                 end_chapter,
-                "record_sampled_reviews_failed",
+                reason,
                 pending_manual,
             ));
         }
@@ -1247,6 +1039,66 @@ impl ToolRouter {
                 error = format!("{error:#}"),
                 "auto-checkpoint reader-sim pass failed to record; continuing (enrichment, not a gate)"
             );
+        }
+
+        // Reader simulation and later sampled reviews may have waited on
+        // providers. Check every sample again before recording it as complete.
+        let mut current_reviews = Vec::new();
+        let mut changed_scenes = pending_manual.clone();
+        for review in sampled_reviews {
+            let live = repo
+                .get_current_dual_persona_review(
+                    &harness_state.active_branch_id,
+                    &review.scene_id,
+                    CHECKPOINT_REVIEW_ROUNDS,
+                )
+                .await?;
+            if live.is_some_and(|row| {
+                row.scene_revision_fingerprint == review.scene_revision_fingerprint
+            }) {
+                current_reviews.push(review);
+            } else {
+                changed_scenes.push(review.scene_id);
+            }
+        }
+        if changed_scenes.len() > pending_manual.len() {
+            let _ = authoring_record_checkpoint_sampled_reviews_failed(
+                harness_state,
+                &state_path,
+                start_chapter,
+                end_chapter,
+                &current_reviews,
+                &changed_scenes,
+            );
+            return Ok(auto_checkpoint_block(
+                harness_state,
+                start_chapter,
+                end_chapter,
+                "sampled_review_changed",
+                pending_manual,
+            ));
+        }
+        if let Err(error) = authoring_record_checkpoint_sampled_reviews(
+            harness_state,
+            &state_path,
+            start_chapter,
+            end_chapter,
+            &current_reviews,
+            &pending_manual,
+        ) {
+            tracing::warn!(
+                run_id,
+                step = "record_sampled_reviews",
+                error = format!("{error:#}"),
+                "auto-checkpoint sampled review record failed"
+            );
+            return Ok(auto_checkpoint_block(
+                harness_state,
+                start_chapter,
+                end_chapter,
+                "record_sampled_reviews_failed",
+                pending_manual,
+            ));
         }
 
         // Any scene awaiting manual review blocks the checkpoint (partial
@@ -1306,6 +1158,10 @@ impl ToolRouter {
                 finding_counts,
                 blocked_reason: None,
                 pending_manual_scene_ids: Vec::new(),
+                sampled_review_fingerprints: current_reviews
+                    .into_iter()
+                    .map(|review| (review.scene_id, review.scene_revision_fingerprint))
+                    .collect(),
             })
         } else {
             let _ = std::fs::remove_file(&state_path);
@@ -1343,7 +1199,7 @@ impl ToolRouter {
         &self,
         run_id: &str,
         state_path: &Path,
-        harness_state: &HarnessState,
+        harness_state: &mut HarnessState,
         start_chapter: i32,
         end_chapter: i32,
     ) -> anyhow::Result<()> {
@@ -1352,13 +1208,27 @@ impl ToolRouter {
             ReaderSimConcernEntry, ReaderSimHistoryEntry, ReaderSimNotesArtifact,
         };
 
-        let artifacts_root = authoring_artifacts_root(state_path, harness_state);
-        let artifact_store = ArtifactStore::new(artifacts_root);
-
-        // Load (or start) the run's rolling reader-sim notes artifact.
-        let mut notes_artifact = artifact_store
-            .load_json::<ReaderSimNotesArtifact>(READER_SIM_NOTES_PATH)
-            .unwrap_or_default();
+        let artifact_store = ArtifactStore::for_state(state_path, harness_state);
+        let previous_notes_path = harness_state
+            .checkpoint_history
+            .iter()
+            .rev()
+            .filter_map(|checkpoint| checkpoint.report_artifact_path.as_deref())
+            .filter_map(|path| {
+                artifact_store
+                    .load_json::<CheckpointReportArtifact>(path)
+                    .ok()
+            })
+            .find_map(|report| report.reader_sim.map(|reader| reader.notes_artifact_path));
+        let (notes_path, mut notes_artifact) = previous_notes_path
+            .as_deref()
+            .and_then(|path| {
+                artifact_store
+                    .load_reader_notes(path)
+                    .ok()
+                    .map(|notes| (path, notes))
+            })
+            .unwrap_or_else(|| (READER_SIM_NOTES_PATH, ReaderSimNotesArtifact::default()));
 
         let mut report_chapters: Vec<CheckpointReaderSimChapter> = Vec::new();
 
@@ -1399,13 +1269,14 @@ impl ToolRouter {
                 notes_artifact.notes = outcome.notes.clone();
                 notes_artifact.updated_through_chapter = chapter_number;
             }
+            let range = format!("{chapter_number}..{chapter_number}");
+            notes_artifact.history.retain(|entry| entry.range != range);
             notes_artifact.history.push(ReaderSimHistoryEntry {
-                range: format!("{chapter_number}..{chapter_number}"),
+                range,
                 engagement: outcome.engagement.clone(),
                 concerns_count,
             });
-            // Persist the rolling artifact each chapter (crash-safe memory).
-            artifact_store.save_json(READER_SIM_NOTES_PATH, &notes_artifact)?;
+            artifact_store.save_json(notes_path, &notes_artifact)?;
 
             report_chapters.push(CheckpointReaderSimChapter {
                 memory: Some(read.memory),
@@ -1433,32 +1304,17 @@ impl ToolRouter {
         }
 
         // Fold the section into the checkpoint report (additive; report-only).
-        let report_path =
-            checkpoint_report_path(harness_state, state_path, start_chapter, end_chapter)?;
-        let raw_report = std::fs::read_to_string(&report_path).with_context(|| {
-            format!(
-                "failed to read checkpoint report artifact {}",
-                report_path.display()
-            )
-        })?;
-        let mut report: CheckpointReportArtifact =
-            serde_json::from_str(&raw_report).with_context(|| {
-                format!(
-                    "failed to parse checkpoint report artifact {}",
-                    report_path.display()
-                )
-            })?;
+        let relative = checkpoint_report_relative(harness_state, start_chapter, end_chapter)?;
+        let mut report: CheckpointReportArtifact = artifact_store.load_json(relative)?;
+        let notes_artifact_path = artifact_store
+            .published_path(notes_path)
+            .context("reader notes were not published")?;
         report.reader_sim = Some(CheckpointReaderSimSection {
             chapters: report_chapters,
-            notes_artifact_path: READER_SIM_NOTES_PATH.to_string(),
+            notes_artifact_path,
         });
-        let report_json = serde_json::to_string_pretty(&report)?;
-        std::fs::write(&report_path, report_json).with_context(|| {
-            format!(
-                "failed to update checkpoint report artifact {}",
-                report_path.display()
-            )
-        })?;
+        artifact_store.save_json(relative, &report)?;
+        harness_state.adopt_artifact_generations(&artifact_store);
 
         Ok(())
     }

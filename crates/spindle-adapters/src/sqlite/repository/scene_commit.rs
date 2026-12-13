@@ -1,4 +1,5 @@
 use super::*;
+use spindle_core::models::CommitSceneOutput;
 
 /// In-transaction write helpers backing the atomic `commit_scene` boundary.
 ///
@@ -73,9 +74,8 @@ impl CanonTransaction<'_> {
             .ok_or_else(|| anyhow!("chapter {book_number}.{chapter_number} not found for project"))
     }
 
-    /// Current persisted scene version: the highest historical version number,
-    /// or 1 for a scene that has never been superseded. Matches the value
-    /// `prepare_scene` reports as `scene_version`.
+    /// The current revision follows the highest archived revision. A new scene
+    /// starts at 1, matching the version reported by `prepare_scene`.
     pub fn current_scene_version_in_tx(&self, scene_id: &str) -> Result<i32> {
         let latest: i64 = self.raw_tx().query_row(
             "SELECT COALESCE(MAX(version_number), 0) FROM scene_version WHERE scene_id = ?1",
@@ -85,9 +85,8 @@ impl CanonTransaction<'_> {
         Ok((latest as i32 + 1).max(1))
     }
 
-    /// Create or update a scene and its version snapshot inside the caller's
-    /// transaction. Mirrors `Repository::persist_scene` but does not open a
-    /// second connection, so the prose commits with the rest of the commit unit.
+    /// Create or update a committed scene and invalidate its layered memory in
+    /// the caller's transaction, alongside the rest of the canon package.
     pub fn persist_scene_in_tx(
         &self,
         project_id: &str,
@@ -96,6 +95,184 @@ impl CanonTransaction<'_> {
         receipt_claim: Option<(&str, &str)>,
         draft_origin: Option<&str>,
     ) -> Result<(Scene, bool)> {
+        self.persist_committed_scene_in_tx(
+            project_id,
+            branch_id,
+            input,
+            receipt_claim,
+            draft_origin,
+            true,
+        )
+    }
+
+    /// A composite operation can change continuity without rewriting the draft.
+    pub(in crate::sqlite) fn persist_composite_scene_in_tx(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        input: &SaveSceneDraftInput,
+        receipt_claim: Option<(&str, &str)>,
+        draft_origin: Option<&str>,
+    ) -> Result<(Scene, bool)> {
+        self.persist_committed_scene_in_tx(
+            project_id,
+            branch_id,
+            input,
+            receipt_claim,
+            draft_origin,
+            false,
+        )
+    }
+
+    fn persist_committed_scene_in_tx(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        input: &SaveSceneDraftInput,
+        receipt_claim: Option<(&str, &str)>,
+        draft_origin: Option<&str>,
+        touch_unchanged: bool,
+    ) -> Result<(Scene, bool)> {
+        let existing = self.find_scene_by_natural_key_in_tx(
+            project_id,
+            branch_id,
+            input.book_number,
+            input.chapter_number,
+            input.scene_order,
+        )?;
+        let (scene, created, changed) = self.persist_scene_row_in_tx(
+            project_id,
+            branch_id,
+            input,
+            existing.as_ref(),
+            receipt_claim,
+            draft_origin,
+            touch_unchanged,
+        )?;
+        if created || changed {
+            super::memory::invalidate_layered_memory_for_scene_in_conn(
+                self.raw_tx(),
+                project_id,
+                branch_id,
+                &scene.id,
+                if created {
+                    "scene_create"
+                } else {
+                    "scene_edit"
+                },
+            )?;
+        }
+        Ok((scene, created))
+    }
+
+    /// Save a draft and capture its actual prior row for the post-commit style
+    /// signal. The draft caller invalidates derived memory after committing.
+    pub(crate) fn persist_draft_in_tx(
+        &self,
+        branch_id: &str,
+        input: &SaveSceneDraftInput,
+        receipt_claim: Option<(&str, &str)>,
+        draft_origin: Option<&str>,
+    ) -> Result<(Scene, bool, Option<Scene>)> {
+        let project_id = &input.project_id;
+        super::canon_events::check_branch_in_project(self.raw_tx(), project_id, branch_id)?;
+        let prior = self.find_scene_by_natural_key_in_tx(
+            project_id,
+            branch_id,
+            input.book_number,
+            input.chapter_number,
+            input.scene_order,
+        )?;
+        if let Some(authoring_draft) = &self.authoring_draft {
+            authoring_draft.verify_kept_manuscript(
+                self.raw_tx(),
+                prior.as_ref(),
+                &input.full_text,
+            )?;
+            authoring_draft.prepare_in_tx(self.raw_tx())?;
+        }
+        // A changed human draft becomes operator prose even with style learning
+        // disabled. A metadata-only save retains the prior prose's provenance.
+        let origin = draft_origin.or_else(|| {
+            prior
+                .as_ref()
+                .is_none_or(|scene| scene.full_text != input.full_text)
+                .then_some("operator")
+        });
+        let (scene, created, _) = self.persist_scene_row_in_tx(
+            project_id,
+            branch_id,
+            input,
+            prior.as_ref(),
+            receipt_claim,
+            origin,
+            true,
+        )?;
+        if let Some(authoring_draft) = &self.authoring_draft {
+            authoring_draft.bind_in_tx(self.raw_tx(), &scene.id)?;
+        }
+        Ok((scene, created, prior))
+    }
+
+    /// Update a target the caller loaded and validated in this transaction.
+    /// Reuse draft history and review handling with the exact scene row.
+    pub(crate) fn update_existing_draft_in_tx(
+        &self,
+        existing: &Scene,
+        revised_text: String,
+        content_rating: spindle_core::models::ContentRating,
+        draft_origin: &str,
+    ) -> Result<Scene> {
+        super::canon_events::check_branch_in_project(
+            self.raw_tx(),
+            &existing.project_id,
+            &existing.branch_id,
+        )?;
+        let chapter_id = self.chapter_id_in_tx(
+            &existing.project_id,
+            existing.book_number,
+            existing.chapter_number,
+        )?;
+        anyhow::ensure!(
+            chapter_id == existing.chapter_id,
+            "chapter_id {} does not match the scene's placement",
+            existing.chapter_id,
+        );
+        let input = SaveSceneDraftInput {
+            project_id: existing.project_id.clone(),
+            book_number: existing.book_number,
+            chapter_number: existing.chapter_number,
+            scene_order: existing.scene_order,
+            full_text: revised_text,
+            summary: existing.summary.clone(),
+            content_rating,
+            tone: existing.tone.clone(),
+            location_id: existing.location_id.clone(),
+            ..Default::default()
+        };
+        let (scene, _, _) = self.persist_scene_row_in_tx(
+            &existing.project_id,
+            &existing.branch_id,
+            &input,
+            Some(existing),
+            None,
+            Some(draft_origin),
+            true,
+        )?;
+        Ok(scene)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_scene_row_in_tx(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        input: &SaveSceneDraftInput,
+        existing: Option<&Scene>,
+        receipt_claim: Option<(&str, &str)>,
+        draft_origin: Option<&str>,
+        touch_unchanged: bool,
+    ) -> Result<(Scene, bool, bool)> {
         if input.book_number < 0 {
             anyhow::bail!(
                 "book_number must be non-negative (got {})",
@@ -116,108 +293,39 @@ impl CanonTransaction<'_> {
                 crate::format::SCENE_RADIX
             );
         }
-        // An in-run commit must honor the same stale handoff-plan guard as
-        // save_scene_draft: a superseded handoff may not commit stale prose.
-        super::authoring::check_active_run_scene_handoff_plan_revision_in_conn(
-            self.raw_tx(),
-            project_id,
-            branch_id,
-            input.book_number,
-            input.chapter_number,
-            input.scene_order,
-        )?;
+        if let Some(draft) = &self.authoring_draft {
+            draft
+                .target
+                .validate_save_input(project_id, branch_id, input)?;
+            self.validate_run_target_in_tx(&draft.target)?;
+            draft.target.verify_replacement_source(self.raw_tx())?;
+        } else {
+            // An ordinary commit without a run ID still honors active handoffs
+            // at its manuscript placement.
+            super::authoring::check_active_run_scene_handoff_plan_revision_in_conn(
+                self.raw_tx(),
+                project_id,
+                branch_id,
+                input.book_number,
+                input.chapter_number,
+                input.scene_order,
+            )?;
+        }
         let book_id = self.book_id_in_tx(project_id, input.book_number)?;
         let chapter_id =
             self.chapter_id_in_tx(project_id, input.book_number, input.chapter_number)?;
-        let content_rating = input.content_rating.as_db_str();
-        let now = timestamp_to_micros(chrono::Utc::now());
-        let existing = self.find_scene_by_natural_key_in_tx(
-            project_id,
-            branch_id,
-            input.book_number,
-            input.chapter_number,
-            input.scene_order,
-        )?;
+        if let Some((receipt_id, scene_key)) = receipt_claim {
+            claim_generation_receipt_in_tx(self.raw_tx(), receipt_id, scene_key)?;
+        }
 
         if let Some(existing) = existing {
-            let scene_changed = existing.full_text != input.full_text
-                || existing.summary != input.summary
-                || existing.content_rating != content_rating
-                || existing.tone != input.tone;
-            if let Some((receipt_id, scene_key)) = receipt_claim {
-                claim_generation_receipt_in_tx(self.raw_tx(), receipt_id, scene_key)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-            }
-            if scene_changed {
-                let latest: i64 = self.raw_tx().query_row(
-                    "SELECT COALESCE(MAX(version_number), 0) FROM scene_version WHERE scene_id = ?1",
-                    [&existing.id],
-                    |r| r.get(0),
-                )?;
-                let version_id = mint_id_local("scene_version");
-                self.raw_tx().execute(
-                    "INSERT INTO scene_version (id, project_id, branch_id, scene_id, \
-                     version_number, book_number, chapter_number, scene_order, \
-                     full_text, summary, content_rating, tone, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    rusqlite::params![
-                        &version_id,
-                        project_id,
-                        branch_id,
-                        &existing.id,
-                        latest + 1,
-                        existing.book_number,
-                        existing.chapter_number,
-                        existing.scene_order,
-                        &existing.full_text,
-                        &existing.summary,
-                        &existing.content_rating,
-                        &existing.tone,
-                        now,
-                    ],
-                )?;
-            }
-            self.raw_tx().execute(
-                "UPDATE scene SET full_text = ?1, summary = ?2, content_rating = ?3, \
-                 tone = ?4, location_id = COALESCE(?5, location_id), \
-                 draft_origin = COALESCE(?6, draft_origin), updated_at = ?7 WHERE id = ?8",
-                rusqlite::params![
-                    &input.full_text,
-                    &input.summary,
-                    content_rating,
-                    &input.tone,
-                    &input.location_id,
-                    draft_origin,
-                    now,
-                    &existing.id,
-                ],
-            )?;
-            if scene_changed {
-                self.raw_tx().execute(
-                    "UPDATE validator_finding SET resolved_at = ?1 \
-                     WHERE scene_id = ?2 AND branch_id = ?3 AND resolved_at IS NULL",
-                    rusqlite::params![now, &existing.id, branch_id],
-                )?;
-                self.raw_tx().execute(
-                    "UPDATE dual_persona_review SET status = 'stale', updated_at = ?1 \
-                     WHERE branch_id = ?2 AND scene_id = ?3",
-                    rusqlite::params![now, branch_id, &existing.id],
-                )?;
-                super::memory::invalidate_layered_memory_for_scene_in_conn(
-                    self.raw_tx(),
-                    project_id,
-                    branch_id,
-                    &existing.id,
-                    "scene_edit",
-                )?;
-            }
-            Ok((self.get_scene_in_tx(&existing.id)?, false))
+            let (scene, revised) =
+                self.write_existing_scene_in_tx(existing, input, draft_origin, touch_unchanged)?;
+            Ok((scene, false, revised))
         } else {
             let scene_id = mint_id("scene");
-            if let Some((receipt_id, scene_key)) = receipt_claim {
-                claim_generation_receipt_in_tx(self.raw_tx(), receipt_id, scene_key)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-            }
+            let content_rating = input.content_rating.as_db_str();
+            let now = timestamp_to_micros(chrono::Utc::now());
             self.raw_tx().execute(
                 "INSERT INTO scene (id, project_id, branch_id, book_id, chapter_id, \
                  book_number, chapter_number, scene_order, full_text, summary, \
@@ -241,15 +349,149 @@ impl CanonTransaction<'_> {
                     now,
                 ],
             )?;
-            super::memory::invalidate_layered_memory_for_scene_in_conn(
-                self.raw_tx(),
-                project_id,
-                branch_id,
-                &scene_id,
-                "scene_create",
-            )?;
-            Ok((self.get_scene_in_tx(&scene_id)?, true))
+            Ok((self.get_scene_in_tx(&scene_id)?, true, true))
         }
+    }
+
+    /// Replace an existing target's draft and report whether it gained a revision.
+    /// A merge leaves the target's provenance in place and skips identical drafts.
+    pub(super) fn replace_existing_scene_in_tx(
+        &self,
+        prior: &Scene,
+        next: &SaveSceneDraftInput,
+    ) -> Result<(Scene, bool)> {
+        self.write_existing_scene_in_tx(prior, next, None, false)
+    }
+
+    fn write_existing_scene_in_tx(
+        &self,
+        prior: &Scene,
+        next: &SaveSceneDraftInput,
+        draft_origin: Option<&str>,
+        touch_unchanged: bool,
+    ) -> Result<(Scene, bool)> {
+        let content_rating = next.content_rating.as_db_str();
+        let replacing = self
+            .authoring_draft
+            .as_ref()
+            .is_some_and(|draft| draft.target.replacement_for_revision.is_some());
+        let revised = replacing
+            || prior.full_text != next.full_text
+            || prior.summary != next.summary
+            || prior.content_rating != content_rating
+            || prior.tone != next.tone;
+        let location_id = next.location_id.as_ref().or(prior.location_id.as_ref());
+        let origin = draft_origin.or(prior.draft_origin.as_deref());
+        if !revised
+            && !touch_unchanged
+            && location_id == prior.location_id.as_ref()
+            && origin == prior.draft_origin.as_deref()
+        {
+            return Ok((prior.clone(), false));
+        }
+
+        let now = timestamp_to_micros(chrono::Utc::now());
+        if revised {
+            self.archive_scene_revision_in_tx(prior, now)?;
+        }
+        let updated = self.raw_tx().execute(
+            "UPDATE scene SET full_text = ?1, summary = ?2, content_rating = ?3, \
+             tone = ?4, location_id = ?5, draft_origin = ?6, updated_at = ?7 WHERE id = ?8",
+            rusqlite::params![
+                &next.full_text,
+                &next.summary,
+                content_rating,
+                &next.tone,
+                location_id,
+                origin,
+                now,
+                &prior.id,
+            ],
+        )?;
+        let scene = self.get_scene_in_tx(&prior.id)?;
+        anyhow::ensure!(
+            updated == 1
+                && scene.full_text == next.full_text
+                && scene.summary == next.summary
+                && scene.content_rating == content_rating
+                && scene.tone == next.tone
+                && scene.location_id.as_ref() == location_id
+                && scene.draft_origin.as_deref() == origin,
+            "could not verify replaced scene {}",
+            prior.id,
+        );
+        if revised {
+            self.raw_tx().execute(
+                "UPDATE validator_finding SET resolved_at = ?1 \
+                 WHERE scene_id = ?2 AND branch_id = ?3 AND resolved_at IS NULL",
+                rusqlite::params![now, &prior.id, &prior.branch_id],
+            )?;
+            self.raw_tx().execute(
+                "UPDATE dual_persona_review SET status = 'stale', updated_at = ?1 \
+                 WHERE branch_id = ?2 AND scene_id = ?3",
+                rusqlite::params![now, &prior.branch_id, &prior.id],
+            )?;
+            let invalidated: bool = self.raw_tx().query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM validator_finding
+                   WHERE branch_id = ?1 AND scene_id = ?2 AND resolved_at IS NULL)
+                 AND NOT EXISTS (SELECT 1 FROM dual_persona_review
+                   WHERE branch_id = ?1 AND scene_id = ?2 AND status != 'stale')",
+                rusqlite::params![&prior.branch_id, &prior.id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                invalidated,
+                "could not verify scene review invalidation for {}",
+                prior.id,
+            );
+        }
+        Ok((scene, revised))
+    }
+
+    fn archive_scene_revision_in_tx(&self, prior: &Scene, now: i64) -> Result<()> {
+        let version_number: i64 = self.raw_tx().query_row(
+            "SELECT COALESCE(MAX(version_number), 0) + 1 FROM scene_version WHERE scene_id = ?1",
+            [&prior.id],
+            |r| r.get(0),
+        )?;
+        let id = mint_id_local("scene_version");
+        let values = rusqlite::params![
+            &id,
+            &prior.project_id,
+            &prior.branch_id,
+            &prior.id,
+            version_number,
+            prior.book_number,
+            prior.chapter_number,
+            prior.scene_order,
+            &prior.full_text,
+            &prior.summary,
+            &prior.content_rating,
+            &prior.tone,
+            now,
+        ];
+        let inserted = self.raw_tx().execute(
+            "INSERT INTO scene_version (id, project_id, branch_id, scene_id, \
+             version_number, book_number, chapter_number, scene_order, \
+             full_text, summary, content_rating, tone, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            values,
+        )?;
+        let archived: bool = self.raw_tx().query_row(
+            "SELECT EXISTS(SELECT 1 FROM scene_version
+             WHERE id = ?1 AND project_id = ?2 AND branch_id = ?3 AND scene_id = ?4
+               AND version_number = ?5 AND book_number = ?6 AND chapter_number = ?7
+               AND scene_order = ?8 AND full_text = ?9 AND summary = ?10
+               AND content_rating = ?11 AND tone IS ?12 AND created_at = ?13)",
+            values,
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            inserted == 1 && archived,
+            "could not verify archived scene_version for {}",
+            prior.id,
+        );
+        Ok(())
     }
 
     /// Replace a scene's beat annotation inside the caller's transaction.
@@ -586,20 +828,48 @@ impl CanonTransaction<'_> {
         Ok(id)
     }
 
+    /// Record the latest composite handoff independently of the manuscript.
+    pub(in crate::sqlite) fn record_scene_commit_handoff_in_tx(
+        &self,
+        scene_id: &str,
+        operation_id: &str,
+        run_id: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.raw_tx();
+        if let Some(run_id) = run_id {
+            let recorded = conn.execute(
+                "INSERT INTO scene_commit_handoff (scene_id, operation_id, run_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(scene_id) DO UPDATE SET operation_id = excluded.operation_id, run_id = excluded.run_id",
+                rusqlite::params![scene_id, operation_id, run_id],
+            )?;
+            anyhow::ensure!(
+                recorded == 1,
+                "could not record the composite scene handoff"
+            );
+        } else {
+            conn.execute(
+                "DELETE FROM scene_commit_handoff WHERE scene_id = ?1",
+                [scene_id],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Load a stored idempotency receipt for this key, if any.
     pub fn find_scene_commit_receipt_in_tx(
         &self,
         idempotency_key: &str,
     ) -> Result<Option<(String, String)>> {
         Ok(self
-            .raw_tx()
-            .query_row(
-                "SELECT payload_hash, receipt_json FROM scene_commit_receipt \
-                 WHERE idempotency_key = ?1",
-                [idempotency_key],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional_inner()?)
+            .stored_scene_commit_in_tx(idempotency_key)?
+            .map(StoredSceneCommit::raw))
+    }
+
+    pub(in crate::sqlite) fn stored_scene_commit_in_tx(
+        &self,
+        key: &str,
+    ) -> Result<Option<StoredSceneCommit>> {
+        Ok(StoredSceneCommit::load(self.raw_tx(), key)?)
     }
 
     /// Store the idempotency receipt in the same transaction as the commit.
@@ -635,23 +905,127 @@ impl CanonTransaction<'_> {
     }
 }
 
+pub(in crate::sqlite) struct StoredSceneCommit {
+    pub operation_id: String,
+    pub project_id: String,
+    pub branch_id: String,
+    pub scene_id: String,
+    pub payload_hash: String,
+    pub receipt_json: String,
+}
+
+impl StoredSceneCommit {
+    fn load(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<Self>> {
+        conn.query_row(
+            "SELECT operation_id, project_id, branch_id, scene_id, payload_hash, receipt_json
+             FROM scene_commit_receipt WHERE idempotency_key = ?1",
+            [key],
+            |r| {
+                Ok(Self {
+                    operation_id: r.get(0)?,
+                    project_id: r.get(1)?,
+                    branch_id: r.get(2)?,
+                    scene_id: r.get(3)?,
+                    payload_hash: r.get(4)?,
+                    receipt_json: r.get(5)?,
+                })
+            },
+        )
+        .optional_inner()
+    }
+
+    fn raw(self) -> (String, String) {
+        (self.payload_hash, self.receipt_json)
+    }
+}
+
 impl Repository {
+    /// Advance a run for the exact live composite handoff. An obsolete
+    /// receipt remains readable after the handoff is replaced or lost.
+    pub async fn advance_run_for_scene_commit(
+        &self,
+        run_id: &str,
+        output: &CommitSceneOutput,
+    ) -> Result<()> {
+        let Some(cursor) = output
+            .writer_cursor
+            .clone()
+            .filter(|cursor| cursor.scene_id == output.scene_id)
+        else {
+            return Ok(());
+        };
+        let run_id = run_id.to_owned();
+        let branch_id = output.branch_id.clone();
+        let operation_id = output.operation_id.clone();
+        self.with_transaction(move |tx| {
+            let conn = tx.raw_tx();
+            // Check the exact handoff in the transaction that advances the
+            // run, including when a rewind left the manuscript unchanged.
+            let advanced = conn.execute(
+                "UPDATE authoring_run_scene AS slot
+                 SET phase = 'beats_annotated',
+                     blocked_reason = CASE WHEN slot.phase = 'beats_annotated' THEN slot.blocked_reason END,
+                     scene_id = ?4
+                 WHERE slot.authoring_run_id = ?1 AND slot.chapter_number = ?2 AND slot.scene_order = ?3
+                   AND slot.replacement_for_revision IS NULL
+                   AND (slot.scene_id IS NULL OR slot.scene_id = ?4)
+                   AND (slot.phase != 'beats_annotated' OR slot.scene_id IS NULL)
+                   AND EXISTS (
+                       SELECT 1 FROM authoring_run r
+                       JOIN scene s ON s.id = ?4 AND s.project_id = r.project_id
+                         AND s.branch_id = r.active_branch_id AND s.book_number = r.book_number
+                         AND s.chapter_number = ?2 AND s.scene_order = ?3
+                       JOIN scene_commit_handoff handoff ON handoff.scene_id = s.id
+                       WHERE r.id = slot.authoring_run_id AND r.status IN ('active', 'blocked')
+                         AND r.active_branch_id = ?5 AND r.book_number = ?6
+                         AND handoff.operation_id = ?7 AND handoff.run_id = r.id
+                   )",
+                rusqlite::params![
+                    run_id, cursor.chapter_number, cursor.scene_order, cursor.scene_id,
+                    branch_id, cursor.book_number, operation_id,
+                ],
+            )?;
+            if advanced == 0 {
+                return Ok(());
+            }
+
+            let chapter_written = conn.execute(
+                "UPDATE authoring_run_chapter
+                 SET status = CASE WHEN summary_saved THEN 'complete' ELSE 'in_progress' END
+                 WHERE authoring_run_id = ?1 AND chapter_number = ?2",
+                rusqlite::params![run_id, cursor.chapter_number],
+            )?;
+            let run_written = conn.execute(
+                "UPDATE authoring_run SET updated_at = MAX(updated_at + 1, ?2) WHERE id = ?1",
+                rusqlite::params![run_id, timestamp_to_micros(chrono::Utc::now())],
+            )?;
+            anyhow::ensure!(
+                chapter_written == 1 && run_written == 1,
+                "could not finalize the authoring run after its scene commit"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    pub(in crate::sqlite) async fn stored_scene_commit(
+        &self,
+        key: &str,
+    ) -> Result<Option<StoredSceneCommit>> {
+        let key = key.to_owned();
+        self.pool()
+            .read(move |conn| StoredSceneCommit::load(conn, &key))
+            .await
+    }
+
     /// Read a persisted `commit_scene` idempotency receipt by key.
     pub async fn find_scene_commit_receipt(
         &self,
         idempotency_key: &str,
     ) -> Result<Option<(String, String)>> {
-        let idempotency_key = idempotency_key.to_string();
-        self.pool()
-            .read(move |conn| {
-                conn.query_row(
-                    "SELECT payload_hash, receipt_json FROM scene_commit_receipt \
-                     WHERE idempotency_key = ?1",
-                    [&idempotency_key],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional_inner()
-            })
-            .await
+        Ok(self
+            .stored_scene_commit(idempotency_key)
+            .await?
+            .map(StoredSceneCommit::raw))
     }
 }

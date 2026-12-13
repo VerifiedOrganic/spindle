@@ -307,17 +307,18 @@ The save follows these rules:
 | Rating | Must equal the planned rating, or the save fails with an error such as `scene 4.1 is planned as general, but draft was saved as mature` |
 | Continuity package | At least one entry in `character_states`, `canonical_facts`, `relationship_updates`, `beats`, `continuity_notes`, or `knowledge_learned`. When a scene changes nothing durable, say so in `continuity_notes` |
 | Authorship | `assistant` for AI prose, `human` for yours. Omitted means `human` |
-| Keep the saved text | `"full_text": "_keep_existing_"` re-saves the package around the scene's current text |
+| Keep the saved text | `"full_text": "_keep_existing_"` repairs an ordinary continuity package around the scene's current text |
 | Explicit scenes | Explicit prose needs a `generation_id` from `continue_generation` on the `draft` route at rating `explicit`. One receipt covers one scene |
 | Canonical facts | `scope` is `invariant`, `evolving`, or `conditional`. An evolving fact with no `supersedes_fact_id`, `valid_from`, or `valid_until` replaces the active evolving value with the same subject and key when the scene commits |
 | Research links | `research_source_ids`, `research_note_ids`, `research_claim_ids`, and the research context fields tie the scene to the research it used |
 | Run state | The save is refused while the run is `completed` or `paused` |
+| Handoff ID | Host replacements require the current `handoff_id` from `authoring_execute_next`. An ordinary first host draft can omit the ID when the tool supplies none. |
 | Stale handoff | If the chapter plan changed after the draft step was handed out, the save fails and asks you to call `authoring_execute_next` again |
 
-Re-saving a scene in a chapter whose summary already exists deletes that
-summary (the row and the artifact), so the run rebuilds it after the scene
-commits again. The save also runs the fiction anti-slop scan and reports it in
-`save_output.anti_slop`; neither soft nor hard hits fail the save.
+Re-saving a scene removes the chapter summary from the database and detaches
+its file from the run. The old file stays available for recovery. The run rebuilds
+the summary after the scene commits again. The save reports the fiction anti-slop
+scan in `save_output.anti_slop`. Both soft and hard hits allow the save to finish.
 
 Host-written chapters can also go through `commit_scene` with the `run_id`
 set, using `full_text` or a workspace-relative `prose_path`. A live success
@@ -356,8 +357,14 @@ Creating a checkpoint does five things:
    the last chapter, without duplicates.
 4. Gathers the pacing overview, the chapter summaries, and the narrative
    promises into the report.
-5. Writes the report to `checkpoints/chapter-0001-0002.json` with both reviews
-   marked pending.
+5. Writes the report to `checkpoints/chapter-0001-0002.<digest>.json` with both
+   reviews marked pending.
+
+If checkpoint creation fails, retry `authoring_execute_next` on the same run.
+While the snapshot and report inputs match, the run reuses the staged report and
+reserved save point ID. The report follows explicit timeline references across
+branches and checks the state and contents of linked chapter files. Changes to
+these inputs start a new pair.
 
 The run is now `blocked` with `blocked_reason: "await_checkpoint_review"`, and
 `authoring_execute_next` won't advance it until the checkpoint is reviewed.
@@ -555,10 +562,25 @@ refuses:
 Error: scene 3.1 has no scene-level block and the run has no run-level block; authoring_resolve_block only advances a scene that is blocked itself or sits in a run blocked by reconcile findings
 ```
 
-`target_phase: "redraft"` sends a scene back to drafting from scratch. It needs
-no block. It clears the scene ID, the stored generation and draft diagnostics,
-and the verify state (including `revise_attempts`), and deletes the scene
-artifact. Use it after fixing an agent config that produced a bad draft.
+Use `target_phase: "redraft"` to request a fresh draft, even when the scene
+has no block. This resets the scene to pending, clears the previous verify
+results and revision attempts, and detaches the old draft and summary files.
+The files and earlier review reports remain available for recovery. The run
+will review affected chapters again.
+
+For an existing scene, Spindle keeps the scene ID and current prose until
+the replacement saves. The previous prose remains in version history.
+Call `authoring_execute_next` for the new draft. For a host replacement, the
+tool returns a `handoff_id`. Pass it with the fresh prose. Calling the tool
+again retrieves the current offer. A new redraft request or a changed draft
+plan requires a fresh offer and fresh prose. Discard replies to earlier offers.
+
+If the replacement save was interrupted, call `authoring_execute_next` on
+the same run first. It can publish a verified saved replacement without
+drafting again. The save consumes the handoff ID, including when publication
+is interrupted. Use `_keep_existing_` for ordinary continuity package repairs.
+If the manuscript has changed, review the current text before requesting another
+redraft.
 
 ### Unparseable drafts
 
@@ -574,8 +596,8 @@ of re-reading the same output.
 | `authoring_prepare_run` | Reports whether a chapter range is ready to draft | `book_number`, `start_chapter`, `end_chapter` or `chapter_count`, optional `mining_policy`, `max_revise_attempts`, `checkpoint_policy`, `replan_policy` | `ready_to_draft`, `missing_requirements`, per-chapter `details` |
 | `authoring_start_run` | Starts a run over a chapter range | `book_number`, `start_chapter`, `checkpoint_interval`, `end_chapter` or `chapter_count`, and the [run options](#run-options) | `run_id`, `status`, `message` |
 | `authoring_status` | Shows progress, the next action, and checkpoint reports | optional `run_id` | See [Status fields](#status-fields) |
-| `authoring_execute_next` | Takes exactly one step | optional `run_id`, `mode` | `executed_action`, `next_action`, `message`, `status` |
-| `authoring_save_scene_draft` | Saves a host-written scene with its continuity package | placement, `full_text`, `summary`, `content_rating`, the package fields, `authorship`, `generation_id`, research links | `scene_id`, `scene_artifact_path`, `structured_update_count`, `save_output` |
+| `authoring_execute_next` | Takes exactly one step | optional `run_id`, `mode` | `executed_action`, `next_action`, `message`, `status`, `handoff_id` when issued |
+| `authoring_save_scene_draft` | Saves a host-written scene with its continuity package | placement, `full_text`, `summary`, `content_rating`, the package fields, `authorship`, `generation_id`, research links, current `handoff_id` when offered | `scene_id`, `scene_artifact_path`, `structured_update_count`, `save_output` |
 | `authoring_record_checkpoint_audit` | Attaches a finished deep `check_consistency` result to a pending checkpoint | `start_chapter`, `end_chapter`, `deep_consistency` | `run_id`, `status`, `message` |
 | `authoring_review_checkpoint` | Marks a checkpoint reviewed and stores its directives | `start_chapter`, `end_chapter`, `directives` | `run_id`, `status`, `message` |
 | `authoring_resolve_block` | Advances a blocked scene one phase, or resets it with `redraft` | `chapter_number`, `scene_order`, `target_phase` | `run_id`, `status`, `message` |
@@ -637,10 +659,24 @@ Verify runs 16 scene-scoped checks with no model call: `retcon_reachability`,
 `style_compliance`, and `anti_slop`. A finding at `warning` or `error` sends the
 scene to a bounded `revise scene (attempt N)` step:
 
-| Mode | Revision |
-|---|---|
-| `hybrid` | `authoring_execute_next` returns `Host revision required for scene C.S (revision attempt N)` with up to 12 findings. Your client revises and saves again with `authoring_save_scene_draft`, which resets the verify state and counts the attempt |
-| `agent` | The same `draft` route that drafted the scene gets a revision directive of up to 12 lines. Anti-slop findings add a rewrite-from-beats instruction, capped at one or two passes |
+| Scene rating | Mode on this call | Who revises |
+|---|---|---|
+| General, Teen or Mature | `hybrid` or omitted | Spindle returns `Host revision required for scene C.S (revision attempt N)` with up to 12 findings. Revise and save again with `authoring_save_scene_draft`. This counts the attempt and resets verification. |
+| Explicit | Any | Spindle sends the revision to the `draft` route cleared for Explicit scenes. If coverage is missing, configure the route and retry `authoring_execute_next`. |
+| General, Teen or Mature | `agent` | Spindle sends the revision to the `draft` route for that rating. |
+
+A routed revision uses up to 12 lines of findings. Anti-slop findings add a
+rewrite-from-beats instruction. The same revision limit applies to both modes.
+
+If an accepted routed revision replaces a competing host handoff, Spindle
+retires that handoff when it publishes the revision. A later host handoff for
+that scene includes a `handoff_id`. Regenerate the draft against the new
+handoff and pass its ID to `authoring_save_scene_draft`. You can ask for the
+same current handoff again to retrieve its ID. Saving the manuscript consumes
+the ID. The run waits for that save to publish its continuity package before
+it can issue another handoff for the scene. If publication is interrupted,
+resubmit the verified package with `full_text: "_keep_existing_"` to keep the
+saved prose and finish the same revision attempt.
 
 The loop always ends. If a re-verify finds the same findings, the scene is
 parked as `parked_findings` with the detail "unchanged after revision" instead
@@ -720,7 +756,7 @@ retreads chapter 12" becomes visible.
 | Unread chapters | Earlier chapters the reader never read are flagged as unknown |
 | Caching | A chapter whose source hasn't changed reuses its earlier read |
 | Rating boundary | Open questions surface as active threads in later scene context. From an explicit chapter into a lower-rated one, only `safe_open_questions`, filtered to non-explicit questions, cross over |
-| Run notes | `reader-sim-notes.json` holds `updated_through_chapter`, the current `notes`, and a `history` entry per chapter (`range`, `engagement`, `concerns_count`) |
+| Run notes | The generation selected by `notes_artifact_path` holds `updated_through_chapter`, the current `notes`, and a `history` entry per chapter (`range`, `engagement`, `concerns_count`) |
 | Report | The checkpoint report's `reader_sim` section lists each chapter's `engagement`, `concerns` (severity `info` or `warning`), `skipped_reason`, and memory trace, plus `notes_artifact_path` |
 
 Reader simulation informs; it never gates. A chapter the route can't serve, or
@@ -886,19 +922,37 @@ The same intent picks the Target Reader genre lenses in
 | `authoring_checkpoint` | Checkpoint ranges, status, auto verdicts, report paths |
 | `authoring_run_event` | The append-only run journal |
 
-Artifacts are written under `.spindle/artifacts/` in the book workspace, and
-checkpoint save points under `.spindle/save-points/`:
+Each new run stores its files under `.spindle/artifacts/authoring-runs-v1/<run-directory>/`.
+Checkpoint save points are under `.spindle/save-points/`. Scene, summary and
+report paths in the run are relative to its artifact directory. The filenames
+include the generation's digest. Checkpoint reports also link the reader notes
+for that generation.
 
-```text
-.spindle/artifacts/
-├── scenes/chapter-0001/scene-001.json
-├── summaries/chapter-0001.json
-├── checkpoints/chapter-0001-0002.json
-└── reader-sim-notes.json
-```
+SQLite selects a generation after the complete file is published. Read the
+current paths from `authoring_status` after an update or retry. Older generations
+remain available for recovery. Backup and restore the artifact directory with
+the database.
+
+Each draft package belongs to a particular manuscript write. If a host
+save was interrupted, check the saved prose and run status. For a redraft,
+follow [replacement recovery](#advance-or-redraft-a-scene-by-hand). For an
+ordinary host save, use `_keep_existing_` with the verified continuity package
+when Spindle requests it. A continuity retry reuses the outcome already written
+for that draft generation.
+
+If Spindle cannot identify a pending legacy save, restore the selected package
+from a matching backup and review the current manuscript before retrying.
+A receipt for the scene alone cannot establish which draft is safe to publish.
+
+Older runs can reference a shared artifact directory. An unstamped scene file
+there can have the right position and still come from another run. If Spindle
+reports ambiguous ownership, compare the manuscript and the saved continuity
+package. Use `authoring_save_scene_draft` with `_keep_existing_` and the verified
+package to rebuild the artifact from the persisted prose, or reconstruct the
+checkpoint from the manuscript. The shared files remain available for inspection.
 
 The standalone `spindle-harness` command keeps the same kind of run state in a
-state file instead. See [Harness and console](spindle-harness-usage.md).
+state file. See [Harness and console](spindle-harness-usage.md).
 
 ## Run journal and live events
 

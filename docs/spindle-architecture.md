@@ -298,7 +298,7 @@ draft, commit, annotate, and summary run:
 | --- | --- | --- |
 | `draft_mode` | `legacy_json` | `decoupled_prose` splits Pass-1 UTF-8 prose (`draft` + `## DIRECTOR'S CARD`) from Pass-2 structured extraction (`extract` \| `mine` \| `draft`). |
 | `mining_policy` | `disabled` | `propose_all` inserts a `mine canon` step between commit and annotate; each committed scene is mined into staged canon deltas (§ staging below). |
-| `max_revise_attempts` | `0` | `1` or `2` inserts a deterministic `verify scene` step after each draft; a finding ≥ `warning` sends the scene back to the same draft route (or the host, in hybrid) as a bounded `revise` before commit. |
+| `max_revise_attempts` | `0` | `1` or `2` enables deterministic verification after each draft. A finding ≥ `warning` triggers bounded revision before commit. Explicit scenes always use a cleared `draft` route. For other ratings the host revises in hybrid mode and the draft agent revises in agent mode. |
 | `checkpoint_policy` | `manual` | `auto_advisory` / `auto_strict` let the harness self-clear a checkpoint in-process on a severity threshold instead of blocking on `await_checkpoint_review`. |
 | `replan_policy` | `disabled` | `propose_all` inserts a `replan future plans` step after each chapter summary; staged plan amendments chase the outline to realized reality (§ staging below). |
 
@@ -619,6 +619,28 @@ Three enforcement surfaces:
   rating-gated through the chokepoint with honest-skip.
 - The reader-visibility rule for reader artifacts (below), which is
   deliberately stricter than the character-facing context gate.
+
+## Searching the active branch
+
+`search_bible` applies `subject_table` before ranking and returns at most
+`limit` results (default 20, maximum 100). A blank query or a zero limit
+returns no matches. Unsupported table and field combinations return an error.
+
+| Mode | Field | What is searched |
+|---|---|---|
+| `semantic` (default) | Omit | Whole indexed documents for scene, character, location, world_rule, faction, religion, economy, plot_line, term, conflict, theme, motif and narrative_promise. Coverage depends on documents present in the active generation. |
+| `exact` | Omit | FTS5 expression over scene, character, location and world_rule. |
+| `exact` | `name` | A phrase in character names and aliases, location names or world rule names. A scene has no name. |
+| `exact` | `content` | A phrase in scene prose or summary, character details, location details, or world rule description and notes. |
+| `exact` | `tags` | A complete label on world_rule, faction or religion. ASCII case is ignored. Repeated tags produce one result per record. |
+
+Text indexes use the existing FTS5 tokenizer and stemming. The deprecated
+`fuzzy` mode is an alias for `exact` and supplies no spelling correction.
+Request `format` of `markdown` to add a formatted copy of the same matches.
+`budget_tokens` keeps the highest-ranked prefix of whole matches that fits
+the serialized response, including the Markdown copy, at four characters per
+estimated token. A budget below the size of the response fields still returns
+those fields with empty values.
 
 ## Search embedding index generations
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any
 
 from continuity_recall import CONTRADICTION_TYPES, PlantedContradiction, score_manuscript
+from continuity_scoring import LEGACY, adverse, matches_position, scorer
 
 
 # ---------------------------------------------------------------------------
@@ -1784,6 +1785,10 @@ def _issue_at_plant_scene(
 ) -> bool:
     if issue.get("check_type", "") not in plant.expected_check_types:
         return False
+    if scorer.get() != LEGACY:
+        return adverse(issue) and matches_position(
+            issue, scene_id=scene_id, chapter=plant.chapter_number
+        )
     if scene_id in issue.get("entity_ids", []):
         return True
     haystack = issue.get("message", "").lower()

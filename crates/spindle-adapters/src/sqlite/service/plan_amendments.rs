@@ -64,10 +64,8 @@ impl SqliteSpindleService {
     /// 2. **Apply phase (input order).** Each `apply` reads the CURRENT chapter
     ///    plan, snapshots the full plan row JSON as `prior_state` (ADR D4),
     ///    computes the amended [`PlanChapterInput`], replays it through the
-    ///    EXISTING [`Self::plan_chapter`] service path (never a raw write), then
-    ///    increments `chapter_plan.plan_revision` (the replay resets it, so the
-    ///    increment is written back explicitly), then records the decision with
-    ///    the prior state. `promise_followup` replays through
+    ///    common chapter plan writer, which increments `chapter_plan.plan_revision`
+    ///    atomically, then records the decision with the prior state. `promise_followup` replays through
     ///    [`Self::create_narrative_promise`] and captures no prior state (it
     ///    targets a placement, not a chapter row). A `reject` records the
     ///    decision only (prior_state `None`).
@@ -496,9 +494,8 @@ impl SqliteSpindleService {
     /// EXISTING plan write path (ADR 0003 D1 — never a novel write). Returns
     /// `(applied_record_id, prior_state)`: the created promise id +
     /// no-prior-state for `promise_followup`, or `None` + the full pre-apply plan
-    /// row JSON for the chapter-targeting classes (ADR D4). After a chapter-plan
-    /// replay the caller-owned `plan_revision` is re-written incremented, because
-    /// the replay resets it.
+    /// row JSON for the chapter-targeting classes (ADR D4). The replay allocates
+    /// the new chapter plan revision before reseeding authoring runs.
     pub(super) async fn apply_plan_amendment(
         &self,
         amendment: &crate::sqlite::records::StoredPlanAmendment,
@@ -544,7 +541,7 @@ impl SqliteSpindleService {
         }
 
         // Chapter-targeting classes: read the CURRENT plan, snapshot it as
-        // prior_state, compute the amended input, replay, then bump plan_revision.
+        // prior_state, compute the amended input, and replay it as a new revision.
         let target_chapter = amendment
             .target_chapter
             .context("chapter-targeting amendment missing target_chapter")?;
@@ -552,7 +549,11 @@ impl SqliteSpindleService {
             .current_chapter_plan(&amendment.project_id, amendment.book_number, target_chapter)
             .await?;
         let prior_state = serde_json::to_string(&plan).context("snapshotting prior plan state")?;
-        let next_revision = plan.plan_revision.unwrap_or(0) + 1;
+        let revision_floor = plan
+            .plan_revision
+            .unwrap_or(0)
+            .checked_add(1)
+            .context("chapter plan revision exhausted")?;
 
         // Rebuild the plan's scenes as `(original_scene_order, PlanChapterSceneInput)`
         // so the amendment mutates the SAME shape the replay consumes while keeping
@@ -760,30 +761,23 @@ impl SqliteSpindleService {
             scenes.iter().map(|(_, s)| s.clone()).collect();
 
         // Replay through the EXISTING plan write path (never a raw write).
-        self.plan_chapter(PlanChapterInput {
-            project_id: amendment.project_id.clone(),
-            book_number: amendment.book_number,
-            chapter_number: target_chapter,
-            pov_character_id: plan.pov_character_id.clone(),
-            synopsis: synopsis.clone(),
-            target_theme_ids,
-            target_conflict_ids,
-            target_plot_line_ids,
-            scenes: replay_scenes,
-        })
-        .await?;
-
-        // The replay reset plan_revision (it is not in the plan_chapter INSERT);
-        // write the incremented value back so the ADR D4 counter survives.
-        self.repository
-            .set_chapter_plan_revision(
-                &amendment.project_id,
-                branch_id,
-                amendment.book_number,
-                target_chapter,
-                next_revision,
+        let (_, revision) = self
+            .plan_chapter_with_revision_floor(
+                PlanChapterInput {
+                    project_id: amendment.project_id.clone(),
+                    book_number: amendment.book_number,
+                    chapter_number: target_chapter,
+                    pov_character_id: plan.pov_character_id.clone(),
+                    synopsis: synopsis.clone(),
+                    target_theme_ids,
+                    target_conflict_ids,
+                    target_plot_line_ids,
+                    scenes: replay_scenes,
+                },
+                Some(revision_floor),
             )
             .await?;
+        let next_revision = revision.context("amended chapter plan has no revision")?;
 
         // Keep any active/non-completed authoring run covering this undrafted
         // chapter in sync with the amended chapter plan so reconcile_chapter_plan

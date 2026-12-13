@@ -1,6 +1,65 @@
 use super::*;
-use crate::sqlite::repository::{legacy_claim, legacy_snapshot_claim};
+use crate::format::NormalizedFact;
+use crate::sqlite::error::InvalidContinuityItem;
+use crate::sqlite::records::Character;
+use crate::sqlite::repository::{CanonTransaction, legacy_claim, legacy_snapshot_claim};
 use spindle_core::canon::*;
+
+pub(super) fn detect_scene_fact_contradictions(
+    active: &[crate::sqlite::records::CanonicalFact],
+    history: &[crate::sqlite::records::CanonicalFact],
+    pending: &[NormalizedFact],
+    project_id: &str,
+) -> Vec<crate::format::FactContradiction> {
+    // Unbounded transitions occupy their own story position, including
+    // corrections that also replace one explicitly named historical row.
+    let evolving_keys: std::collections::BTreeSet<_> = pending
+        .iter()
+        .filter(|entry| {
+            entry.scope == spindle_core::models::CanonicalFactScope::Evolving
+                && entry.valid_from.is_none()
+                && entry.valid_until.is_none()
+        })
+        .map(|entry| {
+            crate::format::canonical_fact_identity(
+                &entry.subject_table,
+                entry.subject_id.as_deref(),
+                &entry.predicate,
+                Some(project_id),
+            )
+        })
+        .collect();
+    let mut candidates: Vec<_> = active
+        .iter()
+        .filter(|fact| {
+            !crate::sqlite::repository::is_unbounded_evolving_fact(fact)
+                || !evolving_keys.contains(&crate::format::canonical_fact_identity(
+                    &fact.subject_table,
+                    fact.subject_id.as_deref(),
+                    &fact.predicate,
+                    Some(project_id),
+                ))
+        })
+        .map(crate::format::continuity_candidate_from_canonical_fact)
+        .collect();
+    candidates.extend(
+        history
+            .iter()
+            .map(crate::format::continuity_candidate_from_evolution_history),
+    );
+    candidates.extend(
+        pending
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| entry.candidate(Some(project_id), format!("(pending fact {idx})"))),
+    );
+    crate::format::detect_continuity_fact_contradictions(&candidates)
+}
+
+fn continuity_character(tx: &CanonTransaction<'_>, id: &str) -> Result<Character> {
+    tx.find_character(id)?
+        .ok_or_else(|| InvalidContinuityItem::CharacterNotFound(id.to_owned()).into())
+}
 
 impl SqliteSpindleService {
     /// Commit a bundle of scene-aligned canon mutations (character states,
@@ -12,9 +71,8 @@ impl SqliteSpindleService {
     ///   wrapper over `spindle_core::world_rules::scan_prose_for_world_rules`).
     ///   `Likely`-severity hits block the commit unless
     ///   `accept_world_rule_risks=true`.
-    /// - Per-character and per-fact failures are aggregated into the
-    ///   response (not bailed) — matches the reference's structured-error
-    ///   contract so MCP callers can surface partial successes.
+    /// - Invalid character, fact and relationship items fail the package.
+    ///   SQLite rolls back the transaction, and the caller can repair the package.
     /// - When any character state succeeded, we run a branch-wide
     ///   `resolve_validator_findings_for_validator("voice_drift")` instead
     ///   of the SurrealDB `voice_profile_affected_scene_ids` fan-out
@@ -29,6 +87,81 @@ impl SqliteSpindleService {
     pub async fn commit_scene_changes(
         &self,
         input: spindle_core::models::CommitSceneChangesInput,
+    ) -> Result<spindle_core::models::CommitSceneChangesOutput> {
+        self.commit_scene_changes_inner(input, None, Vec::new(), async {})
+            .await
+    }
+
+    pub async fn commit_authoring_scene_changes(
+        &self,
+        input: spindle_core::models::CommitSceneChangesInput,
+        guard: crate::sqlite::repository::AuthoringArtifactGuard,
+    ) -> Result<spindle_core::models::CommitSceneChangesOutput> {
+        self.commit_authoring_scene_changes_with_preserved_relationships(input, guard, Vec::new())
+            .await
+    }
+
+    pub async fn commit_authoring_scene_changes_with_preserved_relationships(
+        &self,
+        input: spindle_core::models::CommitSceneChangesInput,
+        guard: crate::sqlite::repository::AuthoringArtifactGuard,
+        preserved_relationship_pairs: Vec<(String, String)>,
+    ) -> Result<spindle_core::models::CommitSceneChangesOutput> {
+        self.commit_authoring_scene_changes_with_hook(
+            input,
+            guard,
+            preserved_relationship_pairs,
+            async {},
+        )
+        .await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn commit_authoring_scene_changes_after_resolution(
+        &self,
+        input: spindle_core::models::CommitSceneChangesInput,
+        guard: crate::sqlite::repository::AuthoringArtifactGuard,
+        after_branch_resolution: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<spindle_core::models::CommitSceneChangesOutput> {
+        self.commit_authoring_scene_changes_with_hook(
+            input,
+            guard,
+            Vec::new(),
+            after_branch_resolution,
+        )
+        .await
+    }
+
+    async fn commit_authoring_scene_changes_with_hook(
+        &self,
+        input: spindle_core::models::CommitSceneChangesInput,
+        guard: crate::sqlite::repository::AuthoringArtifactGuard,
+        preserved_relationship_pairs: Vec<(String, String)>,
+        after_branch_resolution: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<spindle_core::models::CommitSceneChangesOutput> {
+        anyhow::ensure!(
+            input.scene_id == guard.scene_id && input.project_id == guard.target.project_id,
+            "continuity request does not match the selected authoring scene"
+        );
+        let _receipt_lock = self
+            .repository
+            .lock_authoring_continuity_receipt(&guard)
+            .await?;
+        self.commit_scene_changes_inner(
+            input,
+            Some(guard),
+            preserved_relationship_pairs,
+            after_branch_resolution,
+        )
+        .await
+    }
+
+    async fn commit_scene_changes_inner(
+        &self,
+        input: spindle_core::models::CommitSceneChangesInput,
+        artifact_guard: Option<crate::sqlite::repository::AuthoringArtifactGuard>,
+        preserved_relationship_pairs: Vec<(String, String)>,
+        after_branch_resolution: impl std::future::Future<Output = ()> + Send,
     ) -> Result<spindle_core::models::CommitSceneChangesOutput> {
         use spindle_core::models::{
             CommitSceneCanonicalFactResult, CommitSceneChangesOutput,
@@ -52,19 +185,19 @@ impl SqliteSpindleService {
                 .await);
         }
 
-        // Resolve the effective target branch before validation so canon checks
-        // (world rules, canonical-fact contradictions, retcon reachability) and
-        // subsequent writes evaluate against the exact same branch view when
-        // committing through an inherited ancestor scene.
-        let target_branch_id = self
-            .repository
-            .resolve_effective_scene_branch(&project_id, &scene.branch_id)
-            .await?;
-        scene.branch_id = target_branch_id;
+        // A supervised commit validates and writes the branch pinned by its
+        // guard. A direct commit can target a descendant inheriting the scene.
+        scene.branch_id = match artifact_guard.as_ref() {
+            Some(guard) => guard.target.branch_id.clone(),
+            None => {
+                self.repository
+                    .resolve_effective_scene_branch(&project_id, &scene.branch_id)
+                    .await?
+            }
+        };
+        after_branch_resolution.await;
 
         let scene_id = scene.id.clone();
-        let book_number = scene.book_number;
-        let chapter_number = scene.chapter_number;
 
         let world_rule_hits = self
             .scan_world_rules(&project_id, &scene.branch_id, &scene.full_text)
@@ -99,6 +232,14 @@ impl SqliteSpindleService {
             );
         }
 
+        let normalized_facts = input
+            .canonical_facts
+            .into_iter()
+            .map(|entry| {
+                NormalizedFact::try_from(entry).map_err(InvalidContinuityItem::InvalidFact)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
         // ── Write-time continuity gate ────────────────────────────────
         // Detect canonical-fact contradictions (scope/validity-window aware,
         // including the prospective facts in this commit) and prose retcons
@@ -112,50 +253,12 @@ impl SqliteSpindleService {
         {
             (Vec::new(), Vec::new())
         } else {
-            let active_facts = self
+            let (active_facts, history) = self
                 .repository
-                .list_active_canonical_facts_by_project_and_branch(&project_id, &scene.branch_id)
+                .canonical_facts_for_continuity(&project_id, &scene.branch_id)
                 .await?;
-            let auto_superseded_keys: std::collections::BTreeSet<String> = input
-                .canonical_facts
-                .iter()
-                .filter(|entry| is_auto_superseding_evolving_fact(entry))
-                .filter_map(|entry| {
-                    let predicate = entry.predicate.as_deref().or(entry.key.as_deref())?;
-                    Some(crate::format::contradiction_subject_key(
-                        entry.subject_table.as_deref().unwrap_or("project"),
-                        entry.subject_id.as_deref().filter(|s| !s.trim().is_empty()),
-                        predicate,
-                    ))
-                })
-                .collect();
-            let mut candidates: Vec<crate::format::ContradictionCandidate> = active_facts
-                .iter()
-                .filter(|fact| {
-                    let is_auto_superseded_evolving = fact.scope == "evolving"
-                        && fact.valid_from.is_none()
-                        && fact.valid_until.is_none()
-                        && auto_superseded_keys.contains(
-                            &crate::format::contradiction_subject_key(
-                                &fact.subject_table,
-                                fact.subject_id.as_deref().filter(|s| !s.trim().is_empty()),
-                                &fact.predicate,
-                            ),
-                        );
-                    !is_auto_superseded_evolving
-                })
-                .map(crate::format::candidate_from_canonical_fact)
-                .collect();
-            for (idx, entry) in input.canonical_facts.iter().enumerate() {
-                if let Some(candidate) = crate::format::candidate_from_commit_entry(
-                    entry,
-                    format!("(pending fact {idx})"),
-                ) {
-                    candidates.push(candidate);
-                }
-            }
             let mut findings: Vec<spindle_core::models::ConsistencyIssue> =
-                    crate::format::detect_fact_contradictions(&candidates)
+                    detect_scene_fact_contradictions(&active_facts, &history, &normalized_facts, &project_id)
                         .into_iter()
                         .map(|contradiction| spindle_core::models::ConsistencyIssue {
                             severity: "error".to_string(),
@@ -228,11 +331,27 @@ impl SqliteSpindleService {
         let tx_project_id = project_id.clone();
         let tx_scene = scene.clone();
         let tx_character_states = input.character_states;
-        let tx_canonical_facts = input.canonical_facts;
         let tx_relationship_updates = input.relationship_updates;
-        let (character_states, canonical_facts, relationship_updates) = self
+        let tx_guard = artifact_guard.clone();
+        let mut initial_output = CommitSceneChangesOutput {
+            scene_id: scene_id.clone(),
+            character_states: Vec::new(),
+            canonical_facts: Vec::new(),
+            relationship_updates: Vec::new(),
+            world_rule_hits,
+            findings_summary: Default::default(),
+            blocking_continuity_findings,
+            retcon_findings,
+            temporal_findings,
+        };
+        let (mut output, replayed, finalized) = self
             .repository
             .with_transaction(move |tx| {
+                if let Some(guard) = &tx_guard
+                    && let Some((output, finalized)) = guard.continuity_receipt(tx.raw_tx())?
+                {
+                    return Ok((output, true, finalized));
+                }
                 // Use the branch already checked by the continuity gate.
                 let target_branch_id = tx_scene.branch_id.clone();
                 let mirror_revision_id = format!("legacy:commit_scene_changes:{}", tx_scene.id);
@@ -246,14 +365,14 @@ impl SqliteSpindleService {
                 let mut mirror_source_keys: Vec<(String, String)> = Vec::new();
                 let mut character_states = Vec::with_capacity(tx_character_states.len());
                 for entry in tx_character_states {
-                    let character = tx.get_character(&entry.character_id)?;
-                    if character.project_id != tx_project_id {
-                        anyhow::bail!(
-                            "character '{}' does not belong to project '{}'",
-                            entry.character_id,
-                            tx_project_id
-                        );
-                    }
+                    let character = continuity_character(tx, &entry.character_id)?;
+                    anyhow::ensure!(
+                        character.project_id == tx_project_id,
+                        InvalidContinuityItem::CharacterOutsideProject {
+                            character_id: entry.character_id.clone(),
+                            project_id: tx_project_id.clone(),
+                        }
+                    );
                     let mirror_statuses = entry.changes.status.clone();
                     let mirror_emotional_state = entry.changes.emotional_state.clone();
                     let mirror_character_id = character.id.clone();
@@ -415,208 +534,74 @@ impl SqliteSpindleService {
                     });
                 }
 
-                let mut canonical_facts = Vec::with_capacity(tx_canonical_facts.len());
-                for entry in tx_canonical_facts {
-                    let fact_type = entry
-                        .fact_type
-                        .clone()
-                        .or_else(|| entry.predicate.clone())
-                        .unwrap_or_else(|| "typed_fact".to_string());
-                    let key = entry
-                        .key
-                        .clone()
-                        .or_else(|| entry.predicate.clone())
-                        .unwrap_or_else(|| "typed_fact".to_string());
-                    let value_kind = entry.value_kind.clone().unwrap_or_else(|| {
-                        if entry.value_number.is_some() {
-                            "number".to_string()
-                        } else if entry.value_json.is_some() {
-                            "json".to_string()
-                        } else {
-                            "string".to_string()
-                        }
-                    });
-                    let predicate = entry
-                        .predicate
-                        .clone()
-                        .or_else(|| entry.key.clone())
-                        .ok_or_else(|| anyhow::anyhow!("predicate or key is required"))?;
-                    let subject_table = entry
-                        .subject_table
-                        .clone()
-                        .unwrap_or_else(|| "project".to_string());
-                    let auto_supersede = is_auto_superseding_evolving_fact(&entry);
-                    let scope = match entry.scope {
-                        Some(CanonicalFactScope::Invariant) | None => "invariant",
-                        Some(CanonicalFactScope::Evolving) => "evolving",
-                        Some(CanonicalFactScope::Conditional) => "conditional",
-                    }
-                    .to_string();
-                    let prior_evolving = if auto_supersede {
-                        tx.list_active_evolving_canonical_facts_for_key(
-                            &tx_project_id,
-                            &target_branch_id,
-                            &subject_table,
+                let mut canonical_facts = Vec::with_capacity(normalized_facts.len());
+                for entry in normalized_facts {
+                    let prior_evolving = if entry.is_auto_superseding_evolving() {
+                        let identity = crate::format::canonical_fact_identity(
+                            &entry.subject_table,
                             entry.subject_id.as_deref(),
-                            &predicate,
-                        )?
+                            &entry.predicate,
+                            Some(&tx_project_id),
+                        );
+                        tx.effective_facts_at(&tx_project_id, &target_branch_id, &mirror_placement)?
+                            .into_iter()
+                            .find(|fact| {
+                                crate::sqlite::repository::is_unbounded_evolving_fact(fact)
+                                    && crate::format::canonical_fact_identity(
+                                        &fact.subject_table,
+                                        fact.subject_id.as_deref(),
+                                        &fact.predicate,
+                                        Some(&tx_project_id),
+                                    ) == identity
+                            })
+                            .map(|fact| fact.id)
                     } else {
-                        Vec::new()
+                        None
                     };
-                    let mirror_subject_id = entry
-                        .subject_id
-                        .clone()
-                        .filter(|id| !id.trim().is_empty())
-                        .unwrap_or_else(|| format!("project:{tx_project_id}"));
-                    let mirror_predicate = predicate.clone();
-                    let mirror_scalar = if let Some(number) =
-                        entry.value_number.filter(|value| value.is_finite())
-                    {
-                        Some(ClaimScalar::Decimal {
-                            value: number.to_string(),
-                            unit: entry.value_unit.clone(),
-                        })
-                    } else if let Some(serde_json::Value::Bool(value)) = &entry.value_json {
-                        Some(ClaimScalar::Boolean { value: *value })
-                    } else {
-                        entry
-                            .value_text
-                            .clone()
-                            .or_else(|| entry.value.clone())
-                            .filter(|value| !value.trim().is_empty())
-                            .map(|value| ClaimScalar::Text { value })
-                    };
-                    let mirror_nature = match entry.scope {
-                        Some(CanonicalFactScope::Invariant) => AttributeNature::Invariant,
-                        Some(CanonicalFactScope::Evolving) => AttributeNature::Evolving,
-                        Some(CanonicalFactScope::Conditional) => AttributeNature::Conditional,
-                        None => AttributeNature::Unknown,
-                    };
-                    let fact = tx.create_canonical_fact(
-                        crate::sqlite::repository::CreateCanonicalFactParams {
-                            project_id: tx_project_id.clone(),
-                            branch_id: target_branch_id.clone(),
-                            scene_id: Some(tx_scene.id.clone()),
-                            book_number,
-                            chapter_number,
-                            subject_table,
-                            subject_id: entry.subject_id,
-                            predicate,
-                            value_kind,
-                            value_text: entry.value_text.or(entry.value),
-                            value_number: entry.value_number,
-                            unit: entry.value_unit,
-                            value_json: entry.value_json,
-                            aliases: entry.aliases,
-                            scope,
-                            valid_from: entry.valid_from,
-                            valid_until: entry.valid_until,
-                            legacy_untyped: false,
-                            secret: false,
-                            concealment_note: None,
-                        },
+                    let fact = tx.create_canonical_fact_with_correction(
+                        entry.create_params(&tx_scene),
+                        entry.supersedes_fact_id.as_deref(),
                     )?;
-                    let mut superseded_fact_ids = Vec::new();
-                    if let Some(old) = entry.supersedes_fact_id {
-                        tx.supersede_canonical_fact(&fact.branch_id, &old, &fact.id)?;
-                        superseded_fact_ids.push(old);
-                    } else if auto_supersede {
-                        for old in prior_evolving {
-                            if old.id != fact.id {
-                                tx.supersede_canonical_fact(&fact.branch_id, &old.id, &fact.id)?;
-                                superseded_fact_ids.push(old.id);
-                            }
-                        }
-                    }
-                    let snapshot_index = mirror_claims.len();
-                    mirror_claims.push(legacy_snapshot_claim(
-                        &tx_project_id,
-                        &target_branch_id,
-                        &mirror_revision_id,
-                        Some(&tx_scene.id),
-                        &mirror_placement,
-                        &mirror_subject_id,
-                        format!("legacy.canonical_fact.{}", fact.id),
+                    tx.append_canonical_fact_mirror_claims(
                         &fact,
-                        Some(0),
-                        snapshot_index,
-                    )?);
-                    for old in &superseded_fact_ids {
-                        let old_fact = tx.get_canonical_fact(old)?;
-                        let old_index = mirror_claims.len();
-                        mirror_claims.push(legacy_snapshot_claim(
-                            &tx_project_id,
-                            &target_branch_id,
-                            &mirror_revision_id,
-                            Some(&tx_scene.id),
-                            &mirror_placement,
-                            old_fact
-                                .subject_id
-                                .as_deref()
-                                .unwrap_or(&format!("project:{tx_project_id}")),
-                            format!("legacy.canonical_fact.{}", old_fact.id),
-                            &old_fact,
-                            Some(0),
-                            old_index,
-                        )?);
-                    }
-                    let superseded_fact_id = superseded_fact_ids.last().cloned();
-                    let mirror_fact_added = true;
-                    if let Some(value) = mirror_scalar {
-                        let index = mirror_claims.len();
-                        mirror_claims.push(legacy_claim(
-                            &tx_project_id,
-                            &target_branch_id,
-                            &mirror_revision_id,
-                            Some(&tx_scene.id),
-                            &mirror_placement,
-                            ClaimEntity::Resolved {
-                                id: mirror_subject_id,
-                            },
-                            ClaimAssertion::Attribute {
-                                operation: AttributeOperation::Set,
-                                key: mirror_predicate,
-                                value,
-                                nature: mirror_nature,
-                            },
-                            Some(0),
-                            index,
-                        ));
-                    }
-                    if mirror_fact_added {
-                        mirror_source_keys.push(("canonical_fact".to_string(), fact.id.clone()));
-                    }
+                        &mirror_revision_id,
+                        &mirror_placement,
+                        &mut mirror_claims,
+                        &mut mirror_source_keys,
+                    )?;
+                    let superseded_fact_id = entry.supersedes_fact_id.or(prior_evolving);
                     canonical_facts.push(CommitSceneCanonicalFactResult {
-                        fact_type,
-                        key,
+                        fact_type: entry.fact_type,
+                        key: entry.key,
                         canonical_fact_id: Some(fact.id),
                         superseded_fact_id,
                         error: None,
                     });
                 }
 
-                let incoming_pairs: Vec<(String, String)> = tx_relationship_updates
+                let keep_pairs: Vec<_> = tx_relationship_updates
                     .iter()
                     .map(|entry| (entry.character_a_id.clone(), entry.character_b_id.clone()))
+                    .chain(preserved_relationship_pairs)
                     .collect();
                 tx.reconcile_continuity_package_relationships(
                     &target_branch_id,
                     &tx_scene.id,
-                    &incoming_pairs,
+                    &keep_pairs,
                 )?;
 
                 let mut relationship_updates = Vec::with_capacity(tx_relationship_updates.len());
                 for entry in tx_relationship_updates {
-                    let source_character = tx.get_character(&entry.character_a_id)?;
-                    let target_character = tx.get_character(&entry.character_b_id)?;
-                    if source_character.project_id != target_character.project_id {
-                        anyhow::bail!("relationship characters must belong to the same project");
-                    }
-                    if tx_scene.project_id != source_character.project_id {
-                        anyhow::bail!(
-                            "scene does not belong to the same project as the characters"
-                        );
-                    }
+                    let source_character = continuity_character(tx, &entry.character_a_id)?;
+                    let target_character = continuity_character(tx, &entry.character_b_id)?;
+                    anyhow::ensure!(
+                        source_character.project_id == target_character.project_id,
+                        InvalidContinuityItem::RelationshipOutsideProject
+                    );
+                    anyhow::ensure!(
+                        tx_scene.project_id == source_character.project_id,
+                        InvalidContinuityItem::RelationshipOutsideSceneProject
+                    );
                     let rel_input = spindle_core::models::UpdateRelationshipInput {
                         character_a_id: entry.character_a_id.clone(),
                         character_b_id: entry.character_b_id.clone(),
@@ -721,17 +706,28 @@ impl SqliteSpindleService {
                     Some(&tx_scene.id),
                     mirror_claims,
                 )?;
-                if mirrored.is_some() {
+                if let Some(mirrored) = mirrored {
                     tx.mark_canon_source_rows_mapped(
                         &tx_project_id,
                         &target_branch_id,
                         mirror_source_keys,
                     )?;
+                    tx.mark_canonical_fact_mirror_events(&mirrored)?;
                 }
 
-                Ok((character_states, canonical_facts, relationship_updates))
+                initial_output.character_states = character_states;
+                initial_output.canonical_facts = canonical_facts;
+                initial_output.relationship_updates = relationship_updates;
+                if let Some(guard) = &tx_guard {
+                    guard.record_continuity_receipt(tx.raw_tx(), &initial_output)?;
+                }
+                Ok((initial_output, false, false))
             })
             .await?;
+
+        if finalized {
+            return Ok(output);
+        }
 
         // ── Phase-4 validator fan-out ───────────────────────────────
         // Re-runs the four Phase-4 validators against just the scene we
@@ -750,45 +746,39 @@ impl SqliteSpindleService {
                 false,
             )
             .await?;
-        let findings_summary = summarize_commit_scene_findings(&findings);
-
-        let output = CommitSceneChangesOutput {
-            scene_id: scene_id.clone(),
-            character_states,
-            canonical_facts,
-            relationship_updates,
-            world_rule_hits,
-            findings_summary,
-            blocking_continuity_findings,
-            retcon_findings,
-            temporal_findings,
-        };
+        output.findings_summary = summarize_commit_scene_findings(&findings);
+        if let Some(guard) = artifact_guard {
+            self.repository
+                .finish_authoring_continuity_receipt(guard, &output)
+                .await?;
+        }
 
         // Best-effort session activity log: failure here doesn't fail the
         // overall commit. Matches the reference semantics.
-        if let Err(error) = self
-            .repository
-            .append_session_activity(AppendSessionActivityParams {
-                project_id: project_id.clone(),
-                branch_id: scene.branch_id.clone(),
-                kind: "scene_committed".to_string(),
-                subject_table: Some("scene".to_string()),
-                subject_id: Some(scene.id.clone()),
-                summary: format!(
-                    "Committed scene changes for scene {}.{}.{}.",
-                    scene.book_number, scene.chapter_number, scene.scene_order
-                ),
-                details_json: Some(serde_json::json!({
-                    "scene_id": output.scene_id,
-                    "book_number": scene.book_number,
-                    "chapter_number": scene.chapter_number,
-                    "scene_order": scene.scene_order,
-                    "character_states": output.character_states.len(),
-                    "canonical_facts": output.canonical_facts.len(),
-                    "relationship_updates": output.relationship_updates.len(),
-                })),
-            })
-            .await
+        if !replayed
+            && let Err(error) = self
+                .repository
+                .append_session_activity(AppendSessionActivityParams {
+                    project_id: project_id.clone(),
+                    branch_id: scene.branch_id.clone(),
+                    kind: "scene_committed".to_string(),
+                    subject_table: Some("scene".to_string()),
+                    subject_id: Some(scene.id.clone()),
+                    summary: format!(
+                        "Committed scene changes for scene {}.{}.{}.",
+                        scene.book_number, scene.chapter_number, scene.scene_order
+                    ),
+                    details_json: Some(serde_json::json!({
+                        "scene_id": output.scene_id,
+                        "book_number": scene.book_number,
+                        "chapter_number": scene.chapter_number,
+                        "scene_order": scene.scene_order,
+                        "character_states": output.character_states.len(),
+                        "canonical_facts": output.canonical_facts.len(),
+                        "relationship_updates": output.relationship_updates.len(),
+                    })),
+                })
+                .await
         {
             tracing::warn!("session activity log failed: {error}");
         }
@@ -828,11 +818,4 @@ impl SqliteSpindleService {
             .await;
         error
     }
-}
-
-fn is_auto_superseding_evolving_fact(entry: &spindle_core::models::CanonicalFactEntry) -> bool {
-    entry.scope == Some(spindle_core::models::CanonicalFactScope::Evolving)
-        && entry.supersedes_fact_id.is_none()
-        && entry.valid_from.is_none()
-        && entry.valid_until.is_none()
 }

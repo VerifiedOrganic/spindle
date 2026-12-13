@@ -1824,3 +1824,893 @@ async fn export_bible_round_trips_typed_records_with_rfc3339_timestamps() {
 
     drop(tmp);
 }
+
+#[tokio::test]
+async fn epub_preflight_blocks_undrafted_planned_scene() {
+    use spindle_core::models::{
+        CompileManuscriptInput, ExportEpubInput, ExportIssueSeverity, PreflightBookExportInput,
+    };
+
+    let (tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Complete before export").await;
+    let project_id = project.project_id;
+    publication_plan(&svc, &project_id, 1, 1, &[1, 2]).await;
+    publication_draft(&svc, &project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+    let compiled = svc
+        .compile_manuscript(CompileManuscriptInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            start_chapter: None,
+            end_chapter: None,
+            write_to_workspace: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(compiled.missing_scenes, vec!["1.2"]);
+
+    let preflight_input = PreflightBookExportInput {
+        project_id: project_id.clone(),
+        book_number: Some(1),
+        start_chapter_number: None,
+        end_chapter_number: None,
+    };
+    let export_input = ExportEpubInput {
+        project_id: project_id.clone(),
+        book_number: Some(1),
+        author: None,
+        start_chapter_number: None,
+        end_chapter_number: None,
+    };
+    let preflight = svc.preflight_book_export(preflight_input).await.unwrap();
+    let publication = svc.export_epub(export_input.clone()).await;
+    assert!(
+        preflight.issues.iter().any(|issue| {
+            matches!(issue.severity, ExportIssueSeverity::Blocking)
+                && issue.code == "missing_planned_scene"
+                && issue.book_number == Some(1)
+                && issue.chapter_number == Some(1)
+                && issue.scene_order == Some(2)
+        }),
+        "the same undrafted plan slot must block publication, exported scenes {:?}",
+        publication.as_ref().ok().map(|o| o.total_scenes)
+    );
+    assert!(
+        publication
+            .unwrap_err()
+            .to_string()
+            .contains("missing_planned_scene")
+    );
+    let export_dir = tmp.path().join("data").join("exports");
+    assert!(
+        !export_dir.exists(),
+        "refusal must not open the output directory"
+    );
+    std::fs::create_dir(&export_dir).unwrap();
+    let prior = export_dir.join("complete-before-export-book-1.epub");
+    let prior_contents = b"previous publication";
+    std::fs::write(&prior, prior_contents).unwrap();
+    assert!(svc.export_epub(export_input.clone()).await.is_err());
+    assert_eq!(std::fs::read(&prior).unwrap(), prior_contents);
+
+    publication_draft(&svc, &project_id, 1, 1, 2, PUBLICATION_SECOND_PROSE).await;
+    let exported = svc.export_epub(export_input).await.unwrap();
+    assert_eq!(exported.total_chapters, 1);
+    assert_eq!(exported.total_scenes, 2);
+    assert_epub_chapter(
+        &exported.file_path,
+        "ch_1_1",
+        &[PUBLICATION_PROSE, PUBLICATION_SECOND_PROSE],
+    );
+}
+
+const PUBLICATION_PROSE: &str = "Mara stood at the Ash Gate while the last light bled out of the sky and the wardens lit the wall torches one by one.";
+const PUBLICATION_SECOND_PROSE: &str = "River mist crept down the stairs behind her as the old watchman unfolded his letter and read every word aloud to the waiting council.";
+
+async fn publication_project(svc: &SqliteSpindleService, name: &str) -> CreateProjectOutput {
+    svc.create_project(CreateProjectInput {
+        name: name.into(),
+        project_type: "novel".into(),
+        genre: "fantasy".into(),
+        reader_contract: ReaderContract {
+            promise: "Choices have consequences".into(),
+            style_notes: vec![],
+            boundaries: vec![],
+        },
+    })
+    .await
+    .unwrap()
+}
+
+async fn publication_plan(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    book_number: i32,
+    chapter_number: i32,
+    orders: &[i32],
+) {
+    use spindle_core::models::PlanChapterSceneInput;
+
+    svc.plan_chapter(PlanChapterInput {
+        project_id: project_id.into(),
+        book_number,
+        chapter_number,
+        pov_character_id: None,
+        synopsis: "Mara returns with a decision.".into(),
+        target_theme_ids: vec![],
+        target_conflict_ids: vec![],
+        target_plot_line_ids: vec![],
+        scenes: orders
+            .iter()
+            .map(|&scene_order| PlanChapterSceneInput {
+                scene_order,
+                summary: format!("Planned scene {scene_order}"),
+                purpose: "Advance the story".into(),
+                ..Default::default()
+            })
+            .collect(),
+    })
+    .await
+    .unwrap();
+}
+
+async fn publication_draft(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    book_number: i32,
+    chapter_number: i32,
+    scene_order: i32,
+    prose: &str,
+) {
+    svc.save_scene_draft(SaveSceneDraftInput {
+        project_id: project_id.into(),
+        book_number,
+        chapter_number,
+        scene_order,
+        full_text: prose.into(),
+        summary: "Mara returns to the watch.".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+}
+
+fn read_epub_item(archive: &mut zip::ZipArchive<std::fs::File>, path: &str) -> String {
+    use std::io::Read;
+
+    let mut text = String::new();
+    archive
+        .by_name(path)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+fn assert_epub_chapter(file_path: &str, chapter_id: &str, expected_paragraphs: &[&str]) {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(file_path).unwrap()).unwrap();
+    let package = read_epub_item(&mut archive, "OEBPS/content.opf");
+    let package = roxmltree::Document::parse(&package).unwrap();
+    let spine = package
+        .descendants()
+        .filter(|node| node.has_tag_name("itemref"))
+        .map(|node| node.attribute("idref").unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(spine, ["title", "toc", chapter_id]);
+    let chapter_path = package
+        .descendants()
+        .find(|node| node.has_tag_name("item") && node.attribute("id") == Some(chapter_id))
+        .unwrap()
+        .attribute("href")
+        .unwrap();
+    let chapter = read_epub_item(&mut archive, &format!("OEBPS/{chapter_path}"));
+    let chapter = roxmltree::Document::parse_with_options(
+        &chapter,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let paragraphs = chapter
+        .descendants()
+        .filter(|node| node.has_tag_name("p"))
+        .map(|node| node.text().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(paragraphs, expected_paragraphs);
+}
+
+#[tokio::test]
+async fn epub_preflight_reports_empty_and_absent_planned_chapters() {
+    use spindle_core::models::{
+        CompileManuscriptInput, ExportBibleInput, ExportEpubInput, ExportIssueSeverity,
+        PreflightBookExportInput,
+    };
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Orphan Plan").await;
+    let project_id = project.project_id;
+    publication_draft(&svc, &project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+    publication_plan(&svc, &project_id, 1, 2, &[1, 3]).await;
+    publication_plan(&svc, &project_id, 1, 3, &[2]).await;
+
+    // Model a retained legacy plan whose physical chapter was removed.
+    let fixture_project = project_id.clone();
+    assert_eq!(
+        svc.repository()
+            .pool()
+            .write(move |conn| conn.execute(
+                "DELETE FROM chapter WHERE project_id = ?1 AND book_number = 1 AND chapter_number = 3",
+                [&fixture_project],
+            ))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        svc.repository()
+            .list_chapter_plans_by_project(&project_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let preflight_input = PreflightBookExportInput {
+        project_id: project_id.clone(),
+        book_number: Some(1),
+        start_chapter_number: None,
+        end_chapter_number: None,
+    };
+    let preflight = svc
+        .preflight_book_export(preflight_input.clone())
+        .await
+        .unwrap();
+    let gaps = preflight
+        .issues
+        .iter()
+        .filter(|issue| issue.code == "missing_planned_scene")
+        .map(|issue| {
+            assert_eq!(issue.severity, ExportIssueSeverity::Blocking);
+            (issue.book_number, issue.chapter_number, issue.scene_order)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        gaps,
+        [
+            (Some(1), Some(2), Some(1)),
+            (Some(1), Some(2), Some(3)),
+            (Some(1), Some(3), Some(2))
+        ]
+    );
+    let orphan_range = svc
+        .preflight_book_export(PreflightBookExportInput {
+            start_chapter_number: Some(3),
+            end_chapter_number: Some(3),
+            ..preflight_input
+        })
+        .await
+        .unwrap();
+    assert!(
+        orphan_range
+            .issues
+            .iter()
+            .any(|issue| issue.code == "missing_planned_scene"
+                && issue.chapter_number == Some(3)
+                && issue.scene_order == Some(2))
+    );
+    let compiled = svc
+        .compile_manuscript(CompileManuscriptInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            start_chapter: None,
+            end_chapter: None,
+            write_to_workspace: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(compiled.missing_scenes, ["2.1", "2.3", "3.2"]);
+    assert!(compiled.markdown.contains("[scene 3.2 not yet drafted]"));
+
+    let export_input = ExportEpubInput {
+        project_id: project_id.clone(),
+        book_number: Some(1),
+        author: None,
+        start_chapter_number: None,
+        end_chapter_number: None,
+    };
+    assert!(svc.export_epub(export_input.clone()).await.is_err());
+    let allowed_range = svc
+        .export_epub(ExportEpubInput {
+            start_chapter_number: Some(1),
+            end_chapter_number: Some(1),
+            ..export_input.clone()
+        })
+        .await
+        .unwrap();
+    assert_epub_chapter(&allowed_range.file_path, "ch_1_1", &[PUBLICATION_PROSE]);
+
+    let other_book = svc
+        .create_book(CreateBookInput {
+            project_id: project_id.clone(),
+            title: Some("Other book".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(other_book.book_number, 2);
+    svc.create_chapter(CreateChapterInput {
+        project_id: project_id.clone(),
+        book_number: Some(2),
+        chapter_number: Some(1),
+        book_id: None,
+        title: None,
+    })
+    .await
+    .unwrap();
+    publication_draft(&svc, &project_id, 2, 1, 1, PUBLICATION_SECOND_PROSE).await;
+    let other_book = svc
+        .export_epub(ExportEpubInput {
+            book_number: Some(2),
+            ..export_input
+        })
+        .await
+        .unwrap();
+    assert_epub_chapter(&other_book.file_path, "ch_2_1", &[PUBLICATION_SECOND_PROSE]);
+
+    let backup = svc
+        .export_bible(ExportBibleInput { project_id })
+        .await
+        .unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&backup.file_path).unwrap()).unwrap();
+    assert_eq!(
+        payload["tables"]["chapter_plan"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(payload["tables"]["scene"].as_array().unwrap().len(), 2);
+    assert!(
+        payload["tables"]["scene"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["full_text"] == PUBLICATION_PROSE)
+    );
+}
+
+#[tokio::test]
+async fn epub_preflight_reports_inherited_plan_gaps_for_branch_local_drafts() {
+    use spindle_core::models::{
+        CompileManuscriptInput, ExportEpubInput, ExportIssueSeverity, PreflightBookExportInput,
+    };
+    use spindle_core::serial::{
+        GetEpisodeReleaseInput, PrepareEpisodeReleaseInput, ReleaseEpisodeInput,
+    };
+
+    let (tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Inherited Plan").await;
+    let project_id = project.project_id;
+    publication_plan(&svc, &project_id, 1, 1, &[1, 2]).await;
+    publication_draft(&svc, &project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+    publication_draft(&svc, &project_id, 1, 1, 2, PUBLICATION_SECOND_PROSE).await;
+    let release_preview = svc
+        .prepare_episode_release(PrepareEpisodeReleaseInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+        })
+        .await
+        .unwrap();
+    let released = svc
+        .release_episode(ReleaseEpisodeInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            expected_source_hash: release_preview.source_hash,
+            previous_release_id: None,
+            note: None,
+        })
+        .await
+        .unwrap();
+
+    let fork = svc
+        .create_branch(CreateBranchInput {
+            project_id: project_id.clone(),
+            name: "Fork".into(),
+            branch_type: "draft".into(),
+            description: None,
+            parent_branch_id: Some(project.branch_id),
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project_id.clone(),
+        branch_id: fork.branch_id,
+    })
+    .await
+    .unwrap();
+    publication_draft(&svc, &project_id, 1, 1, 1, PUBLICATION_SECOND_PROSE).await;
+
+    let compile_input = CompileManuscriptInput {
+        project_id: project_id.clone(),
+        book_number: 1,
+        start_chapter: Some(1),
+        end_chapter: Some(1),
+        write_to_workspace: false,
+    };
+    let compiled = svc.compile_manuscript(compile_input.clone()).await.unwrap();
+    assert_eq!(compiled.missing_scenes, ["1.2"]);
+    assert!(!compiled.markdown.contains(PUBLICATION_PROSE));
+    let preflight_input = PreflightBookExportInput {
+        project_id: project_id.clone(),
+        book_number: Some(1),
+        start_chapter_number: Some(1),
+        end_chapter_number: Some(1),
+    };
+    let preflight = svc
+        .preflight_book_export(preflight_input.clone())
+        .await
+        .unwrap();
+    assert!(
+        preflight
+            .issues
+            .iter()
+            .any(|issue| issue.code == "missing_planned_scene"
+                && issue.severity == ExportIssueSeverity::Blocking
+                && issue.book_number == Some(1)
+                && issue.chapter_number == Some(1)
+                && issue.scene_order == Some(2))
+    );
+    let export_input = ExportEpubInput {
+        project_id: project_id.clone(),
+        book_number: Some(1),
+        author: None,
+        start_chapter_number: Some(1),
+        end_chapter_number: Some(1),
+    };
+    assert!(svc.export_epub(export_input.clone()).await.is_err());
+
+    // A branch-local plan replaces the inherited spine without changing the frozen release.
+    publication_plan(&svc, &project_id, 1, 1, &[1]).await;
+    assert!(
+        svc.compile_manuscript(compile_input)
+            .await
+            .unwrap()
+            .missing_scenes
+            .is_empty()
+    );
+    assert!(
+        svc.preflight_book_export(preflight_input)
+            .await
+            .unwrap()
+            .issues
+            .iter()
+            .all(|issue| issue.severity != ExportIssueSeverity::Blocking)
+    );
+    let exported = svc.export_epub(export_input).await.unwrap();
+    assert_epub_chapter(&exported.file_path, "ch_1_1", &[PUBLICATION_SECOND_PROSE]);
+    drop(svc);
+    let pool = SqlitePool::open(&tmp.path().join("svc.db")).await.unwrap();
+    let reopened = SqliteSpindleService::new(Repository::new(pool, tmp.path().join("data")));
+    let frozen = reopened
+        .get_episode_release(GetEpisodeReleaseInput {
+            release_id: released.id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(frozen.source_hash, released.source_hash);
+    assert_eq!(frozen.snapshot.markdown, released.snapshot.markdown);
+    assert_eq!(frozen.snapshot.scenes.len(), 2);
+}
+
+#[tokio::test]
+async fn epub_uses_the_same_branch_for_preflight_and_rendering() {
+    use spindle_core::models::ExportEpubInput;
+    use std::sync::{Mutex, mpsc};
+    use tokio::sync::oneshot;
+
+    type ExportBoundary = (String, String, oneshot::Sender<()>, mpsc::Receiver<()>);
+    static READ_BOUNDARY: Mutex<Option<ExportBoundary>> = Mutex::new(None);
+
+    fn pause_at_chapter_read(statement: &str) {
+        if !statement.contains("FROM chapter ") {
+            return;
+        }
+        let mut boundary = READ_BOUNDARY.lock().unwrap();
+        let matches_export = boundary.as_ref().is_some_and(|(project, book, _, _)| {
+            statement.contains(project) || statement.contains(book)
+        });
+        if matches_export {
+            let (_, _, ready, resume) = boundary.take().unwrap();
+            drop(boundary);
+            if ready.send(()).is_ok() {
+                let _ = resume.recv_timeout(Duration::from_secs(10));
+            }
+        }
+    }
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Branch Switch").await;
+    let project_id = project.project_id;
+    publication_draft(&svc, &project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+    let fork = svc
+        .create_branch(CreateBranchInput {
+            project_id: project_id.clone(),
+            name: "Fork".into(),
+            branch_type: "draft".into(),
+            description: None,
+            parent_branch_id: Some(project.branch_id.clone()),
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project_id.clone(),
+        branch_id: fork.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    publication_draft(&svc, &project_id, 1, 1, 1, "placeholder").await;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project_id.clone(),
+        branch_id: project.branch_id,
+    })
+    .await
+    .unwrap();
+
+    let pool = svc.repository().pool().clone();
+    // Install the one-shot test barrier on each round-robin reader connection.
+    for _ in 0..4 {
+        pool.read(|conn| {
+            conn.trace(Some(pause_at_chapter_read));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    let (ready, at_chapter_read) = oneshot::channel();
+    let (resume, wait) = mpsc::channel();
+    *READ_BOUNDARY.lock().unwrap() = Some((project_id.clone(), project.book_id, ready, wait));
+    let export_project = project_id.clone();
+    let publication = tokio::spawn(async move {
+        svc.export_epub(ExportEpubInput {
+            project_id: export_project,
+            book_number: Some(1),
+            author: None,
+            start_chapter_number: None,
+            end_chapter_number: None,
+        })
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), at_chapter_read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pool.write(move |conn| conn.execute(
+            "UPDATE project SET active_branch_id = ?1 WHERE id = ?2",
+            rusqlite::params![fork.branch_id, project_id],
+        ))
+        .await
+        .unwrap(),
+        1
+    );
+    resume.send(()).unwrap();
+    let exported = publication.await.unwrap().unwrap();
+    assert_epub_chapter(&exported.file_path, "ch_1_1", &[PUBLICATION_PROSE]);
+}
+
+#[tokio::test]
+async fn epub_preflight_keeps_blockers_across_empty_book() {
+    use spindle_core::models::{
+        CompileManuscriptInput, ExportEpubInput, ExportIssueSeverity, PreflightBookExportInput,
+    };
+
+    let (tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Whole project gap").await;
+    let project_id = project.project_id;
+    publication_plan(&svc, &project_id, 1, 1, &[1, 2]).await;
+    publication_draft(&svc, &project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+    let book = svc
+        .create_book(CreateBookInput {
+            project_id: project_id.clone(),
+            title: Some("Later".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(book.book_number, 2);
+    let last_book = svc
+        .create_book(CreateBookInput {
+            project_id: project_id.clone(),
+            title: Some("After the empty book".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(last_book.book_number, 3);
+    publication_plan(&svc, &project_id, 3, 1, &[1, 2]).await;
+    publication_draft(&svc, &project_id, 3, 1, 1, "placeholder").await;
+    let scoped = svc
+        .preflight_book_export(PreflightBookExportInput {
+            project_id: project_id.clone(),
+            book_number: Some(1),
+            start_chapter_number: None,
+            end_chapter_number: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        scoped
+            .issues
+            .iter()
+            .any(|issue| issue.code == "missing_planned_scene" && issue.scene_order == Some(2))
+    );
+    let compiled = svc
+        .compile_manuscript(CompileManuscriptInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            start_chapter: None,
+            end_chapter: None,
+            write_to_workspace: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(compiled.missing_scenes, ["1.2"]);
+    let preflight = svc
+        .preflight_book_export(PreflightBookExportInput {
+            project_id: project_id.clone(),
+            book_number: None,
+            start_chapter_number: None,
+            end_chapter_number: None,
+        })
+        .await;
+    let export_input = ExportEpubInput {
+        project_id: project_id.clone(),
+        book_number: None,
+        author: None,
+        start_chapter_number: None,
+        end_chapter_number: None,
+    };
+    let export = svc.export_epub(export_input.clone()).await;
+    assert!(export.is_err());
+    let export_dir = tmp.path().join("data").join("exports");
+    assert!(!export_dir.exists());
+
+    let preflight = preflight.expect(
+        "all-books preflight must report positioned draft gaps when another book lacks chapters",
+    );
+    let blocking_positions: Vec<_> = preflight
+        .issues
+        .iter()
+        .filter(|issue| issue.severity == ExportIssueSeverity::Blocking)
+        .map(|issue| {
+            (
+                issue.code.as_str(),
+                issue.book_number,
+                issue.chapter_number,
+                issue.scene_order,
+            )
+        })
+        .collect();
+    assert_eq!(
+        blocking_positions,
+        [
+            ("missing_planned_scene", Some(1), Some(1), Some(2)),
+            ("book_without_chapters", Some(2), None, None),
+            ("missing_planned_scene", Some(3), Some(1), Some(2)),
+            ("scene_stub_text", Some(3), Some(1), Some(1)),
+        ]
+    );
+
+    let message = export.unwrap_err().to_string();
+    for code in [
+        "missing_planned_scene",
+        "book_without_chapters",
+        "scene_stub_text",
+    ] {
+        assert!(message.contains(code), "{message}");
+    }
+    assert!(message.contains("book 1 chapter 1 scene 2"), "{message}");
+    assert!(message.contains("book 3 chapter 1 scene 2"), "{message}");
+
+    std::fs::create_dir(&export_dir).unwrap();
+    let destination = export_dir.join("whole-project-gap.epub");
+    let published = b"previous project publication";
+    std::fs::write(&destination, published).unwrap();
+    assert!(svc.export_epub(export_input.clone()).await.is_err());
+    assert_eq!(std::fs::read(&destination).unwrap(), published);
+
+    publication_draft(&svc, &project_id, 1, 1, 2, PUBLICATION_SECOND_PROSE).await;
+    publication_draft(&svc, &project_id, 3, 1, 1, PUBLICATION_PROSE).await;
+    publication_draft(&svc, &project_id, 3, 1, 2, PUBLICATION_SECOND_PROSE).await;
+    let error = svc.export_epub(export_input).await.unwrap_err().to_string();
+    assert!(error.contains("[book_without_chapters]"), "{error}");
+    assert!(!error.contains("[missing_planned_scene]"), "{error}");
+    assert!(!error.contains("[scene_stub_text]"), "{error}");
+    assert_eq!(std::fs::read(&destination).unwrap(), published);
+}
+
+#[tokio::test]
+async fn epub_rejects_a_selection_with_no_chapters() {
+    use spindle_core::models::{ExportEpubInput, PreflightBookExportInput};
+
+    let (tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Empty scope").await;
+    let project_id = project.project_id;
+    let book = svc
+        .create_book(CreateBookInput {
+            project_id: project_id.clone(),
+            title: None,
+        })
+        .await
+        .unwrap();
+
+    let scopes = [
+        (
+            Some(book.book_number),
+            None,
+            "no chapters found for export in book 2",
+        ),
+        (Some(1), Some(2), "no chapters found for export in book 1"),
+    ];
+    // Certify the scoped errors while book 1 still has its initial chapter.
+    for (book_number, chapter_number, message) in scopes {
+        let preflight_error = svc
+            .preflight_book_export(PreflightBookExportInput {
+                project_id: project_id.clone(),
+                book_number,
+                start_chapter_number: chapter_number,
+                end_chapter_number: chapter_number,
+            })
+            .await
+            .unwrap_err();
+        assert!(preflight_error.to_string().contains(message));
+        let export_error = svc
+            .export_epub(ExportEpubInput {
+                project_id: project_id.clone(),
+                book_number,
+                author: None,
+                start_chapter_number: chapter_number,
+                end_chapter_number: chapter_number,
+            })
+            .await
+            .unwrap_err();
+        assert!(export_error.to_string().contains(message));
+    }
+
+    let chapter_id = project.chapter_id;
+    assert_eq!(
+        svc.repository()
+            .pool()
+            .write(move |conn| { conn.execute("DELETE FROM chapter WHERE id = ?1", [&chapter_id]) })
+            .await
+            .unwrap(),
+        1
+    );
+    let preflight_error = svc
+        .preflight_book_export(PreflightBookExportInput {
+            project_id: project_id.clone(),
+            book_number: None,
+            start_chapter_number: None,
+            end_chapter_number: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        preflight_error
+            .to_string()
+            .contains("no chapters found for export in book 1")
+    );
+    let export_error = svc
+        .export_epub(ExportEpubInput {
+            project_id,
+            book_number: None,
+            author: None,
+            start_chapter_number: None,
+            end_chapter_number: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        export_error
+            .to_string()
+            .contains("no chapters found for export in book 1")
+    );
+    assert!(!tmp.path().join("data").join("exports").exists());
+}
+
+#[tokio::test]
+async fn epub_empty_local_plan_overrides_inheritance_but_serial_requires_local_slots() {
+    use spindle_core::models::{CompileManuscriptInput, ExportEpubInput, PreflightBookExportInput};
+    use spindle_core::serial::PrepareEpisodeReleaseInput;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Empty override").await;
+    let project_id = project.project_id;
+    publication_plan(&svc, &project_id, 1, 1, &[1, 2]).await;
+    let fork = svc
+        .create_branch(CreateBranchInput {
+            project_id: project_id.clone(),
+            name: "Fork".into(),
+            branch_type: "draft".into(),
+            description: None,
+            parent_branch_id: Some(project.branch_id),
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project_id.clone(),
+        branch_id: fork.branch_id,
+    })
+    .await
+    .unwrap();
+    publication_draft(&svc, &project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+    let serial_input = PrepareEpisodeReleaseInput {
+        project_id: project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+    };
+    let inherited = svc
+        .prepare_episode_release(serial_input.clone())
+        .await
+        .unwrap();
+    assert!(
+        inherited
+            .blocking_issues
+            .iter()
+            .any(|issue| issue.contains("No scene plan"))
+    );
+    assert!(
+        inherited
+            .blocking_issues
+            .iter()
+            .all(|issue| !issue.contains("Scene 2"))
+    );
+    publication_plan(&svc, &project_id, 1, 1, &[]).await;
+    let preflight = svc
+        .preflight_book_export(PreflightBookExportInput {
+            project_id: project_id.clone(),
+            book_number: Some(1),
+            start_chapter_number: Some(1),
+            end_chapter_number: Some(1),
+        })
+        .await
+        .unwrap();
+    assert!(
+        preflight
+            .issues
+            .iter()
+            .all(|issue| issue.code != "missing_planned_scene")
+    );
+    let compiled = svc
+        .compile_manuscript(CompileManuscriptInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            start_chapter: Some(1),
+            end_chapter: Some(1),
+            write_to_workspace: false,
+        })
+        .await
+        .unwrap();
+    assert!(compiled.missing_scenes.is_empty());
+    let epub = svc
+        .export_epub(ExportEpubInput {
+            project_id,
+            book_number: Some(1),
+            author: None,
+            start_chapter_number: Some(1),
+            end_chapter_number: Some(1),
+        })
+        .await
+        .unwrap();
+    assert_epub_chapter(&epub.file_path, "ch_1_1", &[PUBLICATION_PROSE]);
+    let overridden = svc.prepare_episode_release(serial_input).await.unwrap();
+    assert!(
+        overridden
+            .blocking_issues
+            .iter()
+            .any(|issue| issue.contains("No scene plan"))
+    );
+    assert!(
+        overridden
+            .blocking_issues
+            .iter()
+            .all(|issue| !issue.contains("Scene 2"))
+    );
+}

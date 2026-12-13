@@ -349,8 +349,7 @@ For web serials and episodic releases, Spindle tracks what readers have seen.
 | `get_editorial_queue`, `decide_editorial_item` | Turn reader concerns into reviewed revision directives |
 | `get_model_usage` | Token, timing, and truncation accounting for routed calls |
 
-These tools are in the `workflow-authoring` and `full` profiles, not the
-default `workflow-write`.
+For serial releases, use the `workflow-authoring` or `full` profile.
 
 Run the server with `SPINDLE_HTTP_ADDR=127.0.0.1:8787` to serve MCP over
 Streamable HTTP at `/mcp`, run events at `/events`, and a local console at
@@ -374,7 +373,10 @@ HTTP mode refuses non-loopback addresses unless you set
 
 Every tool schema a server exposes costs the client context, so Spindle starts
 with a focused profile. Switch mid-session with the `use_profile` tool, or set
-`SPINDLE_TOOL_PROFILE` before the server starts.
+`SPINDLE_TOOL_PROFILE` before the server starts. If a secondary server returns
+`profile_not_available`, set `SPINDLE_TOOL_PROFILE` on that secondary and
+reconnect it so it can request the required profile from the primary. See
+[Tool profiles](docs/tool-profiles.md#profiles-across-processes).
 
 | Profile | Tools | For |
 |---|---:|---|
@@ -387,7 +389,7 @@ with a focused profile. Switch mid-session with the `use_profile` tool, or set
 | `revision` | 35 | Branches, alternatives, and history |
 | `style` | 44 | Style profiles |
 | `research` | 16 | Sources, claims, and research packs |
-| `release` | 64 | Editorial review and serial releases |
+| `release` | 64 | Editorial review, export, and bible lookup |
 | `setup` | 10 | New-book setup only |
 | `full` | 179 | Everything at once, at the largest context cost |
 

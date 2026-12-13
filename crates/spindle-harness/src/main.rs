@@ -5,7 +5,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use spindle_harness::editorial;
 use spindle_harness::execution::execute_one;
 use spindle_harness::mcp::{McpHarnessClient, TransportConfig};
-use spindle_harness::operator::{render_status, resolve_scene_block, review_checkpoint};
+use spindle_harness::operator::{
+    acknowledge_standalone_scene_block, render_status, review_checkpoint,
+};
 use spindle_harness::plan::{Finding, FindingSeverity, NextAction, reconcile_state};
 use spindle_harness::state::{HarnessState, ScenePhase, load_seed};
 use tracing_subscriber::EnvFilter;
@@ -231,8 +233,8 @@ async fn verify(command: VerifyCommand) -> Result<()> {
 
 async fn resume(command: ResumeCommand) -> Result<()> {
     let state = HarnessState::load(&command.state)?;
-    // The CLI is an external MCP client, so spindle-mcp refuses it the
-    // operator-only test_agent tool. Fail model steps with a clear message.
+    // Resume can start with an unfinished generation. Both initial calls and
+    // continuations need the supervisor, even when the prompt is already saved.
     let client = McpHarnessClient::connect(&command.transport.to_config())
         .await?
         .without_model_dispatch();
@@ -434,13 +436,12 @@ fn resolve_scene_block_command(command: ResolveSceneBlockCommand) -> Result<()> 
     // The offline CLI cannot reconcile against Spindle to detect a run-level
     // block, so only scene-level blocks are resolvable here; the MCP tool
     // (authoring_resolve_block) covers the run-level case.
-    let message = resolve_scene_block(
+    let message = acknowledge_standalone_scene_block(
         &mut state,
         &command.state,
         command.chapter_number,
         command.scene_order,
         command.target_phase.to_state_phase(),
-        false,
     )?;
     println!("{message}");
     Ok(())

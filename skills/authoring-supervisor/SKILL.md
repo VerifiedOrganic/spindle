@@ -42,10 +42,14 @@ Call `authoring_execute_next` (`project_id`, `run_id`, optional `mode: "hybrid" 
 
 - **Default `mode: "hybrid"` (host drafting)**:
   - For non-explicit scenes, `authoring_execute_next` stops at `draft book scene X.Y` with a host-draft instruction.
+  - For a host replacement or any other host offer with an ID, pass the current `handoff_id` from `authoring_execute_next` to `authoring_save_scene_draft`. For an ordinary host save, omit `handoff_id` when the tool returns none.
+  - If a handoff is stale, discard the earlier reply, call `authoring_execute_next` for the current offer, and draft fresh prose if it returns a host offer. Saving the replacement manuscript consumes its ID. If publication is interrupted, call `authoring_execute_next` on the same run first so Spindle can publish the verified save.
   - Call `prepare_scene` (which loads `recent_chapter_prose`, `voice_samples`, `style_directive`, and `drafting_packet_v1`), `get_scene_context`, and `get_chapter_briefing`, draft the scene in the host, and save with `authoring_save_scene_draft` (`authorship: "assistant"`, full prose, and required continuity package: `character_states`, `canonical_facts`, `relationship_updates`, `beats`, `continuity_notes`). Never use generic `save_scene_draft` inside an active authoring run (`save_scene_draft` is for standalone scenes outside a run).
+  - For a host revision, address the reported findings and re-save with `authoring_save_scene_draft`. The save counts the revision attempt and queues verification.
   - Stamp `set_scene_clock` when a project calendar is active.
-- **Explicit offload (`mode: "agent"`)**:
-  - Use `mode: "agent"` only when the user explicitly requests offloaded route generation or for explicit-rated scenes routed to a cleared backend.
+- **Routed drafting and revision**
+  - Explicit drafts and revisions always use a cleared `draft` route. If coverage is missing, configure that route and retry `authoring_execute_next`.
+  - Use `mode: "agent"` to offload other ratings only at the user's explicit request.
 - **Post-scene state & telemetry**:
   - Advance through `commit scene changes` (`commit_scene_changes`), `record_knowledge`, `create_narrative_promise`, and `update_entity` as needed, then `annotate beats` and `save summary`.
   - Inspect token/latency/template attribution with `get_model_usage`.

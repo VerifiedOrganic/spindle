@@ -62,7 +62,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<SetActiveProjectInput, SetActiveProjectOutput>(
             "set_active_project",
-            "Persist the default project and branch for this MCP session so follow-up tool calls can omit project_id and use the current branch by default",
+            "Set the session project and branch for calls that omit project_id or branch_id.",
         ),
         tool::<CreateBookInput, CreateBookOutput>(
             "create_book",
@@ -116,7 +116,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
             "scan_scene_prices",
             "Scan a scene's prose for '<number> <unit>' price mentions using the project's declared denominations + economy currencies (review-gated; nothing is auto-registered). Use the results to seed price-canon facts.",
         ),
-        tool::<CreateSavePointInput, CreateSavePointOutput>(
+        tool::<CreateSavePointRequest, CreateSavePointResponse>(
             "create_save_point",
             "Create a save point on the active branch",
         ),
@@ -202,7 +202,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<ReviseSceneInput, ReviseSceneOutput>(
             "revise_scene",
-            "Revise a scene on a non-main branch and flag downstream invalidation impact",
+            "Revise a non-main scene and flag downstream staleness.",
         ),
         tool::<GenerateAlternativesInput, GenerateAlternativesOutput>(
             "generate_alternatives",
@@ -291,7 +291,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<UpdateEntityInput, UpdateEntityOutput>(
             "update_entity",
-            "Update a supported entity by record id. Character aliases are settable via changes {\"aliases\": [...]}. Renaming a character (changes {\"name\": ...}) is a controlled operation: pass allow_rename: true to move the name's uniqueness key, keep the old name as an alias, refresh the search index, and get a rename_report listing scenes/facts/knowledge/arcs still referencing the old name. Without allow_rename the rename is rejected. For entity_type=project, the reader contract is updatable via changes {\"reader_contract\": {...}} or the sub-fields {\"promise\", \"style_notes\", \"boundaries\"} (partial merge; unset fields are preserved); if the edit leaves the contract's word-count target contradicting the narrator voice or a style world rule, the response warnings flag it",
+            "Update by record ID. Character changes accept aliases and require allow_rename for name changes. See rename_report for remaining references. Project changes merge reader_contract or its promise, style_notes and boundaries fields. Warnings flag word-count conflicts with narrator voice or style rules.",
         ),
         tool::<ArchiveEntityInput, ArchiveEntityOutput>(
             "archive_entity",
@@ -354,7 +354,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<RunDualPersonaReviewInput, RunDualPersonaReviewOutput>(
             "run_dual_persona_review",
-            "Run a literary and craft review loop for a branch scene. Returns in_progress with a job_id while a detached review of the current text is still running; call again to collect it",
+            "Review a branch scene for literary and craft issues. If in_progress, repeat to collect the current job.",
         ),
         tool::<CreatePacingConfigInput, CreatePacingConfigOutput>(
             "create_pacing_config",
@@ -368,7 +368,10 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
             "set_arc_pacing_constraints",
             "Set pacing constraints for a character arc",
         ),
-        tool::<PlanChapterInput, PlanChapterOutput>("plan_chapter", "Create a chapter plan"),
+        tool::<PlanChapterInput, PlanChapterOutput>(
+            "plan_chapter",
+            "Plan a chapter. authoring_prepare_run and authoring_start_run need scene location and rating.",
+        ),
         tool::<AnnotateSceneBeatsInput, AnnotateSceneBeatsOutput>(
             "annotate_scene_beats",
             "Annotate structural beats for a scene. Manual path; authoring runs with a mining_policy stage beat_annotation deltas that apply through this tool after ratification via decide_canon_deltas.",
@@ -387,7 +390,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<CheckConsistencyInput, CheckConsistencyOutput>(
             "check_consistency",
-            "Run a structured consistency audit (includes scene_divergence and canonical_fact_consistency checks). Fast checks run inline. A deep check starts a detached job and returns status in_progress with a job_id and the deep checks finished so far; call again with the same project and scope to join or collect it. Jobs are in-memory: a server restart drops the job and the next call starts a fresh one, while per-scene deep-tier cache rows are reused.",
+            "Check consistency, including scene_divergence and canonical_fact_consistency. Fast checks run inline. For in_progress, repeat the same request to collect deep results. Use job_id to identify the job. Restarts discard jobs but retain cached scene checks.",
         ),
         tool::<PrepareSemanticContinuityInput, PrepareSemanticContinuityOutput>(
             "prepare_semantic_continuity",
@@ -395,7 +398,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<RegisterCanonicalFactInput, RegisterCanonicalFactOutput>(
             "register_canonical_fact",
-            "Register a canonical story fact (pull result, stat change, item, ability) for contradiction detection. scene_id is optional: omit it to register a fact decided during planning but not yet dramatised (placed by book_number/chapter_number only), then attach it later with bind_canonical_fact_to_scene",
+            "Register a planned or dramatized fact for contradiction checks, such as a stat change, item or ability.",
         ),
         tool::<ExtractCanonicalFactsFromSceneInput, ExtractCanonicalFactsFromSceneOutput>(
             "extract_canonical_facts_from_scene",
@@ -411,7 +414,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<SearchBibleInput, SearchBibleOutput>(
             "search_bible",
-            "Search project records by meaning, exact text, or fuzzy match",
+            "Search the active branch by meaning, text or tag",
         ),
         tool::<FindScenesReferencingInput, FindScenesReferencingOutput>(
             "find_scenes_referencing",
@@ -447,19 +450,19 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<EmptyInput, ListSkillsOutput>(
             "list_skills",
-            "List the embedded Spindle workflow skills and craft references. Tool equivalent of browsing bible://skills/* and bible://references/*; use get_skill / get_reference to read one.",
+            "List workflows and craft references. Read them with get_skill or get_reference.",
         ),
         tool::<GetSkillInput, GetSkillOutput>(
             "get_skill",
-            "Return the full content of an embedded Spindle skill. Tool equivalent of reading bible://skills/{name}; call this to load a workflow such as scene-writer or character-creator.",
+            "Read a workflow by name from list_skills, e.g. scene-writer.",
         ),
         tool::<GetReferenceInput, GetReferenceOutput>(
             "get_reference",
-            "Return the full content of an embedded craft reference. Tool equivalent of reading bible://references/{name}.",
+            "Read a reference by name from list_skills or a contracts/tools/v1/<tool> path.",
         ),
         tool::<UseProfileInput, UseProfileOutput>(
             "use_profile",
-            "Switch this MCP session to another generated tool profile without reconnecting, and return the new tool list summary. The server emits notifications/tools/list_changed; the switch is session-scoped and is not persisted.",
+            "Switch this session’s profile, return its tool summary and emit notifications/tools/list_changed. Reconnecting resets the choice.",
         ),
         tool::<TestAgentInput, TestAgentOutput>(
             "test_agent",
@@ -559,7 +562,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<GetWriterStateInput, WriterStateEnvelope>(
             "get_writer_state",
-            "Return a branch-aware re-anchor packet with current cursor state, constraints, subjects, recent scenes, overlays, divergence warnings, and recent activity",
+            "Read the branch cursor, constraints, subjects, scenes, overlays, divergence warnings and activity.",
         ),
         tool::<GetSceneContextInput, SceneContextEnvelope>(
             "get_scene_context",
@@ -571,7 +574,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<CommitSceneInput, CommitSceneOutput>(
             "commit_scene",
-            "Atomically commit scene prose with its author-declared continuity package, beat annotations, optional chapter summary, and writer cursor; supports dry_run, stale-preparation checks, and idempotent retries. Pass exactly one of full_text or prose_path. For long or escape-heavy prose, write a UTF-8 file under the book workspace (outside .spindle and dotfiles) and pass its workspace-relative path with optional expected_sha256; HTTP/secondary calls resolve it on the primary's workspace",
+            "Atomically commit scene prose, author-declared continuity, beats, optional chapter summary and writer cursor. Supports dry_run, staleness checks and safe retries. Supply exactly one of full_text or a workspace-relative UTF-8 prose_path. Use files for long or escape-heavy prose.",
         ),
         tool::<GetEntityInput, EntitySubjectSnapshot>(
             "get_entity",
@@ -619,11 +622,11 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<ListChangesInput, ListChangesOutput>(
             "list_changes",
-            "List compact, paginated history receipts across scene versions, branch checkpoints, style applications/patches, and prior undo records. Each receipt names its undo support and an operation id accepted by undo_change.",
+            "Page through scene, checkpoint, style and undo receipts with undo support and operation IDs for undo_change.",
         ),
         tool::<UndoChangeInput, UndoChangeOutput>(
             "undo_change",
-            "Resolve a history operation id to its explicit revision scope. Automatic undo is not yet atomic for scene continuity or multi-step style rollback, so this tool refuses those scopes with a recovery path to restore_scene_version, restore_save_point, rollback_style_profile_application, or rollback_style_revision_patch.",
+            "Resolve history scope by id. Refuses non-atomic scene or style undo. Use restore_scene_version, restore_save_point, rollback_style_profile_application, or rollback_style_revision_patch.",
         ),
         tool::<ListSceneVersionsInput, ListSceneVersionsOutput>(
             "list_scene_versions",
@@ -635,7 +638,7 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<CommitSceneChangesInput, CommitSceneChangesOutput>(
             "commit_scene_changes",
-            "Best-effort batch commit of scene character states, canonical facts, and relationship updates; accepts shorthand summary entries for state notes, canonical fact summaries, and relationship summaries",
+            "Atomically commit character states, canonical facts and relationships. Each accepts summary shorthand.",
         ),
         tool::<CommitCharacterStateInput, CommitCharacterStateOutput>(
             "commit_character_state",
@@ -699,11 +702,11 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<PlanningBeginInput, PlanningBeginOutput>(
             "planning_begin",
-            "Start or resume a durable planning session for a new or existing project. Records the premise and optional horizon, budget and gate policy, then returns the session and the next safe action. Never starts drafting.",
+            "Start or resume durable planning for a new or existing project. Save the premise and optional horizon, budget and gate policy. Return the session and next safe action. Never drafts.",
         ),
         tool::<PlanningAdvanceInput, PlanningAdvanceOutput>(
             "planning_advance",
-            "Generate one planning level, submit a host-authored artifact when no route is available, retry a rejected attempt, recompute readiness, or update the session gate policy. Returns stage status, findings, usage and the next action. Proposals are identity-only by default; pass include_payloads=true to return their operations. Host prompts are bounded and large parent payloads are referenced by proposal id and hash.",
+            "Generate one level, submit a host artifact if no route exists, retry a rejection, check readiness or set gate policy. Returns stage status, findings, usage and next action. Set include_payloads=true for proposal operations. Host prompts are bounded and reference large parents by proposal id and hash.",
         ),
         tool::<PlanningStatusInput, PlanningStatusOutput>(
             "planning_status",
@@ -751,11 +754,11 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
         ),
         tool::<SaveVoiceAnchorInput, SaveVoiceAnchorOutput>(
             "save_voice_anchor",
-            "Pin or update a golden prose excerpt or anti-example voice anchor for drafting style calibration.",
+            "Pin or update a golden excerpt or anti-example for drafting style.",
         ),
         tool::<ListVoiceAnchorsInput, ListVoiceAnchorsOutput>(
             "list_voice_anchors",
-            "List active-branch voice anchors for a project, optionally filtered by character or kind.",
+            "List project voice anchors, optionally filtered by branch, character or kind.",
         ),
     ]
 }

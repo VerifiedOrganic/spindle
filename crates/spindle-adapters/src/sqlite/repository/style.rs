@@ -492,40 +492,7 @@ impl Repository {
         let audit = audit.clone();
         self.inner
             .pool
-            .write(move |conn| {
-                let target_ids = serde_json::to_string(&audit.target_ids)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                let before_hashes = serde_json::to_string(&audit.before_hashes)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                let after_hashes = serde_json::to_string(&audit.after_hashes)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                let receipt_json = audit
-                    .model_receipt
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-
-                conn.execute(
-                "INSERT INTO style_revision_patch_audit (id, project_id, profile_id, applied_at, \
-                 target_ids_json, before_hashes_json, after_hashes_json, model_receipt_json, \
-                 rolled_back_at, rollback_status) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                rusqlite::params![
-                    &audit.id,
-                    &audit.project_id,
-                    &audit.profile_id,
-                    &audit.applied_at,
-                    &target_ids,
-                    &before_hashes,
-                    &after_hashes,
-                    &receipt_json,
-                    &audit.rolled_back_at,
-                    &audit.rollback_status,
-                ],
-            )?;
-                Ok(())
-            })
+            .write(move |conn| insert_style_revision_patch_audit_in_conn(conn, &audit))
             .await?;
         Ok(())
     }
@@ -855,4 +822,52 @@ impl Repository {
         }).await?;
         Ok(id_opt)
     }
+}
+
+impl CanonTransaction<'_> {
+    pub(crate) fn insert_style_revision_patch_audit(
+        &self,
+        audit: &spindle_core::style::StyleRevisionPatchAuditRecord,
+    ) -> Result<()> {
+        insert_style_revision_patch_audit_in_conn(self.raw_tx(), audit)?;
+        Ok(())
+    }
+}
+
+fn insert_style_revision_patch_audit_in_conn(
+    conn: &rusqlite::Connection,
+    audit: &spindle_core::style::StyleRevisionPatchAuditRecord,
+) -> rusqlite::Result<()> {
+    let target_ids = serde_json::to_string(&audit.target_ids)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let before_hashes = serde_json::to_string(&audit.before_hashes)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let after_hashes = serde_json::to_string(&audit.after_hashes)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let receipt_json = audit
+        .model_receipt
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+
+    conn.execute(
+        "INSERT INTO style_revision_patch_audit (id, project_id, profile_id, applied_at, \
+         target_ids_json, before_hashes_json, after_hashes_json, model_receipt_json, \
+         rolled_back_at, rollback_status) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        rusqlite::params![
+            &audit.id,
+            &audit.project_id,
+            &audit.profile_id,
+            &audit.applied_at,
+            &target_ids,
+            &before_hashes,
+            &after_hashes,
+            &receipt_json,
+            &audit.rolled_back_at,
+            &audit.rollback_status,
+        ],
+    )?;
+    Ok(())
 }

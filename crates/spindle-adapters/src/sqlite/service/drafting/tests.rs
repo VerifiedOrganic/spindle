@@ -1404,3 +1404,992 @@ agent = "local-style"
         drop(tmp);
     }
 }
+
+async fn keyed_revision_fixture(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    scene_id: &str,
+) -> (String, serde_json::Value) {
+    let branch = svc
+        .repository
+        .active_branch_id_public(project_id)
+        .await
+        .unwrap();
+    let source = svc.read_entity_by_id(scene_id).await.unwrap();
+    let input = serde_json::json!({
+        "project_id":project_id,
+        "book_number":1, "chapter_number":1, "scene_order":1,
+        "full_text":"The lantern went dark at the dock.",
+        "summary":"A lantern goes dark.",
+        "content_rating":"general",
+        "authorship":"assistant",
+        "save_operation":{
+            "id":"revision-1",
+            "branch_id":branch,
+            "source_revision":source["draft_source_revision"].as_str().unwrap_or("legacy-source")
+        }
+    });
+    (branch, input)
+}
+
+async fn reopen_draft_service(tmp: &tempfile::TempDir) -> SqliteSpindleService {
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::with_model_router(
+        pool,
+        tmp.path().join("data"),
+        crate::ai::ModelRouter::local_only(),
+    );
+    SqliteSpindleService::new(repo)
+}
+
+#[tokio::test]
+async fn keyed_draft_save_replays_after_reopening_and_keeps_later_prose() {
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "receipt restart").await;
+    let (branch, request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let input: SaveSceneDraftInput = serde_json::from_value(request.clone()).unwrap();
+    let output = svc.save_scene_draft(input.clone()).await.unwrap();
+    assert_eq!(output.status, "updated");
+    assert_eq!(output.scene_id, scene_id);
+    let grantless_edit = SaveSceneDraftInput {
+        full_text: "The editor lit a second lantern.".into(),
+        ..serde_json::from_value({
+            let mut legacy = request.clone();
+            legacy.as_object_mut().unwrap().remove("save_operation");
+            legacy
+        })
+        .unwrap()
+    };
+    svc.save_scene_draft(grantless_edit).await.unwrap();
+    drop(svc);
+
+    let svc = reopen_draft_service(&tmp).await;
+    let replay = svc.save_scene_draft(input).await.unwrap();
+    assert_eq!(replay.scene_id, scene_id);
+    assert_eq!(replay.status, "updated");
+    let current = svc.repository.get_scene(&scene_id).await.unwrap();
+    assert_eq!(current.full_text, "The editor lit a second lantern.");
+    let versions = svc.repository.list_scene_versions(&scene_id).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    let receipt = svc
+        .read_project_resource(
+            &project.project_id,
+            &format!("draft-save-receipts/{branch}/revision-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt["output"]["scene_id"], scene_id);
+    assert_eq!(receipt["output"]["status"], "updated");
+
+    let mut different = request;
+    different["summary"] = "A different claim.".into();
+    let error = svc
+        .save_scene_draft(serde_json::from_value(different).unwrap())
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("different draft input"));
+    assert_eq!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn keyed_replay_retains_full_acknowledgment_when_receipt_updates_are_refused() {
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "receipt acknowledgment").await;
+    let (branch, request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    svc.repository
+        .pool()
+        .write(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER a9_review_refuse_enrichment BEFORE UPDATE ON draft_save_receipt
+             BEGIN SELECT RAISE(ABORT, 'a9 review refused advisory enrichment'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let first = serde_json::to_value(svc.save_scene_draft(input.clone()).await.unwrap()).unwrap();
+    assert!(first.get("anti_slop").is_some(), "{first:?}");
+    drop(svc);
+    let svc = reopen_draft_service(&tmp).await;
+    let receipt = svc
+        .read_project_resource(
+            &project.project_id,
+            &format!("draft-save-receipts/{branch}/revision-1"),
+        )
+        .await
+        .unwrap();
+    let replay = serde_json::to_value(svc.save_scene_draft(input).await.unwrap()).unwrap();
+    assert_eq!(receipt["output"], replay);
+    assert_eq!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        replay, first,
+        "replay receipt must match the successful acknowledgment"
+    );
+}
+
+#[tokio::test]
+async fn keyed_revision_keeps_the_same_acknowledgment_when_an_advisory_scan_fails() {
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "missing advisory input").await;
+    let (branch, request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    svc.repository
+        .pool()
+        .write(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE future_knowledge RENAME TO unavailable_future_knowledge",
+            )
+        })
+        .await
+        .unwrap();
+
+    let first = svc.save_scene_draft(input.clone()).await.unwrap();
+    assert!(first.retcon_findings.is_empty());
+    assert!(first.anti_slop.is_some());
+    let scene = svc.repository.get_scene(&scene_id).await.unwrap();
+    assert!(
+        svc.scan_retcon_findings(&project.project_id, &scene)
+            .await
+            .is_err()
+    );
+    assert_eq!(scene.full_text, "The lantern went dark at the dock.");
+    drop(svc);
+
+    let svc = reopen_draft_service(&tmp).await;
+    let receipt = svc
+        .read_project_resource(
+            &project.project_id,
+            &format!("draft-save-receipts/{branch}/revision-1"),
+        )
+        .await
+        .unwrap();
+    let replay = svc.save_scene_draft(input).await.unwrap();
+    let expected = serde_json::to_value(first).unwrap();
+    assert_eq!(receipt["output"], expected);
+    assert_eq!(serde_json::to_value(replay).unwrap(), expected);
+    assert_eq!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn keyed_draft_save_refuses_expired_grant_before_writing() {
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, initial) = project_with_scene(&svc, "expired grant").await;
+    let (branch, mut request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let grant = svc
+        .register_generation_receipt("draft", Some("general"), "fixture", "draft authorization")
+        .await
+        .unwrap();
+    let id = grant.id.clone();
+    svc.repository
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE generation_receipt SET expires_at = 0 WHERE id = ?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    request["generation_id"] = grant.id.into();
+    let outcome = svc
+        .save_scene_draft(serde_json::from_value(request).unwrap())
+        .await;
+    assert!(format!("{:#}", outcome.unwrap_err()).contains("expired"));
+    drop(svc);
+    let svc = reopen_draft_service(&tmp).await;
+    assert_eq!(
+        svc.repository.get_scene(&scene_id).await.unwrap().full_text,
+        initial
+    );
+    assert!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let receipt = svc
+        .read_project_resource(
+            &project.project_id,
+            &format!("draft-save-receipts/{branch}/revision-1"),
+        )
+        .await
+        .unwrap();
+    assert!(receipt.is_null());
+}
+
+#[tokio::test]
+async fn keyed_draft_save_serializes_concurrent_replays_before_the_source_check() {
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "concurrent save").await;
+    let (_, request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    svc.repository
+        .pool()
+        .write(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER a9_no_ack_replacement BEFORE UPDATE ON draft_save_receipt
+             BEGIN SELECT RAISE(ABORT, 'a9 refused changing an accepted acknowledgment'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let gate = tokio::sync::Barrier::new(2);
+    let (first, second) = tokio::join!(
+        svc.save_scene_draft_with_seam(input.clone(), || async {
+            gate.wait().await;
+        }),
+        svc.save_scene_draft_with_seam(input, || async {
+            gate.wait().await;
+        }),
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first.scene_id, scene_id);
+    assert_eq!(second.scene_id, scene_id);
+    assert!(first.anti_slop.is_some() || second.anti_slop.is_some());
+    assert_eq!(
+        serde_json::to_value(first).unwrap(),
+        serde_json::to_value(second).unwrap()
+    );
+    drop(svc);
+    let svc = reopen_draft_service(&tmp).await;
+    assert_eq!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        svc.repository.get_scene(&scene_id).await.unwrap().full_text,
+        "The lantern went dark at the dock."
+    );
+    let count: i64 = svc
+        .repository
+        .pool()
+        .read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM draft_save_receipt", [], |row| {
+                row.get(0)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn keyed_draft_save_checks_the_exact_source_after_preflight() {
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, initial) = project_with_scene(&svc, "source changed").await;
+    let (branch, request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    let moved = scene_id.clone();
+    let error = svc
+        .save_scene_draft_with_seam(input, || async {
+            svc.repository
+                .pool()
+                .write(move |conn| {
+                    // A write with the same row bytes still invalidates the A1 manuscript revision.
+                    assert_eq!(
+                        conn.execute(
+                            "UPDATE scene SET full_text = full_text WHERE id = ?1",
+                            [&moved]
+                        )?,
+                        1
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("revision source changed before saving"),
+        "{error:#}"
+    );
+    drop(svc);
+    let svc = reopen_draft_service(&tmp).await;
+    assert_eq!(
+        svc.repository.get_scene(&scene_id).await.unwrap().full_text,
+        initial
+    );
+    assert!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let receipt = svc
+        .read_project_resource(
+            &project.project_id,
+            &format!("draft-save-receipts/{branch}/revision-1"),
+        )
+        .await
+        .unwrap();
+    assert!(receipt.is_null());
+}
+
+#[tokio::test]
+async fn draft_save_receipts_upgrade_a_v66_workspace_with_legacy_scene_rows() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = tmp.path().join("svc.db");
+    {
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        crate::sqlite::migrations::runner()
+            .set_target(refinery::Target::Version(66))
+            .run(&mut conn)
+            .unwrap();
+        // This scene predates the authoring revision binding and has no
+        // side-table revision. Its exact persisted bytes are still a source.
+        conn.execute_batch(
+            "INSERT INTO project (id, name, project_type, genre, reader_contract,
+                 active_branch_id, created_at, updated_at)
+             VALUES ('project:legacy', 'Legacy', 'novel', 'fantasy',
+                 '{\"promise\":\"restored\",\"style_notes\":[],\"boundaries\":[]}',
+                 NULL, 1, 1);
+             INSERT INTO bible_branch(id, project_id, name, status, created_at)
+             VALUES ('bible_branch:legacy', 'project:legacy', 'main', 'active', 1);
+             INSERT INTO book(id, project_id, book_number, created_at)
+             VALUES ('book:legacy', 'project:legacy', 1, 1);
+             INSERT INTO chapter(id, project_id, book_id, book_number, chapter_number, created_at)
+             VALUES ('chapter:legacy', 'project:legacy', 'book:legacy', 1, 1, 1);
+             INSERT INTO scene(id, project_id, branch_id, book_id, chapter_id, book_number,
+                 chapter_number, scene_order, full_text, summary, content_rating, created_at, updated_at)
+             VALUES ('scene:legacy', 'project:legacy', 'bible_branch:legacy', 'book:legacy',
+                 'chapter:legacy', 1, 1, 1, 'The first lantern went dark.', 'A lantern went dark.',
+                 'General', 1, 1);
+             DELETE FROM authoring_scene_revision WHERE scene_id = 'scene:legacy';"
+        ).unwrap();
+    }
+    let svc = reopen_draft_service(&tmp).await;
+    let (_, request) = keyed_revision_fixture(&svc, "project:legacy", "scene:legacy").await;
+    assert_ne!(
+        request["save_operation"]["source_revision"],
+        "legacy-source"
+    );
+    let input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    let output = svc.save_scene_draft(input.clone()).await.unwrap();
+    assert_eq!(output.scene_id, "scene:legacy");
+    drop(svc);
+    let svc = reopen_draft_service(&tmp).await;
+    assert_eq!(
+        svc.save_scene_draft(input).await.unwrap().scene_id,
+        "scene:legacy"
+    );
+    let versions = svc
+        .repository
+        .list_scene_versions("scene:legacy")
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].full_text, "The first lantern went dark.");
+    let latest: i32 = svc
+        .repository
+        .pool()
+        .read(|conn| {
+            conn.query_row(
+                "SELECT MAX(version) FROM refinery_schema_history",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(latest >= 68);
+}
+
+#[tokio::test]
+async fn expired_revision_grant_cannot_be_reissued_by_a_restart() {
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, initial) = project_with_scene(&svc, "grant lifetime").await;
+    let (_, mut request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let old = svc
+        .register_generation_receipt("draft", Some("general"), "fixture", "grant")
+        .await
+        .unwrap();
+    let same_router = svc
+        .register_generation_receipt("draft", Some("general"), "fixture", "grant")
+        .await
+        .unwrap();
+    assert_ne!(same_router.id, old.id);
+    assert_eq!(same_router.output_sha256, old.output_sha256);
+    let id = old.id.clone();
+    svc.repository
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE generation_receipt SET expires_at = 0 WHERE id = ?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    request["generation_id"] = old.id.clone().into();
+    drop(svc);
+
+    let svc = reopen_draft_service(&tmp).await;
+    let fresh = svc
+        .register_generation_receipt("draft", Some("general"), "fixture", "grant")
+        .await
+        .unwrap();
+    assert_ne!(
+        fresh.id, old.id,
+        "a different generation revived the expired authorization"
+    );
+    let error = svc
+        .save_scene_draft(serde_json::from_value(request.clone()).unwrap())
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("expired"));
+    assert_eq!(
+        svc.repository.get_scene(&scene_id).await.unwrap().full_text,
+        initial
+    );
+    assert!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    request["generation_id"] = fresh.id.into();
+    let input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    let accepted = svc.save_scene_draft(input.clone()).await.unwrap();
+    assert_eq!(accepted.draft_origin, "agent:fixture");
+    let replayed = svc.save_scene_draft(input).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(accepted).unwrap(),
+        serde_json::to_value(replayed).unwrap()
+    );
+    assert_eq!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn keyed_draft_advisory_uses_knowledge_revealed_by_the_same_save() {
+    use spindle_core::models::{KnowledgeLearnedEntry, RecordKnowledgeInput, RetconFinding};
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, initial) = project_with_scene(&svc, "knowledge timing").await;
+    let character_id = create_character_named(&svc, &project.project_id, "Mara").await;
+    let fact = "knows the vault password is raven";
+    svc.record_knowledge(RecordKnowledgeInput {
+        project_id: project.project_id.clone(),
+        branch_id: None,
+        character_id: character_id.clone(),
+        fact: fact.into(),
+        source_summary: "Originally postponed.".into(),
+        learned_at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 40,
+            scene_order: Some(1),
+            note: None,
+        }),
+        confidence: None,
+        tags: Vec::new(),
+        reader_visible: true,
+        secret_of_fact_id: None,
+    })
+    .await
+    .unwrap();
+    let (branch, request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let mut input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    input.full_text = format!("Mara {fact}, after learning it from the archivist.");
+    input.knowledge_learned.push(KnowledgeLearnedEntry {
+        character_id,
+        fact: fact.into(),
+        source_summary: Some("Told by the archivist in this scene.".into()),
+        secret_of_fact_id: None,
+        reader_visible: None,
+    });
+    // A failure after scanning the transaction's own readbacks must still
+    // roll back the reveal, draft version, and receipt together.
+    svc.repository
+        .pool()
+        .write(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_reveal_receipt BEFORE INSERT ON draft_save_receipt
+             BEGIN SELECT RAISE(ABORT, 'fixture refused the reveal receipt'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let error = svc.save_scene_draft(input.clone()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("fixture refused the reveal receipt"));
+    assert_eq!(
+        svc.repository.get_scene(&scene_id).await.unwrap().full_text,
+        initial
+    );
+    assert!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let facts = svc
+        .repository
+        .list_knowledge_facts_by_project_and_branch(&project.project_id, &branch)
+        .await
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].learned_at.as_ref().unwrap().chapter_number, 40);
+    assert!(
+        svc.read_project_resource(
+            &project.project_id,
+            &format!("draft-save-receipts/{branch}/revision-1"),
+        )
+        .await
+        .unwrap()
+        .is_null()
+    );
+    svc.repository
+        .pool()
+        .write(|conn| conn.execute_batch("DROP TRIGGER refuse_reveal_receipt"))
+        .await
+        .unwrap();
+
+    let first = svc.save_scene_draft(input.clone()).await.unwrap();
+    drop(svc);
+    let svc = reopen_draft_service(&tmp).await;
+    let scene = svc.repository.get_scene(&scene_id).await.unwrap();
+    assert_eq!(scene.full_text, input.full_text);
+    let scan = svc
+        .scan_retcon_findings(&project.project_id, &scene)
+        .await
+        .unwrap();
+    let replay = svc.save_scene_draft(input).await.unwrap();
+    let receipt = svc
+        .read_project_resource(
+            &project.project_id,
+            &format!("draft-save-receipts/{branch}/revision-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(&first).unwrap(), receipt["output"]);
+    assert_eq!(serde_json::to_value(replay).unwrap(), receipt["output"]);
+    assert!(
+        !scan
+            .iter()
+            .any(|finding| matches!(finding, RetconFinding::PrematureKnowledge { .. }))
+    );
+    assert_eq!(
+        serde_json::to_value(first.retcon_findings).unwrap(),
+        serde_json::to_value(scan).unwrap(),
+        "the durable advisory should reflect the learning cursor committed in this save"
+    );
+}
+
+#[tokio::test]
+async fn keyed_draft_advisory_retains_a_warning_after_canon_changes_before_the_writer() {
+    use spindle_core::models::{RecordKnowledgeInput, RetconFinding};
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "concurrent knowledge timing").await;
+    let character_id = create_character_named(&svc, &project.project_id, "Mara").await;
+    let fact = "knows the vault password is raven";
+    let early = RecordKnowledgeInput {
+        project_id: project.project_id.clone(),
+        branch_id: None,
+        character_id: character_id.clone(),
+        fact: fact.into(),
+        source_summary: "Drafted as an earlier reveal.".into(),
+        learned_at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: Some(1),
+            note: None,
+        }),
+        confidence: None,
+        tags: Vec::new(),
+        reader_visible: true,
+        secret_of_fact_id: None,
+    };
+    svc.record_knowledge(early.clone()).await.unwrap();
+    let (branch, request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let mut input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    input.full_text = format!("Mara {fact}, but the archivist says nothing.");
+    let first = svc
+        .save_scene_draft_with_seam(input.clone(), || async {
+            svc.record_knowledge(RecordKnowledgeInput {
+                learned_at: Some(StoryPlacement {
+                    book_number: 1,
+                    chapter_number: 40,
+                    scene_order: Some(1),
+                    note: None,
+                }),
+                ..early
+            })
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    drop(svc);
+
+    let svc = reopen_draft_service(&tmp).await;
+    let scene = svc.repository.get_scene(&scene_id).await.unwrap();
+    assert_eq!(scene.full_text, input.full_text);
+    let scan = svc
+        .scan_retcon_findings(&project.project_id, &scene)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            scan.as_slice(),
+            [RetconFinding::PrematureKnowledge { character_id: actual, learned_at, .. }]
+                if actual == &character_id && learned_at.chapter_number == 40
+        ),
+        "{scan:?}"
+    );
+    let receipt = svc
+        .read_project_resource(
+            &project.project_id,
+            &format!("draft-save-receipts/{branch}/revision-1"),
+        )
+        .await
+        .unwrap();
+    let replay = svc.save_scene_draft(input).await.unwrap();
+    assert_eq!(receipt["output"], serde_json::to_value(&first).unwrap());
+    assert_eq!(receipt["output"], serde_json::to_value(replay).unwrap());
+    assert_eq!(
+        serde_json::to_value(first.retcon_findings).unwrap(),
+        serde_json::to_value(scan).unwrap()
+    );
+    assert_eq!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn keyed_draft_advisory_shadows_only_the_relearned_inherited_fact() {
+    use spindle_core::models::{
+        CreateBranchInput, KnowledgeLearnedEntry, RecordKnowledgeInput, RetconFinding,
+        SwitchBranchInput,
+    };
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, _, _) = project_with_scene(&svc, "inherited reveal timing").await;
+    let mara = create_character_named(&svc, &project.project_id, "Mara").await;
+    let lena = create_character_named(&svc, &project.project_id, "Lena").await;
+    let fact = "knows the vault password is raven";
+    for character in [&mara, &lena] {
+        svc.record_knowledge(RecordKnowledgeInput {
+            project_id: project.project_id.clone(),
+            branch_id: Some(project.branch_id.clone()),
+            character_id: character.to_string(),
+            fact: fact.into(),
+            source_summary: "Learned in a later chapter.".into(),
+            learned_at: Some(StoryPlacement {
+                book_number: 1,
+                chapter_number: 40,
+                scene_order: Some(1),
+                note: None,
+            }),
+            confidence: None,
+            tags: Vec::new(),
+            reader_visible: true,
+            secret_of_fact_id: None,
+        })
+        .await
+        .unwrap();
+    }
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.project_id.clone(),
+            name: "follows the archivist".into(),
+            branch_type: "feature".into(),
+            description: None,
+            parent_branch_id: Some(project.branch_id.clone()),
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    let saved = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: "Mara waits at the locked door.".into(),
+            summary: "The archivist is late.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (branch, request) =
+        keyed_revision_fixture(&svc, &project.project_id, &saved.scene_id).await;
+    assert_eq!(branch, child.branch_id);
+    let mut input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    input.full_text =
+        format!("Mara {fact} after the archivist tells her. Lena {fact} and speaks it aloud.");
+    input.knowledge_learned.push(KnowledgeLearnedEntry {
+        character_id: mara,
+        fact: format!(" {} ", fact.to_uppercase()),
+        source_summary: Some("The archivist tells Mara now.".into()),
+        secret_of_fact_id: None,
+        reader_visible: None,
+    });
+    let first = svc.save_scene_draft(input.clone()).await.unwrap();
+    drop(svc);
+
+    let svc = reopen_draft_service(&tmp).await;
+    let scene = svc.repository.get_scene(&saved.scene_id).await.unwrap();
+    assert_eq!(scene.full_text, input.full_text);
+    let scan = svc
+        .scan_retcon_findings(&project.project_id, &scene)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            scan.as_slice(),
+            [RetconFinding::PrematureKnowledge { character_id, learned_at, .. }]
+                if character_id == &lena && learned_at.chapter_number == 40
+        ),
+        "{scan:?}"
+    );
+    let receipt = svc
+        .read_project_resource(
+            &project.project_id,
+            &format!("draft-save-receipts/{branch}/revision-1"),
+        )
+        .await
+        .unwrap();
+    let replay = svc.save_scene_draft(input).await.unwrap();
+    assert_eq!(receipt["output"], serde_json::to_value(&first).unwrap());
+    assert_eq!(receipt["output"], serde_json::to_value(replay).unwrap());
+    assert_eq!(
+        serde_json::to_value(first.retcon_findings).unwrap(),
+        serde_json::to_value(scan).unwrap()
+    );
+    let parent = svc
+        .repository
+        .list_knowledge_facts_by_project_and_branch(&project.project_id, &project.branch_id)
+        .await
+        .unwrap();
+    assert_eq!(parent.len(), 2);
+    assert!(
+        parent
+            .iter()
+            .all(|row| row.learned_at.as_ref().unwrap().chapter_number == 40)
+    );
+}
+
+#[tokio::test]
+async fn keyed_draft_independent_pools_share_the_acknowledgment() {
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "concurrent save").await;
+    let (_, request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    svc.repository
+        .pool()
+        .write(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER a9_no_ack_replacement BEFORE UPDATE ON draft_save_receipt
+             BEGIN SELECT RAISE(ABORT, 'a9 refused changing an accepted acknowledgment'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let independent = reopen_draft_service(&tmp).await;
+    let gate = tokio::sync::Barrier::new(2);
+    let (first, second) = tokio::join!(
+        svc.save_scene_draft_with_seam(input.clone(), || async {
+            gate.wait().await;
+        }),
+        independent.save_scene_draft_with_seam(input, || async {
+            gate.wait().await;
+        }),
+    );
+    let first = first.unwrap();
+    let second = second.unwrap();
+    assert_eq!(first.scene_id, scene_id);
+    assert_eq!(second.scene_id, scene_id);
+    assert!(first.anti_slop.is_some());
+    assert_eq!(
+        serde_json::to_value(first).unwrap(),
+        serde_json::to_value(second).unwrap()
+    );
+    drop(svc);
+    let svc = reopen_draft_service(&tmp).await;
+    assert_eq!(
+        svc.repository
+            .list_scene_versions(&scene_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        svc.repository.get_scene(&scene_id).await.unwrap().full_text,
+        "The lantern went dark at the dock."
+    );
+    let count: i64 = svc
+        .repository
+        .pool()
+        .read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM draft_save_receipt", [], |row| {
+                row.get(0)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn keyed_draft_config_snapshot_does_not_pin_the_sqlite_writer() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    // Run the FIFO fixture in its own test process so parallel tests keep
+    // their original workspace configuration and environment.
+    const CHILD: &str = "SPINDLE_TEST_KEYED_DRAFT_CONFIG_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let (_, test_name) = concat!(
+            module_path!(),
+            "::keyed_draft_config_snapshot_does_not_pin_the_sqlite_writer"
+        )
+        .split_once("::")
+        .unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_name])
+                .arg("--nocapture")
+                .env(CHILD, "1")
+                .env(
+                    "SPINDLE_CONFIG",
+                    config_dir.path().join("isolated-config.toml"),
+                )
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("the config-read probe must finish")
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test\n"),
+            "isolated config-read probe failed:\n{}\n{}",
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let config_path = std::env::var("SPINDLE_CONFIG").unwrap();
+    let config_path = std::path::PathBuf::from(config_path);
+    assert!(!config_path.exists());
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "blocked settings read").await;
+    let (_, request) = keyed_revision_fixture(&svc, &project.project_id, &scene_id).await;
+    let mut input: SaveSceneDraftInput = serde_json::from_value(request).unwrap();
+    input.full_text = "\"Leave,\" she hissed.\n\"Please,\" he breathed.\n\"Impossible,\" she gasped.\n\nThe moral was clear.".to_owned();
+    let database_path = tmp.path().join("svc.db");
+    let mut config_observer = None;
+    let saved = svc
+        .save_scene_draft_with_seam(input.clone(), || async {
+            let exit = std::process::Command::new("mkfifo")
+                .arg(&config_path)
+                .status()
+                .unwrap();
+            assert!(exit.success());
+            let config_path = config_path.clone();
+            config_observer = Some(std::thread::spawn(move || {
+                // Opening the write end pairs with the service's read end.
+                // Keep the stream open until the independent writer probes.
+                let mut writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&config_path)
+                    .unwrap();
+                let independent = rusqlite::Connection::open(database_path).unwrap();
+                independent.busy_timeout(std::time::Duration::ZERO).unwrap();
+                let writer_probe = independent.execute_batch("BEGIN IMMEDIATE; ROLLBACK;");
+                // A second config read would get the default scanner switches.
+                let next_config = config_path.with_extension("next");
+                std::fs::write(&next_config, "# replacement fixture config\n").unwrap();
+                std::fs::rename(&next_config, &config_path).unwrap();
+                writer
+                    .write_all(
+                        b"[anti_slop]\nexperimental_structural = true\npromote_to_hard = ['said_bookism']\n",
+                    )
+                    .unwrap();
+                writer_probe
+            }));
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.scene_id, scene_id);
+    let probe = config_observer.unwrap().join().unwrap();
+    assert!(
+        probe.is_ok(),
+        "an independent SQLite writer should acquire its transaction while the config read is paused, got {probe:?}"
+    );
+    let advisory = saved.anti_slop.as_ref().unwrap();
+    assert!(advisory.hits.iter().any(|hit| {
+        hit.shelf_id == "said_bookism"
+            && hit.severity == spindle_core::style::antislop::Severity::Hard
+    }));
+    assert!(
+        advisory
+            .structural_observations
+            .iter()
+            .any(|observation| observation.question_id == "theme_stated")
+    );
+
+    drop(svc);
+    let svc = reopen_draft_service(&tmp).await;
+    let replay = svc.save_scene_draft(input).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(saved).unwrap(),
+        serde_json::to_value(replay).unwrap()
+    );
+}

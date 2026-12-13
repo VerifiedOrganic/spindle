@@ -729,7 +729,7 @@ impl SqliteSpindleService {
                 let plan_input: PlanChapterInput = serde_json::from_value(input)?;
                 let book_number = plan_input.book_number;
                 let chapter_number = plan_input.chapter_number;
-                let prior_rev = if let Some(scope) = scope {
+                let reseed_run = if let Some(scope) = scope {
                     let project_id = scope.project_id.clone();
                     let branch_id = scope.branch_id.clone();
                     self.repository
@@ -753,21 +753,11 @@ impl SqliteSpindleService {
                                 rusqlite::params![project_id, branch_id, book_number, chapter_number],
                                 |r| r.get(0),
                             )?;
-                            if !active_run_exists {
-                                return Ok(None);
-                            }
-                            let prev: i64 = conn
-                                .query_row(
-                                    "SELECT plan_revision FROM chapter_plan WHERE project_id=?1 AND branch_id=?2 AND book_number=?3 AND chapter_number=?4",
-                                    rusqlite::params![project_id, branch_id, book_number, chapter_number],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(1);
-                            Ok(Some(prev))
+                            Ok(active_run_exists)
                         })
                         .await?
                 } else {
-                    None
+                    false
                 };
                 let synopsis = plan_input.synopsis.clone();
                 let pov_character_id = plan_input.pov_character_id.clone();
@@ -777,19 +767,14 @@ impl SqliteSpindleService {
                         .iter()
                         .map(|sc| (Some(sc.scene_order), sc.clone()))
                         .collect();
-                let out = self.plan_chapter(plan_input).await?;
+                // An active run's accepted planning update starts at revision 2.
+                let (out, revision) = self
+                    .plan_chapter_with_revision_floor(plan_input, reseed_run.then_some(2))
+                    .await?;
                 ids.insert(item.output_ref.clone(), out.chapter_plan_id.clone());
-                if let (Some(scope), Some(prev_rev)) = (scope, prior_rev) {
-                    let next_revision = prev_rev.max(1) + 1;
-                    self.repository
-                        .set_chapter_plan_revision(
-                            &scope.project_id,
-                            &scope.branch_id,
-                            book_number,
-                            chapter_number,
-                            next_revision,
-                        )
-                        .await?;
+                if let Some(scope) = scope.as_ref().filter(|_| reseed_run) {
+                    let next_revision =
+                        revision.context("accepted chapter plan has no revision")?;
                     self.repository
                         .reseed_authoring_runs_for_chapter_plan(
                             &scope.project_id,

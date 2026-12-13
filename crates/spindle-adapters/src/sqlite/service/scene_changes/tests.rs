@@ -1553,3 +1553,1930 @@ async fn commit_scene_changes_auto_supersedes_evolving_facts_and_preserves_invar
         "contradicting an active invariant fact must still be blocked even if incoming scope is Evolving"
     );
 }
+
+async fn seed_fact_audit_scenes(
+    svc: &SqliteSpindleService,
+    name: &str,
+) -> (String, String, String) {
+    use spindle_core::models::{CreateChapterInput, SaveSceneDraftInput};
+
+    let project = svc
+        .create_project(CreateProjectInput {
+            name: name.into(),
+            project_type: "serial".into(),
+            genre: "science-fiction".into(),
+            reader_contract: ReaderContract {
+                promise: "A precise account of an expedition.".into(),
+                style_notes: Vec::new(),
+                boundaries: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    let project_id = project.project_id;
+    svc.create_chapter(CreateChapterInput {
+        project_id: project_id.clone(),
+        book_id: None,
+        book_number: Some(1),
+        chapter_number: Some(2),
+        title: None,
+    })
+    .await
+    .unwrap();
+
+    let mut scene_ids = Vec::new();
+    for (chapter, prose) in [
+        (1, "Three spare cells sat in the locker."),
+        (2, "The expedition used the last spare cell."),
+    ] {
+        let scene = svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: project_id.clone(),
+                book_number: 1,
+                chapter_number: chapter,
+                scene_order: 1,
+                full_text: prose.into(),
+                summary: prose.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        scene_ids.push(scene.scene_id);
+    }
+    (project_id, scene_ids.remove(0), scene_ids.remove(0))
+}
+
+fn fact_audit_commit(
+    project_id: &str,
+    scene_id: &str,
+    key: &str,
+    value: &str,
+    scope: spindle_core::models::CanonicalFactScope,
+) -> spindle_core::models::CommitSceneChangesInput {
+    use spindle_core::models::{CanonicalFactEntry, CommitSceneChangesInput};
+
+    CommitSceneChangesInput {
+        project_id: project_id.into(),
+        scene_id: scene_id.into(),
+        character_states: Vec::new(),
+        canonical_facts: vec![CanonicalFactEntry {
+            fact_type: None,
+            key: Some(key.into()),
+            value: Some(value.into()),
+            subject_table: None,
+            subject_id: None,
+            predicate: None,
+            value_kind: None,
+            value_text: None,
+            value_number: None,
+            value_unit: None,
+            value_json: None,
+            aliases: Vec::new(),
+            scope: Some(scope),
+            valid_from: None,
+            valid_until: None,
+            context: None,
+            supersedes_fact_id: None,
+        }],
+        relationship_updates: Vec::new(),
+        accept_world_rule_risks: false,
+        accept_continuity_risks: false,
+        continuity_gate: None,
+    }
+}
+
+#[tokio::test]
+async fn commit_scene_changes_blocks_conflicting_default_project_fact() {
+    use spindle_core::models::CanonicalFactScope::Invariant;
+
+    let (tmp, svc) = fresh_service().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "project-fact-gate").await;
+    svc.commit_scene_changes(fact_audit_commit(
+        &project,
+        &first_scene,
+        "expedition_motto",
+        "Keep a watch.",
+        Invariant,
+    ))
+    .await
+    .unwrap();
+
+    let before = svc.repository().get_scene(&second_scene).await.unwrap();
+    let history = svc
+        .repository()
+        .list_scene_versions(&second_scene)
+        .await
+        .unwrap();
+    let activity = svc
+        .repository()
+        .list_recent_session_activity(&project, &before.branch_id, 20)
+        .await
+        .unwrap();
+
+    let rejected = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &second_scene,
+            "expedition_motto",
+            "Travel alone.",
+            Invariant,
+        ))
+        .await;
+    let error = rejected.expect_err("conflicting project facts must trip the default gate");
+    assert!(error.to_string().contains("expedition_motto"));
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    let stored = repo
+        .list_active_canonical_facts_by_project(&project)
+        .await
+        .unwrap();
+    let values: Vec<_> = stored
+        .iter()
+        .filter(|fact| fact.predicate == "expedition_motto")
+        .filter_map(|fact| fact.value_text.as_deref())
+        .collect();
+    assert_eq!(values, ["Keep a watch."]);
+    assert_eq!(
+        repo.get_scene(&second_scene).await.unwrap().full_text,
+        before.full_text
+    );
+    assert_eq!(
+        repo.list_scene_versions(&second_scene)
+            .await
+            .unwrap()
+            .iter()
+            .map(|v| &v.id)
+            .collect::<Vec<_>>(),
+        history.iter().map(|v| &v.id).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        repo.list_recent_session_activity(&project, &before.branch_id, 20)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| &row.id)
+            .collect::<Vec<_>>(),
+        activity.iter().map(|row| &row.id).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn commit_scene_changes_preserves_project_fact_warning_and_override() {
+    use spindle_core::models::{CanonicalFactScope::Invariant, CommitContinuityGate::WarnOnly};
+
+    for (gate, accept_risks) in [(Some(WarnOnly), false), (None, true)] {
+        let (tmp, svc) = fresh_service_local().await;
+        let (project, first_scene, second_scene) =
+            seed_fact_audit_scenes(&svc, "project-fact-override").await;
+        let first = fact_audit_commit(&project, &first_scene, "motto", "Keep a watch.", Invariant);
+        svc.commit_scene_changes(first).await.unwrap();
+
+        let mut second =
+            fact_audit_commit(&project, &second_scene, "motto", "Travel alone.", Invariant);
+        second.canonical_facts[0].subject_table = Some("project".into());
+        second.canonical_facts[0].subject_id = Some(project.clone());
+        second.continuity_gate = gate;
+        second.accept_continuity_risks = accept_risks;
+        let output = svc.commit_scene_changes(second).await.unwrap();
+        assert_eq!(output.canonical_facts.len(), 1);
+        assert!(output.canonical_facts[0].canonical_fact_id.is_some());
+        assert_eq!(output.blocking_continuity_findings.len(), 1);
+        let finding = &output.blocking_continuity_findings[0];
+        assert_eq!(finding.check_type, "canonical_fact_consistency");
+        assert!(finding.message.contains("motto"));
+
+        drop(svc);
+        let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+            .await
+            .unwrap();
+        let repo = Repository::new(pool, tmp.path().join("data"));
+        let facts = repo
+            .list_active_canonical_facts_by_project(&project)
+            .await
+            .unwrap();
+        let mut values = facts
+            .iter()
+            .map(|fact| fact.value_text.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        assert_eq!(values, ["Keep a watch.", "Travel alone."]);
+        let override_fact = facts
+            .iter()
+            .find(|fact| fact.value_text.as_deref() == Some("Travel alone."))
+            .unwrap();
+        assert_eq!(override_fact.subject_id.as_deref(), Some(project.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn commit_scene_changes_compares_the_typed_numeric_value() {
+    use spindle_core::models::CanonicalFactScope::Invariant;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "project-typed-value").await;
+    let entry = |scene: &str, value| {
+        let mut input = fact_audit_commit(&project, scene, "spare_cells", "inventory", Invariant);
+        let fact = &mut input.canonical_facts[0];
+        fact.subject_table = Some("project".into());
+        fact.value_text = fact.value.take();
+        fact.value_kind = Some("number".into());
+        fact.value_number = Some(value);
+        input
+    };
+    let first = svc
+        .commit_scene_changes(entry(&first_scene, 3.0))
+        .await
+        .unwrap();
+    assert_eq!(first.canonical_facts.len(), 1);
+    let error = svc
+        .commit_scene_changes(entry(&second_scene, 0.0))
+        .await
+        .expect_err("the identical legacy label must not mask the changed number");
+    assert!(error.to_string().contains("spare_cells"));
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    let facts = repo
+        .list_active_canonical_facts_by_project(&project)
+        .await
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].value_kind, "number");
+    assert_eq!(facts[0].value_number, Some(3.0));
+    assert_eq!(facts[0].value_text, None);
+}
+
+#[tokio::test]
+async fn commit_scene_changes_evolves_a_fact_with_either_project_subject_form() {
+    use spindle_core::models::CanonicalFactScope::Evolving;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "evolving-project-alias").await;
+    let mut first = fact_audit_commit(&project, &first_scene, "spare_cells", "3", Evolving);
+    first.canonical_facts[0].subject_table = Some("project".into());
+    first.canonical_facts[0].subject_id = Some(project.clone());
+    let first = svc.commit_scene_changes(first).await.unwrap();
+    let first_id = first.canonical_facts[0]
+        .canonical_fact_id
+        .as_deref()
+        .unwrap();
+
+    let second = fact_audit_commit(&project, &second_scene, "spare_cells", "0", Evolving);
+    let second = svc.commit_scene_changes(second).await.unwrap();
+    assert_eq!(
+        second.canonical_facts[0].superseded_fact_id.as_deref(),
+        Some(first_id)
+    );
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    let active = repo
+        .list_active_canonical_facts_by_project(&project)
+        .await
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].value_text.as_deref(), Some("0"));
+    let previous = repo.get_canonical_fact(first_id).await.unwrap();
+    assert_eq!(previous.subject_id.as_deref(), Some(project.as_str()));
+    assert_eq!(previous.superseded_by, None);
+    assert_eq!(active[0].supersedes_fact_id, None);
+    let branch = active[0].branch_id.as_str();
+    assert_eq!(
+        stored_cells(&repo, &project, branch, &fact_cursor(1, 1, 2)).await,
+        ["3"]
+    );
+    assert_eq!(
+        stored_cells(&repo, &project, branch, &fact_cursor(1, 2, 2)).await,
+        ["0"]
+    );
+}
+
+async fn briefing_spare_cells(
+    svc: &SqliteSpindleService,
+    project: &str,
+    chapter_number: i32,
+) -> Vec<String> {
+    use spindle_core::models::{ContextFormat, GetChapterBriefingInput};
+
+    let briefing = svc
+        .get_chapter_briefing(GetChapterBriefingInput {
+            project_id: project.into(),
+            book_number: 1,
+            chapter_number,
+            scene_order: Some(2),
+            character_ids: Vec::new(),
+            location_id: None,
+            format: Some(ContextFormat::Json),
+            budget_tokens: Some(4000),
+            recent_chapter_limit: None,
+            token_budget: None,
+        })
+        .await
+        .unwrap();
+    briefing
+        .canonical_facts
+        .into_iter()
+        .filter(|fact| fact.predicate == "spare_cells")
+        .filter_map(|fact| fact.value_text)
+        .collect()
+}
+
+#[tokio::test]
+async fn evolving_scene_facts_remain_available_as_of_their_chapter() {
+    use spindle_core::models::CanonicalFactScope::Evolving;
+
+    let (_tmp, svc) = fresh_service().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "evolving-fact-history").await;
+    for (scene, value) in [(&first_scene, "3"), (&second_scene, "0")] {
+        svc.commit_scene_changes(fact_audit_commit(
+            &project,
+            scene,
+            "spare_cells",
+            value,
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(briefing_spare_cells(&svc, &project, 2).await, ["0"]);
+    assert_eq!(briefing_spare_cells(&svc, &project, 1).await, ["3"]);
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_inserted_out_of_order_keeps_later_value() {
+    use spindle_core::models::CanonicalFactScope::Evolving;
+
+    let (_tmp, svc) = fresh_service().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "evolving-fact-backfill").await;
+    for (scene, value) in [(&second_scene, "0"), (&first_scene, "3")] {
+        svc.commit_scene_changes(fact_audit_commit(
+            &project,
+            scene,
+            "spare_cells",
+            value,
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(briefing_spare_cells(&svc, &project, 1).await, ["3"]);
+    assert_eq!(briefing_spare_cells(&svc, &project, 2).await, ["0"]);
+}
+
+fn fact_cursor(book_number: i32, chapter_number: i32, scene_order: i32) -> StoryPlacement {
+    StoryPlacement {
+        book_number,
+        chapter_number,
+        scene_order: Some(scene_order),
+        note: None,
+    }
+}
+
+async fn stored_cells(
+    repo: &Repository,
+    project: &str,
+    branch: &str,
+    cursor: &StoryPlacement,
+) -> Vec<String> {
+    repo.list_canonical_facts_for_project_wide(project, branch, cursor)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|fact| fact.predicate == "spare_cells")
+        .filter_map(|fact| fact.value_text)
+        .collect()
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_uses_book_scene_and_latest_revision_after_reopening() {
+    use spindle_core::models::{CanonicalFactScope::Evolving, CreateBookInput, CreateChapterInput};
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, _) = seed_fact_audit_scenes(&svc, "fact-scene-positions").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    let book2 = svc
+        .create_book(CreateBookInput {
+            project_id: project.clone(),
+            title: None,
+        })
+        .await
+        .unwrap();
+    svc.create_chapter(CreateChapterInput {
+        project_id: project.clone(),
+        book_number: Some(book2.book_number),
+        book_id: None,
+        chapter_number: Some(1),
+        title: None,
+    })
+    .await
+    .unwrap();
+
+    let mut scene_ids = Vec::new();
+    for (book_number, scene_order) in [(1, 3), (2, 1)] {
+        let scene = svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: project.clone(),
+                book_number,
+                chapter_number: 1,
+                scene_order,
+                full_text: "They count the remaining cells.".into(),
+                summary: "A count.".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        scene_ids.push(scene.scene_id);
+    }
+
+    for (scene, value) in [
+        (&scene_ids[1], "8"),
+        (&scene_ids[0], "2"),
+        (&first_scene, "3"),
+        (&scene_ids[0], "1"),
+    ] {
+        svc.commit_scene_changes(fact_audit_commit(
+            &project,
+            scene,
+            "spare_cells",
+            value,
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    }
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    for (cursor, expected) in [
+        (fact_cursor(1, 1, 0), &[][..]),
+        (fact_cursor(1, 1, 2), &["3"][..]),
+        (fact_cursor(1, 1, 3), &["1"][..]),
+        (fact_cursor(1, 2, 1), &["1"][..]),
+        (fact_cursor(2, 1, 1), &["8"][..]),
+    ] {
+        assert_eq!(
+            stored_cells(&repo, &project, &branch, &cursor).await,
+            expected,
+            "{cursor:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_inherits_until_child_scene_and_excludes_sibling() {
+    use spindle_core::models::{
+        CanonicalFactScope::Evolving, CreateBranchInput, SwitchBranchInput,
+    };
+
+    use spindle_core::subject::Subject;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let root = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    let added = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &first_scene,
+            "spare_cells",
+            "3",
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    let parent_id = added.canonical_facts[0].canonical_fact_id.as_ref().unwrap();
+
+    let mut branches = Vec::new();
+    for (name, value) in [("child", "0"), ("sibling", "7")] {
+        let child = svc
+            .create_branch(CreateBranchInput {
+                project_id: project.clone(),
+                parent_branch_id: Some(root.clone()),
+                name: name.into(),
+                branch_type: "alternate".into(),
+                description: None,
+            })
+            .await
+            .unwrap();
+        svc.switch_branch(SwitchBranchInput {
+            project_id: project.clone(),
+            branch_id: child.branch_id.clone(),
+        })
+        .await
+        .unwrap();
+        let delta = svc
+            .commit_scene_changes(fact_audit_commit(
+                &project,
+                &second_scene,
+                "spare_cells",
+                value,
+                Evolving,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            delta.canonical_facts[0].superseded_fact_id.as_ref(),
+            Some(parent_id)
+        );
+        branches.push(child.branch_id);
+    }
+
+    svc.backfill_project_canon(&project).await.unwrap();
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    for (branch, at_later) in [(&root, "3"), (&branches[0], "0"), (&branches[1], "7")] {
+        for (cursor, expected) in [
+            (fact_cursor(1, 1, 2), "3"),
+            (fact_cursor(1, 2, 2), at_later),
+        ] {
+            assert_eq!(
+                stored_cells(&repo, &project, branch, &cursor).await,
+                [expected]
+            );
+            let snapshot = repo
+                .get_canon_projected_subject_snapshot(
+                    &project,
+                    branch,
+                    &Subject::project(),
+                    Some(&cursor),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                snapshot
+                    .canonical_facts()
+                    .iter()
+                    .map(|fact| fact.fact.as_str())
+                    .collect::<Vec<_>>(),
+                [format!("spare_cells: {expected}")]
+            );
+        }
+    }
+    assert_eq!(
+        repo.get_canonical_fact(parent_id)
+            .await
+            .unwrap()
+            .superseded_by,
+        None
+    );
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_validity_is_inclusive_and_corrections_remove_old_values() {
+    use spindle_core::canon::CanonCutoverModeV1;
+    use spindle_core::models::CanonicalFactScope::Evolving;
+    use spindle_core::subject::Subject;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    svc.backfill_project_canon(&project).await.unwrap();
+    svc.set_canon_cutover_mode(&project, CanonCutoverModeV1::DualWrite, "test")
+        .await
+        .unwrap();
+    let mut bounded = fact_audit_commit(&project, &first_scene, "spare_cells", "3", Evolving);
+    bounded.canonical_facts[0].valid_from = Some(fact_cursor(1, 1, 1));
+    bounded.canonical_facts[0].valid_until = Some(fact_cursor(1, 1, 2));
+    let added = svc.commit_scene_changes(bounded).await.unwrap();
+    let old_id = added.canonical_facts[0].canonical_fact_id.as_ref().unwrap();
+    assert_eq!(
+        stored_cells(svc.repository(), &project, &branch, &fact_cursor(1, 1, 2)).await,
+        ["3"]
+    );
+    assert!(
+        stored_cells(svc.repository(), &project, &branch, &fact_cursor(1, 1, 3))
+            .await
+            .is_empty()
+    );
+
+    let mut correction = fact_audit_commit(&project, &second_scene, "spare_cells", "4", Evolving);
+    correction.canonical_facts[0].supersedes_fact_id = Some(old_id.clone());
+    let updated = svc.commit_scene_changes(correction).await.unwrap();
+    let new_id = updated.canonical_facts[0]
+        .canonical_fact_id
+        .as_ref()
+        .unwrap();
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert!(
+        stored_cells(&repo, &project, &branch, &fact_cursor(1, 1, 2))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        stored_cells(&repo, &project, &branch, &fact_cursor(1, 2, 1)).await,
+        ["4"]
+    );
+    assert_eq!(
+        repo.get_canonical_fact(old_id)
+            .await
+            .unwrap()
+            .superseded_by
+            .as_ref(),
+        Some(new_id)
+    );
+    assert_eq!(
+        repo.get_canonical_fact(new_id)
+            .await
+            .unwrap()
+            .supersedes_fact_id
+            .as_ref(),
+        Some(old_id)
+    );
+    for (cursor, expected) in [
+        (fact_cursor(1, 1, 2), &[][..]),
+        (fact_cursor(1, 2, 1), &["spare_cells: 4"][..]),
+    ] {
+        let snapshot = repo
+            .get_canon_projected_subject_snapshot(
+                &project,
+                &branch,
+                &Subject::project(),
+                Some(&cursor),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .canonical_facts()
+                .iter()
+                .map(|fact| fact.fact.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_matches_after_atomic_commit_ratification_and_backfill() {
+    use crate::sqlite::repository::StageCanonDeltaParams;
+    use spindle_core::models::{CanonDeltaDecisionInput, CommitSceneInput, DecideCanonDeltasInput};
+    use spindle_core::subject::Subject;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    let delta = svc.repository().stage_canon_delta(StageCanonDeltaParams {
+        project_id: project.clone(),
+        branch_id: branch.clone(),
+        scene_id: second_scene,
+        authoring_run_id: None,
+        delta_class: "canonical_fact".into(),
+        target_id: None,
+        payload: serde_json::json!({"predicate":"spare_cells", "value_text":"0", "scope":"evolving"}),
+        evidence: "The last cell is spent.".into(),
+        confidence: "high".into(),
+    }).await.unwrap();
+    let decision = svc
+        .decide_canon_deltas(DecideCanonDeltasInput {
+            project_id: project.clone(),
+            decisions: vec![CanonDeltaDecisionInput {
+                delta_id: delta.id,
+                action: "apply".into(),
+                edit: None,
+                note: None,
+            }],
+            decided_by: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(decision.applied_count, 1);
+    assert!(decision.results[0].applied_record_id.is_some());
+
+    let atomic: CommitSceneInput = serde_json::from_value(serde_json::json!({
+        "project_id":project, "scene_id":first_scene, "full_text":"Three cells remain.",
+        "summary":"A count.", "content_rating":"General",
+        "continuity":{"canonical_facts":[{"predicate":"spare_cells", "value_text":"3", "scope":"evolving"}]}
+    })).unwrap();
+    let committed = svc.commit_scene(atomic).await.unwrap();
+    assert_eq!(committed.blocking_count, 0, "{committed:?}");
+    assert_eq!(committed.applied.canonical_fact_ids.len(), 1);
+
+    svc.backfill_project_canon(&project).await.unwrap();
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    for (cursor, value) in [(fact_cursor(1, 1, 2), "3"), (fact_cursor(1, 2, 2), "0")] {
+        assert_eq!(
+            stored_cells(&repo, &project, &branch, &cursor).await,
+            [value]
+        );
+        let snapshot = repo
+            .get_canon_projected_subject_snapshot(
+                &project,
+                &branch,
+                &Subject::project(),
+                Some(&cursor),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .canonical_facts()
+                .iter()
+                .map(|fact| fact.fact.as_str())
+                .collect::<Vec<_>>(),
+            [format!("spare_cells: {value}")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_backfill_withdraws_deleted_scene_value() {
+    use spindle_core::canon::CanonCutoverModeV1;
+    use spindle_core::models::{CanonicalFactScope::Evolving, DeleteSceneInput};
+    use spindle_core::subject::Subject;
+
+    for mode in [CanonCutoverModeV1::Legacy, CanonCutoverModeV1::DualWrite] {
+        let (tmp, svc) = fresh_service_local().await;
+        let (project, first_scene, second_scene) =
+            seed_fact_audit_scenes(&svc, "spare_cells").await;
+        let branch = svc
+            .repository()
+            .get_active_branch(&project)
+            .await
+            .unwrap()
+            .id;
+        if mode == CanonCutoverModeV1::DualWrite {
+            svc.backfill_project_canon(&project).await.unwrap();
+            svc.set_canon_cutover_mode(&project, mode, "test")
+                .await
+                .unwrap();
+        }
+        for (scene, value) in [(&first_scene, "3"), (&second_scene, "0")] {
+            svc.commit_scene_changes(fact_audit_commit(
+                &project,
+                scene,
+                "spare_cells",
+                value,
+                Evolving,
+            ))
+            .await
+            .unwrap();
+        }
+        svc.backfill_project_canon(&project).await.unwrap();
+        let deleted = svc
+            .delete_scene(DeleteSceneInput {
+                project_id: project.clone(),
+                scene_id: Some(second_scene.clone()),
+                book_number: 1,
+                chapter_number: 2,
+                scene_order: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(deleted.scene_id, second_scene);
+        svc.backfill_project_canon(&project).await.unwrap();
+
+        drop(svc);
+        let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+            .await
+            .unwrap();
+        let repo = Repository::new(pool, tmp.path().join("data"));
+        let cursor = fact_cursor(1, 2, 2);
+        assert_eq!(stored_cells(&repo, &project, &branch, &cursor).await, ["3"]);
+        let snapshot = repo
+            .get_canon_projected_subject_snapshot(
+                &project,
+                &branch,
+                &Subject::project(),
+                Some(&cursor),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .canonical_facts()
+                .iter()
+                .map(|fact| fact.fact.as_str())
+                .collect::<Vec<_>>(),
+            ["spare_cells: 3"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_preserves_ambiguous_legacy_links_after_reopening() {
+    use spindle_core::models::{CanonicalFactScope::Evolving, RegisterCanonicalFactInput};
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "legacy-fact-links").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    let mut ids = Vec::new();
+    for (scene, chapter, value) in [(&first_scene, 1, "3"), (&second_scene, 2, "0")] {
+        let input: RegisterCanonicalFactInput = serde_json::from_value(serde_json::json!({
+            "project_id":project, "scene_id":scene, "book_number":1, "chapter_number":chapter,
+            "predicate":"spare_cells", "value_text":value, "scope":Evolving,
+        }))
+        .unwrap();
+        ids.push(
+            svc.register_canonical_fact(input)
+                .await
+                .unwrap()
+                .canonical_fact_id,
+        );
+    }
+    // Before evolution was separated from corrections, this was the exact
+    // transaction used for both intents. Neither stored edge records which.
+    let old_id = ids[0].clone();
+    let new_id = ids[1].clone();
+    let branch_id = branch.clone();
+    svc.repository()
+        .with_transaction(move |tx| tx.supersede_canonical_fact(&branch_id, &old_id, &new_id))
+        .await
+        .unwrap();
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let svc = SqliteSpindleService::new(Repository::new(pool, tmp.path().join("data")));
+    let repo = svc.repository();
+    assert!(
+        stored_cells(repo, &project, &branch, &fact_cursor(1, 1, 2))
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        stored_cells(repo, &project, &branch, &fact_cursor(1, 2, 2)).await,
+        ["0"]
+    );
+    assert_eq!(
+        repo.get_canonical_fact(&ids[0])
+            .await
+            .unwrap()
+            .superseded_by
+            .as_ref(),
+        Some(&ids[1])
+    );
+    assert_eq!(
+        repo.get_canonical_fact(&ids[1])
+            .await
+            .unwrap()
+            .supersedes_fact_id
+            .as_ref(),
+        Some(&ids[0])
+    );
+
+    // An operator can restore the verified opening value as a new assertion
+    // without altering the historical audit edge or the later value.
+    let entry: RegisterCanonicalFactInput = serde_json::from_value(serde_json::json!({
+        "project_id":project, "scene_id":first_scene, "book_number":1, "chapter_number":1,
+        "predicate":"spare_cells", "value_text":"3", "scope":Evolving,
+    }))
+    .unwrap();
+    let restored = svc.register_canonical_fact(entry).await.unwrap();
+    assert_eq!(restored.superseded_fact_id, None);
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert_eq!(
+        stored_cells(&repo, &project, &branch, &fact_cursor(1, 1, 2)).await,
+        ["3"]
+    );
+    assert_eq!(
+        stored_cells(&repo, &project, &branch, &fact_cursor(1, 2, 2)).await,
+        ["0"]
+    );
+    assert_eq!(
+        repo.get_canonical_fact(&ids[0])
+            .await
+            .unwrap()
+            .superseded_by
+            .as_ref(),
+        Some(&ids[1])
+    );
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_atomic_commit_is_visible_in_dual_write_before_backfill() {
+    use spindle_core::canon::CanonCutoverModeV1;
+    use spindle_core::models::CommitSceneInput;
+    use spindle_core::subject::Subject;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, _) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    svc.backfill_project_canon(&project).await.unwrap();
+    svc.set_canon_cutover_mode(&project, CanonCutoverModeV1::DualWrite, "test")
+        .await
+        .unwrap();
+    let atomic: CommitSceneInput = serde_json::from_value(serde_json::json!({
+        "project_id":project, "scene_id":first_scene, "full_text":"Three cells remain.",
+        "summary":"A count.", "content_rating":"General",
+        "continuity":{"canonical_facts":[{"predicate":"spare_cells", "value_text":"3", "scope":"evolving"}]}
+    })).unwrap();
+    let committed = svc.commit_scene(atomic).await.unwrap();
+    assert_eq!(committed.blocking_count, 0, "{committed:?}");
+    assert_eq!(committed.applied.canonical_fact_ids.len(), 1);
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    let cursor = fact_cursor(1, 1, 2);
+    assert_eq!(stored_cells(&repo, &project, &branch, &cursor).await, ["3"]);
+    let snapshot = repo
+        .get_canon_projected_subject_snapshot(&project, &branch, &Subject::project(), Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot
+            .canonical_facts()
+            .iter()
+            .map(|fact| fact.fact.as_str())
+            .collect::<Vec<_>>(),
+        ["spare_cells: 3"]
+    );
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_backdated_explicit_correction_hides_later_original_in_shadow() {
+    use spindle_core::canon::CanonCutoverModeV1;
+    use spindle_core::models::CanonicalFactScope::Evolving;
+    use spindle_core::subject::Subject;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    svc.backfill_project_canon(&project).await.unwrap();
+    svc.set_canon_cutover_mode(&project, CanonCutoverModeV1::DualWrite, "test")
+        .await
+        .unwrap();
+    let initial = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &second_scene,
+            "spare_cells",
+            "0",
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    let old_id = initial.canonical_facts[0]
+        .canonical_fact_id
+        .as_ref()
+        .unwrap();
+    let mut correction = fact_audit_commit(&project, &first_scene, "spare_cells", "4", Evolving);
+    correction.canonical_facts[0].supersedes_fact_id = Some(old_id.clone());
+    let corrected = svc.commit_scene_changes(correction).await.unwrap();
+    assert_eq!(
+        corrected.canonical_facts[0].superseded_fact_id.as_ref(),
+        Some(old_id)
+    );
+    drop(svc);
+
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    let cursor = fact_cursor(1, 2, 2);
+    assert_eq!(stored_cells(&repo, &project, &branch, &cursor).await, ["4"]);
+    let snapshot = repo
+        .get_canon_projected_subject_snapshot(&project, &branch, &Subject::project(), Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot
+            .canonical_facts()
+            .iter()
+            .map(|fact| fact.fact.as_str())
+            .collect::<Vec<_>>(),
+        ["spare_cells: 4"]
+    );
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_corrects_earlier_history_via_direct_changes() {
+    check_earlier_evolving_correction(false).await;
+}
+
+#[tokio::test]
+async fn evolving_scene_fact_corrects_earlier_history_via_atomic_commit() {
+    check_earlier_evolving_correction(true).await;
+}
+
+async fn check_earlier_evolving_correction(atomic: bool) {
+    use spindle_core::models::{CanonicalFactScope::Evolving, CommitSceneInput};
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "historical-retcon").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    let before = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &first_scene,
+            "spare_cells",
+            "3",
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    let old_id = before.canonical_facts[0]
+        .canonical_fact_id
+        .as_ref()
+        .unwrap();
+    let later = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &second_scene,
+            "spare_cells",
+            "0",
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    let later_id = later.canonical_facts[0].canonical_fact_id.as_ref().unwrap();
+
+    let new_id = if atomic {
+        let input: CommitSceneInput = serde_json::from_value(serde_json::json!({
+            "project_id":project, "scene_id":first_scene, "full_text":"Four cells remain.",
+            "summary":"A corrected count.", "content_rating":"General",
+            "continuity":{"canonical_facts":[{
+                "predicate":"spare_cells", "value_text":"4", "scope":"evolving",
+                "supersedes_fact_id":old_id
+            }]}
+        }))
+        .unwrap();
+        let out = svc.commit_scene(input).await.unwrap();
+        assert_eq!(out.blocking_count, 0, "{out:?}");
+        assert_eq!(out.applied.canonical_fact_ids.len(), 1);
+        out.applied.canonical_fact_ids[0].clone()
+    } else {
+        let mut input = fact_audit_commit(&project, &first_scene, "spare_cells", "4", Evolving);
+        input.canonical_facts[0].supersedes_fact_id = Some(old_id.clone());
+        let out = svc.commit_scene_changes(input).await.unwrap();
+        assert_eq!(
+            out.canonical_facts[0].superseded_fact_id.as_ref(),
+            Some(old_id)
+        );
+        out.canonical_facts[0].canonical_fact_id.clone().unwrap()
+    };
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert_eq!(
+        stored_cells(&repo, &project, &branch, &fact_cursor(1, 1, 2)).await,
+        ["4"]
+    );
+    assert_eq!(
+        stored_cells(&repo, &project, &branch, &fact_cursor(1, 2, 2)).await,
+        ["0"]
+    );
+    assert_eq!(
+        repo.get_canonical_fact(old_id)
+            .await
+            .unwrap()
+            .superseded_by
+            .as_ref(),
+        Some(&new_id)
+    );
+    assert_eq!(
+        repo.get_canonical_fact(&new_id)
+            .await
+            .unwrap()
+            .supersedes_fact_id
+            .as_ref(),
+        Some(old_id)
+    );
+    assert_eq!(
+        repo.get_canonical_fact(later_id)
+            .await
+            .unwrap()
+            .superseded_by,
+        None
+    );
+}
+
+#[tokio::test]
+async fn review_c2_global_invariant_compares_registered_evolution_history() {
+    use spindle_core::models::{
+        CanonicalFactScope::{Evolving, Invariant},
+        CommitSceneInput, RegisterCanonicalFactInput,
+    };
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "review-global-evolution").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    for (scene, chapter, value) in [(&first_scene, 1, "3"), (&second_scene, 2, "0")] {
+        let input: RegisterCanonicalFactInput = serde_json::from_value(serde_json::json!({
+            "project_id":project, "scene_id":scene, "book_number":1, "chapter_number":chapter,
+            "predicate":"spare_cells", "value_text":value, "scope":Evolving,
+        }))
+        .unwrap();
+        svc.register_canonical_fact(input).await.unwrap();
+    }
+
+    assert_eq!(
+        stored_cells(svc.repository(), &project, &branch, &fact_cursor(1, 1, 1)).await,
+        ["3"]
+    );
+    assert_eq!(
+        stored_cells(svc.repository(), &project, &branch, &fact_cursor(1, 2, 1)).await,
+        ["0"]
+    );
+
+    let result = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &second_scene,
+            "spare_cells",
+            "0",
+            Invariant,
+        ))
+        .await;
+    assert!(
+        result.is_err(),
+        "Invariant 0 contradicted chapter 1 but was written: {result:?}"
+    );
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("spare_cells"), "{error:#}");
+    let before = svc.repository().get_scene(&second_scene).await.unwrap();
+    let input: CommitSceneInput = serde_json::from_value(serde_json::json!({
+        "project_id":project, "scene_id":second_scene, "full_text":"Should not be persisted.",
+        "summary":"A conflicting invariant.", "content_rating":"General",
+        "continuity":{"canonical_facts":[{
+            "predicate":"spare_cells", "value_text":"0", "scope":Invariant,
+        }]}
+    }))
+    .unwrap();
+    let rejected = svc.commit_scene(input).await.unwrap();
+    assert_eq!(rejected.blocking_count, 1, "{rejected:?}");
+    assert!(rejected.applied.canonical_fact_ids.is_empty());
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert_eq!(
+        repo.get_scene(&second_scene).await.unwrap().full_text,
+        before.full_text
+    );
+    assert_eq!(
+        repo.list_all_canonical_facts(&project).await.unwrap().len(),
+        2
+    );
+    assert_eq!(
+        stored_cells(&repo, &project, &branch, &fact_cursor(1, 1, 1)).await,
+        ["3"]
+    );
+    assert_eq!(
+        stored_cells(&repo, &project, &branch, &fact_cursor(1, 2, 1)).await,
+        ["0"]
+    );
+}
+
+#[tokio::test]
+async fn review_c2_registered_literal_revision_separator_remains_source_mapped() {
+    use spindle_core::canon::CanonCutoverModeV1;
+    use spindle_core::models::{DeleteSceneInput, RegisterCanonicalFactInput};
+    use spindle_core::subject::Subject;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, _, second_scene) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    svc.backfill_project_canon(&project).await.unwrap();
+    svc.set_canon_cutover_mode(&project, CanonCutoverModeV1::DualWrite, "review")
+        .await
+        .unwrap();
+    let predicate = "spare_cells#supersedes:manual";
+    let input: RegisterCanonicalFactInput = serde_json::from_value(serde_json::json!({
+        "project_id":project, "scene_id":second_scene, "book_number":1, "chapter_number":2,
+        "predicate":predicate, "value_text":"0", "scope":"evolving",
+    }))
+    .unwrap();
+    let fact_id = svc
+        .register_canonical_fact(input)
+        .await
+        .unwrap()
+        .canonical_fact_id;
+    let cursor = fact_cursor(1, 2, 2);
+    let before = svc
+        .repository()
+        .get_canon_projected_subject_snapshot(&project, &branch, &Subject::project(), Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(
+        before
+            .canonical_facts()
+            .iter()
+            .map(|fact| fact.fact.as_str())
+            .collect::<Vec<_>>(),
+        [format!("{predicate}: 0")]
+    );
+
+    let deleted = svc
+        .delete_scene(DeleteSceneInput {
+            project_id: project.clone(),
+            scene_id: Some(second_scene.clone()),
+            book_number: 1,
+            chapter_number: 2,
+            scene_order: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted.scene_id, second_scene);
+    svc.backfill_project_canon(&project).await.unwrap();
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert!(repo.get_canonical_fact(&fact_id).await.is_err());
+    assert!(
+        repo.effective_facts_at(&project, &branch, &cursor)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let after = repo
+        .get_canon_projected_subject_snapshot(&project, &branch, &Subject::project(), Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(
+        after
+            .canonical_facts()
+            .iter()
+            .map(|fact| fact.fact.as_str())
+            .collect::<Vec<_>>(),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn review_c2_equal_position_and_timestamp_use_id_in_compatibility_snapshot() {
+    use spindle_core::models::{CanonicalFactScope::Evolving, RegisterCanonicalFactInput};
+    use spindle_core::subject::Subject;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, _) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    let mut ids_and_values = Vec::new();
+    for value in ["3", "0"] {
+        let input: RegisterCanonicalFactInput = serde_json::from_value(serde_json::json!({
+            "project_id":project, "scene_id":first_scene, "book_number":1, "chapter_number":1,
+            "predicate":"spare_cells", "value_text":value, "scope":Evolving,
+        }))
+        .unwrap();
+        let output = svc.register_canonical_fact(input).await.unwrap();
+        ids_and_values.push((output.canonical_fact_id, value));
+    }
+    drop(svc);
+    let db = tmp.path().join("svc.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE canonical_fact SET created_at = 1730000000000000 WHERE id = ?1 OR id = ?2",
+            [&ids_and_values[0].0, &ids_and_values[1].0]
+        )
+        .unwrap(),
+        2
+    );
+    drop(conn);
+
+    ids_and_values.sort_by(|a, b| a.0.cmp(&b.0));
+    let (expected_id, expected_value) = ids_and_values.last().unwrap();
+    let pool = crate::sqlite::SqlitePool::open(&db).await.unwrap();
+    let svc = SqliteSpindleService::new(Repository::new(pool, tmp.path().join("data")));
+    svc.backfill_project_canon(&project).await.unwrap();
+    let cursor = fact_cursor(1, 1, 1);
+    let facts = svc
+        .repository()
+        .effective_facts_at(&project, &branch, &cursor)
+        .await
+        .unwrap();
+    assert_eq!(
+        facts.iter().map(|f| &f.id).collect::<Vec<_>>(),
+        [expected_id]
+    );
+    let snapshot = svc
+        .repository()
+        .get_canon_projected_subject_snapshot(&project, &branch, &Subject::project(), Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot
+            .canonical_facts()
+            .iter()
+            .map(|fact| fact.fact.as_str())
+            .collect::<Vec<_>>(),
+        [format!("spare_cells: {expected_value}")]
+    );
+    let invariant = fact_audit_commit(
+        &project,
+        &first_scene,
+        "spare_cells",
+        expected_value,
+        spindle_core::models::CanonicalFactScope::Invariant,
+    );
+    let accepted = svc.commit_scene_changes(invariant).await.unwrap();
+    assert!(accepted.canonical_facts[0].canonical_fact_id.is_some());
+}
+
+#[tokio::test]
+async fn review_c2_moved_scene_keeps_legacy_and_compatibility_position_in_sync() {
+    use spindle_core::models::{CanonicalFactScope::Evolving, MoveSceneInput};
+    use spindle_core::subject::Subject;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, _) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    let move_scene = |from_scene_order, to_scene_order| MoveSceneInput {
+        project_id: project.clone(),
+        scene_id: Some(first_scene.clone()),
+        from_book_number: 1,
+        from_chapter_number: 1,
+        from_scene_order,
+        to_book_number: 1,
+        to_chapter_number: 1,
+        to_scene_order,
+    };
+    svc.move_scene(move_scene(1, 3)).await.unwrap();
+    svc.commit_scene_changes(fact_audit_commit(
+        &project,
+        &first_scene,
+        "spare_cells",
+        "3",
+        Evolving,
+    ))
+    .await
+    .unwrap();
+    svc.backfill_project_canon(&project).await.unwrap();
+    let cursor = fact_cursor(1, 1, 2);
+    assert!(
+        stored_cells(svc.repository(), &project, &branch, &cursor)
+            .await
+            .is_empty()
+    );
+    let before = svc
+        .repository()
+        .get_canon_projected_subject_snapshot(&project, &branch, &Subject::project(), Some(&cursor))
+        .await
+        .unwrap();
+    assert!(before.canonical_facts().is_empty());
+
+    let moved = svc.move_scene(move_scene(3, 2)).await.unwrap();
+    assert_eq!(moved.to_scene_order, 2);
+    let positioned = svc
+        .repository()
+        .get_canon_projected_subject_snapshot(&project, &branch, &Subject::project(), Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(
+        positioned
+            .canonical_facts()
+            .iter()
+            .map(|fact| fact.fact.as_str())
+            .collect::<Vec<_>>(),
+        ["spare_cells: 3"]
+    );
+    svc.backfill_project_canon(&project).await.unwrap();
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert_eq!(stored_cells(&repo, &project, &branch, &cursor).await, ["3"]);
+    let after = repo
+        .get_canon_projected_subject_snapshot(&project, &branch, &Subject::project(), Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(
+        after
+            .canonical_facts()
+            .iter()
+            .map(|fact| fact.fact.as_str())
+            .collect::<Vec<_>>(),
+        ["spare_cells: 3"]
+    );
+}
+
+#[tokio::test]
+async fn review_c2_scene_move_preserves_event_targeted_fact_tombstone() {
+    use spindle_core::canon::*;
+    use spindle_core::models::{CanonicalFactScope::Evolving, CreateBranchInput, MoveSceneInput};
+    use spindle_core::subject::Subject;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, _) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    let fact = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &first_scene,
+            "spare_cells",
+            "3",
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    let id = fact.canonical_facts[0].canonical_fact_id.as_ref().unwrap();
+    svc.backfill_project_canon(&project).await.unwrap();
+    let snapshot_key = format!("legacy.canonical_fact.{id}");
+    let target = svc.repository().list_canon_events_for_lineage(&project, &branch)
+        .await.unwrap().into_iter().find(|event| matches!(
+            &event.payload,
+            CanonEventPayloadV1::Assertion { assertion: ClaimAssertion::Attribute { key, .. }, .. }
+                if key == &snapshot_key
+        )).unwrap();
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.clone(),
+            parent_branch_id: Some(branch.clone()),
+            name: "child".into(),
+            branch_type: "alternate".into(),
+            description: None,
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    svc.repository()
+        .append_canon_decision(AppendCanonDecisionInputV1 {
+            project_id: project.clone(),
+            branch_id: child.clone(),
+            resolve_active_descendant_branch: false,
+            tier: CanonTier::Ratified,
+            action: CanonPolicyAction::BranchMask,
+            actor: "test".into(),
+            policy_version: CANON_POLICY_VERSION_V1.into(),
+            source_revision_id: "review:fact-tombstone".into(),
+            target_scene_id: None,
+            replace_prior_scene_revisions: false,
+            previous_decision_id: None,
+            confidence_inputs: Vec::new(),
+            reason: "Hide the inherited fact on this branch.".into(),
+            events: vec![CanonEventDraftV1 {
+                subject: target.subject,
+                payload: CanonEventPayloadV1::CoverageMask {
+                    mask: StreamCoverageMaskV1 {
+                        target: CoverageMaskTargetV1::AncestorEvent {
+                            event_id: target.event_id,
+                        },
+                        start_position: None,
+                        end_position: None,
+                        tombstone: true,
+                    },
+                },
+                effective_position: None,
+                within_scene_order: None,
+                in_world_time: None,
+                scene_id: None,
+                source_claim_ids: Vec::new(),
+                evidence_sha256: evidence_sha256(&[]),
+                provenance: CanonProvenanceKind::ManualAuthor,
+                supersedes_event_id: None,
+                withdraws_event_id: None,
+                legacy_record_scope: None,
+                merge_provenance: None,
+            }],
+        })
+        .await
+        .unwrap();
+    let cursor = fact_cursor(1, 1, 3);
+    let subject = Subject::project();
+    let before = svc
+        .repository()
+        .get_canon_projected_subject_snapshot(&project, &child, &subject, Some(&cursor))
+        .await
+        .unwrap();
+    assert!(
+        before.canonical_facts().is_empty(),
+        "fixture must enforce the tombstone before moving"
+    );
+
+    let moved = svc
+        .move_scene(MoveSceneInput {
+            project_id: project.clone(),
+            scene_id: Some(first_scene.clone()),
+            from_book_number: 1,
+            from_chapter_number: 1,
+            from_scene_order: 1,
+            to_book_number: 1,
+            to_chapter_number: 1,
+            to_scene_order: 2,
+        })
+        .await
+        .unwrap();
+    assert_eq!(moved.to_scene_order, 2);
+    svc.backfill_project_canon(&project).await.unwrap();
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    let root_snapshot = repo
+        .get_canon_projected_subject_snapshot(&project, &branch, &subject, Some(&cursor))
+        .await
+        .unwrap();
+    assert_eq!(root_snapshot.canonical_facts().len(), 1);
+    let child_snapshot = repo
+        .get_canon_projected_subject_snapshot(&project, &child, &subject, Some(&cursor))
+        .await
+        .unwrap();
+    assert!(
+        child_snapshot.canonical_facts().is_empty(),
+        "moving the source revived a tombstoned fact"
+    );
+}
+
+#[tokio::test]
+async fn review_c2_r1_bounded_child_coverage_hides_parent_evolution_from_global_gate() {
+    use spindle_core::models::{
+        CanonicalFactScope::{Evolving, Invariant},
+        CommitContinuityGate, CreateBranchInput, SwitchBranchInput,
+    };
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) = seed_fact_audit_scenes(&svc, "spare_cells").await;
+    let root = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    for (scene, value) in [(&first_scene, "3"), (&second_scene, "0")] {
+        svc.commit_scene_changes(fact_audit_commit(
+            &project,
+            scene,
+            "spare_cells",
+            value,
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    }
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.clone(),
+            parent_branch_id: Some(root.clone()),
+            name: "bounded-child".into(),
+            branch_type: "alternate".into(),
+            description: None,
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    let mut bounded = fact_audit_commit(&project, &first_scene, "spare_cells", "0", Evolving);
+    bounded.canonical_facts[0].valid_from = Some(fact_cursor(1, 1, 1));
+    bounded.canonical_facts[0].valid_until = Some(fact_cursor(1, 2, 1));
+    bounded.continuity_gate = Some(CommitContinuityGate::Off);
+    let bounded_id = svc
+        .commit_scene_changes(bounded)
+        .await
+        .unwrap()
+        .canonical_facts[0]
+        .canonical_fact_id
+        .clone()
+        .unwrap();
+    assert_eq!(
+        svc.repository()
+            .get_canonical_fact(&bounded_id)
+            .await
+            .unwrap()
+            .branch_id,
+        child
+    );
+    assert_eq!(
+        stored_cells(svc.repository(), &project, &root, &fact_cursor(1, 1, 1)).await,
+        ["3"]
+    );
+    for cursor in [
+        fact_cursor(1, 1, 1),
+        fact_cursor(1, 1, i32::MAX),
+        fact_cursor(1, 2, 1),
+        fact_cursor(1, 2, 2),
+    ] {
+        assert_eq!(
+            stored_cells(svc.repository(), &project, &child, &cursor).await,
+            ["0"]
+        );
+    }
+    let outcome = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &second_scene,
+            "spare_cells",
+            "0",
+            Invariant,
+        ))
+        .await;
+    assert!(
+        outcome.is_ok(),
+        "the global invariant agrees with every child story position: {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_c2_r2_partial_child_coverage_keeps_the_resumed_ancestor_value() {
+    use spindle_core::models::{
+        CanonicalFactScope::{Evolving, Invariant},
+        CommitContinuityGate, CreateBranchInput, SwitchBranchInput,
+    };
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "partial-history").await;
+    let root = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    for (scene, value) in [(&first_scene, "3"), (&second_scene, "0")] {
+        svc.commit_scene_changes(fact_audit_commit(
+            &project,
+            scene,
+            "spare_cells",
+            value,
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    }
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.clone(),
+            parent_branch_id: Some(root.clone()),
+            name: "bounded-child".into(),
+            branch_type: "alternate".into(),
+            description: None,
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    let mut bounded = fact_audit_commit(&project, &first_scene, "spare_cells", "0", Evolving);
+    bounded.canonical_facts[0].valid_from = Some(fact_cursor(1, 1, 1));
+    bounded.canonical_facts[0].valid_until = Some(fact_cursor(1, 1, 2));
+    bounded.continuity_gate = Some(CommitContinuityGate::Off);
+    svc.commit_scene_changes(bounded).await.unwrap();
+
+    let error = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &second_scene,
+            "spare_cells",
+            "0",
+            Invariant,
+        ))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("spare_cells"), "{error:#}");
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert_eq!(
+        repo.list_all_canonical_facts(&project).await.unwrap().len(),
+        3
+    );
+    for (cursor, value) in [
+        (fact_cursor(1, 1, 1), "0"),
+        (fact_cursor(1, 1, 2), "0"),
+        (fact_cursor(1, 1, 3), "3"),
+        (fact_cursor(1, 2, 1), "0"),
+    ] {
+        assert_eq!(
+            stored_cells(&repo, &project, &child, &cursor).await,
+            [value]
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_c2_r2_inherited_bounded_coverage_stays_on_its_own_branch_chain() {
+    use spindle_core::models::{
+        CanonicalFactScope::{Evolving, Invariant},
+        CommitContinuityGate, CreateBranchInput, SwitchBranchInput,
+    };
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (project, first_scene, second_scene) =
+        seed_fact_audit_scenes(&svc, "ancestor-history").await;
+    let root = svc
+        .repository()
+        .get_active_branch(&project)
+        .await
+        .unwrap()
+        .id;
+    for (scene, value) in [(&first_scene, "3"), (&second_scene, "0")] {
+        svc.commit_scene_changes(fact_audit_commit(
+            &project,
+            scene,
+            "spare_cells",
+            value,
+            Evolving,
+        ))
+        .await
+        .unwrap();
+    }
+    let branch_input = |name: &str, parent: &str| CreateBranchInput {
+        project_id: project.clone(),
+        parent_branch_id: Some(parent.to_owned()),
+        name: name.into(),
+        branch_type: "alternate".into(),
+        description: None,
+    };
+    let child = svc
+        .create_branch(branch_input("bounded-parent", &root))
+        .await
+        .unwrap()
+        .branch_id;
+    let sibling = svc
+        .create_branch(branch_input("uncovered-sibling", &root))
+        .await
+        .unwrap()
+        .branch_id;
+    let leaf = svc
+        .create_branch(branch_input("inherits-window", &child))
+        .await
+        .unwrap()
+        .branch_id;
+    let activate = |branch: &str| SwitchBranchInput {
+        project_id: project.clone(),
+        branch_id: branch.to_owned(),
+    };
+    svc.switch_branch(activate(&child)).await.unwrap();
+
+    let mut bounded = fact_audit_commit(&project, &first_scene, "spare_cells", "0", Evolving);
+    bounded.canonical_facts[0].valid_from = Some(fact_cursor(1, 1, 1));
+    bounded.canonical_facts[0].valid_until = Some(fact_cursor(1, 2, 0));
+    bounded.continuity_gate = Some(CommitContinuityGate::Off);
+    svc.commit_scene_changes(bounded).await.unwrap();
+
+    for (branch, early_value) in [(&leaf, "0"), (&sibling, "3")] {
+        assert_eq!(
+            stored_cells(svc.repository(), &project, branch, &fact_cursor(1, 1, 1)).await,
+            [early_value]
+        );
+        assert_eq!(
+            stored_cells(svc.repository(), &project, branch, &fact_cursor(1, 2, 1)).await,
+            ["0"]
+        );
+    }
+    svc.switch_branch(activate(&sibling)).await.unwrap();
+    assert!(
+        svc.commit_scene_changes(fact_audit_commit(
+            &project,
+            &second_scene,
+            "spare_cells",
+            "0",
+            Invariant,
+        ))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("spare_cells")
+    );
+    svc.switch_branch(activate(&leaf)).await.unwrap();
+    assert_eq!(
+        stored_cells(svc.repository(), &project, &leaf, &fact_cursor(1, 2, 0)).await,
+        ["0"],
+    );
+    let outcome = svc
+        .commit_scene_changes(fact_audit_commit(
+            &project,
+            &second_scene,
+            "spare_cells",
+            "0",
+            Invariant,
+        ))
+        .await
+        .unwrap();
+    let invariant = outcome.canonical_facts[0]
+        .canonical_fact_id
+        .as_ref()
+        .unwrap();
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert_eq!(
+        repo.list_all_canonical_facts(&project).await.unwrap().len(),
+        4
+    );
+    assert_eq!(
+        repo.get_canonical_fact(invariant).await.unwrap().branch_id,
+        leaf
+    );
+    let early = fact_cursor(1, 1, 1);
+    assert_eq!(stored_cells(&repo, &project, &root, &early).await, ["3"]);
+    assert_eq!(stored_cells(&repo, &project, &sibling, &early).await, ["3"]);
+    assert_eq!(stored_cells(&repo, &project, &leaf, &early).await, ["0"]);
+}

@@ -3,6 +3,20 @@ use super::*;
 impl SqliteSpindleService {
     // ── Canon miner (mine_scene_canon — evolution §3.1, ADR 0001) ────────────
 
+    #[cfg(test)]
+    pub(super) async fn build_mine_prompt_for_scene(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+    ) -> Result<String> {
+        let scope = self
+            .repository
+            .capture_mining_scope(project_id, scene_id)
+            .await?;
+        self.build_mine_prompt_for_snapshot(&scope.scene, &scope.branch_id)
+            .await
+    }
+
     /// Gather the secret-gated current-state digest for a scene and assemble the
     /// full mining prompt. Split out from [`Self::mine_scene_canon`] so the
     /// secret-withholding contract can be asserted against the assembled prompt
@@ -13,25 +27,24 @@ impl SqliteSpindleService {
     /// scene has no stored cast list. The secret gate is resolved with an empty
     /// circle-of-trust check against that present cast, so a secret fact whose
     /// circle excludes everyone present is stripped from the fact-keys digest.
-    pub(super) async fn build_mine_prompt_for_scene(
+    async fn build_mine_prompt_for_snapshot(
         &self,
-        project_id: &str,
-        scene_id: &str,
+        scene: &crate::sqlite::records::Scene,
+        branch_id: &str,
     ) -> Result<String> {
         use spindle_core::voice::character_present_with_aliases;
 
-        let scene = self.repository.get_scene(scene_id).await?;
-        let active_branch = self.repository.get_active_branch(project_id).await?;
+        let project_id = scene.project_id.as_str();
         let cursor =
             crate::format::story_index(scene.book_number, scene.chapter_number, scene.scene_order);
 
         let all_characters = self
             .repository
-            .list_characters_by_project(project_id)
+            .list_characters_by_project_and_branch(project_id, branch_id)
             .await?;
         let chapter_plan = self
             .repository
-            .list_chapter_plans_by_project(project_id)
+            .list_chapter_plans_by_project_and_branch(project_id, branch_id)
             .await?
             .into_iter()
             .find(|plan| {
@@ -137,7 +150,7 @@ impl SqliteSpindleService {
         // Open promises (any non-paid_off), capped, deterministic by id.
         let mut promises = self
             .repository
-            .list_narrative_promises_by_project_and_branch(project_id, &active_branch.id)
+            .list_narrative_promises_by_project_and_branch(project_id, branch_id)
             .await?;
         promises.retain(|p| p.status != "paid_off" && p.archived_at.is_none());
         promises.sort_by(|a, b| a.id.cmp(&b.id));
@@ -157,7 +170,7 @@ impl SqliteSpindleService {
         // undemonstrated-escalation indexes so the model can propose closures.
         let mut conflicts = self
             .repository
-            .list_conflicts_by_project_and_branch(project_id, &active_branch.id)
+            .list_conflicts_by_project_and_branch(project_id, branch_id)
             .await?;
         conflicts.retain(|c| c.archived_at.is_none() && c.resolution_summary.is_none());
         conflicts.sort_by(|a, b| a.id.cmp(&b.id));
@@ -187,7 +200,7 @@ impl SqliteSpindleService {
         // Arcs for cast (unreached milestone labels).
         let mut arcs = self
             .repository
-            .list_character_arcs_by_project_and_branch(project_id, &active_branch.id)
+            .list_character_arcs_by_project_and_branch(project_id, branch_id)
             .await?;
         arcs.retain(|a| present_ids.contains(&a.character_id) && a.archived_at.is_none());
         arcs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -217,7 +230,7 @@ impl SqliteSpindleService {
                 .repository
                 .list_canonical_facts_by_subject(
                     project_id,
-                    &active_branch.id,
+                    branch_id,
                     "character",
                     Some(&character.id),
                 )
@@ -234,7 +247,7 @@ impl SqliteSpindleService {
             } else {
                 self.resolve_scene_secret_gate(
                     project_id,
-                    &active_branch.id,
+                    branch_id,
                     &secret_facts,
                     &SceneSecretGateParams {
                         scene_cast: &present_ids,
@@ -261,7 +274,7 @@ impl SqliteSpindleService {
         // All declared project quantity schemes (sorted by measure), with units & bands.
         let mut raw_schemes = self
             .repository
-            .list_project_quantity_schemes(project_id, &active_branch.id)
+            .list_project_quantity_schemes(project_id, branch_id)
             .await?;
         raw_schemes.sort_by(|a, b| a.scheme.measure.cmp(&b.scheme.measure));
         let quantity_schemes: Vec<String> = raw_schemes
@@ -323,16 +336,12 @@ impl SqliteSpindleService {
         use crate::ai::{ModelRequest, RouteClearanceError};
         use spindle_core::models::MineSceneCanonOutput;
 
-        self.repository.get_project(&input.project_id).await?;
-        let scene = self.repository.get_scene(&input.scene_id).await?;
-        if scene.project_id != input.project_id {
-            anyhow::bail!(
-                "scene {} does not belong to project {}",
-                input.scene_id,
-                input.project_id
-            );
-        }
-        let active_branch = self.repository.get_active_branch(&input.project_id).await?;
+        let scope = self
+            .repository
+            .capture_mining_scope(&input.project_id, &input.scene_id)
+            .await?;
+        let scene = &scope.scene;
+        let branch_id = &scope.branch_id;
 
         // Empty prose → skip before any model call (I8 honest skip).
         if scene.full_text.trim().is_empty() {
@@ -346,7 +355,7 @@ impl SqliteSpindleService {
         }
 
         let prompt = self
-            .build_mine_prompt_for_scene(&input.project_id, &input.scene_id)
+            .build_mine_prompt_for_snapshot(scene, branch_id)
             .await?;
         let rating = Some(scene.content_rating.trim().to_ascii_lowercase());
 
@@ -418,7 +427,7 @@ impl SqliteSpindleService {
         // name placeholders (e.g. `[Fen]`, `FEN`) into real character IDs.
         let all_characters = self
             .repository
-            .list_characters_by_project(&input.project_id)
+            .list_characters_by_project_and_branch(&input.project_id, branch_id)
             .await?;
         use crate::sqlite::repository::StageCanonDeltaParams;
         let mut valid: Vec<StageCanonDeltaParams> = Vec::new();
@@ -429,7 +438,7 @@ impl SqliteSpindleService {
                     normalize_mined_cast_ids(&delta_class, &mut payload, &all_characters);
                     valid.push(StageCanonDeltaParams {
                         project_id: input.project_id.clone(),
-                        branch_id: active_branch.id.clone(),
+                        branch_id: branch_id.clone(),
                         scene_id: input.scene_id.clone(),
                         authoring_run_id: None,
                         delta_class,
@@ -443,18 +452,11 @@ impl SqliteSpindleService {
             }
         }
 
-        // Supersede prior staged rows for this scene, then stage survivors in
-        // prompt order (ADR D3).
-        let superseded_count = self
-            .repository
-            .supersede_scene_deltas(&input.scene_id)
-            .await? as usize;
-
-        let mut staged = Vec::with_capacity(valid.len());
-        for params in valid {
-            let stored = self.repository.stage_canon_delta(params).await?;
-            staged.push(stored.into_core());
-        }
+        // No database transaction spans the model call. Revalidate the scene
+        // and atomically replace this branch's staged batch, including an empty result.
+        let (superseded_count, stored) =
+            self.repository.replace_pending_deltas(scope, valid).await?;
+        let staged = stored.into_iter().map(|delta| delta.into_core()).collect();
 
         Ok(MineSceneCanonOutput {
             staged,

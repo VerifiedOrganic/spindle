@@ -1,61 +1,67 @@
-// Run: node crates/spindle-mcp/tests/console_episode_requests.cjs
-// Exercise the shipped handlers without a browser or third-party dependencies.
+// Run: node --test crates/spindle-mcp/tests/console_episode_requests.cjs
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
+const test = require('node:test');
+const {makeConsole, settle} = require('./fixture_console.cjs');
 
-const html = fs.readFileSync(path.join(__dirname, '../src/console.html'), 'utf8');
-const handlers = html.slice(html.indexOf('async function loadEpisodeDetail('), html.indexOf('async function renderUsage('));
-const detail = {innerHTML: '', scrollIntoView() { this.scrolled = true; }};
-const project = {value: 'project'};
-let epoch = 0;
-const context = vm.createContext({
-  $: id => id === 'series-project' ? project : detail,
-  loading: (_id, message) => {
-    detail.innerHTML = message;
-    const current = ++epoch;
-    return () => epoch === current;
-  },
-  errorHTML: (_where, error) => `Error: ${error.message}`,
-  episodeArgs: (pid, episode) => ({project_id: pid, ...episode}),
-});
-vm.runInContext(handlers, context);
+async function seriesConsole() {
+  const ui = makeConsole();
+  await settle();
+  ui.request('get_series_status').resolve({
+    episodes: [{
+      book_number: 1, chapter_number: 2, title: 'Episode two', ready: true,
+      latest_release_id: 'release:2', word_count: 3, release_revision: 2,
+    }],
+  });
+  await settle();
+  return ui;
+}
 
-(async () => {
-  const episode = {book_number: 1, chapter_number: 2};
-  const seen = [];
-  context.callTool = async tool => { seen.push(tool); throw new Error('Connection lost'); };
-  for (const run of [
-    () => context.previewEpisode('project', episode),
-    () => context.showRelease('release', 'project'),
-    () => context.reviewEpisode('project', episode),
-  ]) {
-    detail.scrolled = false;
-    await run();
+const readerReview = {
+  outcome: {engagement: 'engaged', notes: 'Newer result'},
+  memory: {unread_prior_chapters: []},
+};
+
+for (const [action, tool] of [
+  ['preview', 'prepare_episode_release'],
+  ['release', 'get_episode_release'],
+  ['read', 'read_episode'],
+]) {
+  test('episode ' + action + ' failures show retry guidance', async () => {
+    const ui = await seriesConsole();
+    ui.element('series-out').querySelector('[data-' + action + ']').click();
+    await settle();
+    ui.request(tool).reject(new Error('Connection lost'));
+    await settle();
+    const detail = ui.element('episode-detail');
     assert.match(detail.innerHTML, /Connection lost/);
     assert.match(detail.innerHTML, /retry/);
     assert.equal(detail.scrolled, true);
-  }
-  assert.deepEqual(seen, ['prepare_episode_release', 'get_episode_release', 'read_episode']);
+  });
+}
 
-  let rejectOld;
-  context.callTool = () => new Promise((_resolve, reject) => { rejectOld = reject; });
-  const old = context.loadEpisodeDetail('project', 'Old request', 'read_episode', {});
-  context.callTool = async () => ({ok: true});
-  assert.deepEqual(await context.loadEpisodeDetail('project', 'New request', 'read_episode', {}), {ok: true});
-  detail.innerHTML = 'Newer result';
-  rejectOld(new Error('Old failure'));
-  assert.equal(await old, null);
-  assert.equal(detail.innerHTML, 'Newer result');
+test('an old episode error cannot replace a newer reader review', async () => {
+  const ui = await seriesConsole();
+  ui.element('series-out').querySelector('[data-preview]').click();
+  await settle();
+  const old = ui.request('prepare_episode_release');
+  ui.element('series-out').querySelector('[data-read]').click();
+  await settle();
+  ui.request('read_episode').resolve(readerReview);
+  await settle();
+  old.reject(new Error('Old failure'));
+  await settle();
+  assert.match(ui.element('episode-detail').innerHTML, /Newer result/);
+  assert.doesNotMatch(ui.element('episode-detail').innerHTML, /Old failure/);
+});
 
-  let resolveOld;
-  context.callTool = () => new Promise(resolve => { resolveOld = resolve; });
-  const switched = context.loadEpisodeDetail('project', 'Loading', 'read_episode', {});
-  project.value = 'another-project';
-  detail.innerHTML = 'Another project';
-  resolveOld({ok: true});
-  assert.equal(await switched, null);
-  assert.equal(detail.innerHTML, 'Another project');
-  console.log('Episode failures, retry guidance, stale responses and project isolation pass.');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+test('an episode response for the old project leaves the new project detail empty', async () => {
+  const ui = await seriesConsole();
+  ui.element('series-out').querySelector('[data-read]').click();
+  await settle();
+  const old = ui.request('read_episode');
+  ui.select('series-project', 'project:B');
+  await settle();
+  old.resolve(readerReview);
+  await settle();
+  assert.equal(ui.element('episode-detail').innerHTML, '');
+});

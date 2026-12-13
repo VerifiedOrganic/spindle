@@ -8,8 +8,8 @@ version order with `abort_missing` semantics: a migration file whose version is
 below the last applied version, but which was never applied, stops an existing
 workspace from opening.
 
-There are 58 SQL files, `V0001` through `V0060`, with two numbers that never
-existed:
+The chain starts at `V0001`. Use `ls V*.sql` in this directory to see the
+current chain. Two version numbers never existed.
 
 | Missing | Why |
 |---|---|
@@ -20,8 +20,7 @@ existed:
 
 > [!IMPORTANT]
 > Versions form one strictly increasing chain. Always add the next number above
-> the highest shipped version (`V0060` today), never a number below it, even
-> to fill a gap.
+> the highest existing version, never a number below it, even to fill a gap.
 
 Name the file `V<NNNN>__<what_it_does>.sql`, with a header comment saying what
 it changes and why. The migration tests in

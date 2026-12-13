@@ -1021,6 +1021,9 @@ impl SqliteSpindleService {
         let validator_ids = phase_four_validator_ids(phase_four_checks);
         let context_hashes = phase_four_context_hashes(&context, phase_four_checks)?;
         let mut issues = Vec::new();
+        // A pinned checkpoint read cannot see its own cache fill and should
+        // never replace evidence computed from a newer DB generation.
+        let write_cache = !self.repository.pool().in_read_snapshot();
 
         for scene in &context.scenes {
             let scene_text_hash = generation_sha256_hex(scene.full_text.as_bytes());
@@ -1057,7 +1060,7 @@ impl SqliteSpindleService {
                 .validate_scene(scene, &context)
                 .map_err(|error| anyhow::anyhow!(error))?;
 
-            for validator_id in &validator_ids {
+            for validator_id in validator_ids.iter().filter(|_| write_cache) {
                 let validator_findings = findings
                     .iter()
                     .filter(|finding| finding.check_type == validator_id)

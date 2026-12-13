@@ -8,6 +8,7 @@ pub mod error;
 pub mod import;
 pub mod import_service;
 pub mod json_records;
+mod migration_repair;
 mod pool;
 mod project_resources;
 pub mod records;

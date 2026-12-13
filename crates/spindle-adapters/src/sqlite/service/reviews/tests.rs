@@ -1,5 +1,49 @@
 use super::*;
 
+/// Collect the exact job if a busy executor outlives the foreground wait.
+/// An unrelated retry could start a new round and hide a broken top-up.
+pub(super) async fn completed_review(
+    svc: &SqliteSpindleService,
+    input: spindle_core::models::RunDualPersonaReviewInput,
+) -> spindle_core::models::RunDualPersonaReviewOutput {
+    // Hold this job in the registry across the public collection call, even
+    // if the test is descheduled past the reaper's retention window.
+    let (_release_reaper, hold_reaper) = tokio::sync::watch::channel(());
+    let first = super::super::reviews::TEST_REVIEW_REAPER_RELEASE
+        .scope(hold_reaper, svc.run_dual_persona_review(input.clone()))
+        .await
+        .unwrap();
+    if first.status != "in_progress" {
+        return first;
+    }
+    let id = first.job_id.as_deref().expect("in-progress job id");
+    let mut state = svc
+        .review_jobs
+        .lock()
+        .unwrap()
+        .values()
+        .find(|job| job.job_id == id)
+        .expect("same job still registered")
+        .state
+        .clone();
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state.wait_for(|state| !matches!(state, ReviewJobState::Running)),
+    )
+    .await
+    .expect("review did not finish")
+    .expect("review closed without result")
+    .clone();
+    assert!(
+        matches!(done, ReviewJobState::Done),
+        "review did not succeed"
+    );
+    let collected = svc.run_dual_persona_review(input).await.unwrap();
+    assert_eq!(collected.job_id, first.job_id);
+    assert_eq!(collected.status, "current");
+    collected
+}
+
 #[tokio::test]
 async fn run_dual_persona_review_round_trips_local_adapter() {
     use spindle_core::models::{ContentRating, RunDualPersonaReviewInput, SaveSceneDraftInput};
@@ -41,15 +85,16 @@ async fn run_dual_persona_review_round_trips_local_adapter() {
     // heuristic fallbacks deterministically. That's exactly what the
     // unit test wants — no live network calls, but the full code path
     // through the dual-persona orchestration runs.
-    let out = svc
-        .run_dual_persona_review(RunDualPersonaReviewInput {
+    let out = completed_review(
+        &svc,
+        RunDualPersonaReviewInput {
             project_id: proj.project_id.clone(),
             branch_id: None,
             scene_id: saved.scene_id.clone(),
             rounds: Some(1),
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await;
 
     assert_eq!(out.scene_id, saved.scene_id);
     assert_eq!(out.rounds_completed, 1);
@@ -130,17 +175,11 @@ async fn dual_persona_review_rounds_top_up_across_calls_on_same_prose() {
         scene_id: saved.scene_id.clone(),
         rounds: Some(1),
     };
-    let first = svc
-        .run_dual_persona_review(review_input.clone())
-        .await
-        .unwrap();
+    let first = completed_review(&svc, review_input.clone()).await;
     assert_eq!(first.rounds_completed, 1);
 
     // Second single-round review of the SAME prose tops up to 2 rounds.
-    let second = svc
-        .run_dual_persona_review(review_input.clone())
-        .await
-        .unwrap();
+    let second = completed_review(&svc, review_input.clone()).await;
     assert_eq!(
         second.rounds_completed, 2,
         "a rounds=1 review of unchanged prose must top up, not replace"
@@ -182,7 +221,7 @@ async fn dual_persona_review_rounds_top_up_across_calls_on_same_prose() {
     })
     .await
     .unwrap();
-    let third = svc.run_dual_persona_review(review_input).await.unwrap();
+    let third = completed_review(&svc, review_input).await;
     assert_eq!(
         third.rounds_completed, 1,
         "changed prose must reset the cumulative round count"
@@ -548,7 +587,6 @@ async fn revised_scene_reports_in_progress_with_new_job_not_stale_review() {
         format!("{branch_id}|{scene_id}|{fingerprint}"),
         ReviewJob {
             job_id: "review-job-collect".to_string(),
-            target_rounds: 1,
             state: rx,
         },
     );
@@ -604,7 +642,7 @@ async fn stale_is_reported_only_when_no_job_runs_for_the_current_text() {
         scene_id: saved.scene_id.clone(),
         rounds: Some(1),
     };
-    let first = svc.run_dual_persona_review(request.clone()).await.unwrap();
+    let first = completed_review(&svc, request.clone()).await;
     assert_eq!(first.status, "current");
     let old_review_id = first.review_id;
 
@@ -641,7 +679,6 @@ async fn stale_is_reported_only_when_no_job_runs_for_the_current_text() {
         job_key,
         ReviewJob {
             job_id: "review-job-finished".to_string(),
-            target_rounds: 1,
             state: rx,
         },
     );
@@ -676,7 +713,6 @@ async fn review_job_cleanup_is_identity_safe() {
         "shared-key".to_string(),
         ReviewJob {
             job_id: "review-job-a".to_string(),
-            target_rounds: 1,
             state: rx_a,
         },
     );
@@ -697,7 +733,6 @@ async fn review_job_cleanup_is_identity_safe() {
         "shared-key".to_string(),
         ReviewJob {
             job_id: "review-job-b".to_string(),
-            target_rounds: 1,
             state: rx_b,
         },
     );
@@ -762,4 +797,50 @@ fn target_reader_prompt_suppresses_comedy_bias_unless_requested() {
     );
     assert!(comedy_prompt.contains("comedy: did I laugh?"));
     assert!(comedy_prompt.contains("sarcastic and funny"));
+}
+
+#[tokio::test]
+async fn minimum_review_rejects_failed_or_abandoned_jobs() {
+    use spindle_core::models::RunDualPersonaReviewInput;
+
+    let (_tmp, service) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&service, "review-terminal-state").await;
+    let scene = service.repository.get_scene(&scene_id).await.unwrap();
+    service
+        .drive_review_rounds(&project.project_id, &scene, 2, Vec::new())
+        .await
+        .unwrap();
+    let fingerprint = scene_revision_fingerprint(&scene);
+    let key = format!("{}|{scene_id}|{fingerprint}", scene.branch_id);
+    let request = RunDualPersonaReviewInput {
+        project_id: project.project_id,
+        branch_id: Some(scene.branch_id.clone()),
+        scene_id,
+        rounds: None,
+    };
+
+    for (state, message) in [
+        (
+            ReviewJobState::Failed("fixture failed".into()),
+            "fixture failed",
+        ),
+        (ReviewJobState::Running, "stopped before completion"),
+    ] {
+        let (sender, receiver) = tokio::sync::watch::channel(state);
+        service.review_jobs.lock().unwrap().insert(
+            key.clone(),
+            ReviewJob {
+                job_id: "fixture-review-job".to_string(),
+                state: receiver,
+            },
+        );
+        drop(sender);
+
+        let error = service
+            .ensure_review_rounds(request.clone(), 2)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{error:?}");
+        assert!(service.lookup_review_job(&key).unwrap().is_none());
+    }
 }

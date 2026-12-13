@@ -59,9 +59,9 @@ use spindle_core::models::{
     RestoreSceneVersionInput, RestoreSceneVersionOutput, SaveSceneDraftInput, SaveSceneDraftOutput,
     SaveSummaryInput, SaveSummaryOutput, SceneDeleteImpactGroup, SceneDeleteImpactTarget,
     SceneDeleteReadiness, SceneMoveImpactDestination, SceneMoveImpactGroup, SceneMoveReadiness,
-    SceneVersionSummary, SearchBibleInput, SearchBibleMode, SearchBibleOutput,
-    SearchBibleResultItem, SetArcPacingConstraintsInput, SetArcPacingConstraintsOutput,
-    SetBookOutlineInput, SetBookOutlineOutput, SetChapterOutlineInput, SetChapterOutlineOutput,
+    SceneVersionSummary, SearchBibleInput, SearchBibleOutput, SearchBibleResultItem,
+    SetArcPacingConstraintsInput, SetArcPacingConstraintsOutput, SetBookOutlineInput,
+    SetBookOutlineOutput, SetChapterOutlineInput, SetChapterOutlineOutput,
     SetCharacterVoiceProfileInput, SetCharacterVoiceProfileOutput, SetCharacterVoiceProfilesInput,
     SetCharacterVoiceProfilesOutput, StoryPlacement, SwitchBranchInput, SwitchBranchOutput,
     TestAgentInput, TestAgentOutput, UpdateArcMilestoneInput, UpdateArcMilestoneOutput,
@@ -118,6 +118,17 @@ const STYLE_EDIT_MAX_CHARS: usize = 60_000;
 /// heuristic; a legitimately shorter scene (flash interstitials) lowers the
 /// floor for its project rather than weakening every project.
 pub(crate) const DEFAULT_MIN_SCENE_WORD_COUNT: usize = 20;
+
+/// Report each planned scene slot that does not have a draft.
+pub(super) fn missing_planned_slots(plan: &[i32], drafted: &[i32]) -> Vec<i32> {
+    let mut missing = std::collections::BTreeSet::new();
+    missing.extend(
+        plan.iter()
+            .copied()
+            .filter(|order| !drafted.contains(order)),
+    );
+    missing.into_iter().collect()
+}
 
 /// Whole-body placeholder markers. Compared against the FULLY NORMALIZED
 /// body (trimmed, outer punctuation/brackets stripped, lowercased, inner
@@ -218,7 +229,6 @@ struct GenerationReceiptRecord {
     output_sha256: String,
     output_text: String,
     explicit_capable_agent: bool,
-    model_call_ids: Vec<String>,
 }
 
 /// Running-or-terminal state of a detached dual-persona review job. The result
@@ -232,16 +242,12 @@ enum ReviewJobState {
     Failed(String),
 }
 
-/// A detached review job plus the total round count it is driving toward.
-/// `target_rounds` is what makes a post-timeout retry a COLLECT rather than a
-/// top-up: a caller asking for that same total joins this job instead of
-/// stacking another `rounds` on top of the rounds it is already producing.
+/// A detached review job shared by callers for the same scene fingerprint.
 #[derive(Clone)]
 struct ReviewJob {
     /// Stable identity of this job. Cleanup compares it so a finished job's
     /// delayed reaper cannot evict a replacement that reused the same key.
     job_id: String,
-    target_rounds: usize,
     state: tokio::sync::watch::Receiver<ReviewJobState>,
 }
 
@@ -312,12 +318,13 @@ pub struct SqliteSpindleService {
     generation_receipts: std::sync::Arc<
         std::sync::RwLock<std::collections::BTreeMap<String, GenerationReceiptRecord>>,
     >,
-    generation_receipt_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// In-flight detached review jobs, keyed by
     /// `{branch_id}|{scene_id}|{scene_fingerprint}`. Shared across clones so a
     /// retry arriving on a different service clone joins the SAME job instead
     /// of launching a duplicate run against the model.
     review_jobs: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, ReviewJob>>>,
+    /// Serialize the persisted-round read and admission for each prose revision.
+    review_job_claims: std::sync::Arc<std::sync::Mutex<reviews::ReviewJobClaims>>,
     /// Detached deep-consistency jobs, keyed by the request scope plus a
     /// fingerprint of the scoped prose and audit inputs. Shared across clones so a retry
     /// joins the same audit. In-memory only: a server restart drops the job
@@ -509,6 +516,7 @@ mod canon_ratification;
 mod consistency;
 mod consistency_jobs;
 pub use consistency_jobs::{ConsistencyProgress, ConsistencyProgressSink};
+mod checkpoint;
 mod context;
 mod drafting;
 mod editorial;
@@ -552,10 +560,10 @@ impl SqliteSpindleService {
             generation_receipts: std::sync::Arc::new(std::sync::RwLock::new(
                 std::collections::BTreeMap::new(),
             )),
-            generation_receipt_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             review_jobs: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
+            review_job_claims: Default::default(),
             consistency_jobs: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
             )),
@@ -669,170 +677,167 @@ fn insert_export_object(
     tables.insert(table_name.to_string(), value);
 }
 
-/// Cross-check the four invariants of a save-point snapshot JSON payload
-/// before applying a restore: format string, project_id, save_point_id,
-/// branch_id. Mirrors `validate_save_point_snapshot_payload` from
-/// `services/mod.rs:16636..16663` in 705b835^.
+/// Verify the identity encoded in the file, independently of the DB row.
 fn validate_save_point_snapshot_payload(
     payload: &serde_json::Value,
     project_id: &str,
     save_point_id: &str,
     branch_id: &str,
+    version: crate::sqlite::repository::SnapshotVersion,
 ) -> Result<()> {
+    use crate::sqlite::repository::SnapshotVersion;
     use serde_json::Value;
-    if payload.get("format").and_then(Value::as_str) != Some("spindle-save-point-v1") {
-        anyhow::bail!("save point snapshot format is invalid");
-    }
-    if payload.get("project_id").and_then(Value::as_str) != Some(project_id) {
-        anyhow::bail!("save point snapshot belongs to a different project");
-    }
-    if payload.get("save_point_id").and_then(Value::as_str) != Some(save_point_id) {
-        anyhow::bail!("save point snapshot does not match the requested save point");
-    }
-    // `branch_id` here is the *active* branch on the project — we already
-    // verified `save_point.branch_id == active_branch_id` upstream, so the
-    // snapshot must record the same branch.
-    let snapshot_branch = payload
-        .get("tables")
-        .and_then(Value::as_object)
-        .and_then(|t| t.get("save_point"))
-        .and_then(Value::as_array)
-        .and_then(|rows| {
-            rows.iter().find_map(|row| {
-                let id = row.get("id").and_then(Value::as_str)?;
-                if id == save_point_id {
-                    row.get("branch_id").and_then(Value::as_str)
-                } else {
-                    None
-                }
-            })
-        });
-    if snapshot_branch != Some(branch_id) {
-        anyhow::bail!("save point snapshot belongs to a different branch");
-    }
+    anyhow::ensure!(
+        payload.get("format").and_then(Value::as_str) == Some(version.format()),
+        "save point snapshot format does not match persisted metadata"
+    );
+    anyhow::ensure!(
+        payload.get("project_id").and_then(Value::as_str) == Some(project_id),
+        "save point snapshot belongs to a different project"
+    );
+    anyhow::ensure!(
+        payload.get("save_point_id").and_then(Value::as_str) == Some(save_point_id),
+        "save point snapshot does not match the requested save point"
+    );
+    let snapshot_branch = match version {
+        SnapshotVersion::Current => payload.get("branch_id").and_then(Value::as_str),
+        SnapshotVersion::Legacy => payload["tables"]["save_point"].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| row["id"].as_str() == Some(save_point_id))
+                .and_then(|row| row["branch_id"].as_str())
+        }),
+    };
+    anyhow::ensure!(
+        snapshot_branch == Some(branch_id),
+        "save point snapshot belongs to a different branch"
+    );
     Ok(())
 }
 
-/// Walk every branch-scoped table in the snapshot payload and keep only the
-/// rows that belong to `branch_id` (or to a character/scene on the branch
-/// for the FK-joined child tables). Mirrors `build_branch_restore_snapshot`
-/// from `services/mod.rs:1718..1831` in 705b835^.
+fn decode_v2_branch_snapshot(
+    payload: &serde_json::Value,
+) -> Result<crate::sqlite::repository::BranchRestoreSnapshot> {
+    use crate::sqlite::repository::{
+        BranchRestoreSnapshot, SnapshotVersion,
+        branch_restore::{DEPENDENCY_MANIFEST_VERSION, PRE_VOICE_ORIGIN_MANIFEST_VERSION},
+    };
+    use serde_json::Value;
+
+    let manifest_version = payload
+        .get("dependency_manifest_version")
+        .and_then(Value::as_u64);
+    anyhow::ensure!(
+        matches!(
+            manifest_version,
+            Some(DEPENDENCY_MANIFEST_VERSION | PRE_VOICE_ORIGIN_MANIFEST_VERSION)
+        ),
+        "save point snapshot dependency manifest is unsupported"
+    );
+    let mut snapshot = BranchRestoreSnapshot {
+        version: SnapshotVersion::Current,
+        rows_by_table: serde_json::from_value(payload["tables"].clone())
+            .context("invalid rows in branch snapshot")?,
+    };
+    if manifest_version == Some(PRE_VOICE_ORIGIN_MANIFEST_VERSION)
+        && let Some(anchors) = snapshot.rows_by_table.get_mut("voice_anchor")
+        && let Some(first) = anchors.first()
+    {
+        // Development v2 files before V67 omit the column in every row.
+        // Some were captured after V67 while the manifest still used v1.
+        let has_origin = first.contains_key("origin_anchor_id");
+        for anchor in anchors {
+            anyhow::ensure!(
+                anchor.contains_key("origin_anchor_id") == has_origin,
+                "voice anchor snapshot rows use mixed column sets"
+            );
+            if !has_origin {
+                anchor.insert("origin_anchor_id".into(), Value::Null);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
+/// Read both the project-wide legacy export and the branch-local v2 format.
+/// Present empty sections describe a rewind to zero rows. An absent legacy
+/// section carries no snapshot information about that table.
 async fn build_branch_restore_snapshot(
-    repository: &super::Repository,
-    project_id: &str,
+    _repository: &super::Repository,
+    _project_id: &str,
     branch_id: &str,
     payload: &serde_json::Value,
 ) -> Result<crate::sqlite::repository::BranchRestoreSnapshot> {
-    use crate::sqlite::repository::{BRANCH_RESTORE_TABLES, BranchRestoreSnapshot};
+    use crate::sqlite::repository::{
+        BranchRestoreSnapshot, SnapshotVersion,
+        branch_restore::{BRANCH_RESTORE_MANIFEST, Owner},
+    };
     use serde_json::Value;
     use std::collections::{BTreeMap, BTreeSet};
 
-    // Live character/scene ids on the branch — used to filter join-table
-    // rows whose own row schema doesn't carry branch_id directly
-    // (character_voice_profile, character_emotional_profile,
-    // scene_source_link). The snapshot itself carries the *target-state*
-    // character/scene rows, so we union the live set with the snapshot's
-    // set so newly added entities also get their child rows restored.
-    let mut live_character_ids: BTreeSet<String> = repository
-        .list_characters_by_project_and_branch(project_id, branch_id)
-        .await?
-        .into_iter()
-        .filter(|c| c.branch_id == branch_id)
-        .map(|c| c.id)
-        .collect();
-    let mut live_scene_ids: BTreeSet<String> = repository
-        .list_scenes_by_project_and_branch(project_id, branch_id)
-        .await?
-        .into_iter()
-        .filter(|s| s.branch_id == branch_id)
-        .map(|s| s.id)
-        .collect();
-
-    // Pull characters/scenes from the snapshot and pre-collect their ids so
-    // the child-row filters can see them.
-    let snapshot_character_ids: BTreeSet<String> = rows_for_branch(payload, "character", branch_id)
-        .iter()
-        .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    let snapshot_scene_ids: BTreeSet<String> = rows_for_branch(payload, "scene", branch_id)
-        .iter()
-        .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    live_character_ids.extend(snapshot_character_ids.iter().cloned());
-    live_scene_ids.extend(snapshot_scene_ids.iter().cloned());
-
-    let mut rows_by_table: BTreeMap<String, Vec<serde_json::Map<String, Value>>> = BTreeMap::new();
-
-    for table in BRANCH_RESTORE_TABLES {
-        let rows = match *table {
-            // child tables filtered by parent_id
-            "character_voice_profile" | "character_emotional_profile" => {
-                rows_filtered_by_field(payload, table, "character_id", &live_character_ids)
-            }
-            "scene_source_link" => {
-                rows_filtered_by_field(payload, table, "scene_id", &live_scene_ids)
-            }
-            // everything else lives under branch_id
-            _ => rows_for_branch(payload, table, branch_id),
-        };
-        if !rows.is_empty() {
-            rows_by_table.insert((*table).to_string(), rows);
-        }
+    let tables = payload
+        .get("tables")
+        .and_then(Value::as_object)
+        .context("save point snapshot has no tables")?;
+    if payload.get("format").and_then(Value::as_str) == Some(SnapshotVersion::Current.format()) {
+        return decode_v2_branch_snapshot(payload);
     }
 
-    Ok(BranchRestoreSnapshot { rows_by_table })
-}
-
-/// Pull `tables.{table}` from the payload and return every row whose
-/// `branch_id` matches. Helper for `build_branch_restore_snapshot`.
-fn rows_for_branch(
-    payload: &serde_json::Value,
-    table: &str,
-    branch_id: &str,
-) -> Vec<serde_json::Map<String, serde_json::Value>> {
-    use serde_json::Value;
-    payload
-        .get("tables")
-        .and_then(Value::as_object)
-        .and_then(|tables| tables.get(table))
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| row.as_object())
-                .filter(|row| row.get("branch_id").and_then(Value::as_str) == Some(branch_id))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Pull `tables.{table}` and return rows whose `field` value is in
-/// `allowed`. Helper for join-table child rows
-/// (e.g. `character_voice_profile` filtered by `character_id`).
-fn rows_filtered_by_field(
-    payload: &serde_json::Value,
-    table: &str,
-    field: &str,
-    allowed: &std::collections::BTreeSet<String>,
-) -> Vec<serde_json::Map<String, serde_json::Value>> {
-    use serde_json::Value;
-    payload
-        .get("tables")
-        .and_then(Value::as_object)
-        .and_then(|tables| tables.get(table))
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| row.as_object())
-                .filter(|row| {
-                    row.get(field)
+    let mut rows_by_table = BTreeMap::<String, Vec<serde_json::Map<String, Value>>>::new();
+    for table in BRANCH_RESTORE_MANIFEST {
+        let Some(value) = tables.get(table.name) else {
+            // Pre-ledger relationship totals cannot be combined with later
+            // live deltas without counting the same change twice (V0048).
+            if table.name == "relationship_scene_delta" && tables.contains_key("relates_to") {
+                rows_by_table.insert(table.name.into(), Vec::new());
+            }
+            continue;
+        };
+        let rows = value
+            .as_array()
+            .with_context(|| format!("invalid {} section", table.name))?;
+        let parent_ids = match table.owner {
+            Owner::Parent { table: parent, .. } => rows_by_table
+                .get(parent)
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row.get("id").and_then(Value::as_str))
+                .collect::<BTreeSet<_>>(),
+            _ => BTreeSet::new(),
+        };
+        let mut branch_rows = Vec::new();
+        for row in rows {
+            let row = row
+                .as_object()
+                .with_context(|| format!("invalid {} row", table.name))?;
+            let owned = match table.owner {
+                Owner::ProjectBranch | Owner::Branch => {
+                    row.get("branch_id")
                         .and_then(Value::as_str)
-                        .is_some_and(|v| allowed.contains(v))
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+                        .with_context(|| format!("{} row has no branch identity", table.name))?
+                        == branch_id
+                }
+                Owner::Parent { column, .. } => parent_ids.contains(
+                    row.get(column)
+                        .and_then(Value::as_str)
+                        .with_context(|| format!("{} row has no owner identity", table.name))?,
+                ),
+            };
+            if owned {
+                let mut row = row.clone();
+                // This derived ordering field was serialized by the legacy
+                // exporter but never addressed a mutable SQL column.
+                if table.name == "character_state" {
+                    row.remove("rowid");
+                }
+                branch_rows.push(row);
+            }
+        }
+        rows_by_table.insert(table.name.into(), branch_rows);
+    }
+    Ok(BranchRestoreSnapshot {
+        version: SnapshotVersion::Legacy,
+        rows_by_table,
+    })
 }
 
 /// Number of tables in the snapshot that carry at least one row. Mirrors
@@ -934,15 +939,6 @@ fn resolve_export_chapter_scope(
             }))
         }
     }
-}
-
-fn export_scope_contains_chapter(
-    chapter_scope: Option<ExportChapterScope>,
-    chapter_number: i32,
-) -> bool {
-    chapter_scope.is_none_or(|scope| {
-        chapter_number >= scope.start_chapter_number && chapter_number <= scope.end_chapter_number
-    })
 }
 
 /// Render the natural-language summary for `diff_branches`'s
@@ -1100,7 +1096,7 @@ fn generation_sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Render a Blocking-issue list into the user-facing string format used
-/// in the `export_epub` / `export_bible` failure path. Mirrors
+/// in the `export_epub` failure path. Mirrors
 /// services/mod.rs:18787 in 705b835^.
 fn format_export_issues(issues: &[spindle_core::models::ExportIssue]) -> String {
     issues
@@ -1839,16 +1835,18 @@ fn load_anti_slop_pack() -> Option<spindle_core::style::antislop::ShelfPack> {
     }
 }
 
-fn project_anti_slop_overlay() -> Option<spindle_core::style::antislop::GenreOverride> {
+fn load_project_anti_slop_config() -> crate::agent_config::AntiSlopProjectConfig {
     crate::agent_config::load_agent_config(None)
-        .ok()
-        .and_then(|config| config.anti_slop.to_overlay())
+        .map(|config| config.anti_slop)
+        .unwrap_or_default()
+}
+
+fn project_anti_slop_overlay() -> Option<spindle_core::style::antislop::GenreOverride> {
+    load_project_anti_slop_config().to_overlay()
 }
 
 fn project_anti_slop_experimental_structural() -> bool {
-    crate::agent_config::load_agent_config(None)
-        .ok()
-        .is_some_and(|config| config.anti_slop.experimental_structural)
+    load_project_anti_slop_config().experimental_structural
 }
 
 fn suppression_store_from_rows(
@@ -1868,6 +1866,7 @@ fn suppression_store_from_rows(
 
 fn scan_scene_anti_slop_with(
     prose: &str,
+    config: &crate::agent_config::AntiSlopProjectConfig,
     chapter_prior: Option<&spindle_core::style::antislop::ChapterCounters>,
     suppressions: Option<&spindle_core::style::antislop::SuppressionStore>,
 ) -> Option<spindle_core::style::antislop::AntiSlopReport> {
@@ -1876,10 +1875,10 @@ fn scan_scene_anti_slop_with(
         &pack,
         &spindle_core::style::antislop::ScanInput::fiction(prose),
         spindle_core::style::antislop::ScanOptions {
-            overlay: project_anti_slop_overlay().as_ref(),
+            overlay: config.to_overlay().as_ref(),
             chapter_prior,
             suppressions,
-            experimental_structural: project_anti_slop_experimental_structural(),
+            experimental_structural: config.experimental_structural,
         },
     ))
 }
@@ -1887,7 +1886,8 @@ fn scan_scene_anti_slop_with(
 /// Advisory scan for `save_scene_draft` / review when chapter context is
 /// unavailable. Never fails the save.
 fn scan_scene_anti_slop(prose: &str) -> Option<spindle_core::style::antislop::AntiSlopReport> {
-    scan_scene_anti_slop_with(prose, None, None)
+    let config = load_project_anti_slop_config();
+    scan_scene_anti_slop_with(prose, &config, None, None)
 }
 
 async fn chapter_counters_before(
@@ -2119,7 +2119,7 @@ pub(crate) enum PhaseFourCacheId {
 }
 
 impl PhaseFourCacheId {
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::CanonicalFactProseDrift => "canonical_fact_prose_drift",
             Self::WorldRuleSemanticDrift => "world_rule_semantic_drift",
@@ -5028,19 +5028,12 @@ fn format_word_ranges(ranges: &[(i64, i64)]) -> String {
 /// write path that indexes a character (create, rename, rebuild) must go
 /// through this so the document shape stays consistent.
 fn character_search_document(character: &crate::sqlite::records::Character) -> SearchDocument {
-    let mut content = format!("{}\n\n{}", character.name, character.summary);
-    if !character.aliases.is_empty() {
-        content.push_str(&format!(
-            "\n\nAlso known as: {}",
-            character.aliases.join(", ")
-        ));
-    }
-    SearchDocument {
-        entity_table: "character".to_string(),
-        title: character.name.clone(),
-        excerpt: character.summary.clone(),
-        content,
-    }
+    SearchDocument::from_entity(
+        "character",
+        &character.name,
+        &character.summary,
+        &character.aliases,
+    )
 }
 
 /// Secret-knowledge gating (design §2.2): the per-scene decision the context

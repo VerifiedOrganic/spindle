@@ -231,6 +231,98 @@ async fn prepare_run_project(router: &ToolRouter, name: &str) -> String {
     project.project_id
 }
 
+#[tokio::test]
+async fn editorial_queue_tool_shows_the_requested_branchs_undrafted_scene() {
+    use spindle_core::models::{PlanChapterInput, PlanChapterSceneInput, SaveSceneDraftInput};
+    use spindle_core::serial::ReadEpisodeInput;
+
+    let router = router().await;
+    let project_id = prepare_run_project(&router, "Editorial preview").await;
+    let service = router.service();
+    let repo = service.repository();
+    let main = repo.get_active_branch(&project_id).await.unwrap().id;
+    let alternate = repo
+        .create_branch(&project_id, &main, "Alternate", "revision", None)
+        .await
+        .unwrap()
+        .id;
+    let plan = |gap| PlanChapterInput {
+        project_id: project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        synopsis: "The price of a bargain".into(),
+        pov_character_id: None,
+        target_theme_ids: vec![],
+        target_conflict_ids: vec![],
+        target_plot_line_ids: vec![],
+        scenes: [1, gap]
+            .into_iter()
+            .map(|scene_order| PlanChapterSceneInput {
+                scene_order,
+                purpose: "Test the bargain".into(),
+                ..Default::default()
+            })
+            .collect(),
+    };
+    service.plan_chapter(plan(2)).await.unwrap();
+    let prose = "MOCK_READER_DIP. Mara went back to the market and bargained for the same key.";
+    service
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: prose.into(),
+            summary: "Mara bargained.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    service
+        .read_episode(ReadEpisodeInput {
+            project_id: project_id.clone(),
+            branch_id: Some(main.clone()),
+            book_number: 1,
+            chapter_number: 1,
+            force: false,
+        })
+        .await
+        .unwrap();
+    repo.switch_active_branch(&project_id, &alternate)
+        .await
+        .unwrap();
+    service.plan_chapter(plan(3)).await.unwrap();
+
+    let args = serde_json::json!({"project_id": project_id, "branch_id": main});
+    let queue = structured_json(
+        router
+            .call_tool("get_editorial_queue", args.as_object())
+            .await
+            .unwrap(),
+    );
+    let row = &queue["items"][0];
+    assert!(row["chapter_preview"].is_null());
+    let args = serde_json::json!({
+        "project_id": project_id, "branch_id": main, "preview_item_id": row["item"]["id"],
+    });
+    let preview = structured_json(
+        router
+            .call_tool("get_editorial_queue", args.as_object())
+            .await
+            .unwrap(),
+    );
+    let preview = &preview["items"][0];
+    assert_eq!(preview["item"]["branch_id"], main);
+    assert_eq!(preview["current_source_hash"], row["current_source_hash"]);
+    let markdown = preview["chapter_preview"]["markdown"].as_str().unwrap();
+    assert!(markdown.contains(prose));
+    assert!(
+        markdown.contains("[Scene 1.2 not yet drafted]"),
+        "{markdown}"
+    );
+    assert!(!markdown.contains("Scene 1.3"), "{markdown}");
+}
+
 fn has_range_message(missing: &[serde_json::Value]) -> bool {
     missing.iter().any(|val| {
         val.as_str()
@@ -285,3 +377,184 @@ mod prepare_scene;
 
 #[path = "commit_scene/tests.rs"]
 mod commit_scene;
+
+#[tokio::test]
+async fn import_placement_target_is_forwarded_and_exposed_by_the_tool() {
+    use spindle_adapters::sqlite::repository::CreateImportSessionParams;
+
+    let router = router().await;
+    let project_id = prepare_run_project(&router, "Import placement").await;
+    let repo = router.service().repository();
+    let branch = repo.get_active_branch(&project_id).await.unwrap();
+    let session = repo
+        .create_import_session(CreateImportSessionParams {
+            project_id: Some(project_id.clone()),
+            target_branch_id: Some(branch.id.clone()),
+            source_format: None,
+            active_pass: "structural_analysis".into(),
+            progress: serde_json::json!({}),
+            session_status: "ready_to_hydrate".into(),
+            hydrate_mode: "existing_project".into(),
+            source_count: 0,
+        })
+        .await
+        .unwrap();
+
+    let mut arguments = serde_json::json!({
+        "project_id": project_id,
+        "session_id": session.id,
+        "placement_target": {"hydrate_mode": "existing_project", "target_project_id": "project:missing"},
+    }).as_object().unwrap().clone();
+    let response = router
+        .call_tool("import_apply_review_decisions", Some(&arguments))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.is_error,
+        Some(true),
+        "the supplied destination must reach the service"
+    );
+    arguments.insert(
+        "placement_target".into(),
+        serde_json::json!({
+            "hydrate_mode": "existing_project",
+            "target_project_id": project_id,
+            "target_branch_id": branch.id,
+        }),
+    );
+    let response = router
+        .call_tool("import_apply_review_decisions", Some(&arguments))
+        .await
+        .unwrap();
+    let applied = structured_json(response);
+    assert_eq!(applied["session_id"], session.id);
+    let tool = router
+        .list_tools()
+        .into_iter()
+        .find(|tool| tool.name == "import_apply_review_decisions")
+        .unwrap();
+    let schema = serde_json::to_value(tool.input_schema).unwrap();
+    let choices = schema["properties"]["placement_target"]["anyOf"]
+        .as_array()
+        .expect("both placement layouts must remain discoverable");
+    assert_eq!(choices.len(), 2);
+    for (tag, expected) in [
+        (
+            "new_project",
+            "Validate against a fresh project layout. Hydration creates the project.",
+        ),
+        (
+            "existing_project",
+            "Validate against an existing project's chapter layout.",
+        ),
+    ] {
+        let variant = choices
+            .iter()
+            .find(|v| v["properties"]["hydrate_mode"]["enum"] == serde_json::json!([tag]))
+            .unwrap_or_else(|| panic!("missing layout {tag} in {schema}"));
+        let mode = &variant["properties"]["hydrate_mode"];
+        assert_eq!(mode["description"], expected, "{variant}");
+        assert_eq!(variant["description"], expected, "{variant}");
+    }
+    assert!(
+        schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item != "placement_target")
+    );
+}
+
+#[tokio::test]
+async fn search_bible_discloses_field_support_and_returns_only_requested_hits() {
+    let router = router().await;
+    let project = prepare_run_project(&router, "Search through MCP").await;
+    let character = router
+        .service
+        .create_character(
+            serde_json::from_value(serde_json::json!({
+                "project_id": project, "name":"Elia", "summary":"A cartographer.", "role":"guide",
+                "aliases":["Northstar"]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut args = serde_json::json!({
+        "project_id":project,"query":"Northstar","subject_table":"character",
+        "field":"name","mode":"fuzzy","limit":1,"format":"markdown","budget_tokens":400
+    });
+    let out = structured_json(
+        router
+            .call_tool("search_bible", args.as_object())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(out["results"][0]["entity_id"], character.character_id);
+    assert!(out["markdown"].as_str().unwrap().contains("Northstar"));
+    args["field"] = serde_json::json!("content");
+    let excluded = structured_json(
+        router
+            .call_tool("search_bible", args.as_object())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(excluded["results"], serde_json::json!([]));
+    args["mode"] = serde_json::json!("semantic");
+    let unsupported = router
+        .call_tool("search_bible", args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(unsupported.is_error, Some(true));
+    assert!(format!("{:?}", unsupported.content).contains("field"));
+    let tool = router
+        .list_tools()
+        .into_iter()
+        .find(|tool| tool.name == "search_bible")
+        .unwrap();
+    let schema = serde_json::to_value(tool.input_schema).unwrap();
+    let properties = &schema["properties"];
+    let help = |key: &str| {
+        properties[key]["description"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+    };
+    assert!(
+        help("mode").contains("fuzzy") && help("mode").contains("alias"),
+        "{schema}"
+    );
+    assert!(
+        help("field").contains("semantic") && help("field").contains("tags"),
+        "{schema}"
+    );
+    let subjects = help("subject_table");
+    for table in [
+        "scene",
+        "character",
+        "location",
+        "world_rule",
+        "faction",
+        "religion",
+        "economy",
+        "plot_line",
+        "term",
+        "conflict",
+        "theme",
+        "motif",
+        "narrative_promise",
+    ] {
+        assert!(subjects.contains(table), "missing {table} in {subjects}");
+    }
+    let field = help("field");
+    for rule in [
+        "scene",
+        "no name",
+        "world_rule",
+        "faction",
+        "religion",
+        "whole",
+    ] {
+        assert!(field.contains(rule), "missing {rule} in {field}");
+    }
+}

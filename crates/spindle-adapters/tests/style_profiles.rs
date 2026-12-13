@@ -2167,6 +2167,7 @@ async fn test_style_revision_patch_lifecycle() {
 
     // Create two scenes in the chapter
     let scene_input_1 = SaveSceneDraftInput {
+        save_operation: None,
         authorship: Default::default(),
         project_id: project_id.clone(),
         book_number: book.book_number,
@@ -2191,6 +2192,7 @@ async fn test_style_revision_patch_lifecycle() {
     let scene_id_1 = scene_out_1.scene_id;
 
     let scene_input_2 = SaveSceneDraftInput {
+        save_operation: None,
         authorship: Default::default(),
         project_id: project_id.clone(),
         book_number: book.book_number,
@@ -2408,6 +2410,7 @@ async fn test_style_revision_patch_lifecycle() {
 
     // Now mutate the scene text so the hash changes
     let scene_mutate_input = SaveSceneDraftInput {
+        save_operation: None,
         authorship: Default::default(),
         project_id: project_id.clone(),
         book_number: book.book_number,
@@ -2600,6 +2603,7 @@ async fn test_style_revision_patch_rollback_lifecycle() {
     // Create one scene with initial text
     let initial_text = "Initial scene prose before patch.".to_string();
     let scene_input = SaveSceneDraftInput {
+        save_operation: None,
         authorship: Default::default(),
         project_id: project_id.clone(),
         book_number: book.book_number,
@@ -2819,6 +2823,7 @@ async fn test_style_revision_patch_rollback_lifecycle() {
 
     // Mutate the scene text to trigger a stale hash
     let mutate_input = SaveSceneDraftInput {
+        save_operation: None,
         authorship: Default::default(),
         project_id: project_id.clone(),
         book_number: book.book_number,
@@ -2915,6 +2920,7 @@ async fn test_style_revision_patch_evaluation() {
     // Save initial scene draft
     let initial_text = "This is a remarkably long sentence that triggers drift.".to_string();
     let scene_input = SaveSceneDraftInput {
+        save_operation: None,
         authorship: Default::default(),
         project_id: project_id.clone(),
         book_number: book.book_number,

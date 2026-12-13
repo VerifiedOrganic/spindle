@@ -149,7 +149,12 @@ use spindle_harness::plan::{
     ChapterPlanSnapshot, ChapterSnapshot, NextAction, PersistedScene, PlannedSceneSnapshot,
     ProjectSnapshot, reconcile_state,
 };
-use spindle_harness::state::{CheckpointRecord, CheckpointStatus, HarnessState, ScenePhase};
+use spindle_harness::state::{CheckpointStatus, HarnessState, ScenePhase};
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static AUTHORING_DRAFT_SELECTION_BARRIER: std::sync::Arc<tokio::sync::Barrier>;
+}
 
 mod serialization;
 #[cfg(test)]
@@ -162,8 +167,8 @@ pub(crate) use profiles::OPERATOR_ONLY_TOOLS;
 pub(crate) use profiles::is_operator_only;
 pub(crate) use profiles::profile_names;
 pub(crate) use profiles::{
-    print_profiles, profile_allowed_tool_names, profile_has_tool, profile_help,
-    profile_switch_error, validate_tool_profile,
+    editorial_preview_denial, print_profiles, profile_allowed_tool_names, profile_has_tool,
+    profile_help, profile_switch_error, validate_tool_profile,
 };
 mod authoring;
 use authoring::*;
@@ -407,6 +412,7 @@ impl ToolRouter {
                 allowed.contains(&tool.name.as_ref()) && !is_operator_only(tool.name.as_ref())
             })
             .cloned()
+            .map(|tool| scope_editorial_preview(Some(&profile), tool))
             .collect()
     }
 
@@ -471,6 +477,8 @@ struct AutoCheckpointOutcome {
     blocked_reason: Option<String>,
     /// Scene ids awaiting manual dual-persona review (rating not covered — I3).
     pending_manual_scene_ids: Vec<String>,
+    /// Scene ids and the prose fingerprints authorized for approval.
+    sampled_review_fingerprints: Vec<(String, String)>,
 }
 
 #[cfg(test)]

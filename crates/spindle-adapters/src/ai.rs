@@ -13,7 +13,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use spindle_core::models::{
     AgentConfigStatus, AgentHealthSummary, AgentRoutingConfigOutput, AgentRoutingRuleSummary,
-    AgentSummary, ConfigureAgentsOutput, ListAgentsOutput, TestAgentOutput,
+    AgentSummary, ConfigureAgentsOutput, ListAgentsOutput, ModelUsage, TestAgentOutput,
 };
 
 use crate::agent_config::{
@@ -50,6 +50,8 @@ pub const HARNESS_MCP_PULL_SCENE_DRAFT_PROMPT_TEMPLATE_ID: &str = "harness.scene
 pub const HARNESS_MCP_PULL_SCENE_DRAFT_PROMPT_VERSION: &str = "v1";
 pub const HARNESS_CHAPTER_SUMMARY_PROMPT_TEMPLATE_ID: &str = "harness.chapter_summary";
 pub const HARNESS_CHAPTER_SUMMARY_PROMPT_VERSION: &str = "v1";
+pub(crate) const HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID: &str =
+    "harness.scene_extract_decoupled";
 
 pub const CANON_MINE_PROMPT_TEMPLATE_ID: &str = "canon_mine";
 pub const CANON_MINE_PROMPT_VERSION: &str = "v1";
@@ -207,12 +209,32 @@ beyond what the prompt already provides. Do not invoke any write tools; the \
 spindle service persists your final output through its own draft pipeline. \
 Return the prose only, with no preamble or commentary.";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchDocument {
     pub entity_table: String,
     pub title: String,
     pub excerpt: String,
     pub content: String,
+}
+
+impl SearchDocument {
+    pub(crate) fn from_entity(
+        entity_table: &str,
+        title: &str,
+        excerpt: &str,
+        aliases: &[String],
+    ) -> Self {
+        let mut content = format!("{title}\n\n{excerpt}");
+        if !aliases.is_empty() {
+            content.push_str(&format!("\n\nAlso known as: {}", aliases.join(", ")));
+        }
+        Self {
+            entity_table: entity_table.into(),
+            title: title.into(),
+            excerpt: excerpt.into(),
+            content,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -569,6 +591,94 @@ pub struct ModelResponse {
     pub call_id: Option<String>,
 }
 
+/// What the adapter can prove about a failed dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryState {
+    Unsent,
+    PossiblySent,
+    Responded,
+}
+
+impl DeliveryState {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unsent => "unsent",
+            Self::PossiblySent => "possibly_sent",
+            Self::Responded => "responded",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PlanningRetry {
+    None,
+    Backoff,
+    WithoutInjectedJsonFormat,
+}
+
+#[derive(Debug)]
+pub(crate) struct PlanningDispatchFailure {
+    pub(crate) delivery: DeliveryState,
+    source: anyhow::Error,
+    retry: PlanningRetry,
+}
+
+impl PlanningDispatchFailure {
+    fn new(delivery: DeliveryState, source: impl Into<anyhow::Error>) -> Self {
+        Self {
+            delivery,
+            source: source.into(),
+            retry: PlanningRetry::None,
+        }
+    }
+
+    fn unsent(source: impl Into<anyhow::Error>) -> Self {
+        Self::new(DeliveryState::Unsent, source)
+    }
+
+    fn responded(source: impl Into<anyhow::Error>) -> Self {
+        Self::new(DeliveryState::Responded, source)
+    }
+}
+
+impl std::fmt::Display for PlanningDispatchFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.source)
+    }
+}
+
+impl std::error::Error for PlanningDispatchFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// A retry decision can change the request shape, but each iteration still
+/// needs its own admission from the planning service.
+#[derive(Default)]
+pub(crate) struct PlanningWirePolicy {
+    omit_injected_json_format: bool,
+    backoffs: usize,
+}
+
+impl PlanningWirePolicy {
+    pub(crate) fn retry_delay(&mut self, failure: &PlanningDispatchFailure) -> Option<Duration> {
+        match failure.retry {
+            PlanningRetry::Backoff if self.backoffs + 1 < HTTP_RETRY_ATTEMPTS => {
+                let delay = http_retry_delay(self.backoffs);
+                self.backoffs += 1;
+                Some(delay)
+            }
+            PlanningRetry::WithoutInjectedJsonFormat if !self.omit_injected_json_format => {
+                self.omit_injected_json_format = true;
+                self.backoffs = 0;
+                Some(Duration::ZERO)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelRoute {
     pub route_name: String,
@@ -645,6 +755,45 @@ pub struct PlanningResolvedRoute {
     pub model: String,
 }
 
+/// Private destination resolved by planning clearance.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PlanningBackendBinding {
+    pub(crate) resolved: PlanningResolvedRoute,
+    provider: String,
+    endpoint: String,
+    agent_profile: Option<String>,
+    working_directory: Option<String>,
+    // Gateway-specific fields and opaque child arguments can select a recipient.
+    recipient_body_fields: BTreeMap<String, serde_json::Value>,
+    extra_args: Vec<String>,
+}
+
+impl std::fmt::Debug for PlanningBackendBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PlanningBackendBinding")
+            .field("resolved", &self.resolved)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Checked route and runtime captured together at planning admission.
+pub(crate) struct PlanningDispatch {
+    pub(crate) backend: PlanningBackendBinding,
+    runtime: RuntimeConfig,
+    route: ModelRoute,
+    rating_ceiling: Option<spindle_core::models::ContentRating>,
+}
+
+impl std::fmt::Debug for PlanningDispatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PlanningDispatch")
+            .field("resolved", &self.backend.resolved)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Result of verifying that the `draft` route can serve a specific content
 /// rating without network I/O. Config-level only: reachability stays the domain
 /// of `test_agent` / health checks.
@@ -667,6 +816,7 @@ struct AgentRuntime {
 
 #[derive(Debug, Clone)]
 struct RuntimeConfig {
+    draft_dispatch_revision: String,
     source_path: Option<String>,
     /// Default route bindings keyed by route name. One entry per route.
     routes: BTreeMap<String, ModelRoute>,
@@ -898,6 +1048,62 @@ impl ModelRouter {
         }
     }
 
+    /// Return only a digest of effective dispatch settings. Raw destinations,
+    /// provider payload fields and secret values stay at the router.
+    pub fn draft_dispatch_snapshot(
+        &self,
+        rating: &str,
+    ) -> anyhow::Result<spindle_core::models::DraftDispatchSnapshot> {
+        use sha2::{Digest, Sha256};
+        let runtime = self
+            .runtime
+            .read()
+            .map_err(|_| poisoned_lock("model router read lock"))?;
+        let route = resolve_cleared_route(&runtime, "draft", Some(rating))?;
+        let agent = http_agent_for_route(&runtime, route)?;
+        let config = &agent.config;
+        let settings = match route.adapter_kind.as_str() {
+            "http" => serde_json::json!({
+                "endpoint": config.endpoint.trim_end_matches('/'),
+                "credential_source": config.api_key_env,
+                "body": http_completion_body(route, agent, Some(rating), "")?,
+            }),
+            "grok" => serde_json::json!({
+                "endpoint": config.endpoint.trim(),
+                "model": config.model.trim(),
+                "system_prompt": system_prompt_for_request(route, Some(rating)),
+                "effort": config.effort,
+                "max_turns": config.max_turns.unwrap_or(DEFAULT_GROK_MAX_TURNS),
+                "profile": config.agent_profile,
+                "cwd": config.working_directory,
+                "allow_tools": config.allow_tools,
+                "deny_tools": config.deny_tools,
+                "extra_args": config.extra_args,
+            }),
+            "cli" => serde_json::json!({
+                "command": if config.endpoint.trim().is_empty() {
+                    std::env::var("SPINDLE_MODEL_CLI_COMMAND").ok()
+                } else {
+                    Some(config.endpoint.trim().to_owned())
+                },
+            }),
+            adapter => anyhow::bail!("unsupported adapter for draft dispatch snapshot: {adapter}"),
+        };
+        let digest = Sha256::digest(serde_json::to_vec(&(
+            &route.route_name,
+            &route.adapter_kind,
+            &config.id,
+            &config.provider,
+            settings,
+        ))?);
+        Ok(spindle_core::models::DraftDispatchSnapshot {
+            agent_id: config.id.clone(),
+            adapter_kind: route.adapter_kind.clone(),
+            configuration_digest: format!("{digest:x}"),
+            runtime_revision: runtime.draft_dispatch_revision.clone(),
+        })
+    }
+
     pub fn list_route_bindings(&self) -> anyhow::Result<Vec<RouteBinding>> {
         let runtime = self
             .runtime
@@ -1029,30 +1235,60 @@ impl ModelRouter {
         rating_ceiling: Option<spindle_core::models::ContentRating>,
     ) -> anyhow::Result<Result<PlanningResolvedRoute, spindle_core::planning::PlanningRouteProblem>>
     {
+        Ok(self
+            .planning_backend_preflight(route_task, allow_review_backend, rating_ceiling)?
+            .map(|backend| backend.resolved))
+    }
+
+    pub(crate) fn planning_backend_preflight(
+        &self,
+        route_task: &str,
+        allow_review_backend: bool,
+        rating_ceiling: Option<spindle_core::models::ContentRating>,
+    ) -> anyhow::Result<Result<PlanningBackendBinding, spindle_core::planning::PlanningRouteProblem>>
+    {
         let runtime = self
             .runtime
             .read()
             .map_err(|_| poisoned_lock("model router read lock"))?;
+        Ok(
+            Self::resolve_planning_route(
+                &runtime,
+                route_task,
+                allow_review_backend,
+                rating_ceiling,
+            )
+            .map(|(backend, _)| backend),
+        )
+    }
+
+    fn resolve_planning_route<'r>(
+        runtime: &'r RuntimeConfig,
+        route_task: &str,
+        allow_review_backend: bool,
+        rating_ceiling: Option<spindle_core::models::ContentRating>,
+    ) -> Result<
+        (PlanningBackendBinding, &'r ModelRoute),
+        spindle_core::planning::PlanningRouteProblem,
+    > {
         let rating_str = rating_ceiling
             .as_ref()
             .map(spindle_core::models::ContentRating::as_str);
-        let candidate = if let Some(route) = resolve_route(&runtime, route_task, rating_str) {
+        let candidate = if let Some(route) = resolve_route(runtime, route_task, rating_str) {
             Some(route)
         } else if allow_review_backend {
-            resolve_route(&runtime, "review", rating_str)
+            resolve_route(runtime, "review", rating_str)
         } else {
             None
         };
         let Some(route) = candidate else {
-            return Ok(Err(
-                spindle_core::planning::PlanningRouteProblem::MissingRoute {
-                    route_task: route_task.to_string(),
-                    allow_review_backend,
-                },
-            ));
+            return Err(spindle_core::planning::PlanningRouteProblem::MissingRoute {
+                route_task: route_task.to_string(),
+                allow_review_backend,
+            });
         };
         if route.builtin_default || route.adapter_kind == "local" {
-            return Ok(Err(
+            return Err(
                 spindle_core::planning::PlanningRouteProblem::LocalStubRejected {
                     route_task: route_task.to_string(),
                     resolved_route: route.route_name.clone(),
@@ -1060,10 +1296,10 @@ impl ModelRouter {
                     adapter_kind: route.adapter_kind.clone(),
                     builtin_default: route.builtin_default,
                 },
-            ));
+            );
         }
         let Some(agent) = runtime.agents.get(&route.model_name) else {
-            return Ok(Err(
+            return Err(
                 spindle_core::planning::PlanningRouteProblem::LocalStubRejected {
                     route_task: route_task.to_string(),
                     resolved_route: route.route_name.clone(),
@@ -1071,20 +1307,20 @@ impl ModelRouter {
                     adapter_kind: route.adapter_kind.clone(),
                     builtin_default: route.builtin_default,
                 },
-            ));
+            );
         };
         if let Some(env_var) = agent.config.api_key_env.as_deref()
             && agent.resolved_api_key.is_none()
             && std::env::var(env_var).is_err()
         {
-            return Ok(Err(
+            return Err(
                 spindle_core::planning::PlanningRouteProblem::MissingApiKey {
                     route_task: route_task.to_string(),
                     resolved_route: route.route_name.clone(),
                     agent_name: agent.config.id.clone(),
                     env_var: env_var.to_string(),
                 },
-            ));
+            );
         }
         if let Some(ceiling) = rating_ceiling {
             let rating_norm = ceiling.as_str();
@@ -1094,22 +1330,86 @@ impl ModelRouter {
                 .iter()
                 .any(|declared| declared.trim().eq_ignore_ascii_case(rating_norm));
             if !covered {
-                return Ok(Err(
+                return Err(
                     spindle_core::planning::PlanningRouteProblem::RatingNotCovered {
                         route_task: route_task.to_string(),
                         resolved_route: route.route_name.clone(),
                         agent_name: agent.config.id.clone(),
                         rating_ceiling: ceiling,
                     },
-                ));
+                );
             }
         }
-        Ok(Ok(PlanningResolvedRoute {
-            route_task: route_task.to_string(),
-            resolved_route: route.route_name.clone(),
-            agent_name: agent.config.id.clone(),
-            adapter_kind: route.adapter_kind.clone(),
-            model: agent.config.model.clone(),
+        let endpoint = if route.adapter_kind == "http" {
+            agent.config.endpoint.trim_end_matches('/')
+        } else {
+            agent.config.endpoint.trim()
+        };
+        // Compare the effective extensions conservatively. Exempt only known
+        // top-level sampling controls with their documented wire shapes.
+        // Dispatch still uses the full route, including every sampling field.
+        let recipient_body_fields = route
+            .extra_body
+            .iter()
+            .filter(|(key, value)| {
+                let sampling_control = match key.as_str() {
+                    "seed" | "top_k" => value.is_i64(),
+                    "temperature" | "top_p" => value.is_number(),
+                    "stop" => value
+                        .as_array()
+                        .is_some_and(|stops| stops.iter().all(serde_json::Value::is_string)),
+                    _ => false,
+                };
+                !sampling_control
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        Ok((
+            PlanningBackendBinding {
+                resolved: PlanningResolvedRoute {
+                    route_task: route_task.to_string(),
+                    resolved_route: route.route_name.clone(),
+                    agent_name: agent.config.id.clone(),
+                    adapter_kind: route.adapter_kind.clone(),
+                    model: agent.config.model.clone(),
+                },
+                provider: agent.config.provider.clone(),
+                endpoint: endpoint.to_owned(),
+                agent_profile: agent.config.agent_profile.clone(),
+                working_directory: agent.config.working_directory.clone(),
+                recipient_body_fields,
+                extra_args: agent.config.extra_args.clone(),
+            },
+            route,
+        ))
+    }
+
+    pub(crate) fn prepare_planning_dispatch(
+        &self,
+        route_task: &str,
+        allow_review_backend: bool,
+        rating_ceiling: Option<spindle_core::models::ContentRating>,
+    ) -> anyhow::Result<Result<PlanningDispatch, spindle_core::planning::PlanningRouteProblem>>
+    {
+        let runtime = self
+            .runtime
+            .read()
+            .map_err(|_| poisoned_lock("model router read lock"))?
+            .clone();
+        let (backend, route) = match Self::resolve_planning_route(
+            &runtime,
+            route_task,
+            allow_review_backend,
+            rating_ceiling.clone(),
+        ) {
+            Ok((backend, route)) => (backend, route.clone()),
+            Err(problem) => return Ok(Err(problem)),
+        };
+        Ok(Ok(PlanningDispatch {
+            backend,
+            runtime,
+            route,
+            rating_ceiling,
         }))
     }
 
@@ -1122,26 +1422,77 @@ impl ModelRouter {
         max_output_tokens: u32,
         context: RequestContext,
     ) -> anyhow::Result<ModelResponse> {
+        let dispatch = self
+            .prepare_planning_dispatch(
+                &resolved.route_task,
+                resolved.resolved_route == "review",
+                rating_ceiling,
+            )?
+            .map_err(|problem| {
+                anyhow::anyhow!("planning route is no longer eligible: {problem:?}")
+            })?;
+        anyhow::ensure!(
+            dispatch.backend.resolved == *resolved,
+            "planning route changed since preflight"
+        );
+        self.complete_admitted_planning(
+            &dispatch,
+            system_prompt,
+            user_prompt,
+            max_output_tokens,
+            context,
+        )
+        .await
+    }
+
+    pub(crate) async fn complete_admitted_planning(
+        &self,
+        dispatch: &PlanningDispatch,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_output_tokens: u32,
+        context: RequestContext,
+    ) -> anyhow::Result<ModelResponse> {
+        let mut policy = PlanningWirePolicy::default();
+        loop {
+            match self
+                .complete_planning_wire(
+                    dispatch,
+                    system_prompt,
+                    user_prompt,
+                    max_output_tokens,
+                    &context,
+                    &policy,
+                )
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(failure) => {
+                    let Some(delay) = policy.retry_delay(&failure) else {
+                        return Err(failure.source);
+                    };
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn complete_planning_wire(
+        &self,
+        dispatch: &PlanningDispatch,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_output_tokens: u32,
+        context: &RequestContext,
+        policy: &PlanningWirePolicy,
+    ) -> Result<ModelResponse, PlanningDispatchFailure> {
         let start = std::time::Instant::now();
-        let rating_str = rating_ceiling
+        let rating_str = dispatch
+            .rating_ceiling
             .as_ref()
             .map(spindle_core::models::ContentRating::as_str);
-        let runtime = self
-            .runtime
-            .read()
-            .map_err(|_| poisoned_lock("model router read lock"))?
-            .clone();
-        let base_route =
-            resolve_route(&runtime, &resolved.resolved_route, rating_str).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "planning route {} no longer resolves",
-                    resolved.resolved_route
-                )
-            })?;
-        if base_route.builtin_default || base_route.adapter_kind == "local" {
-            anyhow::bail!("planning route cannot dispatch to local/stub adapter");
-        }
-        let mut route_for_call = base_route.clone();
+        let runtime = &dispatch.runtime;
+        let mut route_for_call = dispatch.route.clone();
         route_for_call.system_prompt = system_prompt.to_string();
         route_for_call.max_tokens = Some(
             route_for_call
@@ -1150,57 +1501,54 @@ impl ModelRouter {
         );
         #[cfg(any(test, feature = "test-support"))]
         self.record_dispatch(DispatchRecord::Dispatch {
-            route: resolved.resolved_route.clone(),
-            agent: dispatch_agent_label(&runtime, &route_for_call),
+            route: dispatch.backend.resolved.resolved_route.clone(),
+            agent: dispatch_agent_label(runtime, &route_for_call),
             rating: rating_str.map(ToString::to_string),
             prompt: user_prompt.to_string(),
-        })?;
-        let mut result = match route_for_call.adapter_kind.as_str() {
+        })
+        .map_err(PlanningDispatchFailure::unsent)?;
+        let result = match route_for_call.adapter_kind.as_str() {
             "http" => {
-                let injected_json_mode = !route_for_call.extra_body.contains_key("response_format");
+                let injected_json_mode = !policy.omit_injected_json_format
+                    && !route_for_call.extra_body.contains_key("response_format");
                 if injected_json_mode {
                     route_for_call.extra_body.insert(
                         "response_format".to_string(),
                         serde_json::json!({"type": "json_object"}),
                     );
                 }
-                match self
-                    .run_http(&runtime, &route_for_call, rating_str, user_prompt)
-                    .await
-                {
-                    Ok(resp) => Ok(resp),
-                    Err(err)
-                        if injected_json_mode && is_unsupported_response_format_error(&err) =>
-                    {
-                        route_for_call.extra_body.remove("response_format");
-                        self.run_http(&runtime, &route_for_call, rating_str, user_prompt)
-                            .await
-                    }
-                    Err(err) => Err(err),
-                }
+                self.run_planning_http_wire(
+                    runtime,
+                    &route_for_call,
+                    rating_str,
+                    user_prompt,
+                    injected_json_mode,
+                )
+                .await
             }
             "cli" => {
                 let combined = format!("{system_prompt}\n\n{user_prompt}");
-                self.run_cli(&runtime, &route_for_call, &combined).await
+                self.run_cli_wire(runtime, &route_for_call, &combined).await
             }
             "grok" => {
-                self.run_grok(
-                    &runtime,
+                self.run_grok_wire(
+                    runtime,
                     &route_for_call,
                     rating_str,
-                    Some(&context),
+                    Some(context),
                     user_prompt,
                 )
                 .await
             }
-            other => Err(anyhow::anyhow!(
+            other => Err(PlanningDispatchFailure::unsent(anyhow::anyhow!(
                 "unsupported planning model adapter kind: {other}"
-            )),
+            ))),
         };
+        let mut result = result.map_err(anyhow::Error::new);
         self.record_usage(
-            &resolved.resolved_route,
+            &dispatch.backend.resolved.resolved_route,
             rating_str,
-            Some(&context),
+            Some(context),
             user_prompt,
             false,
             Some(&route_for_call),
@@ -1208,7 +1556,11 @@ impl ModelRouter {
             &mut result,
         )
         .await;
-        result
+        result.map_err(|error| {
+            error
+                .downcast()
+                .unwrap_or_else(PlanningDispatchFailure::responded)
+        })
     }
 
     /// Verify — without network I/O — that canon mining can serve a scene of
@@ -1398,7 +1750,7 @@ impl ModelRouter {
         rating: Option<&str>,
         context: Option<RequestContext>,
     ) -> anyhow::Result<TestAgentOutput> {
-        self.test_agent_with_context_and_call_id(agent_id, prompt, route, rating, context)
+        self.test_agent_with_context_and_call_id(agent_id, prompt, route, rating, context, false)
             .await
             .map(|(output, _)| output)
     }
@@ -1410,6 +1762,7 @@ impl ModelRouter {
         route: Option<&str>,
         rating: Option<&str>,
         context: Option<RequestContext>,
+        run_scope_fixed: bool,
     ) -> anyhow::Result<(TestAgentOutput, Option<String>)> {
         let runtime = self
             .runtime
@@ -1418,15 +1771,22 @@ impl ModelRouter {
             .clone();
         let route_name = select_test_agent_route(&runtime, agent_id, route, rating)?;
 
+        let request = ModelRequest {
+            route: route_name.clone(),
+            prompt: prompt
+                .unwrap_or("Write two short lines that confirm the model is reachable.")
+                .to_string(),
+            rating: rating.map(ToString::to_string),
+            context,
+        };
         let response = self
-            .complete(&ModelRequest {
-                route: route_name.clone(),
-                prompt: prompt
-                    .unwrap_or("Write two short lines that confirm the model is reachable.")
-                    .to_string(),
-                rating: rating.map(ToString::to_string),
-                context,
-            })
+            .complete_with_limits(
+                &request,
+                None,
+                None,
+                HttpCompletionPath::Initial,
+                run_scope_fixed,
+            )
             .await?;
         let call_id = response.call_id;
         Ok((
@@ -1456,7 +1816,33 @@ impl ModelRouter {
     }
 
     pub async fn complete(&self, request: &ModelRequest) -> anyhow::Result<ModelResponse> {
-        self.complete_with_limits(request, None, None).await
+        self.complete_with_limits(request, None, None, HttpCompletionPath::Initial, false)
+            .await
+    }
+
+    /// Complete with the dispatcher's resolved run scope, including an absent run.
+    pub(crate) async fn complete_for_generation(
+        &self,
+        request: &ModelRequest,
+    ) -> anyhow::Result<ModelResponse> {
+        self.complete_with_limits(request, None, None, HttpCompletionPath::Initial, true)
+            .await
+    }
+
+    /// Run a model call for a consumer that derives its results locally.
+    pub(crate) async fn complete_for_acknowledgment(
+        &self,
+        request: &ModelRequest,
+    ) -> anyhow::Result<()> {
+        self.complete_with_limits(
+            request,
+            None,
+            None,
+            HttpCompletionPath::Acknowledgment,
+            false,
+        )
+        .await
+        .map(drop)
     }
 
     /// Complete with a hard per-call output-token cap applied to the resolved
@@ -1467,8 +1853,14 @@ impl ModelRouter {
         request: &ModelRequest,
         max_tokens: u32,
     ) -> anyhow::Result<ModelResponse> {
-        self.complete_with_limits(request, Some(max_tokens), None)
-            .await
+        self.complete_with_limits(
+            request,
+            Some(max_tokens),
+            None,
+            HttpCompletionPath::Initial,
+            false,
+        )
+        .await
     }
 
     /// Complete one model-backed deep consistency check under the configured
@@ -1477,8 +1869,14 @@ impl ModelRouter {
     /// INCONCLUSIVE and continue instead of failing the whole pass.
     pub async fn complete_deep(&self, request: &ModelRequest) -> anyhow::Result<ModelResponse> {
         let timeout = self.deep_check_timeout();
-        self.complete_with_limits(request, None, Some(timeout))
-            .await
+        self.complete_with_limits(
+            request,
+            None,
+            Some(timeout),
+            HttpCompletionPath::Initial,
+            false,
+        )
+        .await
     }
 
     /// Per-call wall-clock budget for deep consistency checks. Falls back to
@@ -1497,6 +1895,8 @@ impl ModelRouter {
         request: &ModelRequest,
         max_tokens_override: Option<u32>,
         wall_clock_timeout: Option<Duration>,
+        path: HttpCompletionPath,
+        run_scope_fixed: bool,
     ) -> anyhow::Result<ModelResponse> {
         let start = std::time::Instant::now();
         let mut resolved_route =
@@ -1508,26 +1908,22 @@ impl ModelRouter {
         }
         // Leave time inside the engine's 60-second foreground bound to record
         // timeout attribution, rather than cancelling before the ledger write.
+        let completion = self.complete_inner(request, max_tokens_override, path);
         let mut result = if request.route == "extract" {
-            tokio::time::timeout(
-                Duration::from_secs(55),
-                self.complete_inner(request, max_tokens_override),
-            )
-            .await
-            .unwrap_or_else(|_| Err(anyhow::Error::new(ExtractionTimedOut)))
-        } else if let Some(limit) = wall_clock_timeout {
-            match tokio::time::timeout(limit, self.complete_inner(request, max_tokens_override))
+            tokio::time::timeout(Duration::from_secs(55), completion)
                 .await
-            {
+                .unwrap_or_else(|_| Err(anyhow::Error::new(ExtractionTimedOut)))
+        } else if let Some(limit) = wall_clock_timeout {
+            match tokio::time::timeout(limit, completion).await {
                 Ok(result) => result,
                 Err(_) => Err(anyhow::Error::new(DeepCheckTimedOut {
                     timeout_ms: u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
                 })),
             }
         } else {
-            self.complete_inner(request, max_tokens_override).await
+            completion.await
         };
-        self.record_usage(
+        self.record_bound_usage(
             &request.route,
             request.rating.as_deref(),
             request.context.as_ref(),
@@ -1536,6 +1932,10 @@ impl ModelRouter {
             resolved_route.as_ref(),
             start,
             &mut result,
+            usage::UsageBinding {
+                run_scope_fixed,
+                ..Default::default()
+            },
         )
         .await;
         result
@@ -1545,6 +1945,7 @@ impl ModelRouter {
         &self,
         request: &ModelRequest,
         max_tokens_override: Option<u32>,
+        path: HttpCompletionPath,
     ) -> anyhow::Result<ModelResponse> {
         let runtime = self
             .runtime
@@ -1610,19 +2011,15 @@ impl ModelRouter {
             }
             "cli" => self.run_cli(&runtime, route, &request.prompt).await,
             "http" => {
-                if request.route == "extract" {
-                    self.run_http_inner(
-                        &runtime,
-                        route,
-                        request.rating.as_deref(),
-                        &request.prompt,
-                        false,
-                    )
-                    .await
-                } else {
-                    self.run_http(&runtime, route, request.rating.as_deref(), &request.prompt)
-                        .await
-                }
+                self.run_http_completion(
+                    &runtime,
+                    route,
+                    request.rating.as_deref(),
+                    &request.prompt,
+                    request.route != "extract",
+                    path,
+                )
+                .await
             }
             "grok" => {
                 self.run_grok(
@@ -1734,21 +2131,70 @@ impl ModelRouter {
         original_prompt: &str,
         prior_output: &str,
     ) -> anyhow::Result<ModelResponse> {
+        self.complete_continuation_with_parent(
+            route_name,
+            rating,
+            context,
+            original_prompt,
+            prior_output,
+            None,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn complete_continuation_with_parent(
+        &self,
+        route_name: &str,
+        rating: Option<&str>,
+        context: Option<&RequestContext>,
+        original_prompt: &str,
+        prior_output: &str,
+        parent_agent_id: Option<&str>,
+        run_scope_fixed: bool,
+    ) -> anyhow::Result<ModelResponse> {
         let start = std::time::Instant::now();
-        let resolved_route = self.resolve_route_for_telemetry(route_name, rating);
+        let runtime = self
+            .runtime
+            .read()
+            .map_err(|_| poisoned_lock("model router read lock"))?
+            .clone();
+        // Validate against the same configuration used to send the request.
+        // A concurrent reconfiguration must not switch the producing agent.
+        if let Some(agent_id) = parent_agent_id {
+            let route = resolve_cleared_route(&runtime, route_name, rating)?;
+            anyhow::ensure!(
+                route.model_name == agent_id,
+                "parent_generation_id belongs to agent {agent_id:?}, but the continuation route now uses {:?}",
+                route.model_name,
+            );
+        }
+        let resolved_route = resolve_route(&runtime, route_name, rating);
         let mut result = self
-            .complete_continuation_inner(route_name, rating, context, original_prompt, prior_output)
+            .complete_continuation_inner(
+                &runtime,
+                route_name,
+                rating,
+                context,
+                original_prompt,
+                prior_output,
+            )
             .await;
         let combined_context = format!("{original_prompt}\n{prior_output}");
-        self.record_usage(
+        self.record_bound_usage(
             route_name,
             rating,
             context,
             &combined_context,
             true,
-            resolved_route.as_ref(),
+            resolved_route,
             start,
             &mut result,
+            usage::UsageBinding {
+                run_scope_fixed,
+                ..Default::default()
+            },
         )
         .await;
         result
@@ -1756,26 +2202,22 @@ impl ModelRouter {
 
     async fn complete_continuation_inner(
         &self,
+        runtime: &RuntimeConfig,
         route_name: &str,
         rating: Option<&str>,
         context: Option<&RequestContext>,
         original_prompt: &str,
         prior_output: &str,
     ) -> anyhow::Result<ModelResponse> {
-        let runtime = self
-            .runtime
-            .read()
-            .map_err(|_| poisoned_lock("model router read lock"))?
-            .clone();
         // Same rating-gated chokepoint as `complete` — a continuation carries
         // the same prose and rating as the original request (I3), so an
         // uncleared prose-bearing continuation must fail here too.
-        let route = match resolve_cleared_route(&runtime, route_name, rating) {
+        let route = match resolve_cleared_route(runtime, route_name, rating) {
             Ok(route) => {
                 #[cfg(any(test, feature = "test-support"))]
                 self.record_dispatch(DispatchRecord::Dispatch {
                     route: route_name.to_string(),
-                    agent: dispatch_agent_label(&runtime, route),
+                    agent: dispatch_agent_label(runtime, route),
                     rating: rating.map(ToString::to_string),
                     // A continuation carries the same prose as the original
                     // request; recording the original prompt keeps the seam's
@@ -1797,12 +2239,12 @@ impl ModelRouter {
 
         match route.adapter_kind.as_str() {
             "http" => {
-                self.continue_http(&runtime, route, rating, original_prompt, prior_output)
+                self.continue_http(runtime, route, rating, original_prompt, prior_output)
                     .await
             }
             "grok" => {
                 let prompt = build_grok_continuation_prompt(original_prompt, prior_output);
-                self.run_grok(&runtime, route, rating, context, &prompt)
+                self.run_grok(runtime, route, rating, context, &prompt)
                     .await
             }
             other => Err(anyhow::anyhow!(
@@ -1817,6 +2259,17 @@ impl ModelRouter {
         route: &ModelRoute,
         prompt: &str,
     ) -> anyhow::Result<ModelResponse> {
+        self.run_cli_wire(runtime, route, prompt)
+            .await
+            .map_err(|failure| failure.source)
+    }
+
+    async fn run_cli_wire(
+        &self,
+        runtime: &RuntimeConfig,
+        route: &ModelRoute,
+        prompt: &str,
+    ) -> Result<ModelResponse, PlanningDispatchFailure> {
         // Dispatch the endpoint of the agent that passed clearance, not a
         // process-global command that could name a different agent.
         let command = runtime
@@ -1826,7 +2279,8 @@ impl ModelRouter {
             .filter(|endpoint| !endpoint.is_empty())
             .map(str::to_string)
             .or_else(|| std::env::var("SPINDLE_MODEL_CLI_COMMAND").ok())
-            .context("CLI agent needs an endpoint or SPINDLE_MODEL_CLI_COMMAND")?;
+            .context("CLI agent needs an endpoint or SPINDLE_MODEL_CLI_COMMAND")
+            .map_err(PlanningDispatchFailure::unsent)?;
         // Linux `MAX_ARG_STRLEN` is 128 KiB for a single argv. Host-embedded
         // draft prompts (scene context JSON + briefing + skill + shelf digest)
         // overflow that on later scenes. Small prompts keep the documented
@@ -1837,28 +2291,37 @@ impl ModelRouter {
                 .prefix("spindle-cli-")
                 .suffix(".txt")
                 .tempfile()
-                .context("create cli prompt tempfile")?;
-            std::fs::write(prompt_file.path(), prompt).context("write cli prompt tempfile")?;
+                .context("create cli prompt tempfile")
+                .map_err(PlanningDispatchFailure::unsent)?;
+            std::fs::write(prompt_file.path(), prompt)
+                .context("write cli prompt tempfile")
+                .map_err(PlanningDispatchFailure::unsent)?;
             let mut cmd = tokio::process::Command::new(&command);
             cmd.kill_on_drop(true)
                 .arg(&route.route_name)
                 .arg("--prompt-file")
                 .arg(prompt_file.path());
-            let output = cmd.output().await?;
+            let output = wait_for_model_process(&mut cmd, Stdio::piped()).await?;
             drop(prompt_file);
             output
         } else {
             let mut cmd = tokio::process::Command::new(&command);
             cmd.kill_on_drop(true).arg(&route.route_name).arg(prompt);
-            cmd.output().await?
+            wait_for_model_process(&mut cmd, Stdio::piped()).await?
         };
         if !output.status.success() {
-            anyhow::bail!("cli model adapter failed with status {}", output.status);
+            return Err(PlanningDispatchFailure::responded(anyhow::anyhow!(
+                "cli model adapter failed with status {}",
+                output.status
+            )));
         }
         Ok(ModelResponse {
             adapter_kind: route.adapter_kind.clone(),
             model_name: route.model_name.clone(),
-            output: String::from_utf8(output.stdout)?.trim().to_string(),
+            output: String::from_utf8(output.stdout)
+                .map_err(PlanningDispatchFailure::responded)?
+                .trim()
+                .to_string(),
             truncated: false,
             ..Default::default()
         })
@@ -1880,7 +2343,21 @@ impl ModelRouter {
         context: Option<&RequestContext>,
         prompt: &str,
     ) -> anyhow::Result<ModelResponse> {
-        let agent = http_agent_for_route(runtime, route)?;
+        self.run_grok_wire(runtime, route, rating, context, prompt)
+            .await
+            .map_err(|failure| failure.source)
+    }
+
+    async fn run_grok_wire(
+        &self,
+        runtime: &RuntimeConfig,
+        route: &ModelRoute,
+        rating: Option<&str>,
+        context: Option<&RequestContext>,
+        prompt: &str,
+    ) -> Result<ModelResponse, PlanningDispatchFailure> {
+        let agent =
+            http_agent_for_route(runtime, route).map_err(PlanningDispatchFailure::unsent)?;
         let system_prompt = grok_system_prompt(route, rating, context);
         let max_turns = agent.config.max_turns.unwrap_or(DEFAULT_GROK_MAX_TURNS);
 
@@ -1888,15 +2365,18 @@ impl ModelRouter {
             .prefix("spindle-grok-")
             .suffix(".txt")
             .tempfile()
-            .context("create grok prompt tempfile")?;
-        std::fs::write(prompt_file.path(), prompt).context("write grok prompt tempfile")?;
+            .context("create grok prompt tempfile")
+            .map_err(PlanningDispatchFailure::unsent)?;
+        std::fs::write(prompt_file.path(), prompt)
+            .context("write grok prompt tempfile")
+            .map_err(PlanningDispatchFailure::unsent)?;
 
         let binary = agent.config.endpoint.trim();
         if binary.is_empty() {
-            anyhow::bail!(
+            return Err(PlanningDispatchFailure::unsent(anyhow::anyhow!(
                 "grok-cli agent {} has empty endpoint; set it to the grok binary name or path",
                 agent.config.id
-            );
+            )));
         }
 
         let mut cmd = tokio::process::Command::new(binary);
@@ -1930,22 +2410,29 @@ impl ModelRouter {
         for extra in &agent.config.extra_args {
             cmd.arg(extra);
         }
-        // Inherit stderr so grok's own tracing logs surface in real time during
-        // long agentic loops. Capturing it would force us to buffer everything
-        // until grok exits, which makes multi-minute drafts feel hung.
-        cmd.stderr(Stdio::inherit());
-
-        let output = cmd
-            .output()
+        // Forward Grok's live diagnostics while collecting its stdout envelope.
+        let output = wait_for_model_process(&mut cmd, Stdio::inherit())
             .await
-            .with_context(|| format!("failed to spawn grok CLI '{binary}'"))?;
-        // Tempfile is held until after `output().await` returns; dropping
-        // `prompt_file` here removes it from disk regardless of outcome.
+            .map_err(|mut failure| {
+                let operation = if failure.delivery == DeliveryState::Unsent {
+                    "spawn"
+                } else {
+                    "wait for"
+                };
+                failure.source = failure
+                    .source
+                    .context(format!("failed to {operation} grok CLI '{binary}'"));
+                failure
+            })?;
+        // Hold the prompt file through completion so the child can read it.
         drop(prompt_file);
 
-        let stdout = String::from_utf8(output.stdout).context("grok stdout was not valid UTF-8")?;
+        let stdout = String::from_utf8(output.stdout)
+            .context("grok stdout was not valid UTF-8")
+            .map_err(PlanningDispatchFailure::responded)?;
         let (text, truncated) = parse_grok_envelope(&stdout, output.status.success())
-            .with_context(|| format!("grok-cli agent {}", agent.config.id))?;
+            .with_context(|| format!("grok-cli agent {}", agent.config.id))
+            .map_err(PlanningDispatchFailure::responded)?;
         Ok(ModelResponse {
             adapter_kind: route.adapter_kind.clone(),
             model_name: route.model_name.clone(),
@@ -1953,17 +2440,6 @@ impl ModelRouter {
             truncated,
             ..Default::default()
         })
-    }
-
-    async fn run_http(
-        &self,
-        runtime: &RuntimeConfig,
-        route: &ModelRoute,
-        rating: Option<&str>,
-        prompt: &str,
-    ) -> anyhow::Result<ModelResponse> {
-        self.run_http_inner(runtime, route, rating, prompt, true)
-            .await
     }
 
     async fn run_http_inner(
@@ -1974,32 +2450,32 @@ impl ModelRouter {
         prompt: &str,
         allow_retry: bool,
     ) -> anyhow::Result<ModelResponse> {
+        self.run_http_completion(
+            runtime,
+            route,
+            rating,
+            prompt,
+            allow_retry,
+            HttpCompletionPath::Initial,
+        )
+        .await
+    }
+
+    async fn run_http_completion(
+        &self,
+        runtime: &RuntimeConfig,
+        route: &ModelRoute,
+        rating: Option<&str>,
+        prompt: &str,
+        allow_retry: bool,
+        path: HttpCompletionPath,
+    ) -> anyhow::Result<ModelResponse> {
         let agent = http_agent_for_route(runtime, route)?;
         let endpoint = format!(
             "{}/chat/completions",
             agent.config.endpoint.trim_end_matches('/')
         );
-        let system_prompt = system_prompt_for_request(route, rating);
-        let mut body = serde_json::json!({
-            "model": agent.config.model,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": prompt }
-            ],
-            "max_tokens": route.max_tokens,
-            "temperature": route.temperature,
-            "stream": false,
-        });
-        if let Some(top_p) = route.top_p {
-            body["top_p"] = serde_json::json!(top_p);
-        }
-        if let Some(seed) = route.seed {
-            body["seed"] = serde_json::json!(seed);
-        }
-        if !route.stop.is_empty() {
-            body["stop"] = serde_json::json!(route.stop);
-        }
-        apply_provider_body_fields(&mut body, route)?;
+        let body = http_completion_body(route, agent, rating, prompt)?;
         let request = || with_provider_headers(self.http_client.post(&endpoint).json(&body), agent);
         let response = if allow_retry {
             send_request_with_retry(request).await?
@@ -2017,36 +2493,84 @@ impl ModelRouter {
             ));
         }
         let body: serde_json::Value = response.json().await?;
-        let first_choice = body
-            .get("choices")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|choices| choices.first());
-        let output = first_choice
-            .and_then(|choice| choice.get("message"))
-            .and_then(|message| message.get("content"))
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| body.get("output").and_then(serde_json::Value::as_str))
-            .unwrap_or_default()
-            .to_string();
-        let truncated = first_choice
-            .and_then(|choice| choice.get("finish_reason"))
-            .and_then(serde_json::Value::as_str)
-            == Some("length");
-        Ok(ModelResponse {
-            adapter_kind: route.adapter_kind.clone(),
-            model_name: route.model_name.clone(),
-            provider_model: Some(
-                body.get("model")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&agent.config.model)
-                    .to_string(),
-            ),
-            output,
-            truncated,
-            usage: usage::parse_usage(&body),
-            ..Default::default()
-        })
+        decode_http_completion(route, agent, &body, path)
+    }
+
+    async fn run_planning_http_wire(
+        &self,
+        runtime: &RuntimeConfig,
+        route: &ModelRoute,
+        rating: Option<&str>,
+        prompt: &str,
+        injected_json_mode: bool,
+    ) -> Result<ModelResponse, PlanningDispatchFailure> {
+        let agent =
+            http_agent_for_route(runtime, route).map_err(PlanningDispatchFailure::unsent)?;
+        let endpoint = format!(
+            "{}/chat/completions",
+            agent.config.endpoint.trim_end_matches('/')
+        );
+        let body = http_completion_body(route, agent, rating, prompt)
+            .map_err(PlanningDispatchFailure::unsent)?;
+        // A single budget admission may issue one POST. Disable redirect and
+        // protocol retries so all further sends return to the admission loop.
+        static PLANNING_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
+            std::sync::LazyLock::new(|| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .expect("build planning HTTP client")
+            });
+        let request =
+            with_provider_headers(PLANNING_HTTP_CLIENT.post(&endpoint).json(&body), agent)
+                .build()
+                .map_err(PlanningDispatchFailure::unsent)?;
+        let response = PLANNING_HTTP_CLIENT
+            .execute(request)
+            .await
+            .map_err(|error| {
+                let delivery = if error.is_connect() || error.is_builder() {
+                    DeliveryState::Unsent
+                } else {
+                    DeliveryState::PossiblySent
+                };
+                let retry = should_retry_error(&error);
+                let mut failure = PlanningDispatchFailure::new(delivery, error);
+                if retry {
+                    failure.retry = PlanningRetry::Backoff;
+                }
+                failure
+            })?;
+        let status = response.status();
+        if should_retry_status(status) {
+            // The headers suffice to retry. A stalled error body must not block admission.
+            return Err(PlanningDispatchFailure {
+                delivery: DeliveryState::Responded,
+                source: anyhow::anyhow!("HTTP {status} from {endpoint}"),
+                retry: PlanningRetry::Backoff,
+            });
+        }
+        if !status.is_success() {
+            let error_body = response.text().await.unwrap_or_default();
+            let error = http_completion_error(status, &endpoint, &route.route_name, &error_body);
+            let retry = if injected_json_mode && is_unsupported_response_format_error(&error) {
+                PlanningRetry::WithoutInjectedJsonFormat
+            } else {
+                PlanningRetry::None
+            };
+            return Err(PlanningDispatchFailure {
+                delivery: DeliveryState::Responded,
+                source: error,
+                retry,
+            });
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(PlanningDispatchFailure::responded)?;
+        decode_http_completion(route, agent, &body, HttpCompletionPath::Planning)
+            .map_err(PlanningDispatchFailure::responded)
     }
 
     /// Continue a previous completion that was truncated. Sends the original
@@ -2105,29 +2629,7 @@ impl ModelRouter {
             ));
         }
         let resp_body: serde_json::Value = response.json().await?;
-        let first_choice = resp_body
-            .get("choices")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|choices| choices.first());
-        let output = first_choice
-            .and_then(|choice| choice.get("message"))
-            .and_then(|message| message.get("content"))
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| resp_body.get("output").and_then(serde_json::Value::as_str))
-            .unwrap_or_default()
-            .to_string();
-        let truncated = first_choice
-            .and_then(|choice| choice.get("finish_reason"))
-            .and_then(serde_json::Value::as_str)
-            == Some("length");
-        Ok(ModelResponse {
-            adapter_kind: route.adapter_kind.clone(),
-            model_name: route.model_name.clone(),
-            output,
-            truncated,
-            usage: usage::parse_usage(&resp_body),
-            ..Default::default()
-        })
+        decode_http_completion(route, agent, &resp_body, HttpCompletionPath::Continuation)
     }
 }
 
@@ -2724,6 +3226,192 @@ fn embedding_version_for_agent(agent: &AgentRuntime) -> String {
     )
 }
 
+async fn wait_for_model_process(
+    cmd: &mut tokio::process::Command,
+    stderr: Stdio,
+) -> Result<std::process::Output, PlanningDispatchFailure> {
+    cmd.stdout(Stdio::piped()).stderr(stderr);
+    let child = cmd.spawn().map_err(PlanningDispatchFailure::unsent)?;
+    child
+        .wait_with_output()
+        .await
+        .map_err(|error| PlanningDispatchFailure::new(DeliveryState::PossiblySent, error))
+}
+
+fn http_completion_body(
+    route: &ModelRoute,
+    agent: &AgentRuntime,
+    rating: Option<&str>,
+    prompt: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let system_prompt = system_prompt_for_request(route, rating);
+    let mut body = serde_json::json!({
+        "model": agent.config.model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": prompt }
+        ],
+        "max_tokens": route.max_tokens,
+        "temperature": route.temperature,
+        "stream": false,
+    });
+    if let Some(top_p) = route.top_p {
+        body["top_p"] = serde_json::json!(top_p);
+    }
+    if let Some(seed) = route.seed {
+        body["seed"] = serde_json::json!(seed);
+    }
+    if !route.stop.is_empty() {
+        body["stop"] = serde_json::json!(route.stop);
+    }
+    apply_provider_body_fields(&mut body, route)?;
+    Ok(body)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpCompletionPath {
+    Initial,
+    Acknowledgment,
+    Continuation,
+    Planning,
+}
+
+#[derive(PartialEq, Eq)]
+enum ProseFinish {
+    Complete,
+    Truncated,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ProseFinishError {
+    #[error("completion was filtered by the provider")]
+    ContentFiltered,
+    #[error("provider ended the completion with a tool request")]
+    ToolRequested,
+    #[error("provider returned an unsupported completion finish reason")]
+    Unsupported,
+    #[error("provider finished without completion text")]
+    Empty,
+}
+
+/// Carry reported usage from a received HTTP reply that cannot become a completion.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+struct RejectedHttpCompletion {
+    reason: ProseFinishError,
+    usage: Option<ModelUsage>,
+}
+
+fn classify_prose_finish(reason: Option<&str>) -> Result<ProseFinish, ProseFinishError> {
+    match reason {
+        None | Some("stop") => Ok(ProseFinish::Complete),
+        Some("length") => Ok(ProseFinish::Truncated),
+        Some("content_filter") => Err(ProseFinishError::ContentFiltered),
+        Some("tool_calls" | "function_call") => Err(ProseFinishError::ToolRequested),
+        Some(_) => Err(ProseFinishError::Unsupported),
+    }
+}
+
+fn parse_prose_finish(
+    reason: Option<&serde_json::Value>,
+    message: Option<&serde_json::Value>,
+) -> Result<ProseFinish, ProseFinishError> {
+    use serde_json::Value;
+
+    let finish = match reason {
+        None | Some(Value::Null) => classify_prose_finish(None),
+        Some(Value::String(reason)) => classify_prose_finish(Some(reason)),
+        Some(_) => Err(ProseFinishError::Unsupported),
+    }?;
+    // A tool payload is itself an explicit request, including when a compatible
+    // provider omits the finish reason. Empty and null placeholders are allowed.
+    if message.is_some_and(|message| {
+        let tool_calls = match message.get("tool_calls") {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(calls)) => !calls.is_empty(),
+            Some(_) => true,
+        };
+        tool_calls || !matches!(message.get("function_call"), None | Some(Value::Null))
+    }) {
+        return Err(ProseFinishError::ToolRequested);
+    }
+    Ok(finish)
+}
+
+fn decode_http_completion(
+    route: &ModelRoute,
+    agent: &AgentRuntime,
+    body: &serde_json::Value,
+    path: HttpCompletionPath,
+) -> anyhow::Result<ModelResponse> {
+    let first_choice = body
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first());
+    let message = first_choice.and_then(|choice| choice.get("message"));
+    let output = message
+        .and_then(|message| message.get("content"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| body.get("output").and_then(serde_json::Value::as_str));
+    let reason = first_choice
+        .and_then(|choice| choice.get("finish_reason"))
+        .filter(|reason| !reason.is_null())
+        .or_else(|| body.get("finish_reason"));
+    let usage = usage::parse_usage(body);
+    // Chat completions here deliver text. Tool calls and unsupported states
+    // apply to every configured route, regardless of rating clearance.
+    let finish = match parse_prose_finish(reason, message) {
+        Ok(finish) => finish,
+        Err(reason) => {
+            let filtered = matches!(reason, ProseFinishError::ContentFiltered);
+            let error = anyhow::Error::new(RejectedHttpCompletion { reason, usage });
+            return Err(if filtered {
+                error.context(ContentPolicyRefusal {
+                    route: route.route_name.clone(),
+                    endpoint: format!(
+                        "{}/chat/completions",
+                        agent.config.endpoint.trim_end_matches('/')
+                    ),
+                    detail: "provider returned finish_reason=content_filter".into(),
+                })
+            } else {
+                error
+            });
+        }
+    };
+    // Planning distinguishes absent text from a supplied empty string for its
+    // validation and length-repair path. An empty terminal draft is incomplete.
+    let missing_required_text = match path {
+        HttpCompletionPath::Planning => output.is_none(),
+        HttpCompletionPath::Acknowledgment => false,
+        HttpCompletionPath::Initial | HttpCompletionPath::Continuation => {
+            finish == ProseFinish::Complete && output.is_none_or(|text| text.trim().is_empty())
+        }
+    };
+    if missing_required_text {
+        return Err(RejectedHttpCompletion {
+            reason: ProseFinishError::Empty,
+            usage,
+        }
+        .into());
+    }
+    Ok(ModelResponse {
+        adapter_kind: route.adapter_kind.clone(),
+        model_name: route.model_name.clone(),
+        provider_model: (path != HttpCompletionPath::Continuation).then(|| {
+            body.get("model")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&agent.config.model)
+                .to_string()
+        }),
+        output: output.unwrap_or_default().to_string(),
+        truncated: finish == ProseFinish::Truncated,
+        usage,
+        ..Default::default()
+    })
+}
+
 async fn run_http_embedding(
     http_client: &reqwest::Client,
     agent: &AgentRuntime,
@@ -2892,6 +3580,7 @@ fn runtime_from_loaded_config(
     }
 
     RuntimeConfig {
+        draft_dispatch_revision: ulid::Ulid::new().to_string(),
         source_path: config.source_path,
         routes,
         rating_routes,
@@ -3891,6 +4580,8 @@ fn normalize(mut vector: Vec<f64>) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
+    mod generation_lineage;
+    mod ledger_acceptance;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex, OnceLock};
@@ -4408,6 +5099,71 @@ agent = "shared"
         );
     }
 
+    fn planning_binding_with_extra_body(extra_body: &str) -> PlanningBackendBinding {
+        let router = ModelRouter::default();
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("spindle.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[health_check]
+enabled = false
+[[agents]]
+id = "gateway"
+name = "Gateway"
+provider = "openai-compatible"
+endpoint = "http://localhost:1/v1"
+model = "fixture-planner"
+[[routing]]
+route = "plan"
+agent = "gateway"
+[routing.extra_body]
+{extra_body}
+"#
+            ),
+        )
+        .unwrap();
+        router.configure(config.to_str()).unwrap();
+        router
+            .planning_backend_preflight("plan", false, None)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn planning_binding_accepts_documented_sampling_fields_in_extra_body() {
+        let before = planning_binding_with_extra_body("");
+        let incompatible = [
+            "top_k = 40",
+            "temperature = 0.5",
+            "top_p = 0.95",
+            "seed = -1",
+            r#"stop = ["END", "DONE"]"#,
+        ]
+        .into_iter()
+        .filter(|sampling| before != planning_binding_with_extra_body(sampling))
+        .collect::<Vec<_>>();
+        assert_eq!(incompatible, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn planning_binding_compares_opaque_extra_body_fields() {
+        for (before, after) in [
+            (r#"deployment = "first""#, r#"deployment = "second""#),
+            ("provider = { top_k = 1 }", "provider = { top_k = 2 }"),
+            (
+                r#"top_k = { route = "first" }"#,
+                r#"top_k = { route = "second" }"#,
+            ),
+        ] {
+            assert_ne!(
+                planning_binding_with_extra_body(before),
+                planning_binding_with_extra_body(after),
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn deep_check_timeout_terminates_cli_child() {
@@ -4418,7 +5174,10 @@ agent = "shared"
         let script_path = temp.path().join("slow-review.sh");
         std::fs::write(
             &script_path,
-            format!("#!/bin/sh\necho $$ > '{}'\nsleep 30\n", pid_path.display()),
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_path.display()
+            ),
         )
         .expect("write script");
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
@@ -4457,27 +5216,19 @@ agent = "cli-review"
             .configure(Some(&config_path.display().to_string()))
             .expect("configure router");
 
-        let started = std::time::Instant::now();
-        let error = router
-            .complete_deep(&ModelRequest {
-                route: "review".to_string(),
-                prompt: "Check this scene.".to_string(),
-                rating: Some("general".to_string()),
-                context: None,
-            })
-            .await
-            .expect_err("slow CLI review must time out");
-        assert!(
-            error.downcast_ref::<DeepCheckTimedOut>().is_some(),
-            "expected DeepCheckTimedOut, got {error:#}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "timeout must return promptly, took {:?}",
-            started.elapsed()
-        );
-
-        let pid = {
+        // Start the real command before advancing its deadline. The blocking
+        // PID observer keeps virtual time from advancing during OS startup.
+        tokio::time::pause();
+        let request = ModelRequest {
+            route: "review".to_string(),
+            prompt: "Check this scene.".to_string(),
+            rating: Some("general".to_string()),
+            context: None,
+        };
+        let started = tokio::time::Instant::now();
+        let review = router.complete_deep(&request);
+        tokio::pin!(review);
+        let child_started = tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
                 if let Ok(text) = std::fs::read_to_string(&pid_path)
@@ -4489,9 +5240,34 @@ agent = "cli-review"
                     std::time::Instant::now() < deadline,
                     "CLI child never wrote its pid file"
                 );
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                std::thread::sleep(Duration::from_millis(10));
             }
+        });
+        let pid = tokio::select! {
+            outcome = &mut review => panic!("review completed before child startup: {outcome:?}"),
+            result = child_started => result.unwrap(),
         };
+        let before_deadline = Duration::from_millis(4999);
+        tokio::time::advance(before_deadline).await;
+        tokio::select! {
+            biased;
+            outcome = &mut review => panic!("review completed before the deadline: {outcome:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let error = tokio::time::timeout(Duration::from_secs(3), review)
+            .await
+            .expect("timeout must return promptly")
+            .expect_err("slow CLI review must time out");
+        assert_eq!(
+            error
+                .downcast_ref::<DeepCheckTimedOut>()
+                .map(|err| err.timeout_ms),
+            Some(5000),
+            "expected DeepCheckTimedOut, got {error:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(8));
+        tokio::time::resume();
 
         let mut alive = true;
         for _ in 0..100 {
@@ -5649,6 +6425,527 @@ enabled = false
         );
     }
 
+    #[tokio::test]
+    async fn http_partial_non_prose_finishes_do_not_count_as_completed_drafts() {
+        let filtered = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"Only the first line."},"finish_reason":"content_filter"}]});
+        let requested = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"Only the first line.","tool_calls":[{"id":"call_fixture","type":"function","function":{"name":"get_chapter_briefing","arguments":"{}"}}]},"finish_reason":"tool_calls"}]});
+        let (endpoint, server) = spawn_http_test_server(vec![
+            (200, filtered.to_string()),
+            (200, requested.to_string()),
+        ]);
+        let router = http_test_router(&endpoint);
+        let request = ModelRequest {
+            route: "draft".into(),
+            prompt: "Write a story.".into(),
+            ..Default::default()
+        };
+        let first = router.complete(&request).await;
+        let second = router
+            .complete_continuation("draft", None, None, &request.prompt, "It was dusk.")
+            .await;
+        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(
+            (first.is_err(), second.is_err()),
+            (true, true),
+            "A stopped partial or tool request cannot be accepted as finished prose"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_prose_finish_contract_matches_on_initial_and_continuation() {
+        use serde_json::json;
+
+        let cases = [
+            (
+                "stop",
+                json!({"choices":[{"message":{"content":"A final line."},"finish_reason":"stop"}]}),
+                Some(("A final line.", false)),
+            ),
+            (
+                "length",
+                json!({"choices":[{"message":{"content":"A first line."},"finish_reason":"length"}]}),
+                Some(("A first line.", true)),
+            ),
+            (
+                "reasoning exhausted output budget",
+                json!({"choices":[{"message":{"content":""},"finish_reason":"length"}]}),
+                Some(("", true)),
+            ),
+            (
+                "omitted reason",
+                json!({"choices":[{"message":{"content":"Legacy line."}}]}),
+                Some(("Legacy line.", false)),
+            ),
+            (
+                "null reason",
+                json!({"choices":[{"message":{"content":"Legacy line."},"finish_reason":null}]}),
+                Some(("Legacy line.", false)),
+            ),
+            (
+                "legacy top-level output",
+                json!({"output":"Legacy line."}),
+                Some(("Legacy line.", false)),
+            ),
+            (
+                "legacy top-level filtered output",
+                json!({"output":"A first line.","finish_reason":"content_filter"}),
+                None,
+            ),
+            (
+                "legacy top-level truncated output",
+                json!({"output":"A first line.","finish_reason":"length"}),
+                Some(("A first line.", true)),
+            ),
+            (
+                "empty tool placeholders",
+                json!({"choices":[{"message":{"content":"A final line.","tool_calls":[],"function_call":null},"finish_reason":"stop"}]}),
+                Some(("A final line.", false)),
+            ),
+            (
+                "filtered",
+                json!({"choices":[{"message":{"content":"A first line."},"finish_reason":"content_filter"}]}),
+                None,
+            ),
+            (
+                "tool finish",
+                json!({"choices":[{"message":{"content":"A first line."},"finish_reason":"tool_calls"}]}),
+                None,
+            ),
+            (
+                "legacy function finish",
+                json!({"choices":[{"message":{"content":"A first line."},"finish_reason":"function_call"}]}),
+                None,
+            ),
+            (
+                "tool payload with omitted reason",
+                json!({"choices":[{"message":{"content":"A first line.","tool_calls":[{"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}),
+                None,
+            ),
+            (
+                "function payload with stop",
+                json!({"choices":[{"message":{"content":"A first line.","function_call":{"name":"lookup","arguments":"{}"}},"finish_reason":"stop"}]}),
+                None,
+            ),
+            (
+                "unknown reason",
+                json!({"choices":[{"message":{"content":"A first line."},"finish_reason":"quota_exceeded"}]}),
+                None,
+            ),
+            (
+                "malformed reason",
+                json!({"choices":[{"message":{"content":"A first line."},"finish_reason":42}]}),
+                None,
+            ),
+            (
+                "empty stop",
+                json!({"choices":[{"message":{"content":" \n"},"finish_reason":"stop"}]}),
+                None,
+            ),
+            (
+                "no text or reason",
+                json!({"choices":[{"message":{"content":null}}]}),
+                None,
+            ),
+        ];
+        let responses = cases
+            .iter()
+            .flat_map(|(_, body, _)| [(200, body.to_string()), (200, body.to_string())])
+            .collect();
+        let (endpoint, captured, server) = spawn_http_capture_server(responses);
+        let router = http_test_router(&endpoint);
+        let request = ModelRequest {
+            route: "draft".into(),
+            prompt: "Write a story.".into(),
+            ..Default::default()
+        };
+        let mut unexpected = Vec::new();
+        for (name, _, expected) in &cases {
+            let initial = router.complete(&request).await;
+            let continuation = router
+                .complete_continuation("draft", None, None, &request.prompt, "Prior text.")
+                .await;
+            for (path, result) in [("initial", initial), ("continuation", continuation)] {
+                let actual = result
+                    .as_ref()
+                    .ok()
+                    .map(|response| (response.output.as_str(), response.truncated));
+                if actual != *expected {
+                    unexpected.push(format!("{path} {name}: {actual:?}, expected {expected:?}"));
+                } else if let Err(error) = result
+                    && error.downcast_ref::<RejectedHttpCompletion>().is_none()
+                {
+                    unexpected.push(format!("{path} {name}: unexpected error {error:#}"));
+                }
+            }
+        }
+        assert_eq!(server.join().unwrap(), 2 * cases.len());
+        let requests = captured.lock().unwrap();
+        let (pairs, remainder) = requests.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        assert_eq!(pairs.len(), cases.len());
+        for [initial, continuation] in pairs {
+            let initial: serde_json::Value = serde_json::from_str(initial).unwrap();
+            let continuation: serde_json::Value = serde_json::from_str(continuation).unwrap();
+            assert_eq!(initial["messages"].as_array().unwrap().len(), 2);
+            assert_eq!(continuation["messages"][2]["role"], "assistant");
+            assert_eq!(continuation["messages"][2]["content"], "Prior text.");
+        }
+        assert!(unexpected.is_empty(), "{}", unexpected.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn http_rejected_draft_replies_record_usage_without_receipts() {
+        use spindle_core::models::{ContinueGenerationInput, GetModelUsageInput, TestAgentInput};
+
+        let responses = [
+            ("Filtered line.", "content_filter", 5, 2),
+            ("A first line.", "length", 11, 4),
+            ("Tool preamble.", "tool_calls", 13, 6),
+            (" A final line.", "stop", 17, 8),
+        ];
+        let (endpoint, server) = spawn_http_test_server(
+            responses
+                .into_iter()
+                .map(|(text, reason, input, output)| {
+                    (
+                        200,
+                        serde_json::json!({
+                            "choices":[{"message":{"content":text},"finish_reason":reason}],
+                            "usage":{"prompt_tokens":input,"completion_tokens":output}
+                        })
+                        .to_string(),
+                    )
+                })
+                .collect(),
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("finishes.db");
+        let pool = crate::sqlite::SqlitePool::open(&db).await.unwrap();
+        let service =
+            crate::sqlite::SqliteSpindleService::new(crate::sqlite::Repository::with_model_router(
+                pool,
+                temp.path().into(),
+                http_test_router(&endpoint),
+            ));
+        let run_id = "authoring_run:http-finish-control";
+        let prompt = "Write a story.";
+        let initial = TestAgentInput {
+            agent_id: "test-agent".into(),
+            route: Some("draft".into()),
+            test_prompt: Some(prompt.into()),
+            run_id: Some(run_id.into()),
+            ..Default::default()
+        };
+        let filtered = service.test_agent(initial.clone()).await;
+        let partial = service.test_agent(initial).await.expect("resumable draft");
+        assert!(partial.truncated);
+        assert_eq!(partial.output, "A first line.");
+        let partial_id = partial.generation_id.expect("resumable draft receipt");
+        let continuation = ContinueGenerationInput {
+            route: "draft".into(),
+            original_prompt: prompt.into(),
+            prior_output: partial.output,
+            run_id: Some(run_id.into()),
+            ..Default::default()
+        };
+        let tool = service.continue_generation(continuation.clone()).await;
+        let finished = service
+            .continue_generation(continuation)
+            .await
+            .expect("successful continuation");
+        assert!(!finished.truncated);
+        assert_eq!(finished.output, " A final line.");
+        let finished_id = finished.generation_id.expect("complete draft receipt");
+        assert_eq!(server.join().unwrap(), 4);
+        drop(service);
+
+        let pool = crate::sqlite::SqlitePool::open(&db).await.unwrap();
+        let receipts: Vec<(String, String)> = pool
+            .read(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT id, output_text FROM generation_receipt ORDER BY id")?;
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .await
+            .unwrap();
+        let mut expected_receipts = vec![
+            (partial_id, "A first line.".into()),
+            (finished_id, "A first line. A final line.".into()),
+        ];
+        expected_receipts.sort();
+        let reopened =
+            crate::sqlite::SqliteSpindleService::new(crate::sqlite::Repository::with_model_router(
+                pool,
+                temp.path().into(),
+                ModelRouter::local_only(),
+            ));
+        let usage = reopened
+            .get_model_usage(GetModelUsageInput {
+                run_id: Some(run_id.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let mut attempts: Vec<_> = usage
+            .calls
+            .iter()
+            .map(|call| {
+                let input = call.usage.as_ref().and_then(|tokens| tokens.input_tokens);
+                let output = call.usage.as_ref().and_then(|tokens| tokens.output_tokens);
+                (input, output, call.outcome.as_str())
+            })
+            .collect();
+        attempts.sort_unstable();
+        assert_eq!(usage.total_calls, 4);
+        assert_eq!(usage.calls_with_unknown_tokens, 0);
+        assert_eq!(
+            (usage.known_input_tokens, usage.known_output_tokens),
+            (46, 20)
+        );
+        assert_eq!(
+            (filtered.is_err(), tool.is_err(), receipts, attempts),
+            (
+                true,
+                true,
+                expected_receipts,
+                vec![
+                    (Some(5), Some(2), "failed"),
+                    (Some(11), Some(4), "truncated"),
+                    (Some(13), Some(6), "failed"),
+                    (Some(17), Some(8), "succeeded"),
+                ],
+            ),
+            "rejected replies must count as paid calls without creating draft receipts"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_http_continuation_rejects_tool_requests_without_receipts() {
+        use spindle_core::models::ContinueGenerationInput;
+        let tool_response = serde_json::json!({
+            "choices": [{
+                "message": {"content": "A partial fragment."},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+        });
+        let (endpoint, server) = spawn_http_test_server(vec![(200, tool_response.to_string())]);
+        let router = http_test_router(&endpoint);
+        {
+            let mut runtime = router.runtime.write().unwrap();
+            let mut custom_route = runtime.routes.get("draft").unwrap().clone();
+            custom_route.route_name = "backup_draft".into();
+            custom_route.model_name = "test-agent".into();
+            runtime
+                .routes
+                .insert(custom_route.route_name.clone(), custom_route);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("continuation.db");
+        let pool = crate::sqlite::SqlitePool::open(&db).await.unwrap();
+        let service = crate::sqlite::SqliteSpindleService::new(
+            crate::sqlite::Repository::with_model_router(pool, temp.path().into(), router),
+        );
+        let result = service
+            .continue_generation(ContinueGenerationInput {
+                route: "backup_draft".into(),
+                original_prompt: "Write a story.".into(),
+                prior_output: "The opening.".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(server.join().unwrap(), 1);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let receipts: usize = conn
+            .query_row("SELECT COUNT(*) FROM generation_receipt", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let usage = service.get_model_usage(Default::default()).await.unwrap();
+        assert_eq!(
+            (result.is_err(), receipts, usage.total_calls),
+            (true, 0, 1),
+            "{result:?}"
+        );
+        assert_eq!(
+            (usage.known_input_tokens, usage.known_output_tokens),
+            (5, 3)
+        );
+        assert_eq!(usage.calls[0].outcome, "failed");
+    }
+
+    #[tokio::test]
+    async fn style_revision_only_offers_a_patch_for_complete_prose() {
+        use serde_json::json;
+        use spindle_core::models::{
+            ContentRating, CreateProjectInput, ReaderContract, SaveSceneDraftInput,
+        };
+        use spindle_core::style::{
+            CreateStyleProfileFromMarkdownInput, CreateStyleRevisionPatchInput,
+        };
+
+        let cases = [
+            ("stop", json!("Revised opening."), Some("Revised opening.")),
+            ("tool_calls", json!("Only a preamble."), None),
+            ("length", json!("An unfinished line."), None),
+            ("stop", serde_json::Value::Null, None),
+            ("content_filter", json!("A filtered line."), None),
+        ];
+        let mut responses: Vec<_> = cases.iter().map(|(reason, content, _)| {
+            (200, json!({
+                "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": reason}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+            }).to_string())
+        }).collect();
+        responses.push((
+            200,
+            json!({
+                "output": "Legacy revised opening.",
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+            })
+            .to_string(),
+        ));
+        let (endpoint, server) = spawn_http_test_server(responses);
+        let router = http_test_router(&endpoint);
+        {
+            let mut runtime = router.runtime.write().unwrap();
+            let mut style = runtime.routes.get("draft").unwrap().clone();
+            style.route_name = "style_revise".into();
+            style.model_name = "test-agent".into();
+            runtime.routes.insert(style.route_name.clone(), style);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("style.db");
+        let pool = crate::sqlite::SqlitePool::open(&db).await.unwrap();
+        let service = crate::sqlite::SqliteSpindleService::new(
+            crate::sqlite::Repository::with_model_router(pool, temp.path().into(), router),
+        );
+        let project = service
+            .create_project(CreateProjectInput {
+                name: "Style completion fixture".into(),
+                genre: "fantasy".into(),
+                project_type: "novel".into(),
+                reader_contract: ReaderContract {
+                    promise: "A clear story".into(),
+                    style_notes: Vec::new(),
+                    boundaries: Vec::new(),
+                },
+            })
+            .await
+            .unwrap();
+        let corpus = temp.path().join("style.md");
+        std::fs::write(&corpus, "The wind moved across the plain. She watched it without speaking. The clouds parted and morning arrived.").unwrap();
+        let profile = service
+            .create_style_profile_from_markdown(CreateStyleProfileFromMarkdownInput {
+                project_id: project.project_id.clone(),
+                profile_name: "House style".into(),
+                source_paths: vec![corpus.as_os_str().to_str().unwrap().into()],
+                recursive: None,
+                include_globs: None,
+                exclude_globs: None,
+                max_files: None,
+                max_bytes_per_file: None,
+                max_total_words: None,
+                apply: None,
+                application_mode: None,
+                source_sample_word_budget: None,
+                metrics_only: Some(true),
+                force_apply: None,
+            })
+            .await
+            .unwrap();
+        let scene = service
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: project.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+                full_text: "Original opening.".into(),
+                summary: "The opening".into(),
+                content_rating: ContentRating::General,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let input = CreateStyleRevisionPatchInput {
+            project_id: project.project_id,
+            scene_id: Some(scene.scene_id.clone()),
+            chapter_id: None,
+            profile_id: Some(profile.profile.profile_id),
+            max_suggestions: None,
+            instructions: None,
+            run_evaluation: None,
+            run_validator_preflight: None,
+            minimum_improvement_score: None,
+        };
+        let mut outputs = Vec::new();
+        for _ in 0..=cases.len() {
+            outputs.push(service.create_style_revision_patch(input.clone()).await);
+        }
+        assert_eq!(server.join().unwrap(), cases.len() + 1);
+        let saved = service
+            .repository()
+            .get_scene(&scene.scene_id)
+            .await
+            .unwrap();
+        assert_eq!(saved.full_text, "Original opening.");
+        let usage = service
+            .get_model_usage(spindle_core::models::GetModelUsageInput {
+                scene_id: Some(scene.scene_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                usage.total_calls,
+                usage.known_input_tokens,
+                usage.known_output_tokens
+            ),
+            (6, 30, 18)
+        );
+        let mut outcomes: Vec<_> = usage
+            .calls
+            .iter()
+            .map(|call| call.outcome.as_str())
+            .collect();
+        outcomes.sort_unstable();
+        assert_eq!(
+            outcomes,
+            [
+                "failed",
+                "failed",
+                "failed",
+                "succeeded",
+                "succeeded",
+                "truncated"
+            ]
+        );
+        let actual: Vec<_> = outputs
+            .iter()
+            .map(|output| {
+                output
+                    .as_ref()
+                    .ok()
+                    .map(|patch| patch.scenes[0].revised_text.as_str())
+            })
+            .collect();
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|(_, _, text)| *text)
+            .chain([Some("Legacy revised opening.")])
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(
+            outputs[4]
+                .as_ref()
+                .unwrap_err()
+                .downcast_ref::<ContentPolicyRefusal>()
+                .is_some()
+        );
+    }
+
     fn http_test_router(endpoint: &str) -> ModelRouter {
         let review_route = ModelRoute {
             route_name: "review".to_string(),
@@ -5738,6 +7035,7 @@ enabled = false
             extra_body: None,
         };
         let runtime = RuntimeConfig {
+            draft_dispatch_revision: ulid::Ulid::new().to_string(),
             source_path: None,
             config_error: None,
             routes: BTreeMap::from([
@@ -5898,6 +7196,68 @@ enabled = false
             reasoning_effort: None,
             extra_body: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn draft_dispatch_digest_covers_effective_http_settings_without_exposing_them() {
+        let router = http_test_router("http://127.0.0.1:1/private-draft-endpoint");
+        let initial_runtime = router.runtime.read().unwrap().clone();
+        let before = router.draft_dispatch_snapshot("mature").unwrap();
+        let encoded = serde_json::to_string(&before).unwrap();
+        assert_eq!(before.configuration_digest.len(), 64);
+        assert!(!encoded.contains("private-draft-endpoint"));
+
+        let mut settings_changed = initial_runtime.clone();
+        let route = settings_changed.routes.get_mut("draft").unwrap();
+        route.system_prompt = "A different private system prompt".into();
+        route.top_p = Some(0.1);
+        route.stop = vec!["private stop sequence".into()];
+        route.extra_body.insert(
+            "private_extra".into(),
+            serde_json::json!("a private setting"),
+        );
+        *router.runtime.write().unwrap() = settings_changed;
+        let changed = router.draft_dispatch_snapshot("mature").unwrap();
+        assert_eq!(changed.agent_id, before.agent_id);
+        assert_ne!(changed.configuration_digest, before.configuration_digest);
+        let encoded = serde_json::to_string(&changed).unwrap();
+        assert!(!encoded.contains("private system prompt"));
+        assert!(!encoded.contains("private stop sequence"));
+        assert!(!encoded.contains("a private setting"));
+
+        let mut model_changed = initial_runtime.clone();
+        model_changed
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .config
+            .model = "different-provider-model".into();
+        *router.runtime.write().unwrap() = model_changed;
+        let after = router.draft_dispatch_snapshot("mature").unwrap();
+        assert_eq!(after.agent_id, before.agent_id);
+        assert_ne!(after.configuration_digest, before.configuration_digest);
+        assert!(
+            !serde_json::to_string(&after)
+                .unwrap()
+                .contains("different-provider-model")
+        );
+
+        let mut refreshed = initial_runtime;
+        refreshed.draft_dispatch_revision = "reloaded-config".into();
+        refreshed
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .resolved_api_key = Some("do-not-record".into());
+        *router.runtime.write().unwrap() = refreshed;
+        let after = router.draft_dispatch_snapshot("mature").unwrap();
+        assert_eq!(after.configuration_digest, before.configuration_digest);
+        assert_ne!(after.runtime_revision, before.runtime_revision);
+        assert!(
+            !serde_json::to_string(&after)
+                .unwrap()
+                .contains("do-not-record")
+        );
     }
 
     #[test]
@@ -6117,6 +7477,101 @@ enabled = false
         assert_eq!(adapter_kind_for_agent(&agent), "http");
         agent.endpoint = "/usr/local/bin/local-model".to_string();
         assert_eq!(adapter_kind_for_agent(&agent), "local");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_emits_live_diagnostics_before_completion() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        const CONFIG: &str = "SPINDLE_B2_GROK_DIAGNOSTIC_FIXTURE";
+        const SENTINEL: &str = "fixture grok stderr before response";
+        if let Ok(path) = std::env::var(CONFIG) {
+            let router = ModelRouter::local_only();
+            router.configure(Some(&path)).unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_secs(15),
+                router.complete(&ModelRequest {
+                    route: "draft".into(),
+                    prompt: "local fixture".into(),
+                    rating: Some("general".into()),
+                    context: None,
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.output, "fixture grok output");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("local-grok.sh");
+        let release = tmp.path().join("release");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' '{SENTINEL}' >&2
+while [ ! -f '{}' ]; do sleep 0.02; done
+printf '%s\n' '{{"text":"fixture grok output","stopReason":"EndTurn"}}'
+"#,
+                release.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = tmp.path().join("spindle.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[health_check]
+enabled = false
+[[agents]]
+id = "local-grok"
+name = "Local Grok fixture"
+provider = "grok-cli"
+endpoint = "{}"
+model = "fixture"
+ratings = ["general"]
+[[routing]]
+route = "draft"
+agent = "local-grok"
+"#,
+                script.display()
+            ),
+        )
+        .unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ai::tests::grok_emits_live_diagnostics_before_completion",
+            ])
+            .env(CONFIG, config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        // The fixture cannot complete until we see its diagnostic. The child
+        // bounds the model call, so process startup time is outside the test.
+        let mut lines = Vec::new();
+        for line in BufReader::new(stderr).lines() {
+            let line = line.unwrap();
+            if line == SENTINEL {
+                std::fs::write(&release, "").unwrap();
+            }
+            lines.push(line);
+        }
+        let status = child.wait().unwrap();
+        assert!(
+            release.exists(),
+            "Grok diagnostics were unavailable before completion: {lines:?}"
+        );
+        assert!(status.success(), "Grok child status {status}: {lines:?}");
     }
 
     #[cfg(unix)]
@@ -7820,5 +9275,184 @@ temperature = 0.2
             serde_json::from_str(&requests[1]).expect("second request json");
         assert_eq!(first["max_tokens"], 4096);
         assert_eq!(second["max_tokens"], 2000);
+    }
+
+    #[tokio::test]
+    async fn decoupled_continuations_preserve_all_model_call_ids_after_stitching() {
+        use spindle_core::models::{
+            ContentRating, ContinueGenerationInput, CreateProjectInput, GetModelUsageInput,
+            ReaderContract, SaveSceneDraftInput, TestAgentInput,
+        };
+
+        let (endpoint, server) = spawn_http_test_server(
+            [
+                ("She checked the", "length", 10),
+                ("latch twice.", "length", 20),
+                (" Then she left.", "stop", 30),
+            ]
+            .into_iter()
+            .map(|(content, finish_reason, prompt_tokens)| {
+                (
+                    200,
+                    serde_json::json!({
+                        "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 5}
+                    })
+                    .to_string(),
+                )
+            })
+            .collect(),
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("continuation_usage.db"))
+            .await
+            .unwrap();
+        let repo = crate::sqlite::Repository::with_model_router(
+            pool,
+            tmp.path().into(),
+            http_test_router(&endpoint),
+        );
+        let service = crate::sqlite::SqliteSpindleService::new(repo);
+        let project = service
+            .create_project(CreateProjectInput {
+                name: "Continuation usage".into(),
+                genre: "fantasy".into(),
+                project_type: "novel".into(),
+                reader_contract: ReaderContract {
+                    promise: "A tense escape.".into(),
+                    style_notes: Vec::new(),
+                    boundaries: Vec::new(),
+                },
+            })
+            .await
+            .unwrap();
+        let prompt = "Draft a scene in which Mara escapes.";
+        let first = service
+            .test_agent(TestAgentInput {
+                agent_id: "test-agent".into(),
+                route: Some("draft".into()),
+                rating: Some("general".into()),
+                test_prompt: Some(prompt.into()),
+                project_id: Some(project.project_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let second = service
+            .continue_generation(ContinueGenerationInput {
+                route: "draft".into(),
+                rating: Some("general".into()),
+                original_prompt: prompt.into(),
+                prior_output: first.output,
+                parent_generation_id: first.generation_id,
+                project_id: Some(project.project_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(second.truncated);
+        assert_eq!(second.output, "latch twice.");
+
+        // This is exactly the prefix the harness obtains by stitching the
+        // first two responses. The provider sees the corrected word boundary.
+        let stitched = "She checked the latch twice.";
+        let final_response = service
+            .continue_generation(ContinueGenerationInput {
+                route: "draft".into(),
+                rating: Some("general".into()),
+                original_prompt: prompt.into(),
+                prior_output: stitched.into(),
+                parent_generation_id: second.generation_id,
+                project_id: Some(project.project_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!final_response.truncated);
+        assert_eq!(server.join().unwrap(), 3);
+
+        let full_text = format!("{stitched}{}", final_response.output);
+        let scene = service
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: project.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+                full_text: full_text.clone(),
+                summary: "Mara checks the latch and leaves.".into(),
+                content_rating: ContentRating::General,
+                generation_id: final_response.generation_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let stored = service
+            .repository()
+            .get_scene(&scene.scene_id)
+            .await
+            .unwrap();
+        assert_eq!(stored.full_text, full_text);
+        let usage = service
+            .get_model_usage(GetModelUsageInput {
+                project_id: Some(project.project_id),
+                scene_id: Some(scene.scene_id),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            usage.total_calls, 3,
+            "all three calls generated the saved scene"
+        );
+        assert_eq!(usage.known_input_tokens, 60);
+    }
+
+    #[tokio::test]
+    async fn continuation_rejects_missing_explicit_parent_without_dispatch() {
+        use spindle_core::models::{ContinueGenerationInput, GetModelUsageInput};
+
+        // If the optional parent is ignored, the provider returns a perfectly
+        // usable response and telemetry proves the unexpected dispatch.
+        let (endpoint, requests, _server) = spawn_http_capture_server(vec![(
+            200,
+            serde_json::json!({
+                "choices": [{"message": {"content": " and left."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 7}
+            })
+            .to_string(),
+        )]);
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("missing_parent.db"))
+            .await
+            .unwrap();
+        let service =
+            crate::sqlite::SqliteSpindleService::new(crate::sqlite::Repository::with_model_router(
+                pool,
+                tmp.path().into(),
+                http_test_router(&endpoint),
+            ));
+        let input: ContinueGenerationInput = serde_json::from_value(serde_json::json!({
+            "route": "draft",
+            "rating": "general",
+            "original_prompt": "Draft the scene.",
+            "prior_output": "She closed the door",
+            "parent_generation_id": "model_generation:unknown"
+        }))
+        .unwrap();
+        let outcome = service.continue_generation(input).await;
+        let usage = service
+            .get_model_usage(GetModelUsageInput::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                outcome.is_err(),
+                requests.lock().unwrap().len(),
+                usage.total_calls
+            ),
+            (true, 0, 0),
+            "an explicit missing parent cannot fall back to an unrelated generation"
+        );
     }
 }

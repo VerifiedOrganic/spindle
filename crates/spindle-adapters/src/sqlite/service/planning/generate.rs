@@ -1,7 +1,13 @@
 //! Bounded route generation (`plan`/`outline`), versioned prompts/schemas,
 //! single-repair loop, cost/token preflight and host-output fallback.
 use super::*;
-use crate::ai::{PlanningResolvedRoute, RequestContext};
+use crate::ai::{
+    DeliveryState, ModelResponse, PlanningBackendBinding, PlanningResolvedRoute,
+    PlanningWirePolicy, RequestContext,
+};
+use crate::sqlite::repository::{
+    PlanningCallCompletion, PlanningCallSettlement, PlanningSessionMetadataUpdate,
+};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -1054,28 +1060,28 @@ fn estimate_tokens(text: &str) -> u64 {
 }
 
 fn build_call_receipt(
-    budget: &PlanningBudget,
+    session: &PlanningSession,
     attempt_number: u32,
     resolved: &PlanningResolvedRoute,
     prompt: &PromptBundle,
     estimated_input: u64,
     reserved_output: u64,
-    response: &crate::ai::ModelResponse,
+    response: Option<&ModelResponse>,
 ) -> (PlanningModelCallReceipt, Option<f64>) {
-    let provider_reported_usage = response
-        .usage
-        .as_ref()
-        .is_some_and(|u| u.input_tokens.is_some() && u.output_tokens.is_some());
-    let input_tokens = response
-        .usage
-        .as_ref()
+    let budget = &session.budget;
+    let provider_usage = response.and_then(|response| response.usage.as_ref());
+    let provider_reported_usage =
+        provider_usage.is_some_and(|u| u.input_tokens.is_some() && u.output_tokens.is_some());
+    let input_tokens = provider_usage
         .and_then(|u| u.input_tokens)
         .unwrap_or(estimated_input);
-    let output_tokens = response
-        .usage
-        .as_ref()
+    let output_tokens = provider_usage
         .and_then(|u| u.output_tokens)
-        .unwrap_or_else(|| estimate_tokens(&response.output));
+        .unwrap_or_else(|| {
+            response.map_or(reserved_output, |response| {
+                estimate_tokens(&response.output)
+            })
+        });
     let total_tokens = input_tokens.saturating_add(output_tokens);
 
     let (estimated_cost_usd, conservative_cost_usd, cost_status) = if !provider_reported_usage {
@@ -1129,25 +1135,55 @@ fn build_call_receipt(
             provider_reported_usage,
             estimated_cost_usd,
             cost_status,
-            latency_ms: response.elapsed_ms.unwrap_or(0),
+            latency_ms: response
+                .and_then(|response| response.elapsed_ms)
+                .unwrap_or(0),
+            configuration: Some(PlanningDispatchConfiguration::from(session)),
         },
         conservative_cost_usd,
     )
 }
 
-fn meta_for_session(
-    session: &PlanningSession,
-    last_outcome: PlanningSessionOutcome,
-) -> crate::sqlite::repository::PlanningSessionMetadataUpdate {
-    crate::sqlite::repository::PlanningSessionMetadataUpdate {
-        session_id: session.id.clone(),
-        scope: session.scope.clone(),
-        horizon: session.horizon.clone(),
-        budget: session.budget.clone(),
-        rating_ceiling: session.rating_ceiling.clone(),
-        allow_review_backend: session.allow_review_backend,
-        last_outcome,
+fn model_generation_receipt(
+    prompt: &PromptBundle,
+    route: &PlanningResolvedRoute,
+    attempts_used: u32,
+    repaired: bool,
+    calls: Vec<PlanningModelCallReceipt>,
+    now: i64,
+) -> PlanningGenerationReceipt {
+    PlanningGenerationReceipt {
+        source: PlanningOutputSource::Model,
+        prompt_id: prompt.prompt_id,
+        prompt_hash: prompt.prompt_hash.clone(),
+        schema_hash: prompt.schema_hash.clone(),
+        route_task: Some(route.route_task.clone()),
+        resolved_route: Some(route.resolved_route.clone()),
+        agent_name: Some(route.agent_name.clone()),
+        adapter_kind: Some(route.adapter_kind.clone()),
+        model: Some(route.model.clone()),
+        attempts_used,
+        repaired,
+        calls,
+        recorded_at: now,
     }
+}
+
+struct PlanningPhase<'a> {
+    attempt_id: &'a str,
+    claim_token: &'a str,
+    level: PlanningLevel,
+    meta: PlanningSessionMetadataUpdate,
+    expected_backend: &'a PlanningBackendBinding,
+    repair_horizon: Option<&'a PlanningTargetRange>,
+    prompt: &'a PromptBundle,
+}
+
+struct PlanningPhaseFailure {
+    outcome: PlanningSessionOutcome,
+    reason: String,
+    route_problem: Option<PlanningRouteProblem>,
+    completion: Option<PlanningCallCompletion>,
 }
 
 fn select_level_and_parents(
@@ -1229,7 +1265,7 @@ impl SqliteSpindleService {
             None => None,
         };
 
-        let (attempt_id, claim_token, _active_guard, now, session) = match self
+        let (attempt_id, claim_token, _active_guard, now, session, settings_revision) = match self
             .repository
             .claim_planning_generation_attempt(
                 &input.session_id,
@@ -1257,11 +1293,26 @@ impl SqliteSpindleService {
                 active_guard,
                 created_at,
                 session,
-            } => (attempt_id, claim_token, active_guard, created_at, *session),
+                settings_revision,
+            } => (
+                attempt_id,
+                claim_token,
+                active_guard,
+                created_at,
+                *session,
+                settings_revision,
+            ),
         };
 
         match self
-            .advance_planning_claimed(input, session, attempt_id.clone(), claim_token.clone(), now)
+            .advance_planning_claimed(
+                input,
+                session,
+                settings_revision,
+                attempt_id.clone(),
+                claim_token.clone(),
+                now,
+            )
             .await
         {
             Ok(mut report) => {
@@ -1329,10 +1380,156 @@ impl SqliteSpindleService {
         }
     }
 
+    async fn dispatch_planning_phase(
+        &self,
+        phase: PlanningPhase<'_>,
+        session: &mut PlanningSession,
+        calls: &mut Vec<PlanningModelCallReceipt>,
+    ) -> Result<std::result::Result<(ModelResponse, PlanningBackendBinding), PlanningPhaseFailure>>
+    {
+        let mut policy = PlanningWirePolicy::default();
+        let estimated_input = estimate_tokens(&phase.prompt.system_prompt)
+            + estimate_tokens(&phase.prompt.user_prompt);
+        loop {
+            let (reservation, dispatch) = match self
+                .repository
+                .reserve_planning_model_call(
+                    phase.attempt_id,
+                    phase.claim_token,
+                    phase.level,
+                    &session.id,
+                    phase.meta.clone(),
+                    phase.expected_backend,
+                    phase.repair_horizon,
+                    estimated_input,
+                )
+                .await?
+            {
+                Ok((reservation, admitted_session, dispatch)) => {
+                    *session = *admitted_session;
+                    (reservation, dispatch)
+                }
+                Err(failure) => {
+                    *session = *failure.live_session;
+                    return Ok(Err(PlanningPhaseFailure {
+                        outcome: failure.outcome,
+                        reason: failure.reason,
+                        route_problem: None,
+                        completion: None,
+                    }));
+                }
+            };
+            let context = RequestContext {
+                project_id: session.scope.as_ref().map(|scope| scope.project_id.clone()),
+                prompt_template_id: Some(phase.prompt.prompt_id.as_str().to_string()),
+                prompt_version: Some("v1".to_string()),
+                context_packet_hash: Some(phase.prompt.prompt_hash.clone()),
+                ..Default::default()
+            };
+            let result = self
+                .repository
+                .model_router()
+                .complete_planning_wire(
+                    &dispatch,
+                    &phase.prompt.system_prompt,
+                    &phase.prompt.user_prompt,
+                    session.budget.max_output_tokens_per_call,
+                    &context,
+                    &policy,
+                )
+                .await;
+            let settlement = match &result {
+                Err(failure) if failure.delivery == DeliveryState::Unsent => {
+                    PlanningCallSettlement::Unsent
+                }
+                _ => {
+                    let (receipt, conservative_cost_usd) = build_call_receipt(
+                        session,
+                        (calls.len() + 1) as u32,
+                        &dispatch.backend.resolved,
+                        phase.prompt,
+                        reservation.estimated_input_tokens,
+                        reservation.reserved_output_tokens,
+                        result.as_ref().ok(),
+                    );
+                    let settlement = match &result {
+                        Ok(_) => PlanningCallSettlement::measured(&receipt, conservative_cost_usd),
+                        Err(failure) => PlanningCallSettlement::Unknown(failure.delivery),
+                    };
+                    calls.push(receipt);
+                    settlement
+                }
+            };
+            let completion = PlanningCallCompletion {
+                reservation,
+                settlement,
+            };
+            let retry_delay = match result {
+                Ok(response) => {
+                    session.usage = self
+                        .repository
+                        .settle_planning_model_call(
+                            phase.attempt_id,
+                            phase.claim_token,
+                            &session.id,
+                            completion,
+                        )
+                        .await?;
+                    return Ok(Ok((response, dispatch.backend)));
+                }
+                Err(failure) => {
+                    let Some(delay) = policy.retry_delay(&failure) else {
+                        let completion = if failure.delivery == DeliveryState::Unsent {
+                            // The fallback prompt must use the allowance after releasing this call.
+                            session.usage = self
+                                .repository
+                                .settle_planning_model_call(
+                                    phase.attempt_id,
+                                    phase.claim_token,
+                                    &session.id,
+                                    completion,
+                                )
+                                .await?;
+                            None
+                        } else {
+                            Some(completion)
+                        };
+                        let resolved = &dispatch.backend.resolved;
+                        return Ok(Err(PlanningPhaseFailure {
+                            outcome: PlanningSessionOutcome::NeedsRoute,
+                            reason: format!("planning model dispatch failed: {failure}"),
+                            route_problem: Some(PlanningRouteProblem::DispatchFailed {
+                                route_task: resolved.route_task.clone(),
+                                resolved_route: resolved.resolved_route.clone(),
+                                agent_name: resolved.agent_name.clone(),
+                                message: failure.to_string(),
+                            }),
+                            completion,
+                        }));
+                    };
+                    delay
+                }
+            };
+            session.usage = self
+                .repository
+                .settle_planning_model_call(
+                    phase.attempt_id,
+                    phase.claim_token,
+                    &session.id,
+                    completion,
+                )
+                .await?;
+            if !retry_delay.is_zero() {
+                tokio::time::sleep(retry_delay).await;
+            }
+        }
+    }
+
     async fn advance_planning_claimed(
         &self,
         input: AdvancePlanningInput,
         mut session: PlanningSession,
+        settings_revision: i64,
         attempt_id: String,
         claim_token: String,
         now: i64,
@@ -1342,6 +1539,10 @@ impl SqliteSpindleService {
             .list_planning_proposals(&session.id, session.scope.clone())
             .await?;
 
+        let mut meta = PlanningSessionMetadataUpdate::unchanged(&session, settings_revision);
+        meta.override_other_settings = input.target_range.is_some()
+            || input.allow_review_backend.is_some()
+            || input.rating_ceiling.is_some();
         if let Some(horizon) = &input.target_range {
             anyhow::ensure!(
                 horizon.book_number >= 1
@@ -1358,10 +1559,11 @@ impl SqliteSpindleService {
         if let Some(ceiling) = &input.rating_ceiling {
             session.rating_ceiling = Some(ceiling.clone());
         }
-        let previous_budget = session.budget.clone();
         if let Some(budget) = &input.budget {
             session.budget = budget.clone();
+            meta.override_budget = true;
         }
+        meta.proposed = PlanningDispatchConfiguration::from(&session);
 
         let (level, parents) = select_level_and_parents(&input, &existing_proposals)?;
         if level == PlanningLevel::Contract {
@@ -1467,12 +1669,13 @@ impl SqliteSpindleService {
                     .repository
                     .commit_planning_generation(
                         &claim_token,
-                        meta_for_session(&session, outcome),
+                        meta,
                         Some(crate::sqlite::repository::PlanningStagedCommitCandidate {
                             input: stage_input,
                             receipt,
                             findings,
                             fallback_host_request,
+                            admitted_backend: None,
                         }),
                         report,
                     )
@@ -1505,22 +1708,17 @@ impl SqliteSpindleService {
             };
             return self
                 .repository
-                .commit_planning_generation(
-                    &claim_token,
-                    meta_for_session(&session, PlanningSessionOutcome::ModelOutputRejected),
-                    None,
-                    report,
-                )
+                .commit_planning_generation(&claim_token, meta, None, report)
                 .await;
         }
 
         let route_task = level.route_task();
-        let resolved_route = match self.repository.model_router().planning_route_preflight(
+        let expected_backend = match self.repository.model_router().planning_backend_preflight(
             route_task,
             session.allow_review_backend,
             session.rating_ceiling.clone(),
         )? {
-            Ok(resolved) => resolved,
+            Ok(backend) => backend,
             Err(problem) => {
                 let host_req = make_host_request(
                     &session,
@@ -1551,39 +1749,31 @@ impl SqliteSpindleService {
                 };
                 return self
                     .repository
-                    .commit_planning_generation(
-                        &claim_token,
-                        meta_for_session(&session, PlanningSessionOutcome::NeedsRoute),
-                        None,
-                        report,
-                    )
+                    .commit_planning_generation(&claim_token, meta, None, report)
                     .await;
             }
         };
 
-        let est_input_1 = estimate_tokens(&route_prompt.system_prompt)
-            + estimate_tokens(&route_prompt.user_prompt);
-        let reservation_1 = match self
-            .repository
-            .reserve_planning_model_call(
-                &attempt_id,
-                &claim_token,
-                level,
-                &session.id,
-                session.scope.clone(),
-                session.budget.clone(),
-                est_input_1,
+        let mut calls = Vec::new();
+        let (resp_1, admitted_backend) = match self
+            .dispatch_planning_phase(
+                PlanningPhase {
+                    attempt_id: &attempt_id,
+                    claim_token: &claim_token,
+                    level,
+                    meta: meta.clone(),
+                    expected_backend: &expected_backend,
+                    repair_horizon: None,
+                    prompt: &route_prompt,
+                },
+                &mut session,
+                &mut calls,
             )
             .await?
         {
-            Ok((res, _usage_before, reserved_usage)) => {
-                session.usage = reserved_usage;
-                res
-            }
-            Err((reason, live_usage)) => {
-                session.usage = live_usage;
-                session.budget = previous_budget;
-                let refreshed_host_prompt = build_level_prompt(
+            Ok(result) => result,
+            Err(failure) => {
+                let host_prompt = build_level_prompt(
                     &session,
                     level,
                     &session.horizon,
@@ -1597,135 +1787,51 @@ impl SqliteSpindleService {
                 let host_req = make_host_request(
                     &session,
                     level,
-                    &refreshed_host_prompt,
-                    &parents,
-                    None,
-                    Vec::new(),
-                );
-                let report = PlanningAdvanceReport {
-                    attempt_id,
-                    session_id: session.id.clone(),
-                    level,
-                    retry_key: input.retry_key,
-                    outcome: PlanningSessionOutcome::BudgetExhausted,
-                    proposal: None,
-                    generation_receipt: None,
-                    findings: Vec::new(),
-                    author_questions: Vec::new(),
-                    host_request: Some(host_req),
-                    route_problem: None,
-                    usage: session.usage.clone(),
-                    budget: session.budget.clone(),
-                    message: Some(reason),
-                    created_at: now,
-                };
-                return self
-                    .repository
-                    .commit_planning_generation(
-                        &claim_token,
-                        meta_for_session(&session, PlanningSessionOutcome::BudgetExhausted),
-                        None,
-                        report,
-                    )
-                    .await;
-            }
-        };
-
-        let ctx_1 = RequestContext {
-            project_id: session.scope.as_ref().map(|s| s.project_id.clone()),
-            prompt_template_id: Some(route_prompt.prompt_id.as_str().to_string()),
-            prompt_version: Some("v1".to_string()),
-            context_packet_hash: Some(route_prompt.prompt_hash.clone()),
-            ..Default::default()
-        };
-        let resp_1 = match self
-            .repository
-            .model_router()
-            .complete_planning(
-                &resolved_route,
-                session.rating_ceiling.clone(),
-                &route_prompt.system_prompt,
-                &route_prompt.user_prompt,
-                session.budget.max_output_tokens_per_call,
-                ctx_1,
-            )
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.repository
-                    .release_planning_model_call_reservation(
-                        &session.id,
-                        session.scope.clone(),
-                        reservation_1,
-                    )
-                    .await?;
-                let problem = PlanningRouteProblem::DispatchFailed {
-                    route_task: route_task.to_string(),
-                    resolved_route: resolved_route.resolved_route.clone(),
-                    agent_name: resolved_route.agent_name.clone(),
-                    message: err.to_string(),
-                };
-                let host_req = make_host_request(
-                    &session,
-                    level,
                     &host_prompt,
                     &parents,
-                    Some(problem.clone()),
+                    failure.route_problem.clone(),
                     Vec::new(),
                 );
+                let receipt = (!calls.is_empty()).then(|| {
+                    model_generation_receipt(
+                        &route_prompt,
+                        &expected_backend.resolved,
+                        1,
+                        false,
+                        calls,
+                        now,
+                    )
+                });
                 let report = PlanningAdvanceReport {
                     attempt_id,
                     session_id: session.id.clone(),
                     level,
                     retry_key: input.retry_key,
-                    outcome: PlanningSessionOutcome::NeedsRoute,
+                    outcome: failure.outcome,
                     proposal: None,
-                    generation_receipt: None,
+                    generation_receipt: receipt,
                     findings: Vec::new(),
                     author_questions: Vec::new(),
                     host_request: Some(host_req),
-                    route_problem: Some(problem),
+                    route_problem: failure.route_problem,
                     usage: session.usage.clone(),
                     budget: session.budget.clone(),
-                    message: Some(format!("planning model dispatch failed: {err}")),
+                    message: Some(failure.reason),
                     created_at: now,
                 };
                 return self
                     .repository
-                    .commit_planning_generation(
+                    .commit_planning_generation_with_call(
                         &claim_token,
-                        meta_for_session(&session, PlanningSessionOutcome::NeedsRoute),
+                        meta,
                         None,
                         report,
+                        failure.completion,
                     )
                     .await;
             }
         };
-
-        let (call_1, conservative_cost_1) = build_call_receipt(
-            &session.budget,
-            1,
-            &resolved_route,
-            &route_prompt,
-            reservation_1.estimated_input_tokens,
-            reservation_1.reserved_output_tokens,
-            &resp_1,
-        );
-        session.usage = self
-            .repository
-            .reconcile_planning_model_call(
-                &session.id,
-                session.scope.clone(),
-                reservation_1,
-                call_1.input_tokens,
-                call_1.output_tokens,
-                call_1.total_tokens,
-                call_1.estimated_cost_usd,
-                conservative_cost_1,
-                call_1.cost_status,
-            )
-            .await?;
+        let resolved_route = &admitted_backend.resolved;
 
         let (candidate_1, findings_1) = self
             .validate_raw_model_output(&session, level, &parents, &resp_1.output, resp_1.truncated)
@@ -1735,21 +1841,8 @@ impl SqliteSpindleService {
             .any(|f| f.severity == PlanningFindingSeverity::Blocking);
 
         if !blocking_1 && let Some(stage_input) = candidate_1 {
-            let receipt = PlanningGenerationReceipt {
-                source: PlanningOutputSource::Model,
-                prompt_id: route_prompt.prompt_id,
-                prompt_hash: route_prompt.prompt_hash.clone(),
-                schema_hash: route_prompt.schema_hash.clone(),
-                route_task: Some(resolved_route.route_task),
-                resolved_route: Some(resolved_route.resolved_route),
-                agent_name: Some(resolved_route.agent_name),
-                adapter_kind: Some(resolved_route.adapter_kind),
-                model: Some(resolved_route.model),
-                attempts_used: 1,
-                repaired: false,
-                calls: vec![call_1],
-                recorded_at: now,
-            };
+            let receipt =
+                model_generation_receipt(&route_prompt, resolved_route, 1, false, calls, now);
             let author_questions = stage_input.author_questions.clone();
             let outcome = if author_questions.is_empty() {
                 PlanningSessionOutcome::Staged
@@ -1785,12 +1878,13 @@ impl SqliteSpindleService {
                 .repository
                 .commit_planning_generation(
                     &claim_token,
-                    meta_for_session(&session, outcome),
+                    meta,
                     Some(crate::sqlite::repository::PlanningStagedCommitCandidate {
                         input: stage_input,
                         receipt,
                         findings: findings_1,
                         fallback_host_request,
+                        admitted_backend: Some(admitted_backend),
                     }),
                     report,
                 )
@@ -1808,21 +1902,8 @@ impl SqliteSpindleService {
                 )
         });
         if unrepairable_state_change {
-            let receipt = PlanningGenerationReceipt {
-                source: PlanningOutputSource::Model,
-                prompt_id: route_prompt.prompt_id,
-                prompt_hash: route_prompt.prompt_hash.clone(),
-                schema_hash: route_prompt.schema_hash.clone(),
-                route_task: Some(resolved_route.route_task),
-                resolved_route: Some(resolved_route.resolved_route),
-                agent_name: Some(resolved_route.agent_name),
-                adapter_kind: Some(resolved_route.adapter_kind),
-                model: Some(resolved_route.model),
-                attempts_used: 1,
-                repaired: false,
-                calls: vec![call_1],
-                recorded_at: now,
-            };
+            let receipt =
+                model_generation_receipt(&route_prompt, resolved_route, 1, false, calls, now);
             let host_req = make_host_request(
                 &session,
                 level,
@@ -1853,200 +1934,100 @@ impl SqliteSpindleService {
             };
             return self
                 .repository
-                .commit_planning_generation(
-                    &claim_token,
-                    meta_for_session(&session, PlanningSessionOutcome::ModelOutputRejected),
-                    None,
-                    report,
-                )
+                .commit_planning_generation(&claim_token, meta, None, report)
                 .await;
         }
 
         // Exactly ONE bounded repair attempt (`planning_repair_v1`).
-        let repair_prompt = build_repair_prompt(&route_prompt, &resp_1.output, &findings_1);
-        let est_input_2 = estimate_tokens(&repair_prompt.system_prompt)
-            + estimate_tokens(&repair_prompt.user_prompt);
-        let reservation_2 = match self
+        let (live_before_repair, settings_revision) = self
             .repository
-            .reserve_planning_model_call(
-                &attempt_id,
-                &claim_token,
-                level,
-                &session.id,
-                session.scope.clone(),
-                session.budget.clone(),
-                est_input_2,
-            )
-            .await?
-        {
-            Ok((res, _usage_before, reserved_usage)) => {
-                session.usage = reserved_usage;
-                res
-            }
-            Err((reason, live_usage)) => {
-                session.usage = live_usage;
-                let receipt = PlanningGenerationReceipt {
-                    source: PlanningOutputSource::Model,
-                    prompt_id: repair_prompt.prompt_id,
-                    prompt_hash: repair_prompt.prompt_hash.clone(),
-                    schema_hash: repair_prompt.schema_hash.clone(),
-                    route_task: Some(resolved_route.route_task),
-                    resolved_route: Some(resolved_route.resolved_route),
-                    agent_name: Some(resolved_route.agent_name),
-                    adapter_kind: Some(resolved_route.adapter_kind),
-                    model: Some(resolved_route.model),
-                    attempts_used: 1,
-                    repaired: false,
-                    calls: vec![call_1],
-                    recorded_at: now,
-                };
-                let host_req = make_host_request(
-                    &session,
-                    level,
-                    &host_prompt,
-                    &parents,
-                    None,
-                    findings_1.clone(),
-                );
-                let report = PlanningAdvanceReport {
-                    attempt_id,
-                    session_id: session.id.clone(),
-                    level,
-                    retry_key: input.retry_key,
-                    outcome: PlanningSessionOutcome::BudgetExhausted,
-                    proposal: None,
-                    generation_receipt: Some(receipt),
-                    findings: findings_1,
-                    author_questions: Vec::new(),
-                    host_request: Some(host_req),
-                    route_problem: None,
-                    usage: session.usage.clone(),
-                    budget: session.budget.clone(),
-                    message: Some(format!("budget exhausted before repair attempt: {reason}")),
-                    created_at: now,
-                };
-                return self
-                    .repository
-                    .commit_planning_generation(
-                        &claim_token,
-                        meta_for_session(&session, PlanningSessionOutcome::BudgetExhausted),
-                        None,
-                        report,
-                    )
-                    .await;
-            }
-        };
-
-        let ctx_2 = RequestContext {
-            project_id: session.scope.as_ref().map(|s| s.project_id.clone()),
-            prompt_template_id: Some(repair_prompt.prompt_id.as_str().to_string()),
-            prompt_version: Some("v1".to_string()),
-            context_packet_hash: Some(repair_prompt.prompt_hash.clone()),
-            ..Default::default()
-        };
-        let resp_2 = match self
-            .repository
-            .model_router()
-            .complete_planning(
-                &resolved_route,
-                session.rating_ceiling.clone(),
-                &repair_prompt.system_prompt,
-                &repair_prompt.user_prompt,
-                session.budget.max_output_tokens_per_call,
-                ctx_2,
-            )
-            .await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.repository
-                    .release_planning_model_call_reservation(
-                        &session.id,
-                        session.scope.clone(),
-                        reservation_2,
-                    )
-                    .await?;
-                let problem = PlanningRouteProblem::DispatchFailed {
-                    route_task: route_task.to_string(),
-                    resolved_route: resolved_route.resolved_route.clone(),
-                    agent_name: resolved_route.agent_name.clone(),
-                    message: err.to_string(),
-                };
-                let receipt = PlanningGenerationReceipt {
-                    source: PlanningOutputSource::Model,
-                    prompt_id: repair_prompt.prompt_id,
-                    prompt_hash: repair_prompt.prompt_hash.clone(),
-                    schema_hash: repair_prompt.schema_hash.clone(),
-                    route_task: Some(resolved_route.route_task),
-                    resolved_route: Some(resolved_route.resolved_route),
-                    agent_name: Some(resolved_route.agent_name),
-                    adapter_kind: Some(resolved_route.adapter_kind),
-                    model: Some(resolved_route.model),
-                    attempts_used: 1,
-                    repaired: false,
-                    calls: vec![call_1],
-                    recorded_at: now,
-                };
-                let host_req = make_host_request(
-                    &session,
-                    level,
-                    &host_prompt,
-                    &parents,
-                    Some(problem.clone()),
-                    findings_1.clone(),
-                );
-                let report = PlanningAdvanceReport {
-                    attempt_id,
-                    session_id: session.id.clone(),
-                    level,
-                    retry_key: input.retry_key,
-                    outcome: PlanningSessionOutcome::NeedsRoute,
-                    proposal: None,
-                    generation_receipt: Some(receipt),
-                    findings: findings_1,
-                    author_questions: Vec::new(),
-                    host_request: Some(host_req),
-                    route_problem: Some(problem),
-                    usage: session.usage.clone(),
-                    budget: session.budget.clone(),
-                    message: Some(format!("planning repair dispatch failed: {err}")),
-                    created_at: now,
-                };
-                return self
-                    .repository
-                    .commit_planning_generation(
-                        &claim_token,
-                        meta_for_session(&session, PlanningSessionOutcome::NeedsRoute),
-                        None,
-                        report,
-                    )
-                    .await;
-            }
-        };
-
-        let (call_2, conservative_cost_2) = build_call_receipt(
-            &session.budget,
-            2,
-            &resolved_route,
-            &repair_prompt,
-            reservation_2.estimated_input_tokens,
-            reservation_2.reserved_output_tokens,
-            &resp_2,
+            .get_planning_session_with_settings_revision(&session.id)
+            .await?;
+        let mut repair_meta =
+            PlanningSessionMetadataUpdate::unchanged(&live_before_repair, settings_revision);
+        repair_meta.scope = meta.scope.clone();
+        repair_meta.intent_hash = meta.intent_hash.clone();
+        let repair_base_prompt = build_level_prompt(
+            &live_before_repair,
+            level,
+            &live_before_repair.horizon,
+            &parents,
+            &existing_proposals,
+            &scope_digest,
+            &live_before_repair.budget,
+            &live_before_repair.usage,
+            PromptMode::Routed,
         );
-        session.usage = self
-            .repository
-            .reconcile_planning_model_call(
-                &session.id,
-                session.scope.clone(),
-                reservation_2,
-                call_2.input_tokens,
-                call_2.output_tokens,
-                call_2.total_tokens,
-                call_2.estimated_cost_usd,
-                conservative_cost_2,
-                call_2.cost_status,
+        let repair_prompt = build_repair_prompt(&repair_base_prompt, &resp_1.output, &findings_1);
+        let repair_horizon = session.horizon.clone();
+        let repair_result = self
+            .dispatch_planning_phase(
+                PlanningPhase {
+                    attempt_id: &attempt_id,
+                    claim_token: &claim_token,
+                    level,
+                    meta: repair_meta,
+                    expected_backend: &admitted_backend,
+                    repair_horizon: Some(&repair_horizon),
+                    prompt: &repair_prompt,
+                },
+                &mut session,
+                &mut calls,
             )
             .await?;
+        let host_prompt = build_level_prompt(
+            &session,
+            level,
+            &session.horizon,
+            &parents,
+            &existing_proposals,
+            &scope_digest,
+            &session.budget,
+            &session.usage,
+            PromptMode::Host,
+        );
+        let (resp_2, repair_backend) = match repair_result {
+            Ok(result) => result,
+            Err(failure) => {
+                let receipt =
+                    model_generation_receipt(&route_prompt, resolved_route, 1, false, calls, now);
+                let host_req = make_host_request(
+                    &session,
+                    level,
+                    &host_prompt,
+                    &parents,
+                    failure.route_problem.clone(),
+                    findings_1.clone(),
+                );
+                let report = PlanningAdvanceReport {
+                    attempt_id,
+                    session_id: session.id.clone(),
+                    level,
+                    retry_key: input.retry_key,
+                    outcome: failure.outcome,
+                    proposal: None,
+                    generation_receipt: Some(receipt),
+                    findings: findings_1,
+                    author_questions: Vec::new(),
+                    host_request: Some(host_req),
+                    route_problem: failure.route_problem,
+                    usage: session.usage.clone(),
+                    budget: session.budget.clone(),
+                    message: Some(format!("planning repair stopped: {}", failure.reason)),
+                    created_at: now,
+                };
+                return self
+                    .repository
+                    .commit_planning_generation_with_call(
+                        &claim_token,
+                        meta,
+                        None,
+                        report,
+                        failure.completion,
+                    )
+                    .await;
+            }
+        };
 
         let (candidate_2, findings_2) = self
             .validate_raw_model_output(&session, level, &parents, &resp_2.output, resp_2.truncated)
@@ -2055,21 +2036,14 @@ impl SqliteSpindleService {
             .iter()
             .any(|f| f.severity == PlanningFindingSeverity::Blocking);
 
-        let receipt_2 = PlanningGenerationReceipt {
-            source: PlanningOutputSource::Model,
-            prompt_id: repair_prompt.prompt_id,
-            prompt_hash: repair_prompt.prompt_hash.clone(),
-            schema_hash: repair_prompt.schema_hash.clone(),
-            route_task: Some(resolved_route.route_task),
-            resolved_route: Some(resolved_route.resolved_route),
-            agent_name: Some(resolved_route.agent_name),
-            adapter_kind: Some(resolved_route.adapter_kind),
-            model: Some(resolved_route.model),
-            attempts_used: 2,
-            repaired: !blocking_2 && candidate_2.is_some(),
-            calls: vec![call_1, call_2],
-            recorded_at: now,
-        };
+        let receipt_2 = model_generation_receipt(
+            &repair_prompt,
+            &repair_backend.resolved,
+            2,
+            !blocking_2 && candidate_2.is_some(),
+            calls,
+            now,
+        );
 
         if !blocking_2 && let Some(stage_input) = candidate_2 {
             let author_questions = stage_input.author_questions.clone();
@@ -2107,12 +2081,13 @@ impl SqliteSpindleService {
                 .repository
                 .commit_planning_generation(
                     &claim_token,
-                    meta_for_session(&session, outcome),
+                    meta,
                     Some(crate::sqlite::repository::PlanningStagedCommitCandidate {
                         input: stage_input,
                         receipt: receipt_2,
                         findings: findings_2,
                         fallback_host_request,
+                        admitted_backend: Some(repair_backend),
                     }),
                     report,
                 )
@@ -2149,12 +2124,7 @@ impl SqliteSpindleService {
             created_at: now,
         };
         self.repository
-            .commit_planning_generation(
-                &claim_token,
-                meta_for_session(&session, PlanningSessionOutcome::ModelOutputRejected),
-                None,
-                report,
-            )
+            .commit_planning_generation(&claim_token, meta, None, report)
             .await
     }
 
@@ -2303,7 +2273,10 @@ impl SqliteSpindleService {
         }
         let db_findings = self
             .repository
-            .validate_planning_stage_input(stage_input.clone(), session.rating_ceiling.clone())
+            .validate_planning_generation_stage_input(
+                stage_input.clone(),
+                PlanningDispatchConfiguration::from(session),
+            )
             .await?;
         findings.extend(db_findings);
         let has_blocking = findings

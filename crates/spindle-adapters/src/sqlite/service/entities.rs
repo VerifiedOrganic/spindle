@@ -12,20 +12,29 @@ impl SqliteSpindleService {
         &self,
         input: CreateCharacterInput,
     ) -> Result<CreateCharacterOutput> {
-        self.repository.get_project(&input.project_id).await?;
-        let (character, voice_profile, emotional_profile, state) =
-            self.repository.create_character(&input).await?;
-
-        // Mirror the SurrealDB service: clear voice_drift validator findings
-        // on the active branch when a new character lands. Search-embedding
-        // refresh happens here too so the new character is searchable.
-        let active_branch_id = self
+        let branch_id = self
             .repository
             .active_branch_id_public(&input.project_id)
             .await?;
+        self.create_character_on_branch(&branch_id, input).await
+    }
+
+    pub(super) async fn create_character_on_branch(
+        &self,
+        branch_id: &str,
+        input: CreateCharacterInput,
+    ) -> Result<CreateCharacterOutput> {
+        let (character, voice_profile, emotional_profile, state) = self
+            .repository
+            .create_character_on_branch(branch_id, &input)
+            .await?;
+
+        // Mirror the SurrealDB service: clear voice_drift validator findings
+        // on the destination branch when a new character lands. Search-embedding
+        // refresh happens here too so the new character is searchable.
         self.resolve_phase_four_caches(
             &input.project_id,
-            &active_branch_id,
+            branch_id,
             &[PhaseFourCacheId::VoiceDrift],
         )
         .await?;
@@ -33,7 +42,7 @@ impl SqliteSpindleService {
         self.repository
             .refresh_search_embedding_for_entity(
                 &input.project_id,
-                &active_branch_id,
+                branch_id,
                 &character.id,
                 &document,
             )
@@ -51,23 +60,29 @@ impl SqliteSpindleService {
         &self,
         input: CreateLocationInput,
     ) -> Result<CreateLocationOutput> {
-        self.repository.get_project(&input.project_id).await?;
-        let (location, world_state) = self.repository.create_location(&input).await?;
-
-        let active_branch_id = self
+        let branch_id = self
             .repository
             .active_branch_id_public(&input.project_id)
             .await?;
-        let document = SearchDocument {
-            entity_table: "location".into(),
-            title: location.name.clone(),
-            excerpt: location.summary.clone(),
-            content: format!("{}\n\n{}", location.name, location.summary),
-        };
+        self.create_location_on_branch(&branch_id, input).await
+    }
+
+    pub(super) async fn create_location_on_branch(
+        &self,
+        branch_id: &str,
+        input: CreateLocationInput,
+    ) -> Result<CreateLocationOutput> {
+        let (location, world_state) = self
+            .repository
+            .create_location_on_branch(branch_id, &input)
+            .await?;
+
+        let document =
+            SearchDocument::from_entity("location", &location.name, &location.summary, &[]);
         self.repository
             .refresh_search_embedding_for_entity(
                 &input.project_id,
-                &active_branch_id,
+                branch_id,
                 &location.id,
                 &document,
             )
@@ -408,113 +423,57 @@ impl SqliteSpindleService {
         })
     }
 
-    /// MCP search_bible: find Bible entities matching the query. Uses the
-    /// vec0 kNN path for `Semantic` mode and FTS5 for `Exact` / `Fuzzy`.
-    /// Returns the canonical SearchBibleOutput shape that MCP exposes.
+    /// Scope both search indexes before selecting the highest ranked matches.
     pub async fn search_bible(&self, input: SearchBibleInput) -> Result<SearchBibleOutput> {
-        let mode = input.mode.unwrap_or(SearchBibleMode::Semantic);
-        let limit = input.limit.unwrap_or(20).min(100);
-        let project_id = input.project_id.clone();
-        let branch_id = self.repository.active_branch_id_public(&project_id).await?;
-
-        let results: Vec<SearchBibleResultItem> = match mode {
-            SearchBibleMode::Semantic => {
-                // Use the configured embedder to produce a query vector,
-                // then ask the vec0 mirror for the k nearest matches.
-                let query_embedding = self
-                    .repository
-                    .embed_query_for_active_generation(&project_id, &input.query)
-                    .await?;
-                let hits = self
-                    .repository
-                    .knn_search_embeddings(&project_id, Some(&branch_id), &query_embedding, limit)
-                    .await?;
-                hits.into_iter()
-                    .map(|(se, distance)| SearchBibleResultItem {
-                        entity_type: se.entity_table,
-                        entity_id: se.entity_id,
-                        title: se.title,
-                        excerpt: se.excerpt,
-                        // Lower distance = more similar; report as a score where
-                        // higher is better, in the [0, 1] range that callers
-                        // typically display.
-                        score: 1.0 / (1.0 + distance),
-                    })
-                    .collect()
-            }
-            SearchBibleMode::Exact | SearchBibleMode::Fuzzy => {
-                // FTS5: combine scene + character + location + world_rule hits.
-                let mut combined = Vec::new();
-                for (entity_type, hits) in [
-                    (
-                        "scene",
-                        self.repository
-                            .fts_search_scenes(&project_id, Some(&branch_id), &input.query, limit)
-                            .await?,
-                    ),
-                    (
-                        "character",
-                        self.repository
-                            .fts_search_characters(
-                                &project_id,
-                                Some(&branch_id),
-                                &input.query,
-                                limit,
-                            )
-                            .await?,
-                    ),
-                    (
-                        "location",
-                        self.repository
-                            .fts_search_locations(
-                                &project_id,
-                                Some(&branch_id),
-                                &input.query,
-                                limit,
-                            )
-                            .await?,
-                    ),
-                    (
-                        "world_rule",
-                        self.repository
-                            .fts_search_world_rules(
-                                &project_id,
-                                Some(&branch_id),
-                                &input.query,
-                                limit,
-                            )
-                            .await?,
-                    ),
-                ] {
-                    for (id, rank, snippet) in hits {
-                        combined.push(SearchBibleResultItem {
-                            entity_type: entity_type.to_string(),
-                            entity_id: id,
-                            title: String::new(),
-                            excerpt: snippet,
-                            // FTS5 rank is negative (smaller = better). Flip sign
-                            // for a "higher is better" score so callers can sort
-                            // both modes the same way.
-                            score: -rank,
-                        });
-                    }
-                }
-                combined.sort_by(|a, b| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                combined.truncate(limit);
-                combined
-            }
-        };
-
-        Ok(SearchBibleOutput {
-            results,
-            canonical_facts: Vec::new(),
-            markdown: None,
-        })
+        let hits = self.repository.search_bible_matches(&input).await?;
+        fit_search_response(&input, hits)
     }
+}
+
+fn fit_search_response(
+    input: &SearchBibleInput,
+    hits: Vec<SearchBibleResultItem>,
+) -> Result<SearchBibleOutput> {
+    use crate::format::format_search_bible_markdown;
+    use spindle_core::models::ContextFormat;
+    let markdown = input.format == Some(ContextFormat::Markdown);
+    let render = |results: Vec<SearchBibleResultItem>| SearchBibleOutput {
+        markdown: markdown.then(|| format_search_bible_markdown(&input.query, &results)),
+        canonical_facts: Vec::new(),
+        results,
+    };
+    let Some(budget) = input.budget_tokens else {
+        return Ok(render(hits));
+    };
+    // Account for the whole serialized payload, including the Markdown
+    // copy and JSON escaping, at the same four characters per proxy token
+    // used by context bundles. Keep a prefix of complete matches.
+    let char_limit = budget.saturating_mul(4);
+    let fits = |output: &SearchBibleOutput| -> Result<bool> {
+        Ok(serde_json::to_string(output)?.chars().count() <= char_limit)
+    };
+    if hits.is_empty() {
+        let empty = render(Vec::new());
+        if fits(&empty)? {
+            return Ok(empty);
+        }
+    }
+    let mut best = SearchBibleOutput {
+        results: Vec::new(),
+        canonical_facts: Vec::new(),
+        markdown: markdown.then(String::new),
+    };
+    let mut high = hits.len();
+    while best.results.len() < high {
+        let mid = (best.results.len() + high).div_ceil(2);
+        let candidate = render(hits[..mid].to_vec());
+        if fits(&candidate)? {
+            best = candidate;
+        } else {
+            high = mid - 1;
+        }
+    }
+    Ok(best)
 }
 
 /// Trim and validate a relationship update. Scene-scoped calls keep the

@@ -152,6 +152,82 @@ async fn nested_skill_references_load_through_tools_and_resources() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn embedded_authoring_guidance_covers_host_handoff_authority() {
+    // Match affirmative actions at clause boundaries while allowing rewording.
+    let rules = [
+        (
+            "route Explicit drafts and revisions through a cleared draft route",
+            r"\bexplicit(?:-rated)?\s+drafts?\s+and\s+revisions?\s+(?:must\s+)?(?:always\s+)?(?:use|go through)\s+a\s+cleared\s+`draft`\s+route\b",
+        ),
+        (
+            "pass the current offer ID from execute-next to the replacement save",
+            r"\bhost replacements?\b[^,.!?]*,\s*(?:always\s+)?(?:pass|echo|include)\s+(?:the\s+)?current\s+`handoff_id`\s+(?:from|returned by)\s+`authoring_execute_next`\s+(?:to|in|with)\s+`authoring_save_scene_draft`",
+        ),
+        (
+            "discard stale replies, retrieve the current offer, and draft fresh prose",
+            r"\bstale\b[^,.!?]*,\s*(?:discard|drop)\b[^,.!?]*\b(?:reply|prose)\b[^,.!?]*?(?:,\s*(?:and\s+)?|\band\s+)call\s+`authoring_execute_next`[^,.!?]*\b(?:current|new) offer\b[^,.!?]*?(?:,\s*(?:and\s+)?|\band\s+)(?:draft|write)\s+fresh prose\b",
+        ),
+        (
+            "omit the ID for an ordinary host save when none is offered",
+            r"\bordinary host\b[^,.!?]*,\s*(?:omit|leave out)\s+`handoff_id`\s+(?:if|when)\b[^.!?]*\b(?:none|no id)\b",
+        ),
+        (
+            "re-save a host revision to count the attempt and re-verify the prose",
+            r"\bhost revision\b[^.!?]*`authoring_save_scene_draft`[^.!?]*\.\s*(?:the\s+)?(?:save|re-save|spindle)\s+(?:counts?|uses|consumes)\b[^.!?]*\battempt\s+and\s+(?:re-verif(?:y|ies)|(?:queues?|schedules?|resets?)\s+verification)\b",
+        ),
+    ];
+    let contract = regex::RegexSet::new(rules.iter().map(|(_, pattern)| *pattern)).unwrap();
+    let mut router = router().await;
+    router.tool_profile = Some("workflow-authoring".to_owned());
+    let mut missing = Vec::new();
+    for (tool, name) in [
+        ("get_skill", "authoring-supervisor"),
+        ("get_reference", "scene-writer/authoring-runs"),
+    ] {
+        let args = serde_json::json!({"name": name});
+        let output = structured_json(router.call_tool(tool, args.as_object()).await.unwrap());
+        assert_eq!(output["name"], name);
+        assert_eq!(
+            output["covered"], true,
+            "{name} must be available to the supervisor"
+        );
+        let markdown = output["markdown"].as_str().expect("embedded Markdown");
+        let guidance = markdown
+            .split("<!-- tool:")
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        let matched = contract.matches(&guidance);
+        for (index, (rule, _)) in rules.iter().enumerate() {
+            if !matched.matched(index) {
+                missing.push(format!("{name}: {rule}"));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "missing guidance:\n{}",
+        missing.join("\n")
+    );
+
+    let reversed = "\
+        explicit drafts and revisions always never use a cleared `draft` route.\n\
+        for a host replacement, never pass the current `handoff_id` from `authoring_execute_next` to `authoring_save_scene_draft`.\n\
+        if a handoff is stale, never discard the earlier reply, call `authoring_execute_next` for the current offer, and draft fresh prose.\n\
+        for an ordinary host save, never omit `handoff_id` when the tool returns none.\n\
+        for a host revision, re-save with `authoring_save_scene_draft`. the save never counts the revision attempt and queues verification.";
+    let false_matches: Vec<_> = contract
+        .matches(reversed)
+        .into_iter()
+        .map(|i| rules[i].0)
+        .collect();
+    assert!(
+        false_matches.is_empty(),
+        "reversed guidance matches {false_matches:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn get_skill_and_get_reference_enforce_profile_coverage_without_mutating_profile() {
     let mut router = router().await;
     router.tool_profile = Some("workflow-write".to_owned());

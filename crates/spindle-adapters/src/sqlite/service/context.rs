@@ -734,6 +734,20 @@ impl SqliteSpindleService {
         &self,
         input: spindle_core::models::GetChapterBriefingInput,
     ) -> Result<spindle_core::models::GetChapterBriefingOutput> {
+        self.get_authoring_chapter_briefing(input)
+            .await
+            .map(|(briefing, _)| briefing)
+    }
+
+    /// Keep plan provenance from the read that supplied the briefing even when
+    /// the requested context budget omits the plan from the rendered result.
+    pub async fn get_authoring_chapter_briefing(
+        &self,
+        input: spindle_core::models::GetChapterBriefingInput,
+    ) -> Result<(
+        spindle_core::models::GetChapterBriefingOutput,
+        spindle_core::models::AuthoringDraftPlan,
+    )> {
         use crate::format::{
             CHAPTER_BRIEFING_SCENE_CONTEXT_SECTIONS, DEFAULT_CHAPTER_BRIEFING_BUDGET_TOKENS,
             DEFAULT_CHAPTER_BRIEFING_RECENT_LIMIT, MAX_CHAPTER_BRIEFING_RECENT_LIMIT,
@@ -791,19 +805,13 @@ impl SqliteSpindleService {
             .into_iter()
             .find(|plan| {
                 plan.book_number == input.book_number && plan.chapter_number == input.chapter_number
-            })
-            .map(|plan| ChapterPlanBriefing {
-                synopsis: plan.synopsis,
-                pov_character_id: plan.pov_character_id,
-                target_theme_ids: plan.target_theme_ids,
-                target_conflict_ids: plan.target_conflict_ids,
-                target_plot_line_ids: plan.target_plot_line_ids,
-                scenes: plan
-                    .scenes
-                    .into_iter()
-                    .map(|scene| scene.into_core())
-                    .collect(),
             });
+        let draft_plan = chapter_plan
+            .as_ref()
+            .map(|plan| plan.draft_plan_identity())
+            .transpose()?
+            .unwrap_or(spindle_core::models::AuthoringDraftPlan::RunManifest);
+        let chapter_plan = chapter_plan.map(ChapterPlanBriefing::from);
 
         let active_branch = self.repository.get_active_branch(&input.project_id).await?;
 
@@ -1200,7 +1208,7 @@ impl SqliteSpindleService {
                 truncate_markdown_at_line_boundary(&output.briefing_markdown, budget_tokens);
         }
 
-        Ok(output)
+        Ok((output, draft_plan))
     }
 
     /// Hydrate the narrative threads a chapter plan explicitly targets into
@@ -1416,7 +1424,8 @@ impl SqliteSpindleService {
             apply_scene_context_bundle_trims, build_scene_context_bundle,
             canonical_fact_hard_constraint, canonical_fact_read_model, economy_summary,
             empty_agency_check_summary, empty_location_summary, empty_reader_contract,
-            empty_world_state_summary, estimate_scene_context_tokens, filter_relevant_world_rules,
+            empty_world_state_summary, estimate_scene_context_tokens_with_packet,
+            filter_relevant_world_rules, fit_voice_samples, format_writing_packet_markdown,
             future_knowledge_briefing_item, future_knowledge_summary, knowledge_fact_briefing_item,
             narrative_promise_due_summary, non_truncatable_prefix_tokens_scene_context,
             pacing_directives_for_characters, story_index, story_index_from_placement,
@@ -1431,10 +1440,11 @@ impl SqliteSpindleService {
         use spindle_core::subject::{Subject, SubjectTable};
 
         let format_fmt = input.format.unwrap_or(ContextFormat::Markdown);
-        let mut budget_tokens = input
+        let preferred_budget = input
             .budget_tokens
             .or(input.token_budget)
             .unwrap_or(DEFAULT_SCENE_CONTEXT_BUDGET_TOKENS);
+        let mut budget_tokens = preferred_budget;
 
         let want_reader_contract = input.wants_novel_section("reader_contract");
         let want_style_directive = input.wants_novel_section("style_directive");
@@ -1808,16 +1818,16 @@ impl SqliteSpindleService {
             Vec::new()
         };
 
-        // Raw, cursor-gated knowledge rows for the present cast. Kept as rows
+        // Raw, cursor-gated knowledge rows for the cast and snapshot subjects. Kept as rows
         // (not yet mapped to briefing items) so the secret-knowledge gate can
         // strip secret-linked entries by `secret_of_fact_id` before rendering —
         // the briefing item drops that link. Filtered + mapped after the gate.
-        let knowledge_rows = if want_knowledge_briefing && !ids.is_empty() {
+        let mut knowledge_rows = if want_subjects || !ids.is_empty() {
             self.repository
                 .list_knowledge_facts_by_project_and_branch(&input.project_id, &active_branch.id)
                 .await?
                 .into_iter()
-                .filter(|fact| ids.contains(&fact.character_id))
+                .filter(|fact| want_subjects || ids.contains(&fact.character_id))
                 .filter(|fact| {
                     fact.learned_at
                         .as_ref()
@@ -2018,11 +2028,35 @@ impl SqliteSpindleService {
         // cursor = the same story index the knowledge/temporal filters use),
         // then strip gated secrets from EVERY carrier via one helper. No-op
         // when the project declares no secret facts (byte-identical output).
-        let secret_facts: Vec<crate::sqlite::records::CanonicalFact> = canonical_facts
+        let mut secret_facts: Vec<crate::sqlite::records::CanonicalFact> = canonical_facts
             .iter()
             .filter(|fact| fact.secret)
             .cloned()
             .collect();
+        let (withheld_links, linked_facts) = self
+            .repository
+            .linked_secrets_at(
+                &input.project_id,
+                &active_branch.id,
+                &placement,
+                knowledge_rows
+                    .iter()
+                    .filter_map(|row| row.secret_of_fact_id.clone())
+                    .collect(),
+            )
+            .await?;
+        knowledge_rows.retain(|fact| {
+            fact.secret_of_fact_id
+                .as_ref()
+                .is_none_or(|id| !withheld_links.contains(id))
+        });
+        let displayed_secrets: std::collections::HashSet<_> =
+            secret_facts.iter().map(|fact| fact.id.clone()).collect();
+        secret_facts.extend(
+            linked_facts
+                .into_iter()
+                .filter(|fact| !displayed_secrets.contains(&fact.id)),
+        );
         let secret_gate = if secret_facts.is_empty() {
             SceneSecretGate::default()
         } else {
@@ -2132,11 +2166,12 @@ impl SqliteSpindleService {
             }
 
             self.repository
-                .assemble_subject_snapshots(
+                .assemble_subject_snapshots_with_knowledge(
                     &input.project_id,
                     &active_branch.id,
                     &subjects,
                     &placement,
+                    Some(&knowledge_rows),
                 )
                 .await?
         } else {
@@ -2148,17 +2183,12 @@ impl SqliteSpindleService {
         let mut subjects_snapshots = subjects_snapshots;
         apply_secret_visibility(&secret_gate, &mut subjects_snapshots);
 
-        // Knowledge briefing: build from the cursor-gated rows, dropping any row
-        // linked to a gated secret (secret_of_fact_id ∈ gate) so a secret never
-        // leaks through the per-character briefing either.
+        // The linked fact's secrecy also applies to ordinary per-character
+        // knowledge after a later assertion takes its place in canon.
         let knowledge_briefing = if want_knowledge_briefing && !ids.is_empty() {
             let mut briefing = knowledge_rows
                 .into_iter()
-                .filter(|fact| {
-                    fact.secret_of_fact_id
-                        .as_ref()
-                        .is_none_or(|fact_id| !secret_gate.gated_fact_ids.contains(fact_id))
-                })
+                .filter(|fact| ids.contains(&fact.character_id))
                 .map(knowledge_fact_briefing_item)
                 .collect::<Vec<_>>();
             briefing.extend(
@@ -2735,12 +2765,6 @@ impl SqliteSpindleService {
             &mut scene_layer,
         );
 
-        let estimated_tokens = estimate_scene_context_tokens(
-            format_fmt,
-            &hard_constraints,
-            &novel_layer,
-            &scene_layer,
-        );
         let novel_layer_truncated = !budget_report.truncated_section_ids.is_empty();
 
         let style_notes = novel_layer
@@ -2811,6 +2835,23 @@ impl SqliteSpindleService {
             scene_negatives = anchor_negatives;
         }
 
+        // Narrative context is fitted first. The extra room granted for hard
+        // constraints does not increase the preferred budget for excerpts.
+        let voice_fit = fit_voice_samples(voice_samples, preferred_budget, |samples| {
+            let packet_markdown = format_writing_packet_markdown(
+                compact_shelf_digest.as_ref(),
+                samples,
+                &scene_negatives,
+            );
+            estimate_scene_context_tokens_with_packet(
+                format_fmt,
+                &hard_constraints,
+                &novel_layer,
+                &scene_layer,
+                &packet_markdown,
+            )
+        });
+
         Ok(SceneContextWithCoverage {
             output: SceneContextOutput {
                 hard_constraints,
@@ -2818,12 +2859,13 @@ impl SqliteSpindleService {
                 novel: novel_layer,
                 scene: scene_layer,
                 budget: SceneContextBudgetMeta {
-                    estimated_tokens,
+                    estimated_tokens: voice_fit.estimated_tokens,
                     token_budget: Some(budget_tokens),
                     novel_layer_truncated,
+                    voice_samples_omitted: (voice_fit.omitted > 0).then_some(voice_fit.omitted),
                 },
                 compact_shelf_digest,
-                voice_samples,
+                voice_samples: voice_fit.kept,
                 scene_negatives,
             },
             selected_voice_anchors: positive_anchors,
@@ -2959,14 +3001,12 @@ impl SqliteSpindleService {
         );
         let context_markdown =
             (format == spindle_core::models::ContextFormat::Markdown).then(|| {
-                crate::format::format_scene_context_markdown_with_packet(
+                crate::format::format_scene_context_markdown_with_rendered_packet(
                     None,
                     &payload.hard_constraints,
                     &payload.novel,
                     &payload.scene,
-                    payload.compact_shelf_digest.as_ref(),
-                    &payload.voice_samples,
-                    &payload.scene_negatives,
+                    &packet_markdown,
                 )
             });
 
@@ -3196,7 +3236,7 @@ impl SqliteSpindleService {
         &self,
         input: spindle_core::models::PrepareSceneInput,
     ) -> Result<spindle_core::models::PrepareSceneOutput> {
-        use crate::format::DEFAULT_SCENE_CONTEXT_BUDGET_TOKENS;
+        use crate::format::{DEFAULT_SCENE_CONTEXT_BUDGET_TOKENS, fit_voice_samples};
         use spindle_core::models::{
             ContentRating, ContextFormat, GetSceneContextInput, PrepareSceneCoverage,
             PrepareSceneCursor, PrepareSceneEvidenceRef, PrepareSceneIntent, PrepareSceneOutput,
@@ -3792,7 +3832,6 @@ impl SqliteSpindleService {
             chapter_plan.as_ref(),
             &reader_contract,
             style_directive.as_ref(),
-            &selected_voice_anchors,
             &research,
             editorial_memory,
         ) {
@@ -3858,7 +3897,6 @@ impl SqliteSpindleService {
         }
 
         let mut compact_shelf_digest = scene_context.compact_shelf_digest;
-        let mut voice_samples = scene_context.voice_samples;
         let mut scene_negatives = scene_context.scene_negatives;
         let mut truncated_sections = scene_context_with_cov.truncated_section_ids;
         let push_truncated = |list: &mut Vec<String>, id: &str| {
@@ -3871,7 +3909,6 @@ impl SqliteSpindleService {
         let had_research = !research.is_empty();
         let had_drafting_packet = drafting_packet_v1.is_some();
         let had_shelf_digest = compact_shelf_digest.is_some();
-        let had_voice_samples = !voice_samples.is_empty();
         let had_scene_negatives = !scene_negatives.is_empty();
         let had_evidence_references = !evidence_references.is_empty();
 
@@ -3884,11 +3921,6 @@ impl SqliteSpindleService {
             .as_ref()
             .map(estimate_value_tokens)
             .unwrap_or(0);
-        let mut voice_samples_tokens = if voice_samples.is_empty() {
-            0
-        } else {
-            estimate_value_tokens(&voice_samples)
-        };
         let mut scene_negatives_tokens = if scene_negatives.is_empty() {
             0
         } else {
@@ -3918,7 +3950,6 @@ impl SqliteSpindleService {
             .saturating_add(purpose_cursor_tokens)
             .saturating_add(style_directive_tokens)
             .saturating_add(shelf_digest_tokens)
-            .saturating_add(voice_samples_tokens)
             .saturating_add(scene_negatives_tokens)
             .saturating_add(evidence_tokens)
             .saturating_add(packet_tokens)
@@ -3936,12 +3967,6 @@ impl SqliteSpindleService {
             estimated_tokens = estimated_tokens.saturating_sub(evidence_tokens);
             evidence_tokens = 0;
             push_truncated(&mut truncated_sections, "evidence_references");
-        }
-        if estimated_tokens > effective_budget && !voice_samples.is_empty() {
-            voice_samples.clear();
-            estimated_tokens = estimated_tokens.saturating_sub(voice_samples_tokens);
-            voice_samples_tokens = 0;
-            push_truncated(&mut truncated_sections, "voice_samples");
         }
         if estimated_tokens > effective_budget && !scene_negatives.is_empty() {
             scene_negatives.clear();
@@ -4076,7 +4101,6 @@ impl SqliteSpindleService {
                 let _ = (
                     packet_tokens,
                     evidence_tokens,
-                    voice_samples_tokens,
                     scene_negatives_tokens,
                     shelf_digest_tokens,
                     style_directive_tokens,
@@ -4089,6 +4113,38 @@ impl SqliteSpindleService {
             push_truncated(&mut truncated_sections, "existing_prose");
         }
         estimated_tokens = estimated_tokens.max(hard_constraint_tokens);
+
+        // Charge a single voice budget for the public and native representations.
+        // Only a retained native packet can render the approved exemplars.
+        let mut approved_exemplars = if drafting_packet_v1.is_some() {
+            drafting_packet_exemplars(&selected_voice_anchors, &scene_context.voice_samples)
+        } else {
+            Vec::new()
+        };
+        let voice_fit = fit_voice_samples(
+            scene_context.voice_samples,
+            effective_budget.saturating_sub(estimated_tokens),
+            |samples| estimate_prepared_voice_tokens(samples, &approved_exemplars),
+        );
+        estimated_tokens = estimated_tokens.saturating_add(voice_fit.estimated_tokens);
+        if voice_fit.omitted > 0 {
+            push_truncated(&mut truncated_sections, "voice_samples");
+        }
+        if let Some(packet) = &mut drafting_packet_v1 {
+            approved_exemplars.retain(|exemplar| {
+                voice_fit
+                    .kept
+                    .iter()
+                    .any(|sample| sample.source == exemplar.item.source.source_id)
+            });
+            packet.source_versions.extend(
+                approved_exemplars
+                    .iter()
+                    .map(|exemplar| exemplar.item.source.clone()),
+            );
+            packet.source_versions.sort();
+            packet.voice.exemplars = approved_exemplars;
+        }
 
         // Compute included vs truncated sections.
         const PREPARE_SCENE_SECTIONS: &[&str] = &[
@@ -4123,14 +4179,14 @@ impl SqliteSpindleService {
         }
         for (section, was_present) in [
             ("compact_shelf_digest", had_shelf_digest),
-            ("voice_samples", had_voice_samples),
+            ("voice_samples", !voice_fit.kept.is_empty()),
             ("scene_negatives", had_scene_negatives),
             ("existing_prose", had_existing_prose),
             ("research", had_research),
             ("drafting_packet_v1", had_drafting_packet),
             ("evidence_references", had_evidence_references),
         ] {
-            if was_present && !truncated_set.contains(section) {
+            if was_present && (section == "voice_samples" || !truncated_set.contains(section)) {
                 included_sections.push(section.to_string());
             }
         }
@@ -4141,6 +4197,7 @@ impl SqliteSpindleService {
             hard_constraint_tokens,
             included_sections,
             truncated_sections,
+            voice_samples_omitted: (voice_fit.omitted > 0).then_some(voice_fit.omitted),
             evidence_references,
             unavailable_passes,
         };
@@ -4163,7 +4220,7 @@ impl SqliteSpindleService {
             reader_contract,
             style_directive,
             compact_shelf_digest,
-            voice_samples,
+            voice_samples: voice_fit.kept,
             scene_negatives,
             novel: scene_context.novel,
             scene: scene_context.scene,
@@ -5055,14 +5112,13 @@ fn build_drafting_packet_v1_for_prepare_scene(
     chapter_plan: Option<&crate::sqlite::records::ChapterPlan>,
     reader_contract: &spindle_core::models::ReaderContract,
     style_directive: Option<&spindle_core::style::StyleDirective>,
-    selected_voice_anchors: &[spindle_core::models::VoiceAnchor],
     research: &[spindle_core::models::PrepareSceneResearchItem],
     editorial_memory: spindle_core::drafting::EditorialMemory,
 ) -> std::result::Result<spindle_core::drafting::DraftingPacketV1, String> {
     use spindle_core::drafting::{
-        ApprovedExemplar, CraftRubric, DraftingPacketV1, EmotionShift, PacketChapter,
-        PacketConstraint, PacketContinuity, PacketItem, PacketLocation, PacketParticipant,
-        PacketPov, PacketSource, PacketVoice, SceneCardV1, TargetWords, ValueShift,
+        CraftRubric, DraftingPacketV1, EmotionShift, PacketChapter, PacketConstraint,
+        PacketContinuity, PacketItem, PacketLocation, PacketParticipant, PacketPov, PacketSource,
+        PacketVoice, SceneCardV1, TargetWords, ValueShift,
     };
 
     let pov_character = if let Some(pov_id) = purpose.pov_character_id.as_deref() {
@@ -5559,36 +5615,6 @@ fn build_drafting_packet_v1_for_prepare_scene(
         }
     }
 
-    let mut exemplars = Vec::new();
-    for (idx, anchor) in selected_voice_anchors.iter().enumerate() {
-        let excerpt = anchor.excerpt.trim();
-        if anchor.id.trim().is_empty()
-            || anchor.branch_id.trim().is_empty()
-            || anchor.source_sha256.trim().is_empty()
-            || excerpt.is_empty()
-        {
-            continue;
-        }
-        let anchor_source = PacketSource {
-            branch_id: anchor.branch_id.clone(),
-            source_id: format!("voice_anchor:{}", anchor.id),
-            revision_hash: anchor.source_sha256.clone(),
-        };
-        source_versions.push(anchor_source.clone());
-        let speaker = anchor_speaker_label(anchor, &context.scene.characters);
-        exemplars.push(ApprovedExemplar {
-            item: PacketItem {
-                source: anchor_source,
-                proposition_id: format!("anchor:{idx}:{}", anchor.id),
-                text: excerpt.to_string(),
-                relevance: if anchor.pinned { 950 } else { 800 },
-                recency: 100,
-            },
-            speaker_id: Some(speaker),
-            approved_revision_hash: anchor.source_sha256.clone(),
-        });
-    }
-
     let research_evidence = research
         .iter()
         .enumerate()
@@ -5686,7 +5712,7 @@ fn build_drafting_packet_v1_for_prepare_scene(
         },
         voice: PacketVoice {
             rules: voice_rules,
-            exemplars,
+            exemplars: Vec::new(),
         },
         editorial_memory,
         craft_rubric: CraftRubric {
@@ -5696,4 +5722,86 @@ fn build_drafting_packet_v1_for_prepare_scene(
         research_evidence,
         assembly: None,
     })
+}
+
+fn drafting_packet_exemplars(
+    selected: &[spindle_core::models::VoiceAnchor],
+    samples: &[spindle_core::style::antislop::VoiceSample],
+) -> Vec<spindle_core::drafting::ApprovedExemplar> {
+    use spindle_core::drafting::{ApprovedExemplar, PacketItem, PacketSource};
+
+    let mut exemplars = Vec::new();
+    for (idx, anchor) in selected.iter().enumerate() {
+        let Some(sample) = samples
+            .iter()
+            .find(|sample| sample.source.strip_prefix("voice_anchor:") == Some(anchor.id.as_str()))
+        else {
+            continue;
+        };
+        let excerpt = sample.excerpt.trim();
+        if anchor.id.trim().is_empty()
+            || anchor.branch_id.trim().is_empty()
+            || anchor.source_sha256.trim().is_empty()
+            || excerpt.is_empty()
+        {
+            continue;
+        }
+        let source = PacketSource {
+            branch_id: anchor.branch_id.clone(),
+            source_id: sample.source.clone(),
+            revision_hash: anchor.source_sha256.clone(),
+        };
+        exemplars.push(ApprovedExemplar {
+            item: PacketItem {
+                source,
+                proposition_id: format!("anchor:{idx}:{}", anchor.id),
+                text: excerpt.to_string(),
+                relevance: if anchor.pinned { 950 } else { 800 },
+                recency: 100,
+            },
+            speaker_id: Some(sample.speaker.clone()),
+            approved_revision_hash: anchor.source_sha256.clone(),
+        });
+    }
+    exemplars
+}
+
+fn estimate_prepared_voice_tokens(
+    samples: &[spindle_core::style::antislop::VoiceSample],
+    approved_exemplars: &[spindle_core::drafting::ApprovedExemplar],
+) -> usize {
+    use crate::drafting::render_approved_exemplar_markdown;
+    use crate::format::format_writing_packet_markdown;
+    use spindle_core::context_bundle::estimate_text_tokens;
+
+    let public_cost = |samples: &[_]| {
+        let block = format_writing_packet_markdown(None, samples, &[]);
+        estimate_text_tokens(&format!("\n\n{block}"))
+    };
+    let full_public_cost = public_cost(samples);
+    if approved_exemplars.is_empty() {
+        return full_public_cost;
+    }
+
+    let mut native_chars = 0;
+    let mut public_only = Vec::new();
+    for sample in samples {
+        if let Some(exemplar) = approved_exemplars
+            .iter()
+            .find(|exemplar| exemplar.item.source.source_id == sample.source)
+        {
+            native_chars += render_approved_exemplar_markdown(
+                &exemplar.item.text,
+                exemplar.speaker_id.as_deref(),
+            )
+            .chars()
+            .count();
+        } else {
+            public_only.push(sample.clone());
+        }
+    }
+    // Round up the native block so the surrounding prompt's token remainder
+    // cannot understate the cost of appending it. Public-only guidance still
+    // occupies context when the approved excerpts use their native formatting.
+    full_public_cost.max(native_chars.div_ceil(4) + public_cost(&public_only))
 }

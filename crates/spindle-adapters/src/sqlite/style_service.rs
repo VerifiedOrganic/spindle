@@ -1,9 +1,10 @@
 use crate::sqlite::SqliteSpindleService;
+use crate::sqlite::repository::CanonTransaction;
 use crate::sqlite::service::PhaseFourCacheId;
 use crate::sqlite::style_helper;
 use anyhow::{Result, anyhow};
 use sha2::Digest;
-use spindle_core::models::{CreateWorldRuleInput, UpdateWorldRuleInput};
+use spindle_core::models::{ContentRating, CreateWorldRuleInput, UpdateWorldRuleInput};
 use spindle_core::style::{
     ApplyStyleProfileInput, ApplyStyleProfileOutput, CheckStyleProfileSourcesInput,
     CheckStyleProfileSourcesOutput, CreateStyleProfileFromMarkdownInput,
@@ -2531,6 +2532,11 @@ impl SqliteSpindleService {
             };
 
             let response = self.repository().model_router().complete(&req).await?;
+            anyhow::ensure!(
+                !response.truncated,
+                "style revision response was truncated for scene {}",
+                scene.id
+            );
             let revised_text = response.output.trim().to_string();
 
             let receipt = StyleProfileModelReceipt {
@@ -2926,17 +2932,11 @@ impl SqliteSpindleService {
             }
         }
 
-        // 2. Validate all scene targets for project ownership and stale hashes
         let active_branch_id = self
             .repository()
             .active_branch_id_public(&input.project_id)
             .await?;
         let mut seen_scene_ids = std::collections::HashSet::new();
-        let mut scenes_to_save = Vec::new();
-        let mut before_hashes = Vec::new();
-        let mut after_hashes = Vec::new();
-        let mut target_ids = Vec::new();
-
         for scene_patch in &input.scenes {
             if !seen_scene_ids.insert(scene_patch.scene_id.clone()) {
                 return Err(anyhow!(
@@ -2957,108 +2957,87 @@ impl SqliteSpindleService {
                     scene_patch.scene_id
                 ));
             }
-
-            let existing_scene = self.repository().get_scene(&scene_patch.scene_id).await?;
-            if existing_scene.project_id != input.project_id {
-                return Err(anyhow!(
-                    "Scene {} does not belong to project {}",
-                    scene_patch.scene_id,
-                    input.project_id
-                ));
-            }
-            if existing_scene.branch_id != active_branch_id {
-                return Err(anyhow!(
-                    "Scene {} does not belong to active branch {}",
-                    scene_patch.scene_id,
-                    active_branch_id
-                ));
-            }
-
-            // Check stale hash
-            let current_hash = hash_text(&existing_scene.full_text);
-            if current_hash != scene_patch.before_hash {
-                return Err(anyhow!(
-                    "Scene {} text has changed; patch is stale",
-                    scene_patch.scene_id
-                ));
-            }
-
-            scenes_to_save.push((existing_scene, scene_patch.revised_text.clone()));
-            before_hashes.push(scene_patch.before_hash.clone());
-            after_hashes.push(scene_patch.after_hash.clone());
-            target_ids.push(scene_patch.scene_id.clone());
         }
 
-        // 3. Save scene drafts through existing save_scene_draft path
-        let mut applied_scene_ids = Vec::new();
-        for (existing_scene, revised_text) in scenes_to_save {
-            let content_rating = match existing_scene.content_rating.as_str() {
-                "General" | "general" => spindle_core::models::ContentRating::General,
-                "Teen" | "teen" => spindle_core::models::ContentRating::Teen,
-                "Mature" | "mature" => spindle_core::models::ContentRating::Mature,
-                "Explicit" | "explicit" => spindle_core::models::ContentRating::Explicit,
-                other => return Err(anyhow!("unknown content_rating in scene: {}", other)),
-            };
+        // Check each exact target immediately before updating it. A stale target
+        // or an audit failure rolls back all scene, history, and cache changes.
+        let project_id = input.project_id.clone();
+        let (applied_scenes, audit_id) = self
+            .repository()
+            .with_transaction(move |tx| {
+                let mut applied_scenes = Vec::with_capacity(input.scenes.len());
+                let mut before_hashes = Vec::with_capacity(input.scenes.len());
+                let mut after_hashes = Vec::with_capacity(input.scenes.len());
+                for scene_patch in input.scenes {
+                    let existing_scene = tx.get_scene(&scene_patch.scene_id)?;
+                    anyhow::ensure!(
+                        existing_scene.project_id == input.project_id,
+                        "Scene {} does not belong to project {}",
+                        scene_patch.scene_id,
+                        input.project_id,
+                    );
+                    anyhow::ensure!(
+                        existing_scene.branch_id == active_branch_id,
+                        "Scene {} does not belong to active branch {}",
+                        scene_patch.scene_id,
+                        active_branch_id,
+                    );
+                    anyhow::ensure!(
+                        hash_text(&existing_scene.full_text) == scene_patch.before_hash,
+                        "Scene {} text has changed; patch is stale",
+                        scene_patch.scene_id,
+                    );
+                    let content_rating = match existing_scene.content_rating.as_str() {
+                        "General" | "general" => ContentRating::General,
+                        "Teen" | "teen" => ContentRating::Teen,
+                        "Mature" | "mature" => ContentRating::Mature,
+                        "Explicit" | "explicit" => ContentRating::Explicit,
+                        other => anyhow::bail!("unknown content_rating in scene: {other}"),
+                    };
+                    if content_rating == ContentRating::Explicit {
+                        Self::validate_explicit_draft_without_receipt(&scene_patch.revised_text)?;
+                    }
+                    applied_scenes.push(tx.update_existing_draft_in_tx(
+                        &existing_scene,
+                        scene_patch.revised_text,
+                        content_rating,
+                        "assistant:host",
+                    )?);
+                    before_hashes.push(scene_patch.before_hash);
+                    after_hashes.push(scene_patch.after_hash);
+                }
 
-            let save_input = spindle_core::models::SaveSceneDraftInput {
-                authorship: spindle_core::models::DraftAuthorship::Assistant,
-                project_id: input.project_id.clone(),
-                book_number: existing_scene.book_number,
-                chapter_number: existing_scene.chapter_number,
-                chapter_id: Some(existing_scene.chapter_id.clone()),
-                scene_order: existing_scene.scene_order,
-                full_text: revised_text,
-                summary: existing_scene.summary.clone(),
-                content_rating,
-                tone: existing_scene.tone.clone(),
-                generation_id: None,
-                source_path: None,
-                location_id: existing_scene.location_id.clone(),
-                research_source_ids: Vec::new(),
-                research_note_ids: Vec::new(),
-                research_claim_ids: Vec::new(),
-                research_query_pack_input: None,
-                research_context_hash: None,
-                knowledge_learned: Vec::new(),
-            };
-
-            self.save_scene_draft(save_input).await?;
-            applied_scene_ids.push(existing_scene.id);
-        }
-
-        // 4. Invalidate style-sensitive validator caches
-        self.resolve_phase_four_caches_for_project(
-            &input.project_id,
-            &[
-                PhaseFourCacheId::StyleCompliance,
-                PhaseFourCacheId::WorldRuleSemanticDrift,
-            ],
-        )
-        .await?;
-
-        // 5. Record an audit row
-        let audit_id = format!("style_patch_audit:{}", ulid::Ulid::new());
-        let applied_at = chrono::Utc::now().to_rfc3339();
-
-        let audit_record = spindle_core::style::StyleRevisionPatchAuditRecord {
-            id: audit_id.clone(),
-            project_id: input.project_id.clone(),
-            profile_id: input.profile_id.clone(),
-            applied_at,
-            target_ids,
-            before_hashes,
-            after_hashes,
-            model_receipt: input.model_receipt.clone(),
-            rolled_back_at: None,
-            rollback_status: "not_rolled_back".to_string(),
-        };
-
-        self.repository()
-            .insert_style_revision_patch_audit(&audit_record)
+                let now = chrono::Utc::now();
+                invalidate_style_patch_caches_in_tx(tx, &input.project_id, now.timestamp_micros())?;
+                let audit_id = format!("style_patch_audit:{}", ulid::Ulid::new());
+                tx.insert_style_revision_patch_audit(
+                    &spindle_core::style::StyleRevisionPatchAuditRecord {
+                        id: audit_id.clone(),
+                        project_id: input.project_id,
+                        profile_id: input.profile_id,
+                        applied_at: now.to_rfc3339(),
+                        target_ids: applied_scenes
+                            .iter()
+                            .map(|scene| scene.id.clone())
+                            .collect(),
+                        before_hashes,
+                        after_hashes,
+                        model_receipt: input.model_receipt,
+                        rolled_back_at: None,
+                        rollback_status: "not_rolled_back".into(),
+                    },
+                )?;
+                Ok((applied_scenes, audit_id))
+            })
             .await?;
 
+        let mut applied_scene_ids = Vec::with_capacity(applied_scenes.len());
+        for scene in applied_scenes {
+            self.refresh_committed_draft_derived_state(&scene).await;
+            applied_scene_ids.push(scene.id);
+        }
         Ok(spindle_core::style::ApplyStyleRevisionPatchOutput {
-            project_id: input.project_id,
+            project_id,
             applied_scene_ids,
             audit_id,
         })
@@ -3105,101 +3084,73 @@ impl SqliteSpindleService {
             ));
         }
 
-        // 3. Validations: all target scenes must belong to the project and active branch
-        let active_branch_id = self
+        // The audit selects the exact scenes applied on one branch. Resolve
+        // them on that branch even if the active branch changed since apply.
+        let (restored_scene_ids, rolled_back_at) = self
             .repository()
-            .active_branch_id_public(&input.project_id)
-            .await?;
+            .with_transaction(move |tx| {
+                let mut seen_target_ids = std::collections::HashSet::new();
+                let mut owning_branch = None;
+                let mut restored_scene_ids = Vec::with_capacity(audit.target_ids.len());
 
-        let mut seen_target_ids = std::collections::HashSet::new();
-        let mut scenes_and_versions = Vec::new();
+                for (i, target_id) in audit.target_ids.iter().enumerate() {
+                    anyhow::ensure!(
+                        seen_target_ids.insert(target_id),
+                        "style revision patch audit contains duplicate target scene: {target_id}"
+                    );
+                    let existing_scene = tx.get_scene(target_id)?;
+                    anyhow::ensure!(
+                        existing_scene.project_id == audit.project_id,
+                        "Scene {} does not belong to project {}",
+                        target_id,
+                        audit.project_id
+                    );
+                    let branch_id = owning_branch
+                        .get_or_insert_with(|| existing_scene.branch_id.clone());
+                    anyhow::ensure!(
+                        *branch_id == existing_scene.branch_id,
+                        "style revision patch audit contains scenes from different branches"
+                    );
+                    let current_hash = hash_text(&existing_scene.full_text);
+                    let after_hash = &audit.after_hashes[i];
+                    anyhow::ensure!(
+                        current_hash == *after_hash,
+                        "Scene {target_id} text has changed; rollback is stale \
+                         (current hash: {current_hash}, expected after_hash: {after_hash})"
+                    );
 
-        for (i, target_id) in audit.target_ids.iter().enumerate() {
-            if !seen_target_ids.insert(target_id.clone()) {
-                return Err(anyhow!(
-                    "style revision patch audit contains duplicate target scene: {}",
-                    target_id
-                ));
-            }
-            let before_hash = &audit.before_hashes[i];
-            let after_hash = &audit.after_hashes[i];
-
-            // Load existing scene
-            let existing_scene = self.repository().get_scene(target_id).await?;
-            if existing_scene.project_id != input.project_id {
-                return Err(anyhow!(
-                    "Scene {} does not belong to project {}",
-                    target_id,
-                    input.project_id
-                ));
-            }
-            if existing_scene.branch_id != active_branch_id {
-                return Err(anyhow!(
-                    "Scene {} does not belong to active branch {}",
-                    target_id,
-                    active_branch_id
-                ));
-            }
-
-            // Reject if current scene hash does not match after_hash
-            let current_hash = hash_text(&existing_scene.full_text);
-            if current_hash != *after_hash {
-                return Err(anyhow!(
-                    "Scene {} text has changed; rollback is stale (current hash: {}, expected after_hash: {})",
-                    target_id,
-                    current_hash,
-                    after_hash
-                ));
-            }
-
-            // Find matching before version
-            let versions = self.repository().list_scene_versions(target_id).await?;
-            let mut matching_version = None;
-            for version in versions {
-                if hash_text(&version.full_text) == *before_hash {
-                    matching_version = Some(version);
-                    break;
+                    let before_hash = &audit.before_hashes[i];
+                    let version = tx
+                        .list_scene_versions_for_scene_in_tx(&audit.project_id, target_id)?
+                        .into_iter()
+                        .find(|version| hash_text(&version.full_text) == *before_hash)
+                        .ok_or_else(|| anyhow!(
+                            "No matching prior scene version with before_hash {before_hash} found for scene {target_id}"
+                        ))?;
+                    let (restored, _) = tx.restore_scene_version_in_tx(
+                        &audit.project_id,
+                        target_id,
+                        &version.id,
+                    )?;
+                    restored_scene_ids.push(restored.id);
                 }
-            }
 
-            let Some(matched_version) = matching_version else {
-                return Err(anyhow!(
-                    "No matching prior scene version with before_hash {} found for scene {}",
-                    before_hash,
-                    target_id
-                ));
-            };
-
-            scenes_and_versions.push((existing_scene.id.clone(), matched_version));
-        }
-
-        // 4. Perform the rollback/restores
-        let mut restored_scene_ids = Vec::new();
-        for (scene_id, version) in scenes_and_versions {
-            self.repository()
-                .restore_scene_version_and_mark_reviews_stale(&scene_id, &version)
-                .await?;
-            restored_scene_ids.push(scene_id);
-        }
-
-        // 5. Invalidate caches
-        self.resolve_phase_four_caches_for_project(
-            &input.project_id,
-            &[
-                PhaseFourCacheId::StyleCompliance,
-                PhaseFourCacheId::WorldRuleSemanticDrift,
-            ],
-        )
-        .await?;
-
-        // 6. Update audit row
-        let rolled_back_at = chrono::Utc::now().to_rfc3339();
-        self.repository()
-            .update_style_revision_patch_audit_rollback(
-                &input.audit_id,
-                Some(rolled_back_at.clone()),
-                "rolled_back",
-            )
+                let now = chrono::Utc::now();
+                let rolled_back_at = now.to_rfc3339();
+                invalidate_style_patch_caches_in_tx(tx, &audit.project_id, now.timestamp_micros())?;
+                let updated = tx.raw_tx().execute(
+                    "UPDATE style_revision_patch_audit \
+                     SET rolled_back_at = ?1, rollback_status = 'rolled_back' \
+                     WHERE id = ?2 AND project_id = ?3 AND rollback_status <> 'rolled_back'",
+                    rusqlite::params![&rolled_back_at, &audit.id, &audit.project_id],
+                )?;
+                anyhow::ensure!(
+                    updated == 1,
+                    "style revision patch audit {} changed during rollback",
+                    audit.id
+                );
+                Ok((restored_scene_ids, rolled_back_at))
+            })
             .await?;
 
         Ok(spindle_core::style::RollbackStyleRevisionPatchOutput {
@@ -3212,6 +3163,26 @@ impl SqliteSpindleService {
 }
 
 // ── Shared Apply Helpers ───────────────────────────────────────────
+
+fn invalidate_style_patch_caches_in_tx(
+    tx: &CanonTransaction<'_>,
+    project_id: &str,
+    resolved_at_micros: i64,
+) -> Result<()> {
+    tx.raw_tx().execute(
+        "UPDATE validator_finding SET resolved_at = ?1 \
+         WHERE project_id = ?2 AND branch_id IN \
+           (SELECT id FROM bible_branch WHERE project_id = ?2) \
+           AND validator_id IN (?3, ?4) AND resolved_at IS NULL",
+        rusqlite::params![
+            resolved_at_micros,
+            project_id,
+            PhaseFourCacheId::StyleCompliance.as_str(),
+            PhaseFourCacheId::WorldRuleSemanticDrift.as_str(),
+        ],
+    )?;
+    Ok(())
+}
 
 fn is_generated_style_note(note: &str) -> bool {
     note.contains(" (Style Profile: style_profile:")

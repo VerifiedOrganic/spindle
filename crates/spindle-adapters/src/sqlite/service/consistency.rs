@@ -2,6 +2,10 @@ use super::consistency_jobs::{
     ConsistencyJob, ConsistencyJobState, ConsistencyJobTracker, ConsistencyProgressSink,
 };
 use super::*;
+use crate::sqlite::source_bridge::{
+    SourceFileObservations, evaluate_observed_scene_divergence, evaluate_scene_divergence,
+};
+
 use spindle_core::canon::{
     KnowledgeValidationFactV1, SceneValidationInputV1, SecretValidationCandidateV1,
     detect_knowledge_paraphrase_leak, detect_secret_generic_disclosure,
@@ -47,17 +51,15 @@ impl SqliteSpindleService {
         input: spindle_core::models::CheckConsistencyInput,
         progress_sink: Option<ConsistencyProgressSink>,
     ) -> Result<spindle_core::models::CheckConsistencyOutput> {
-        if !input.deep_check.unwrap_or(false) {
-            let mut output = self.run_consistency_checks(input, None).await?;
-            output.status = spindle_core::models::ConsistencyStatus::Complete;
-            return Ok(output);
-        }
-
-        let planned = planned_deep_stages(&requested_checks(&input.checks), input.semantic_mode);
+        let planned = if input.deep_check.unwrap_or(false) {
+            planned_deep_stages(&requested_checks(&input.checks), input.semantic_mode)
+        } else {
+            Vec::new()
+        };
         if planned.is_empty() {
-            // `deep_check` with no deep-tier check requested has nothing to
-            // detach; keep the established synchronous response.
-            let mut output = self.run_consistency_checks(input, None).await?;
+            // Fast audits and deep audits without a deep stage finish inline.
+            // Keep the large scan future out of the MCP and checkpoint futures.
+            let mut output = Box::pin(self.run_consistency_checks(input, None, None)).await?;
             output.status = spindle_core::models::ConsistencyStatus::Complete;
             return Ok(output);
         }
@@ -177,10 +179,14 @@ impl SqliteSpindleService {
             {
                 Err(anyhow::anyhow!("injected deep consistency failure"))
             } else {
-                service.run_consistency_checks(input, Some(&tracker)).await
+                service
+                    .run_consistency_checks(input, Some(&tracker), None)
+                    .await
             };
             #[cfg(not(any(test, feature = "test-support")))]
-            let outcome = service.run_consistency_checks(input, Some(&tracker)).await;
+            let outcome = service
+                .run_consistency_checks(input, Some(&tracker), None)
+                .await;
             let terminal = match outcome {
                 Ok(mut output) => {
                     output.status = spindle_core::models::ConsistencyStatus::Complete;
@@ -637,12 +643,22 @@ impl SqliteSpindleService {
         })
     }
 
+    /// Evaluate a checkpoint with the linked source bytes captured for its key.
+    pub(super) async fn check_checkpoint_consistency(
+        &self,
+        input: spindle_core::models::CheckConsistencyInput,
+        source_files: &SourceFileObservations,
+    ) -> Result<spindle_core::models::CheckConsistencyOutput> {
+        Box::pin(self.run_consistency_checks(input, None, Some(source_files))).await
+    }
+
     /// The full consistency suite. When `tracker` is set, each deep-tier check
     /// records its completion so a detached job can report progress.
     async fn run_consistency_checks(
         &self,
         input: spindle_core::models::CheckConsistencyInput,
         tracker: Option<&ConsistencyJobTracker>,
+        source_files: Option<&SourceFileObservations>,
     ) -> Result<spindle_core::models::CheckConsistencyOutput> {
         use crate::format::{
             DEFAULT_CHECK_CONSISTENCY_BUDGET_TOKENS, chapter_keys_from_scenes, end_scope_index,
@@ -1518,10 +1534,7 @@ impl SqliteSpindleService {
             if !unit_base.is_empty() {
                 let facts = self
                     .repository
-                    .list_active_canonical_facts_by_project_and_branch(
-                        &project_id,
-                        &active_branch.id,
-                    )
+                    .list_canonical_facts_for_currency_audit(&project_id, &active_branch.id)
                     .await?;
                 let mut groups: PriceFactGroups = BTreeMap::new();
                 for fact in &facts {
@@ -2478,9 +2491,15 @@ impl SqliteSpindleService {
                 let Some(scene) = scenes.iter().find(|scene| scene.id == link_scene_id) else {
                     continue;
                 };
-                if let Some(observation) =
-                    crate::sqlite::source_bridge::evaluate_scene_divergence(link, scene)
-                {
+                let observation = if let Some(files) = source_files {
+                    let source = files
+                        .get(&link.source_path)
+                        .context("linked file was missing from the checkpoint input observation")?;
+                    evaluate_observed_scene_divergence(link, scene, source)
+                } else {
+                    evaluate_scene_divergence(link, scene)
+                };
+                if let Some(observation) = observation {
                     issues.push(
                         crate::sqlite::source_bridge::divergence_observation_to_consistency_issue(
                             &observation,
@@ -2497,15 +2516,16 @@ impl SqliteSpindleService {
         // carry different values, AND have overlapping validity windows. Facts
         // with disjoint windows are legitimate evolving state, not contradictions.
         if should_run_check(&requested_checks_set, "canonical_fact_consistency") {
-            let facts = self
+            let (facts, history) = self
                 .repository
-                .list_active_canonical_facts_by_project(&project_id)
+                .canonical_facts_for_continuity(&project_id, &active_branch.id)
                 .await?;
-            let candidates: Vec<crate::format::ContradictionCandidate> = facts
-                .iter()
-                .map(crate::format::candidate_from_canonical_fact)
-                .collect();
-            for contradiction in crate::format::detect_fact_contradictions(&candidates) {
+            for contradiction in super::scene_changes::detect_scene_fact_contradictions(
+                &facts,
+                &history,
+                &[],
+                &project_id,
+            ) {
                 issues.push(ConsistencyIssue {
                     severity: "error".to_string(),
                     check_type: "canonical_fact_consistency".to_string(),

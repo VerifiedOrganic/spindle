@@ -8,7 +8,8 @@ use anyhow::Context;
 
 use super::json_records::StoredDualPersonaReviewRound;
 use super::records::{
-    DualPersonaReview, FutureKnowledge, RelatesTo, TemporalIntervention, TimelineEvent,
+    DualPersonaReview, FutureKnowledge, RelatesTo, SCENE_REVISION_FINGERPRINT_PREFIX,
+    TemporalIntervention, TimelineEvent,
 };
 
 /// Page size used when the caller omits `<offset>/<limit>` on a paginated
@@ -256,12 +257,23 @@ pub(super) fn relates_to_json(r: RelatesTo) -> serde_json::Value {
 pub(super) fn persisted_dual_persona_review(
     review: DualPersonaReview,
 ) -> anyhow::Result<spindle_core::models::PersistedDualPersonaReview> {
+    // The old field encoding cannot establish which prose was reviewed.
+    // Keep the historical rounds visible, with stale status on this resource.
+    let status = if matches!(review.status.as_str(), "current" | "in_progress")
+        && !review
+            .scene_revision_fingerprint
+            .starts_with(SCENE_REVISION_FINGERPRINT_PREFIX)
+    {
+        "stale".to_string()
+    } else {
+        review.status
+    };
     Ok(spindle_core::models::PersistedDualPersonaReview {
         review_id: review.id,
         scene_id: review.scene_id,
         branch_id: review.branch_id,
         rounds_completed: review.rounds_completed as usize,
-        status: review.status,
+        status,
         review_rounds: stored_review_rounds_into_core(review.review_rounds)?,
     })
 }

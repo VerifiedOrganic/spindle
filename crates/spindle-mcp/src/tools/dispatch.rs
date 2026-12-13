@@ -83,6 +83,13 @@ impl ToolRouter {
             Ok(arguments) => arguments,
             Err(error) => return Ok(structured_error_result(&error)),
         };
+        if let Some(denial) = editorial_preview_denial(
+            self.current_profile().as_deref(),
+            name,
+            Some(&resolved_arguments),
+        ) {
+            return Ok(denial);
+        }
         let lock_started = Instant::now();
         let scope = match self
             .tool_serialization_scope(name, &resolved_arguments)
@@ -240,8 +247,31 @@ impl ToolRouter {
                     .await
             }
             "create_save_point" => {
-                self.invoke(arguments, |input| self.service.create_save_point(input))
-                    .await
+                self.invoke(arguments, |input: CreateSavePointRequest| async move {
+                    match input.checkpoint {
+                        Some(checkpoint) => {
+                            #[cfg(test)]
+                            crate::sqlite_integration_tests::checkpoint_summary_edit_on_request(
+                                &self.service,
+                                &input.save_point.project_id,
+                                &checkpoint,
+                            )
+                            .await?;
+                            self.service
+                                .create_standalone_checkpoint(input.save_point, checkpoint)
+                                .await
+                        }
+                        None => {
+                            let save_point =
+                                self.service.create_save_point(input.save_point).await?;
+                            Ok(CreateSavePointResponse {
+                                save_point,
+                                checkpoint_report: None,
+                            })
+                        }
+                    }
+                })
+                .await
             }
             "restore_save_point" => {
                 self.invoke(arguments, |input| self.service.restore_save_point(input))
@@ -1101,20 +1131,25 @@ impl ToolRouter {
         })
     }
 
-    pub(super) async fn invoke<I, O, F, Fut>(
+    // Keep service futures out of the dispatcher’s match arms. In a debug
+    // build their temporaries alone can take half the worker stack before
+    // an authoring step has entered its nested save and validation calls.
+    pub(super) fn invoke<I, O, F, Fut>(
         &self,
         arguments: Option<&rmcp::model::JsonObject>,
         f: F,
-    ) -> anyhow::Result<CallToolResult>
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = anyhow::Result<CallToolResult>>>>
     where
         I: DeserializeOwned + schemars::JsonSchema,
         O: Serialize,
         F: FnOnce(I) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<O>>,
     {
-        let input: I = parse_arguments(arguments)?;
-        let output = f(input).await?;
-        structured_result(&output)
+        Box::pin(async move {
+            let input: I = parse_arguments(arguments)?;
+            let output = f(input).await?;
+            structured_result(&output)
+        })
     }
 }
 

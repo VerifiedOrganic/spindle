@@ -1,5 +1,57 @@
 use super::*;
 
+fn authoring_status_details(
+    run_status: &str,
+    outcome: &spindle_harness::plan::ReconcileOutcome,
+) -> (String, Option<String>, String) {
+    if run_status == "paused" {
+        return ("paused".to_owned(), None, "paused".to_owned());
+    }
+    let next_action_str = outcome.next_action.to_string();
+    let mut blocked_reason = None;
+    let mut current_status = run_status.to_owned();
+
+    if outcome.has_errors() {
+        current_status = "blocked".to_string();
+        let err_msgs: Vec<String> = outcome
+            .findings
+            .iter()
+            .filter(|f| f.severity == spindle_harness::plan::FindingSeverity::Error)
+            .map(|f| f.message.clone())
+            .collect();
+        blocked_reason = Some(err_msgs.join("; "));
+    } else {
+        for ch in &outcome.state.chapters {
+            for sc in &ch.scenes {
+                if let Some(r) = &sc.blocked_reason {
+                    current_status = "blocked".to_string();
+                    blocked_reason = Some(format!(
+                        "Chapter {} scene {} blocked: {}",
+                        ch.chapter_number, sc.scene_order, r
+                    ));
+                }
+            }
+        }
+    }
+
+    if outcome.next_action == NextAction::Complete {
+        current_status = "completed".to_string();
+    }
+    if matches!(
+        outcome.next_action,
+        NextAction::AwaitCheckpointReview { .. } | NextAction::AwaitResearch { .. }
+    ) {
+        current_status = "blocked".to_string();
+        if matches!(outcome.next_action, NextAction::AwaitResearch { .. }) {
+            blocked_reason = Some("await_research".to_string());
+        } else {
+            blocked_reason = Some("await_checkpoint_review".to_string());
+        }
+    }
+
+    (current_status, blocked_reason, next_action_str)
+}
+
 impl ToolRouter {
     pub(super) async fn handle_authoring_status(
         &self,
@@ -16,8 +68,8 @@ impl ToolRouter {
                 .context("No active or latest authoring run found for project")?,
         };
 
-        let (run, chapters, scenes, checkpoints) = repo
-            .get_authoring_run(&run_id)
+        let (run, chapters, scenes, checkpoints, revision, plan_revisions) = repo
+            .get_authoring_run_with_plan_revisions(&run_id)
             .await?
             .with_context(|| format!("Authoring run {} not found", run_id))?;
 
@@ -26,56 +78,39 @@ impl ToolRouter {
         let snapshot = self.authoring_project_snapshot(&harness_state).await?;
         let outcome = reconcile_state(harness_state.clone(), &snapshot);
 
-        let next_action_str = outcome.next_action.to_string();
-        let mut blocked_reason = None;
-        let mut current_status = run.status.clone();
+        let (current_status, blocked_reason, next_action_str) =
+            authoring_status_details(&run.status, &outcome);
 
-        if outcome.has_errors() {
-            current_status = "blocked".to_string();
-            let err_msgs: Vec<String> = outcome
-                .findings
-                .iter()
-                .filter(|f| f.severity == spindle_harness::plan::FindingSeverity::Error)
-                .map(|f| f.message.clone())
-                .collect();
-            blocked_reason = Some(err_msgs.join("; "));
-        } else {
-            for ch in &harness_state.chapters {
-                for sc in &ch.scenes {
-                    if let Some(r) = &sc.blocked_reason {
-                        current_status = "blocked".to_string();
-                        blocked_reason = Some(format!(
-                            "Chapter {} scene {} blocked: {}",
-                            ch.chapter_number, sc.scene_order, r
-                        ));
-                    }
-                }
+        if run.status != "paused"
+            && (run.status != current_status
+                || serde_json::to_vec(&harness_state)? != serde_json::to_vec(&outcome.state)?)
+        {
+            let (updated_run, updated_ch, updated_sc, updated_cp) = map_harness_to_records(
+                &run_id,
+                &outcome.state,
+                &current_status,
+                Some(run.created_at),
+            );
+            if !repo
+                .try_save_authoring_run_handoff(
+                    updated_run,
+                    updated_ch,
+                    updated_sc,
+                    updated_cp,
+                    revision,
+                    plan_revisions,
+                )
+                .await?
+            {
+                return self
+                    .authoring_status_readonly(AuthoringStatusInput {
+                        project_id,
+                        run_id: Some(run_id),
+                    })
+                    .await?
+                    .context("authoring run disappeared while reconciling status");
             }
         }
-
-        if outcome.next_action == NextAction::Complete {
-            current_status = "completed".to_string();
-        }
-        if matches!(
-            outcome.next_action,
-            NextAction::AwaitCheckpointReview { .. } | NextAction::AwaitResearch { .. }
-        ) {
-            current_status = "blocked".to_string();
-            if matches!(outcome.next_action, NextAction::AwaitResearch { .. }) {
-                blocked_reason = Some("await_research".to_string());
-            } else {
-                blocked_reason = Some("await_checkpoint_review".to_string());
-            }
-        }
-
-        let (updated_run, updated_ch, updated_sc, updated_cp) = map_harness_to_records(
-            &run_id,
-            &outcome.state,
-            &current_status,
-            Some(run.created_at),
-        );
-        repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-            .await?;
 
         Self::assemble_authoring_status_output(
             repo,
@@ -119,46 +154,8 @@ impl ToolRouter {
         let harness_state = map_records_to_harness(&run, &chapters, &scenes, &checkpoints);
         let snapshot = self.authoring_project_snapshot(&harness_state).await?;
         let outcome = reconcile_state(harness_state.clone(), &snapshot);
-        let next_action_str = outcome.next_action.to_string();
-
-        let mut blocked_reason = None;
-        let mut current_status = run.status.clone();
-        if outcome.has_errors() {
-            current_status = "blocked".to_string();
-            let err_msgs: Vec<String> = outcome
-                .findings
-                .iter()
-                .filter(|f| f.severity == spindle_harness::plan::FindingSeverity::Error)
-                .map(|f| f.message.clone())
-                .collect();
-            blocked_reason = Some(err_msgs.join("; "));
-        } else {
-            for ch in &harness_state.chapters {
-                for sc in &ch.scenes {
-                    if let Some(r) = &sc.blocked_reason {
-                        current_status = "blocked".to_string();
-                        blocked_reason = Some(format!(
-                            "Chapter {} scene {} blocked: {}",
-                            ch.chapter_number, sc.scene_order, r
-                        ));
-                    }
-                }
-            }
-        }
-        if outcome.next_action == NextAction::Complete {
-            current_status = "completed".to_string();
-        }
-        if matches!(
-            outcome.next_action,
-            NextAction::AwaitCheckpointReview { .. } | NextAction::AwaitResearch { .. }
-        ) {
-            current_status = "blocked".to_string();
-            if matches!(outcome.next_action, NextAction::AwaitResearch { .. }) {
-                blocked_reason = Some("await_research".to_string());
-            } else {
-                blocked_reason = Some("await_checkpoint_review".to_string());
-            }
-        }
+        let (current_status, blocked_reason, next_action_str) =
+            authoring_status_details(&run.status, &outcome);
 
         Self::assemble_authoring_status_output(
             repo,
@@ -235,7 +232,7 @@ impl ToolRouter {
         }
 
         let status_state_path = authoring_state_path(repo.data_dir(), &run_id);
-        let status_artifacts_root = authoring_artifacts_root(&status_state_path, &outcome.state);
+        let status_artifacts = ArtifactStore::for_state(&status_state_path, &outcome.state);
         let mut cp_reports = Vec::new();
         for cp in &outcome.state.checkpoint_history {
             let cp_status_str = match cp.status {
@@ -249,12 +246,12 @@ impl ToolRouter {
             let reader_sim_engagement = cp
                 .report_artifact_path
                 .as_deref()
-                .map(|rel| read_reader_sim_engagement(&status_artifacts_root, rel))
+                .map(|rel| read_reader_sim_engagement(&status_artifacts, rel))
                 .unwrap_or_default();
             let (sampled_review_status, sampled_review_count) = cp
                 .report_artifact_path
                 .as_deref()
-                .and_then(|rel| read_checkpoint_sampled_review_summary(&status_artifacts_root, rel))
+                .and_then(|rel| read_checkpoint_sampled_review_summary(&status_artifacts, rel))
                 .unwrap_or((None, None));
             cp_reports.push(AuthoringStatusCheckpoint {
                 start_chapter: cp.start_chapter,

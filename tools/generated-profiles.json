@@ -283,7 +283,7 @@
     ]
   },
   {
-    "description": "Editorial and series release workflows.",
+    "description": "Editorial review, export, and bible lookup.",
     "name": "release",
     "tools": [
       "check_consistency",

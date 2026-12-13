@@ -1,4 +1,474 @@
 use super::*;
+use spindle_core::canon::{
+    AttributeNature, AttributeOperation, CANON_BACKFILL_MIGRATION_VERSION_V1, ClaimAssertion,
+    ClaimEntity, ClaimScalar, ClaimV1, RecordCanonPolicyOutputV1,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const FACT_REVISION_SEPARATOR: &str = ":canonical_fact:";
+
+type FactPosition = (i32, i32, i32);
+pub(super) type FactScenePositions = HashMap<String, FactPosition>;
+
+pub(super) fn fact_scene_positions_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<FactScenePositions> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, book_number, chapter_number, scene_order FROM scene WHERE project_id = ?1",
+    )?;
+    let rows = stmt.query_map([project_id], |row| {
+        Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn fact_position(fact: &CanonicalFact, positions: &FactScenePositions) -> FactPosition {
+    let order = fact
+        .source_scene_id
+        .as_ref()
+        .or(fact.scene_id.as_ref())
+        .and_then(|id| positions.get(id))
+        // A planned fact may later be bound to a scene in a different chapter.
+        // Binding supplies provenance but does not move its declared placement.
+        .filter(|(book, chapter, _)| (*book, *chapter) == (fact.book_number, fact.chapter_number))
+        .map_or(i32::MIN, |(_, _, order)| *order);
+    (fact.book_number, fact.chapter_number, order)
+}
+
+fn fact_rank<'a>(
+    fact: &'a CanonicalFact,
+    positions: &FactScenePositions,
+) -> (FactPosition, chrono::DateTime<chrono::Utc>, &'a str) {
+    // The immutable fact creation time orders revisions at the same scene.
+    (fact_position(fact, positions), fact.created_at, &fact.id)
+}
+
+fn fact_bounds(
+    fact: &CanonicalFact,
+    positions: &FactScenePositions,
+) -> (FactPosition, Option<FactPosition>) {
+    let bound = |placement: &StoredStoryPlacement| placement_key(&placement.clone().into_core());
+    let mut start = fact_position(fact, positions);
+    if let Some(earliest) = fact.valid_from.as_ref().map(bound) {
+        start = start.max(earliest);
+    }
+    (start, fact.valid_until.as_ref().map(bound))
+}
+
+fn fact_eligible_at(
+    fact: &CanonicalFact,
+    positions: &FactScenePositions,
+    at: &StoryPlacement,
+) -> bool {
+    let cursor = placement_key(at);
+    let (start, end) = fact_bounds(fact, positions);
+    cursor >= start && end.is_none_or(|end| cursor <= end)
+}
+
+pub(crate) fn is_unbounded_evolving_fact(fact: &CanonicalFact) -> bool {
+    fact.scope == "evolving" && fact.valid_from.is_none() && fact.valid_until.is_none()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FactProjection {
+    Effective,
+    CurrencyAudit,
+}
+
+pub(super) fn select_effective_facts(
+    facts: Vec<CanonicalFact>,
+    lineage: &[String],
+    positions: &FactScenePositions,
+    at: Option<&StoryPlacement>,
+) -> Vec<CanonicalFact> {
+    project_facts(facts, lineage, positions, at, FactProjection::Effective)
+}
+
+fn project_facts(
+    mut facts: Vec<CanonicalFact>,
+    lineage: &[String],
+    positions: &FactScenePositions,
+    at: Option<&StoryPlacement>,
+    projection: FactProjection,
+) -> Vec<CanonicalFact> {
+    let depth_by_branch: HashMap<_, _> = lineage
+        .iter()
+        .enumerate()
+        .map(|(depth, id)| (id.as_str(), depth))
+        .collect();
+    let compare_story_order = |a: &CanonicalFact, b: &CanonicalFact| {
+        fact_rank(a, positions).cmp(&fact_rank(b, positions))
+    };
+    facts.retain(|fact| {
+        fact.superseded_by.is_none()
+            && depth_by_branch.contains_key(fact.branch_id.as_str())
+            && at.is_none_or(|at| fact_eligible_at(fact, positions, at))
+    });
+    facts.sort_by(|a, b| {
+        depth_by_branch[a.branch_id.as_str()]
+            .cmp(&depth_by_branch[b.branch_id.as_str()])
+            .then_with(|| compare_story_order(b, a))
+    });
+
+    let mut keys = BTreeMap::new();
+    // The closest eligible branch owns each key. Its latest unbounded
+    // evolving row wins, alongside other assertions and explicit windows.
+    facts.retain(|fact| {
+        let (table, subject, predicate) = crate::format::canonical_fact_identity(
+            &fact.subject_table,
+            fact.subject_id.as_deref(),
+            &fact.predicate,
+            Some(&fact.project_id),
+        );
+        let key = (
+            table.to_owned(),
+            subject.map(str::to_owned),
+            predicate.to_owned(),
+        );
+        let (branch, latest_position, units) = keys
+            .entry(key)
+            .or_insert_with(|| (fact.branch_id.clone(), None, HashSet::new()));
+        if *branch != fact.branch_id {
+            return false;
+        }
+        if !is_unbounded_evolving_fact(fact) {
+            return true;
+        }
+        let position = fact_position(fact, positions);
+        match *latest_position {
+            None => {
+                *latest_position = Some(position);
+                units.insert(fact.unit.as_deref().map(str::to_ascii_lowercase));
+                true
+            }
+            Some(latest) => {
+                // Prices given in multiple denominations in the same scene
+                // express one amount. A later scene may change that amount.
+                projection == FactProjection::CurrencyAudit
+                    && latest == position
+                    && units.insert(fact.unit.as_deref().map(str::to_ascii_lowercase))
+            }
+        }
+    });
+    facts.sort_by(compare_story_order);
+    facts
+}
+
+fn load_unsuperseded_facts(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    lineage: &[String],
+) -> Result<Vec<CanonicalFact>> {
+    let sql = format!(
+        "SELECT {CANONICAL_FACT_COLUMNS} FROM canonical_fact
+         WHERE project_id = ?1 AND branch_id = ?2 AND superseded_by IS NULL"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut facts = Vec::new();
+    for branch in lineage {
+        let rows = stmt.query_map(rusqlite::params![project_id, branch], |row| {
+            CanonicalFact::try_from(row)
+        })?;
+        for row in rows {
+            facts.push(row?);
+        }
+    }
+    Ok(facts)
+}
+
+fn effective_facts_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    at: Option<&StoryPlacement>,
+    projection: FactProjection,
+) -> Result<Vec<CanonicalFact>> {
+    let lineage = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
+    let positions = fact_scene_positions_in_conn(conn, project_id)?;
+    let facts = load_unsuperseded_facts(conn, project_id, &lineage)?;
+    Ok(project_facts(facts, &lineage, &positions, at, projection))
+}
+
+// Story positions are discrete and use the full tuple ordering shared by
+// briefing cursors. The boundary after a window's inclusive end may belong
+// to the following chapter or book.
+fn next_fact_position((book, chapter, scene): FactPosition) -> Option<FactPosition> {
+    if let Some(scene) = scene.checked_add(1) {
+        return Some((book, chapter, scene));
+    }
+    if let Some(chapter) = chapter.checked_add(1) {
+        return Some((book, chapter, i32::MIN));
+    }
+    book.checked_add(1).map(|book| (book, i32::MIN, i32::MIN))
+}
+
+struct FactBoundary<'a> {
+    at: FactPosition,
+    depth: usize,
+    starts: Option<&'a CanonicalFact>,
+}
+
+fn effective_evolution_history<'a>(
+    facts: &'a [CanonicalFact],
+    lineage: &[String],
+    positions: &FactScenePositions,
+) -> Vec<&'a CanonicalFact> {
+    let depth: HashMap<_, _> = lineage
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let mut streams = HashMap::<_, Vec<FactBoundary<'_>>>::new();
+    for fact in facts {
+        let Some(&depth) = depth.get(fact.branch_id.as_str()) else {
+            continue;
+        };
+        let (start, end) = fact_bounds(fact, positions);
+        if end.is_some_and(|end| end < start) {
+            continue;
+        }
+        let key = crate::format::canonical_fact_identity(
+            &fact.subject_table,
+            fact.subject_id.as_deref(),
+            &fact.predicate,
+            Some(&fact.project_id),
+        );
+        let boundaries = streams.entry(key).or_default();
+        boundaries.push(FactBoundary {
+            at: start,
+            depth,
+            starts: Some(fact),
+        });
+        if let Some(at) = end.and_then(next_fact_position) {
+            boundaries.push(FactBoundary {
+                at,
+                depth,
+                starts: None,
+            });
+        }
+    }
+
+    let mut history = Vec::new();
+    for mut boundaries in streams.into_values() {
+        boundaries.sort_unstable_by_key(|boundary| boundary.at);
+        let mut active = BTreeMap::<usize, (usize, Option<&CanonicalFact>)>::new();
+        let mut reported = HashSet::new();
+        for changes in boundaries.chunk_by(|a, b| a.at == b.at) {
+            // Apply the whole boundary before choosing a winner. A finite
+            // window can expire exactly when the ancestor's next value starts.
+            for change in changes {
+                if let Some(fact) = change.starts {
+                    let (count, evolution) = active.entry(change.depth).or_default();
+                    *count += 1;
+                    if is_unbounded_evolving_fact(fact)
+                        && evolution.is_none_or(|prior| {
+                            fact_rank(fact, positions) > fact_rank(prior, positions)
+                        })
+                    {
+                        *evolution = Some(fact);
+                    }
+                } else {
+                    let (count, _) = active
+                        .get_mut(&change.depth)
+                        .expect("a fact's expiry follows its start");
+                    *count -= 1;
+                    if *count == 0 {
+                        active.remove(&change.depth);
+                    }
+                }
+            }
+
+            // All eligible assertions contribute branch coverage. Only the
+            // nearest branch can contribute an unbounded evolution at this cursor.
+            if let Some((_, (_, Some(fact)))) = active.first_key_value()
+                && reported.insert(fact.id.as_str())
+            {
+                history.push(*fact);
+            }
+        }
+    }
+    history.sort_unstable_by(|a, b| fact_rank(a, positions).cmp(&fact_rank(b, positions)));
+    history
+}
+
+impl CanonTransaction<'_> {
+    pub(crate) fn effective_facts_at(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        at: &StoryPlacement,
+    ) -> Result<Vec<CanonicalFact>> {
+        effective_facts_in_conn(
+            &self.tx,
+            project_id,
+            branch_id,
+            Some(at),
+            FactProjection::Effective,
+        )
+    }
+
+    pub(crate) fn create_canonical_fact_with_correction(
+        &self,
+        params: CreateCanonicalFactParams,
+        old: Option<&str>,
+    ) -> Result<CanonicalFact> {
+        let fact = self.create_canonical_fact(params)?;
+        if let Some(old) = old {
+            self.supersede_canonical_fact(&fact.branch_id, old, &fact.id)?;
+            return self.get_canonical_fact(&fact.id);
+        }
+        Ok(fact)
+    }
+
+    pub(crate) fn append_canonical_fact_mirror_claims(
+        &self,
+        fact: &CanonicalFact,
+        revision_id: &str,
+        placement: &StoryPlacement,
+        claims: &mut Vec<ClaimV1>,
+        source_keys: &mut Vec<(String, String)>,
+    ) -> Result<()> {
+        let fallback_subject = format!("project:{}", fact.project_id);
+        let subject_id = fact
+            .subject_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(&fallback_subject);
+        let mut push_snapshot =
+            |row: &CanonicalFact, subject: &str, at: &StoryPlacement| -> Result<()> {
+                let row_revision = format!("{revision_id}:{}", row.id);
+                claims.push(legacy_snapshot_claim(
+                    &fact.project_id,
+                    &fact.branch_id,
+                    &row_revision,
+                    row.scene_id.as_deref(),
+                    at,
+                    subject,
+                    format!("legacy.canonical_fact.{}", row.id),
+                    row,
+                    Some(0),
+                    claims.len(),
+                )?);
+                source_keys.push(("canonical_fact".to_owned(), row.id.clone()));
+                Ok(())
+            };
+        push_snapshot(fact, subject_id, placement)?;
+        if let Some(old_id) = &fact.supersedes_fact_id {
+            let old = self.get_canonical_fact(old_id)?;
+            if old.branch_id == fact.branch_id {
+                // The correction updates the original row's snapshot at its
+                // own story position, including a retcon asserted earlier.
+                let scene = old
+                    .scene_id
+                    .as_deref()
+                    .map(|id| self.get_scene(id))
+                    .transpose()?;
+                let at = StoryPlacement {
+                    book_number: old.book_number,
+                    chapter_number: old.chapter_number,
+                    scene_order: scene
+                        .filter(|scene| {
+                            (scene.book_number, scene.chapter_number)
+                                == (old.book_number, old.chapter_number)
+                        })
+                        .map(|scene| scene.scene_order),
+                    note: None,
+                };
+                push_snapshot(
+                    &old,
+                    old.subject_id.as_deref().unwrap_or(&fallback_subject),
+                    &at,
+                )?;
+            }
+        }
+
+        let scalar = if let Some(number) = fact.value_number.filter(|number| number.is_finite()) {
+            Some(ClaimScalar::Decimal {
+                value: number.to_string(),
+                unit: fact.unit.clone(),
+            })
+        } else if let Some(Value::Bool(value)) = &fact.value_json {
+            Some(ClaimScalar::Boolean { value: *value })
+        } else {
+            fact.value_text
+                .as_ref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|value| ClaimScalar::Text {
+                    value: value.clone(),
+                })
+        };
+        let nature = match fact.scope.as_str() {
+            "invariant" => AttributeNature::Invariant,
+            "evolving" => AttributeNature::Evolving,
+            "conditional" => AttributeNature::Conditional,
+            _ => AttributeNature::Unknown,
+        };
+        if let Some(value) = scalar {
+            let row_revision = format!("{revision_id}:{}", fact.id);
+            claims.push(legacy_claim(
+                &fact.project_id,
+                &fact.branch_id,
+                &row_revision,
+                fact.scene_id.as_deref(),
+                placement,
+                ClaimEntity::Resolved {
+                    id: subject_id.to_owned(),
+                },
+                ClaimAssertion::Attribute {
+                    operation: AttributeOperation::Set,
+                    key: fact.predicate.clone(),
+                    value,
+                    nature,
+                },
+                Some(0),
+                claims.len(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_canonical_fact_mirror_events(
+        &self,
+        output: &RecordCanonPolicyOutputV1,
+    ) -> Result<()> {
+        for event in output
+            .decisions
+            .iter()
+            .flat_map(|decision| &decision.events)
+        {
+            // Policy may add a supersession suffix to the revision. The
+            // original claim ID keeps the fact identity immediately before
+            // its claim index, even when the author's predicate contains a
+            // literal policy separator.
+            let Some(row_id) = event.source_claim_ids.iter().find_map(|claim| {
+                let (source, index) = claim.strip_prefix("legacy:")?.rsplit_once(':')?;
+                index.parse::<usize>().ok()?;
+                let (_, suffix) = source.rsplit_once(FACT_REVISION_SEPARATOR)?;
+                Some(format!("canonical_fact:{suffix}"))
+            }) else {
+                continue;
+            };
+            self.tx.execute(
+                "UPDATE canon_source_map
+                 SET event_ids = json_insert(event_ids, '$[#]', ?1)
+                 WHERE project_id = ?2 AND branch_id = ?3 AND source_table = 'canonical_fact'
+                   AND legacy_primary_key = ?4 AND migration_version = ?5
+                   AND NOT EXISTS (SELECT 1 FROM json_each(event_ids) WHERE value = ?1)",
+                rusqlite::params![
+                    event.event_id,
+                    event.project_id,
+                    event.branch_id,
+                    row_id,
+                    CANON_BACKFILL_MIGRATION_VERSION_V1,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) mod mining;
 
 impl Repository {
     // ── Canon deltas (ADR 0001 — canon mining & ratification) ────────────────
@@ -17,76 +487,17 @@ impl Repository {
         &self,
         params: StageCanonDeltaParams,
     ) -> Result<crate::sqlite::records::StoredCanonDelta> {
-        let StageCanonDeltaParams {
-            project_id,
-            branch_id,
-            scene_id,
-            authoring_run_id,
-            delta_class,
-            target_id,
-            payload,
-            evidence,
-            confidence,
-        } = params;
-
-        if !spindle_core::models::is_canon_delta_class(&delta_class) {
-            return Err(anyhow!(
-                "unknown canon delta class '{delta_class}' (not in CANON_DELTA_CLASSES)"
-            ));
-        }
-        if evidence.trim().is_empty() {
-            return Err(anyhow!(
-                "canon delta evidence is mandatory — a delta with no quotable evidence is not stageable"
-            ));
-        }
-        let evidence_chars = evidence.chars().count();
-        if evidence_chars > 300 {
-            return Err(anyhow!(
-                "canon delta evidence must be ≤300 chars (got {evidence_chars})"
-            ));
-        }
-        if !matches!(confidence.as_str(), "high" | "medium" | "low") {
-            return Err(anyhow!(
-                "canon delta confidence must be one of high|medium|low (got '{confidence}')"
-            ));
-        }
-
-        let payload_str =
-            serde_json::to_string(&payload).context("serializing canon delta payload")?;
-        let id = mint_id("canon_delta");
-        let id_lookup = id.clone();
         self.inner
             .pool
             .write(move |conn| {
-                let now = timestamp_to_micros(chrono::Utc::now());
-                conn.execute(
-                    "INSERT INTO canon_delta \
-                     (id, project_id, branch_id, scene_id, authoring_run_id, delta_class, \
-                      target_id, payload, evidence, confidence, status, decided_at, decided_by, \
-                      created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'staged', NULL, NULL, \
-                             ?11, ?12)",
-                    rusqlite::params![
-                        &id,
-                        &project_id,
-                        &branch_id,
-                        &scene_id,
-                        &authoring_run_id,
-                        &delta_class,
-                        &target_id,
-                        &payload_str,
-                        &evidence,
-                        &confidence,
-                        now,
-                        now,
-                    ],
-                )?;
-                Ok(())
+                let tx = conn.savepoint()?;
+                let result = mining::insert_delta(&tx, params, None);
+                if result.is_ok() {
+                    tx.commit()?;
+                }
+                Ok(result)
             })
-            .await?;
-        self.read_canon_delta(&id_lookup)
             .await?
-            .ok_or_else(|| anyhow!("canon_delta vanished after insert"))
     }
 
     /// Fetch one canon delta by id, or `None` if absent. Public read used by the
@@ -231,23 +642,16 @@ impl Repository {
             .ok_or_else(|| anyhow!("canon_delta '{id_lookup}' vanished after decide"))
     }
 
-    /// Supersede-on-remine (ADR 0001 D3): flip only this scene's `staged` canon
-    /// deltas to `superseded`. `applied`/`rejected`/already-`superseded` rows are
-    /// untouched — decisions are history. Returns the number of rows flipped.
+    /// Supersede the staged proposals for a scene on its project's active branch
+    /// (ADR 0001 D3). The source must be visible on that branch. Decisions are
+    /// retained as history. Returns the number of rows superseded.
     pub async fn supersede_scene_deltas(&self, scene_id: &str) -> Result<u64> {
-        let scene_id = scene_id.to_string();
-        self.inner
-            .pool
-            .write(move |conn| {
-                let now = timestamp_to_micros(chrono::Utc::now());
-                let affected = conn.execute(
-                    "UPDATE canon_delta SET status = 'superseded', updated_at = ?1 \
-                     WHERE scene_id = ?2 AND status = 'staged'",
-                    rusqlite::params![now, scene_id],
-                )?;
-                Ok(affected as u64)
-            })
-            .await
+        let scene = self.get_scene(scene_id).await?;
+        let scope = self
+            .capture_mining_scope(&scene.project_id, scene_id)
+            .await?;
+        let (count, _) = self.replace_pending_deltas(scope, Vec::new()).await?;
+        Ok(count as u64)
     }
 
     /// Active (not superseded) canonical facts on a branch whose value text,
@@ -555,195 +959,86 @@ impl Repository {
             .await
     }
 
-    /// Project-wide canonical facts (`subject_table = 'project'`) active on
-    /// a specific branch, filtered to those whose position is at-or-before
-    /// the supplied placement. Mirrors the SurrealDB reference of the same
-    /// name in 705b835^ (repository.rs:4813..4833). Used by
-    /// `get_scene_context` and `get_chapter_briefing` to surface global
-    /// constraints alongside subject-scoped ones.
+    /// Effective branch facts at a story cursor, including inherited values.
+    pub async fn effective_facts_at(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        at: &StoryPlacement,
+    ) -> Result<Vec<CanonicalFact>> {
+        self.read_effective_facts(project_id, branch_id, Some(at), FactProjection::Effective)
+            .await
+    }
+
+    async fn read_effective_facts(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        at: Option<&StoryPlacement>,
+        projection: FactProjection,
+    ) -> Result<Vec<CanonicalFact>> {
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        let at = at.cloned();
+        self.inner
+            .pool
+            .read(move |conn| {
+                let snapshot = conn.savepoint()?;
+                Ok(effective_facts_in_conn(
+                    &snapshot,
+                    &project_id,
+                    &branch_id,
+                    at.as_ref(),
+                    projection,
+                ))
+            })
+            .await?
+    }
+
+    /// Project-wide canonical facts effective at the requested position.
     pub async fn list_canonical_facts_for_project_wide(
         &self,
         project_id: &str,
         branch_id: &str,
-        placement: &spindle_core::models::StoryPlacement,
+        placement: &StoryPlacement,
     ) -> Result<Vec<CanonicalFact>> {
-        let project_id = project_id.to_string();
-        let branch_id = branch_id.to_string();
-        let book_number = placement.book_number;
-        let chapter_number = placement.chapter_number;
-        let scene_order = placement.scene_order.unwrap_or(0);
-        self.inner
-            .pool
-            .read(move |conn| {
-                let chain = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
-                let sql = format!(
-                    "SELECT {CANONICAL_FACT_COLUMNS} FROM canonical_fact \
-                     WHERE project_id = ?1 AND branch_id = ?2 \
-                       AND superseded_by IS NULL \
-                       AND subject_table = 'project' \
-                       AND book_number <= ?3 \
-                       AND (book_number < ?3 OR chapter_number <= ?4) \
-                     ORDER BY book_number, chapter_number"
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                let placement = spindle_core::models::StoryPlacement {
-                    book_number,
-                    chapter_number,
-                    scene_order: Some(scene_order),
-                    note: None,
-                };
-                let mut overridden = std::collections::HashSet::new();
-                let mut out = Vec::new();
-                for candidate_branch_id in &chain {
-                    let rows = stmt
-                        .query_map(
-                            rusqlite::params![
-                                &project_id,
-                                candidate_branch_id,
-                                book_number,
-                                chapter_number
-                            ],
-                            |r| CanonicalFact::try_from(r),
-                        )?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    let mut branch_keys = Vec::new();
-                    for row in rows {
-                        if !fact_at_or_before(&row, &placement) {
-                            continue;
-                        }
-                        let key = (
-                            row.subject_table.clone(),
-                            row.subject_id.clone().unwrap_or_default(),
-                            row.predicate.clone(),
-                        );
-                        if !overridden.contains(&key) {
-                            branch_keys.push(key);
-                            out.push(row);
-                        }
-                    }
-                    overridden.extend(branch_keys);
-                }
-                out.sort_by(|a, b| {
-                    (a.book_number, a.chapter_number, &a.created_at).cmp(&(
-                        b.book_number,
-                        b.chapter_number,
-                        &b.created_at,
-                    ))
-                });
-                Ok(out)
-            })
-            .await
+        Ok(self
+            .effective_facts_at(project_id, branch_id, placement)
+            .await?
+            .into_iter()
+            .filter(|fact| fact.subject_table.trim() == "project")
+            .collect())
     }
 
-    /// Canonical facts scoped to a list of subjects (per-table+id), active
-    /// on a branch and at-or-before the supplied placement. Mirrors the
-    /// SurrealDB reference (repository.rs:4748..4812 in 705b835^).
+    /// Canonical facts effective for the requested subjects at a story cursor.
+    /// The project-wide wrapper handles project subjects.
     pub async fn list_canonical_facts_for_subjects(
         &self,
         project_id: &str,
         branch_id: &str,
         subjects: &[spindle_core::subject::Subject],
-        placement: &spindle_core::models::StoryPlacement,
+        placement: &StoryPlacement,
     ) -> Result<Vec<CanonicalFact>> {
-        // Deduplicate (table, id) pairs and drop project-wide subjects, which
-        // are handled by the project-wide variant above.
-        let mut seen = std::collections::BTreeSet::new();
-        let mut pairs: Vec<(String, String)> = Vec::new();
-        for subject in subjects {
-            let Some(subject_id) = subject.id() else {
-                continue;
-            };
-            let table = subject.table().as_str().to_string();
-            let key = format!("{table}:{subject_id}");
-            if seen.insert(key) {
-                pairs.push((table, subject_id.to_string()));
-            }
-        }
+        let pairs: std::collections::HashSet<_> = subjects
+            .iter()
+            .filter_map(|subject| Some((subject.table().as_str(), subject.id()?)))
+            .collect();
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
-
-        let project_id = project_id.to_string();
-        let branch_id = branch_id.to_string();
-        let book_number = placement.book_number;
-        let chapter_number = placement.chapter_number;
-        let scene_order = placement.scene_order.unwrap_or(0);
-        self.inner
-            .pool
-            .read(move |conn| {
-                let chain = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
-                let mut subject_clauses = Vec::with_capacity(pairs.len());
-                for idx in 0..pairs.len() {
-                    let table_ph = 5 + idx * 2;
-                    let id_ph = table_ph + 1;
-                    subject_clauses.push(format!(
-                        "(subject_table = ?{table_ph} AND subject_id = ?{id_ph})"
-                    ));
-                }
-                let where_subjects = subject_clauses.join(" OR ");
-                let sql = format!(
-                    "SELECT {CANONICAL_FACT_COLUMNS} FROM canonical_fact \
-                     WHERE project_id = ?1 AND branch_id = ?2 \
-                       AND superseded_by IS NULL \
-                       AND book_number <= ?3 \
-                       AND (book_number < ?3 OR chapter_number <= ?4) \
-                       AND ({where_subjects}) \
-                     ORDER BY book_number, chapter_number"
-                );
-
-                let mut stmt = conn.prepare_cached(&sql)?;
-                let placement = spindle_core::models::StoryPlacement {
-                    book_number,
-                    chapter_number,
-                    scene_order: Some(scene_order),
-                    note: None,
-                };
-                let mut overridden = std::collections::HashSet::new();
-                let mut out = Vec::new();
-                for candidate_branch_id in &chain {
-                    let mut params: Vec<Box<dyn rusqlite::ToSql>> =
-                        Vec::with_capacity(4 + pairs.len() * 2);
-                    params.push(Box::new(project_id.clone()));
-                    params.push(Box::new(candidate_branch_id.clone()));
-                    params.push(Box::new(book_number));
-                    params.push(Box::new(chapter_number));
-                    for (table, subject_id) in &pairs {
-                        params.push(Box::new(table.clone()));
-                        params.push(Box::new(subject_id.clone()));
-                    }
-                    let param_refs: Vec<&dyn rusqlite::ToSql> =
-                        params.iter().map(|b| b.as_ref()).collect();
-
-                    let rows = stmt
-                        .query_map(&param_refs[..], |r| CanonicalFact::try_from(r))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    let mut branch_keys = Vec::new();
-                    for row in rows {
-                        if row.subject_table == "project" || !fact_at_or_before(&row, &placement) {
-                            continue;
-                        }
-                        let key = (
-                            row.subject_table.clone(),
-                            row.subject_id.clone().unwrap_or_default(),
-                            row.predicate.clone(),
-                        );
-                        if !overridden.contains(&key) {
-                            branch_keys.push(key);
-                            out.push(row);
-                        }
-                    }
-                    overridden.extend(branch_keys);
-                }
-                out.sort_by(|a, b| {
-                    (a.book_number, a.chapter_number, &a.created_at).cmp(&(
-                        b.book_number,
-                        b.chapter_number,
-                        &b.created_at,
-                    ))
-                });
-                Ok(out)
+        Ok(self
+            .effective_facts_at(project_id, branch_id, placement)
+            .await?
+            .into_iter()
+            .filter(|fact| {
+                let table = fact.subject_table.trim();
+                table != "project"
+                    && fact
+                        .subject_id
+                        .as_deref()
+                        .is_some_and(|id| pairs.contains(&(table, id.trim())))
             })
-            .await
+            .collect())
     }
 
     pub async fn list_canonical_facts_by_project(
@@ -755,58 +1050,107 @@ impl Repository {
             .await
     }
 
-    /// Active (non-superseded) canonical facts on a branch, ordered by
-    /// position. Filters out rows whose `superseded_by` points at a still-
-    /// valid newer fact, and inherits ancestor facts along `parent_branch_id`
-    /// unless overridden on a nearer branch by `(subject_table, subject_id, predicate)`.
+    /// Current canonical facts for a branch. The unbounded view keeps explicit
+    /// validity windows available to validators that check the whole story.
     pub async fn list_active_canonical_facts_by_project_and_branch(
         &self,
         project_id: &str,
         branch_id: &str,
     ) -> Result<Vec<CanonicalFact>> {
-        let project_id = project_id.to_string();
-        let branch_id = branch_id.to_string();
+        self.read_effective_facts(project_id, branch_id, None, FactProjection::Effective)
+            .await
+    }
+
+    /// The current projection and the distinct values that were authoritative
+    /// earlier on this branch. The latter are used by global invariant checks.
+    pub(crate) async fn canonical_facts_for_continuity(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+    ) -> Result<(Vec<CanonicalFact>, Vec<CanonicalFact>)> {
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
         self.inner
             .pool
             .read(move |conn| {
-                let chain = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
-                let sql = format!(
-                    "SELECT {CANONICAL_FACT_COLUMNS} FROM canonical_fact \
-                     WHERE project_id = ?1 AND branch_id = ?2 AND superseded_by IS NULL \
-                     ORDER BY book_number, chapter_number"
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                let mut overridden = std::collections::HashSet::new();
-                let mut out = Vec::new();
-                for candidate_branch_id in &chain {
-                    let rows = stmt
-                        .query_map(rusqlite::params![&project_id, candidate_branch_id], |r| {
-                            CanonicalFact::try_from(r)
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    let mut branch_keys = Vec::new();
-                    for row in rows {
-                        let key = (
-                            row.subject_table.clone(),
-                            row.subject_id.clone().unwrap_or_default(),
-                            row.predicate.clone(),
-                        );
-                        if !overridden.contains(&key) {
-                            branch_keys.push(key);
-                            out.push(row);
+                Ok((|| -> Result<_> {
+                    let snapshot = conn.savepoint()?;
+                    let lineage =
+                        resolve_branch_lineage_in_conn(&snapshot, Some(&project_id), &branch_id)?;
+                    let positions = fact_scene_positions_in_conn(&snapshot, &project_id)?;
+                    let facts = load_unsuperseded_facts(&snapshot, &project_id, &lineage)?;
+                    let history = effective_evolution_history(&facts, &lineage, &positions);
+                    let history = history.into_iter().cloned().collect();
+                    let current = select_effective_facts(facts, &lineage, &positions, None);
+                    Ok((current, history))
+                })())
+            })
+            .await?
+    }
+
+    /// Secret-link redaction follows the original fact ID. Envelope candidates
+    /// also respect the branch and the reader's story placement.
+    pub(crate) async fn linked_secrets_at(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        at: &StoryPlacement,
+        ids: HashSet<String>,
+    ) -> Result<(HashSet<String>, Vec<CanonicalFact>)> {
+        if ids.is_empty() {
+            return Ok((HashSet::new(), Vec::new()));
+        }
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        let at = at.clone();
+        self.inner
+            .pool
+            .read(move |conn| {
+                Ok((|| -> Result<_> {
+                    let snapshot = conn.savepoint()?;
+                    let lineage =
+                        resolve_branch_lineage_in_conn(&snapshot, Some(&project_id), &branch_id)?;
+                    let positions = fact_scene_positions_in_conn(&snapshot, &project_id)?;
+                    let sql = format!(
+                        "SELECT {CANONICAL_FACT_COLUMNS} FROM canonical_fact
+                     WHERE project_id = ?1 AND id = ?2"
+                    );
+                    let mut stmt = snapshot.prepare_cached(&sql)?;
+                    let mut withheld = HashSet::new();
+                    let mut eligible = Vec::new();
+                    for id in ids {
+                        let fact = stmt
+                            .query_row(rusqlite::params![&project_id, &id], |row| {
+                                CanonicalFact::try_from(row)
+                            })
+                            .optional_inner()?;
+                        let Some(fact) = fact.filter(|fact| lineage.contains(&fact.branch_id))
+                        else {
+                            withheld.insert(id);
+                            continue;
+                        };
+                        if !fact.secret {
+                            continue;
+                        }
+                        withheld.insert(id);
+                        if fact.superseded_by.is_none() && fact_eligible_at(&fact, &positions, &at)
+                        {
+                            eligible.push(fact);
                         }
                     }
-                    overridden.extend(branch_keys);
-                }
-                out.sort_by(|a, b| {
-                    (a.book_number, a.chapter_number, &a.created_at).cmp(&(
-                        b.book_number,
-                        b.chapter_number,
-                        &b.created_at,
-                    ))
-                });
-                Ok(out)
+                    eligible.sort_by(|a, b| a.id.cmp(&b.id));
+                    Ok((withheld, eligible))
+                })())
             })
+            .await?
+    }
+
+    pub(crate) async fn list_canonical_facts_for_currency_audit(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+    ) -> Result<Vec<CanonicalFact>> {
+        self.read_effective_facts(project_id, branch_id, None, FactProjection::CurrencyAudit)
             .await
     }
 
@@ -934,7 +1278,7 @@ impl Repository {
                 let character_id = character_id.clone();
                 let normalized_fact = normalized_fact.clone();
                 move |conn| {
-                    let tx = conn.transaction()?;
+                    let tx = conn.savepoint()?;
                     tx.execute(
                         "DELETE FROM knowledge_fact \
                          WHERE project_id = ?1 AND branch_id = ?2 AND character_id = ?3 \
@@ -1239,6 +1583,16 @@ impl Repository {
         input: &CreateFutureKnowledgeInput,
     ) -> Result<FutureKnowledge> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_future_knowledge_on_branch(&branch_id, input)
+            .await
+    }
+
+    pub(crate) async fn create_future_knowledge_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateFutureKnowledgeInput,
+    ) -> Result<FutureKnowledge> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("future_knowledge");
         let id_out = id.clone();
         let project_id = input.project_id.clone();

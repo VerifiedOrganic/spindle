@@ -69,12 +69,60 @@ The seven categories are `character_attribute`, `dead_character_acting`,
 `timeline_chronology_rewind`, `knowledge_leak_before_learned`,
 `world_rule_cost_violation`, `quantity_affordability`, and `secret_leak`.
 
+### Which scores are comparable
+
+The deterministic runner records `scorer_version`. The default
+`localized-v2` requires a matching scene or position and a compatible
+warning or error. It checks structured location fields and recognized
+detector message headers. In a chronology pair the second scene is the
+rewind. When the report includes a verdict, only `contradiction` qualifies.
+Multiple diagnostics for the same source span or an aliased detector
+finding can earn one credit between them.
+
+For held-out-2 attribute warnings without a canonical fact ID, the scorer
+checks the registered predicate and canonical value. When the actor ID is
+also absent, the source quote must attribute the reported observation to the
+planted subject. The quote fallback recognizes supported claims with modifiers
+and checks who owns the body part when the claim depends on ownership. It
+requires an asserted observation in the matched clause, so a conditional
+qualification or an indirect question cannot supply the observation. A
+leading containment phrase can place the action in a separate narrative frame.
+An attached landmark can locate the setting or the medium, so this construction
+requires typed evidence for claims within that frame. A coordinated clause
+can explicitly refer back to the frame and place a direct assertion outside
+it. The fallback recognizes a self-contained conditional aside when it can
+identify both an antecedent predicate and an internal consequence or question.
+Comma-delimited supplements can intervene, and unfamiliar constructions
+can still require typed evidence.
+
+Each manuscript report counts adverse quantity findings without a usable
+location in `unlocated_quantity_findings`. Held-out-2 also reports the
+corpus total and identifies each plant by manuscript, chapter, position
+within the chapter's plant list, and contradiction type.
+
+Use `--scorer legacy-v1` to reproduce historical results. Treat the earlier
+snapshots and the figures below as historical. The
+[paired rescore](results/continuity_localization_rescore.json) records
+both binary hashes, the two scorer versions and reasons for changed credit.
+Both `cd1a74d` and `e596c77` gave the following deterministic results.
+
+| Corpus | Historical | Localized |
+| --- | ---: | ---: |
+| Baseline | 28/28 | 26/28 |
+| Held-out | 54/56 | 38/56 |
+| Held-out-2 | 55/56 | 53/56 |
+| Held-out-3 | 26/56 | 22/56 |
+| Held-out-4 with the published exclusion | 29/55 | 22/55 |
+
+These changes measure the effect of scoring alone. For a detector comparison
+use the same scorer, corpus, exclusions and options on both binaries.
+
 ### Run the baseline
 
 ```sh
 cargo build -p spindle-mcp
 python3 evals/continuity_recall.py self-test
-python3 evals/continuity_recall.py --output evals/results/continuity_recall_baseline.json
+python3 evals/continuity_recall.py --output /tmp/continuity_recall_baseline.json
 ```
 
 The checked-in deterministic baseline is
@@ -109,9 +157,9 @@ detectors to test generalization. None of them is a release gate.
 
 ```sh
 python3 evals/continuity_recall.py held-out
-python3 evals/continuity_recall.py held-out --output evals/results/continuity_recall_held_out.json
+python3 evals/continuity_recall.py held-out --output /tmp/continuity_recall_held_out.json
 python3 evals/continuity_recall.py held-out-2
-python3 evals/continuity_recall.py held-out-2 --output evals/results/continuity_recall_held_out_2.json
+python3 evals/continuity_recall.py held-out-2 --output /tmp/continuity_recall_held_out_2.json
 python3 evals/continuity_recall.py held-out-3
 python3 evals/continuity_recall.py held-out-4
 ```

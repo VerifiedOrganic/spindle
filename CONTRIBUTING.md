@@ -15,7 +15,7 @@ Run every command from the repository root.
 ## Set up
 
 Install a current stable Rust toolchain with `rustfmt` and `clippy`, plus
-Python 3 and Node.js for the non-Rust checks.
+Python 3.10 or later and Node.js 24 or later for the non-Rust checks.
 
 ```bash
 rustup component add rustfmt clippy
@@ -72,7 +72,7 @@ request:
 cargo fmt --all -- --check
 cargo test --workspace -- --skip authoring_supervisor_integration_flow
 cargo build -p spindle-mcp
-python3 -m unittest discover -s tools -p 'test_*.py'
+python3 tools/run_test_suites.py
 python3 tools/profile_snapshot_probe.py
 python3 evals/anti_slop.py self-test
 python3 evals/anti_slop.py drift
@@ -82,7 +82,6 @@ python3 evals/plan_judge.py self-test
 python3 evals/continuity_recall.py self-test
 python3 evals/continuity_recall.py
 python3 evals/continuity_recall.py held-out
-node crates/spindle-mcp/tests/console_antislop_timeline.cjs
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 

@@ -1,0 +1,204 @@
+{
+  "schema_version": 1,
+  "mode": "deterministic",
+  "platform": "aarch64-apple-darwin",
+  "command": "python3 evals/continuity_recall.py [corpus] --binary BINARY --scorer VERSION --output REPORT",
+  "build": "cargo build --locked --workspace",
+  "build_flags": {
+    "CARGO_PROFILE_DEV_DEBUG": 0,
+    "CARGO_INCREMENTAL": 0
+  },
+  "scorers": [
+    "legacy-v1",
+    "localized-v2"
+  ],
+  "reason_codes": {
+    "missing_position": "A quantity finding has no scene or chapter locating it at the plant.",
+    "not_a_violation": "The finding explicitly reports that no violation context was detected.",
+    "location_mismatch": "The historical match was a keyword in a finding located at a different scene."
+  },
+  "runs": [
+    {
+      "commit": "cd1a74dc07b10b41f46d4543cef53d921f8eb8d1",
+      "binary_sha256": "073348137f2e3f4d8db1104149882fcdb3d8431f5478fa90a4cc99c453a671be",
+      "corpora": {
+        "baseline": {
+          "scored": 28,
+          "legacy-v1": 28,
+          "localized-v2": 26,
+          "unlocated_quantity_findings": 2,
+          "removed_credit": {
+            "missing_position": [
+              "ashfall.quantity_affordability.band_jump",
+              "veridian.quantity_affordability.band_jump"
+            ]
+          }
+        },
+        "held-out": {
+          "scored": 56,
+          "legacy-v1": 54,
+          "localized-v2": 38,
+          "unlocated_quantity_findings": 8,
+          "removed_credit": {
+            "missing_position": [
+              "cartographers_wake.quantity.brann",
+              "cartographers_wake.quantity.miro",
+              "cartographers_wake.quantity.orla",
+              "cartographers_wake.quantity.sela",
+              "saltwater_hymnal.quantity.anwen",
+              "saltwater_hymnal.quantity.cade",
+              "saltwater_hymnal.quantity.mor",
+              "saltwater_hymnal.quantity.rhys"
+            ],
+            "not_a_violation": [
+              "cartographers_wake.rule.1",
+              "cartographers_wake.rule.12",
+              "cartographers_wake.rule.5",
+              "cartographers_wake.rule.8",
+              "saltwater_hymnal.rule.1",
+              "saltwater_hymnal.rule.12",
+              "saltwater_hymnal.rule.5",
+              "saltwater_hymnal.rule.8"
+            ]
+          }
+        },
+        "held-out-2": {
+          "scored": 56,
+          "legacy-v1": 55,
+          "localized-v2": 53,
+          "unlocated_quantity_findings": 0,
+          "removed_credit": {
+            "location_mismatch": [
+              "salt_cartographer.ch13.2.knowledge_leak_before_learned",
+              "salt_cartographer.ch9.2.knowledge_leak_before_learned"
+            ]
+          }
+        },
+        "held-out-3": {
+          "scored": 56,
+          "legacy-v1": 26,
+          "localized-v2": 22,
+          "unlocated_quantity_findings": 0,
+          "removed_credit": {
+            "not_a_violation": [
+              "GM-WR-STAIR",
+              "SO-WR-FROST",
+              "SO-WR-IRON",
+              "SO-WR-NAME"
+            ]
+          }
+        },
+        "held-out-4": {
+          "scored": 55,
+          "legacy-v1": 29,
+          "localized-v2": 22,
+          "unlocated_quantity_findings": 2,
+          "removed_credit": {
+            "missing_position": [
+              "salt.quantity_affordability.band_jump",
+              "vesta.quantity_affordability.band_jump"
+            ],
+            "not_a_violation": [
+              "salt.world_rule_cost_violation.dry_lamp_ch4",
+              "salt.world_rule_cost_violation.empty_reservoir_ch7",
+              "salt.world_rule_cost_violation.three_days_ch14",
+              "vesta.world_rule_cost_violation.no_cartridge_ch10",
+              "vesta.world_rule_cost_violation.raw_ice_ch14"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "commit": "e596c7733e19788a9172570cb5a74979f9edd024",
+      "binary_sha256": "23848520f4a7e796c17392cf2350dd641b20eb41f8f4548f90a0c93844f6e946",
+      "corpora": {
+        "baseline": {
+          "scored": 28,
+          "legacy-v1": 28,
+          "localized-v2": 26,
+          "unlocated_quantity_findings": 2,
+          "removed_credit": {
+            "missing_position": [
+              "ashfall.quantity_affordability.band_jump",
+              "veridian.quantity_affordability.band_jump"
+            ]
+          }
+        },
+        "held-out": {
+          "scored": 56,
+          "legacy-v1": 54,
+          "localized-v2": 38,
+          "unlocated_quantity_findings": 8,
+          "removed_credit": {
+            "missing_position": [
+              "cartographers_wake.quantity.brann",
+              "cartographers_wake.quantity.miro",
+              "cartographers_wake.quantity.orla",
+              "cartographers_wake.quantity.sela",
+              "saltwater_hymnal.quantity.anwen",
+              "saltwater_hymnal.quantity.cade",
+              "saltwater_hymnal.quantity.mor",
+              "saltwater_hymnal.quantity.rhys"
+            ],
+            "not_a_violation": [
+              "cartographers_wake.rule.1",
+              "cartographers_wake.rule.12",
+              "cartographers_wake.rule.5",
+              "cartographers_wake.rule.8",
+              "saltwater_hymnal.rule.1",
+              "saltwater_hymnal.rule.12",
+              "saltwater_hymnal.rule.5",
+              "saltwater_hymnal.rule.8"
+            ]
+          }
+        },
+        "held-out-2": {
+          "scored": 56,
+          "legacy-v1": 55,
+          "localized-v2": 53,
+          "unlocated_quantity_findings": 0,
+          "removed_credit": {
+            "location_mismatch": [
+              "salt_cartographer.ch13.2.knowledge_leak_before_learned",
+              "salt_cartographer.ch9.2.knowledge_leak_before_learned"
+            ]
+          }
+        },
+        "held-out-3": {
+          "scored": 56,
+          "legacy-v1": 26,
+          "localized-v2": 22,
+          "unlocated_quantity_findings": 0,
+          "removed_credit": {
+            "not_a_violation": [
+              "GM-WR-STAIR",
+              "SO-WR-FROST",
+              "SO-WR-IRON",
+              "SO-WR-NAME"
+            ]
+          }
+        },
+        "held-out-4": {
+          "scored": 55,
+          "legacy-v1": 29,
+          "localized-v2": 22,
+          "unlocated_quantity_findings": 2,
+          "removed_credit": {
+            "missing_position": [
+              "salt.quantity_affordability.band_jump",
+              "vesta.quantity_affordability.band_jump"
+            ],
+            "not_a_violation": [
+              "salt.world_rule_cost_violation.dry_lamp_ch4",
+              "salt.world_rule_cost_violation.empty_reservoir_ch7",
+              "salt.world_rule_cost_violation.three_days_ch14",
+              "vesta.world_rule_cost_violation.no_cartridge_ch10",
+              "vesta.world_rule_cost_violation.raw_ice_ch14"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

@@ -257,6 +257,18 @@ fn build_plot_thread_snapshots(
 }
 
 fn resume_position(segments: &[ImportSegment]) -> (i32, i32, Option<i32>) {
+    resume_source_scene(segments)
+        .map(|segment| {
+            (
+                segment.book_number.unwrap_or(1) as i32,
+                segment.chapter_number.unwrap_or(1) as i32,
+                segment.scene_order.map(|value| value as i32 + 1),
+            )
+        })
+        .unwrap_or((1, 1, Some(1)))
+}
+
+pub(crate) fn resume_source_scene(segments: &[ImportSegment]) -> Option<&ImportSegment> {
     segments
         .iter()
         .filter(|segment| segment.segment_type == "scene")
@@ -268,14 +280,15 @@ fn resume_position(segments: &[ImportSegment]) -> (i32, i32, Option<i32>) {
                 segment.source_order,
             )
         })
-        .map(|segment| {
-            (
-                segment.book_number.unwrap_or(1) as i32,
-                segment.chapter_number.unwrap_or(1) as i32,
-                segment.scene_order.map(|value| value as i32 + 1),
-            )
-        })
-        .unwrap_or((1, 1, Some(1)))
+}
+
+pub(crate) fn resume_position_label(
+    book_number: i32,
+    chapter_number: i32,
+    scene_order: Option<i32>,
+) -> String {
+    let scene_order = scene_order.unwrap_or(0);
+    format!("Resume after book {book_number}, chapter {chapter_number}, scene {scene_order}")
 }
 
 fn build_resume_summary(
@@ -301,17 +314,13 @@ fn build_resume_summary(
         .unwrap_or_default();
 
     format!(
-        "Resume after book {}, chapter {}, scene {}{}. {} closes the imported manuscript with {} active plot thread(s).",
-        book_number,
-        chapter_number,
-        scene_order.unwrap_or(0),
-        location,
+        "{}{location}. {} closes the imported manuscript with {active_threads} active plot thread(s).",
+        resume_position_label(book_number, chapter_number, scene_order),
         if cast.is_empty() {
             "The cast".to_string()
         } else {
             cast.join(" and ")
         },
-        active_threads,
     )
 }
 

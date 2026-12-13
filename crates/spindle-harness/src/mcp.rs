@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use anyhow::{Context, Result};
 use rmcp::{
@@ -27,6 +29,7 @@ use crate::plan::{
     ChapterPlanSnapshot, ChapterSnapshot, PersistedScene, PlannedSceneSnapshot, ProjectSnapshot,
 };
 use crate::state::HarnessState;
+use spindle_core::models::AuthoringDraftPlan;
 
 #[derive(Debug, Clone)]
 pub enum TransportConfig {
@@ -39,16 +42,32 @@ pub enum TransportConfig {
     },
 }
 
-/// Why a client with model dispatch turned off refuses `test_agent`.
+/// Recovery guidance for a client with direct model dispatch turned off.
 pub const CLI_MODEL_STEP_UNAVAILABLE: &str = "this step needs a model call, which the standalone \
 spindle-harness CLI cannot make: spindle-mcp serves the operator-only test_agent tool only to its \
 own authoring supervisor. Draft, revise, and summarize through a supervisor run \
 (authoring_start_run, then authoring_execute_next); see the \"What the CLI can run\" section of \
 docs/spindle-harness-usage.md";
 
+type DraftWriteFuture = Pin<Box<dyn Future<Output = Result<SaveSceneDraftOutput>> + Send>>;
+type AuthoringDraftWriter =
+    dyn Fn(SaveSceneDraftInput, String, String) -> DraftWriteFuture + Send + Sync;
+
+type DraftBriefingFuture =
+    Pin<Box<dyn Future<Output = Result<(GetChapterBriefingOutput, AuthoringDraftPlan)>> + Send>>;
+type DraftBriefingReader = dyn Fn(GetChapterBriefingInput) -> DraftBriefingFuture + Send + Sync;
+
+struct AuthoringDraftContext {
+    plan: AuthoringDraftPlan,
+    briefing: Box<DraftBriefingReader>,
+}
+
 pub struct McpHarnessClient {
     client: RunningService<RoleClient, ()>,
     model_dispatch: bool,
+    authoring_draft_writer: Option<Box<AuthoringDraftWriter>>,
+    authoring_plan_revision: Option<i64>,
+    authoring_draft_context: Option<AuthoringDraftContext>,
 }
 
 /// Fail with [`CLI_MODEL_STEP_UNAVAILABLE`] when model dispatch is off.
@@ -104,18 +123,86 @@ impl McpHarnessClient {
         Ok(Self {
             client,
             model_dispatch: true,
+            authoring_draft_writer: None,
+            authoring_plan_revision: None,
+            authoring_draft_context: None,
         })
     }
 
-    /// Refuse `test_agent` calls from this client instead of sending them.
+    /// The in-process supervisor supplies a writer bound to its selected run.
+    pub fn with_authoring_draft_writer<W, F>(mut self, writer: W) -> Self
+    where
+        W: Fn(SaveSceneDraftInput, String, String) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<SaveSceneDraftOutput>> + Send + 'static,
+    {
+        self.authoring_draft_writer = Some(Box::new(move |input, revision, path| {
+            Box::pin(writer(input, revision, path))
+        }));
+        self
+    }
+
+    pub(crate) fn binds_authoring_drafts(&self) -> bool {
+        self.authoring_draft_writer.is_some()
+    }
+
+    /// Use the supervisor's plan snapshot for the draft's artifact identity.
+    pub fn with_authoring_plan_revision(mut self, revision: Option<i64>) -> Self {
+        self.authoring_plan_revision = revision;
+        self
+    }
+
+    pub(crate) fn authoring_plan_revision(&self) -> Option<i64> {
+        self.authoring_plan_revision
+    }
+
+    pub fn with_authoring_draft_plan<B, F>(mut self, plan: AuthoringDraftPlan, briefing: B) -> Self
+    where
+        B: Fn(GetChapterBriefingInput) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<(GetChapterBriefingOutput, AuthoringDraftPlan)>> + Send + 'static,
+    {
+        self.authoring_draft_context = Some(AuthoringDraftContext {
+            plan,
+            briefing: Box::new(move |input| Box::pin(briefing(input))),
+        });
+        self
+    }
+
+    pub(crate) fn authoring_draft_plan(&self) -> Option<&AuthoringDraftPlan> {
+        self.authoring_draft_context
+            .as_ref()
+            .map(|context| &context.plan)
+    }
+
+    pub(crate) async fn save_selected_draft(
+        &self,
+        input: SaveSceneDraftInput,
+        revision: Option<&str>,
+        artifact_path: &str,
+    ) -> Result<SaveSceneDraftOutput> {
+        match self.authoring_draft_writer.as_ref() {
+            Some(writer) => {
+                writer(
+                    input,
+                    revision
+                        .context("authoring draft has no manuscript revision")?
+                        .to_owned(),
+                    artifact_path.to_owned(),
+                )
+                .await
+            }
+            None => self.save_scene_draft(&input).await,
+        }
+    }
+
+    /// Refuse initial, continuation and revision calls before sending them.
     ///
     /// `spindle-mcp` denies the operator-only `test_agent` tool to every
     /// external client and serves it only to its own authoring supervisor,
     /// which connects with a server-issued internal token. The standalone
     /// CLI therefore turns dispatch off, so a model step fails with
     /// [`CLI_MODEL_STEP_UNAVAILABLE`] instead of `unknown tool: test_agent`.
-    /// Steps that make no model call (a draft whose package already exists,
-    /// the deterministic chapter-summary fallback) are unaffected.
+    /// Completed packages and deterministic summaries still work. Mine and
+    /// Replan use the server's own tool profile and routing rules.
     pub fn without_model_dispatch(mut self) -> Self {
         self.model_dispatch = false;
         self
@@ -194,6 +281,7 @@ impl McpHarnessClient {
                         PersistedScene {
                             scene_id: scene.id,
                             scene_order: scene.scene_order,
+                            ..Default::default()
                         },
                     )
                 })
@@ -238,9 +326,17 @@ impl McpHarnessClient {
 
                     let research_tags_matched = research_pack_tags_match(&research_tags, &pack);
 
+                    let (_, content_rating) =
+                        spindle_core::models::planned_scene_location_and_rating(
+                            scene.location_id.as_deref(),
+                            scene.content_rating.as_ref(),
+                            &scene.summary,
+                            &scene.purpose,
+                        );
                     planned_scenes.push(PlannedSceneSnapshot {
                         scene_order: scene.scene_order,
                         character_ids: scene.character_ids,
+                        content_rating,
                         research_required: scene.research_required,
                         research_tags: scene.research_tags,
                         explicit_query,
@@ -250,6 +346,7 @@ impl McpHarnessClient {
                 }
 
                 chapter_plan = Some(ChapterPlanSnapshot {
+                    plan_id: None,
                     synopsis: plan.synopsis,
                     pov_character_id: plan.pov_character_id,
                     scenes: planned_scenes,
@@ -262,6 +359,7 @@ impl McpHarnessClient {
                     chapter_id: resource.chapter_id,
                     scenes,
                     chapter_plan,
+                    draft_plan: None,
                 },
             );
         }
@@ -278,6 +376,14 @@ impl McpHarnessClient {
         &self,
         input: &GetChapterBriefingInput,
     ) -> Result<GetChapterBriefingOutput> {
+        if let Some(context) = &self.authoring_draft_context {
+            let (briefing, observed_plan) = (context.briefing)(input.clone()).await?;
+            anyhow::ensure!(
+                observed_plan == context.plan,
+                "authoring chapter plan changed while preparing the draft prompt"
+            );
+            return Ok(briefing);
+        }
         self.call_tool("get_chapter_briefing", input).await
     }
 
@@ -370,8 +476,14 @@ impl McpHarnessClient {
         self.call_tool("create_save_point", input).await
     }
 
+    pub(crate) async fn create_checkpoint_save_point(
+        &self,
+        request: &spindle_core::models::CreateSavePointRequest,
+    ) -> Result<spindle_core::models::CreateSavePointResponse> {
+        self.call_tool("create_save_point", request).await
+    }
+
     pub async fn test_agent(&self, input: &TestAgentInput) -> Result<TestAgentOutput> {
-        ensure_model_dispatch(self.model_dispatch)?;
         self.call_tool("test_agent", input).await
     }
 
@@ -405,6 +517,15 @@ impl McpHarnessClient {
         &self,
         rating: Option<ContentRating>,
     ) -> Result<DraftRouteBinding> {
+        self.resolve_draft_route_details(rating)
+            .await
+            .map(|(binding, _)| binding)
+    }
+
+    async fn resolve_draft_route_details(
+        &self,
+        rating: Option<ContentRating>,
+    ) -> Result<(DraftRouteBinding, ModelRouteSummary)> {
         let routes: Vec<ModelRouteSummary> = self
             .read_json_resource("bible://system/model-routes".to_string())
             .await?;
@@ -415,7 +536,36 @@ impl McpHarnessClient {
             .read_json_resource("bible://config/agents".to_string())
             .await?;
 
-        select_draft_route_binding(&routes, &routing, &agents, rating)
+        let (binding, route) =
+            select_route_binding_for("draft", &routes, &routing, &agents, rating)?;
+        Ok((binding, route.clone()))
+    }
+
+    pub(crate) async fn draft_dispatch_snapshot(
+        &self,
+        rating: &ContentRating,
+    ) -> Result<spindle_core::models::DraftDispatchSnapshot> {
+        self.read_json_resource(format!("bible://system/draft-dispatch/{}", rating.as_str()))
+            .await
+            .context("could not confirm the active draft dispatch configuration")
+    }
+
+    pub(crate) async fn resolve_revision_route(
+        &self,
+        rating: &ContentRating,
+    ) -> Result<(
+        DraftRouteBinding,
+        spindle_core::models::DraftDispatchSnapshot,
+    )> {
+        let (binding, route) = self
+            .resolve_draft_route_details(Some(rating.clone()))
+            .await?;
+        let snapshot = self.draft_dispatch_snapshot(rating).await?;
+        anyhow::ensure!(
+            snapshot.agent_id == binding.agent_id && snapshot.adapter_kind == route.adapter_kind,
+            "draft dispatch configuration changed during route resolution; retry the revision"
+        );
+        Ok((binding, snapshot))
     }
 
     pub async fn resolve_extraction_route(
@@ -448,6 +598,14 @@ impl McpHarnessClient {
         I: Serialize,
         O: DeserializeOwned,
     {
+        // Both the typed methods and direct callers enter here. Check before
+        // serializing a prompt or constructing a request, including on resume.
+        if matches!(
+            name,
+            "test_agent" | "continue_generation" | "revise_generation"
+        ) {
+            ensure_model_dispatch(self.model_dispatch)?;
+        }
         let result = self
             .client
             .peer()
@@ -477,13 +635,13 @@ impl McpHarnessClient {
     }
 }
 
-fn select_route_binding_for(
+fn select_route_binding_for<'a>(
     route_name: &str,
-    routes: &[ModelRouteSummary],
+    routes: &'a [ModelRouteSummary],
     routing: &AgentRoutingConfigOutput,
     agents: &ListAgentsOutput,
     rating: Option<ContentRating>,
-) -> Result<DraftRouteBinding> {
+) -> Result<(DraftRouteBinding, &'a ModelRouteSummary)> {
     let requested_rating = rating.map(|rating| rating.as_str().to_string());
     let matched_rule = requested_rating
         .as_deref()
@@ -549,21 +707,23 @@ fn select_route_binding_for(
             );
         }
     }
-    Ok(DraftRouteBinding {
+    let binding = DraftRouteBinding {
         route_name: route.route_name.clone(),
         agent_id: agent.id.clone(),
         rating: matched_rule.rating.clone().or(requested_rating),
         caller_should_send_brief: route.caller_should_send_brief,
-    })
+    };
+    Ok((binding, route))
 }
 
+#[cfg(test)]
 fn select_draft_route_binding(
     routes: &[ModelRouteSummary],
     routing: &AgentRoutingConfigOutput,
     agents: &ListAgentsOutput,
     rating: Option<ContentRating>,
 ) -> Result<DraftRouteBinding> {
-    select_route_binding_for("draft", routes, routing, agents, rating)
+    select_route_binding_for("draft", routes, routing, agents, rating).map(|(binding, _)| binding)
 }
 
 fn select_extraction_route_binding(
@@ -575,7 +735,7 @@ fn select_extraction_route_binding(
     let mut reasons = Vec::new();
     for candidate in ["extract", "mine", "draft"] {
         match select_route_binding_for(candidate, routes, routing, agents, rating.clone()) {
-            Ok(binding) => return Ok(binding),
+            Ok((binding, _)) => return Ok(binding),
             Err(err) => reasons.push(format!("{candidate}: {err}")),
         }
     }
@@ -703,6 +863,111 @@ fn research_pack_tags_match(
         .collect();
     spindle_core::research_match::research_tags_overlap(research_tags, &available)
 }
+
+#[cfg(test)]
+pub(crate) mod test_transport {
+    use super::McpHarnessClient;
+    use rmcp::{
+        ErrorData, RoleServer, ServerHandler, ServiceExt,
+        model::{
+            CallToolRequestParams, CallToolResult, Content, InitializeResult, ServerCapabilities,
+        },
+        service::RequestContext,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Recorder {
+        calls: Arc<Mutex<Vec<CallToolRequestParams>>>,
+        continuation: &'static str,
+        rejected_tool: Option<&'static str>,
+    }
+
+    impl Recorder {
+        pub(crate) fn with_continuation(output: &'static str) -> Self {
+            Self {
+                continuation: output,
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn rejecting(tool: &'static str) -> Self {
+            Self {
+                rejected_tool: Some(tool),
+                ..Self::default()
+            }
+        }
+
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.name.to_string())
+                .collect()
+        }
+
+        pub(crate) fn arguments(&self, index: usize) -> rmcp::model::JsonObject {
+            self.calls.lock().unwrap()[index].arguments.clone().unwrap()
+        }
+    }
+
+    impl ServerHandler for Recorder {
+        fn get_info(&self) -> InitializeResult {
+            InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> std::result::Result<CallToolResult, ErrorData> {
+            self.calls.lock().unwrap().push(request.clone());
+            if self.rejected_tool == Some(request.name.as_ref()) {
+                return Ok(CallToolResult::error(vec![Content::text(
+                    "Error: provider ended the completion before returning complete prose",
+                )]));
+            }
+            let output = match request.name.as_ref() {
+                "continue_generation" => {
+                    serde_json::json!({"output":self.continuation,"truncated":false})
+                }
+                "mine_scene_canon" => {
+                    serde_json::json!({"discarded_count":0,"superseded_count":0,"status":"staged"})
+                }
+                "replan_chapter" => {
+                    serde_json::json!({"discarded_count":0,"superseded_count":0,"status":"no_targets"})
+                }
+                _ => serde_json::json!({"ok":true}),
+            };
+            Ok(CallToolResult::structured(output))
+        }
+    }
+
+    pub(crate) async fn client(recorder: &Recorder) -> McpHarnessClient {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server = recorder.clone();
+        tokio::spawn(async move {
+            server
+                .serve(server_io)
+                .await
+                .unwrap()
+                .waiting()
+                .await
+                .unwrap();
+        });
+        McpHarnessClient {
+            client: ().serve(client_io).await.unwrap(),
+            model_dispatch: true,
+            authoring_draft_writer: None,
+            authoring_plan_revision: None,
+            authoring_draft_context: None,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use tests::drafts::DraftFixture;
 
 #[cfg(test)]
 mod tests {
@@ -1075,4 +1340,42 @@ mod tests {
         assert!(!lowered.contains("not cleared for rating"));
         assert!(!lowered.contains("no model route resolves for `draft`"));
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cli_dispatch_guard_blocks_continuation_before_transport() {
+        let recorder = test_transport::Recorder::with_continuation(" and the bell rang");
+        let client = test_transport::client(&recorder).await;
+        let continuation: ContinueGenerationInput = serde_json::from_value(serde_json::json!({
+            "route": "draft",
+            "rating": "general",
+            "original_prompt": "Write a sentence",
+            "prior_output": "She counted the steps"
+        }))
+        .unwrap();
+
+        assert_eq!(
+            client
+                .continue_generation(&continuation)
+                .await
+                .unwrap()
+                .output,
+            " and the bell rang"
+        );
+        let client = client.without_model_dispatch();
+        let blocked = client.continue_generation(&continuation).await;
+        assert_eq!(
+            recorder.calls(),
+            ["continue_generation"],
+            "the CLI-mode client started a second model dispatch"
+        );
+        assert_eq!(
+            blocked
+                .expect_err("CLI-mode continuation should be refused")
+                .to_string(),
+            CLI_MODEL_STEP_UNAVAILABLE
+        );
+        client.client.cancel().await.unwrap();
+    }
+
+    pub(crate) mod drafts;
 }

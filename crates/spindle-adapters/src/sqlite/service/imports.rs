@@ -17,7 +17,7 @@ impl SqliteSpindleService {
         use crate::sqlite::import::slicer::IngestSourcesOptions;
         use crate::sqlite::import::{analyze_structure, ingest_sources, sha256_hex};
         use crate::sqlite::import_service::{
-            default_import_data_dir, import_hydration_mode_name, import_pass_name, import_progress,
+            import_hydration_mode_name, import_pass_name, import_progress,
             import_session_status_name, import_session_summary, import_source_format_name,
         };
         use crate::sqlite::repository::CreateImportSessionParams;
@@ -31,7 +31,9 @@ impl SqliteSpindleService {
             anyhow::bail!("import requires at least one source path");
         }
 
-        let data_dir = default_import_data_dir();
+        // New copies must remain readable when the workspace is reopened from another cwd.
+        let data_dir = std::path::absolute(self.repository.data_dir().join("."))
+            .context("resolving the manuscript import workspace")?;
         let duplicate_strategy = input
             .duplicate_strategy
             .clone()
@@ -135,17 +137,17 @@ impl SqliteSpindleService {
     ) -> Result<spindle_core::models::ImportStatusOutput> {
         use crate::sqlite::import_service::{
             character_dossier_summaries_from_records, entity_consolidation_report_from_records,
-            entity_extraction_report_from_records, import_review_item_summary,
+            entity_extraction_report_with_receipts, import_review_item_summary,
             import_session_summary, narrative_dossier_summary_from_record,
             resume_snapshot_summary_from_record, structural_summary_from_records,
             world_dossier_summary_from_record,
         };
         use spindle_core::models::ImportStatusOutput;
 
-        let session = self
-            .repository
-            .get_import_session(&input.session_id)
-            .await?;
+        let state = self.repository.extraction_state(&input.session_id).await?;
+        let session = state.session;
+        let mentions = state.mentions;
+        let review_items = state.reviews;
         if session.project_id.as_deref() != Some(input.project_id.as_str()) {
             anyhow::bail!("import session does not belong to the requested project");
         }
@@ -158,10 +160,6 @@ impl SqliteSpindleService {
             .repository
             .list_import_segments(&input.session_id)
             .await?;
-        let mentions = self
-            .repository
-            .list_import_entity_mentions(&input.session_id)
-            .await?;
         let clusters = self
             .repository
             .list_import_entity_clusters(&input.session_id)
@@ -170,17 +168,27 @@ impl SqliteSpindleService {
             .repository
             .list_import_character_dossiers(&input.session_id)
             .await?;
-        let review_items = self
-            .repository
-            .list_import_review_items(&input.session_id)
-            .await?;
         let structure = (!source_documents.is_empty() || !segments.is_empty())
             .then(|| {
-                structural_summary_from_records(&source_documents, &segments, review_items.len())
+                let mut structure = structural_summary_from_records(
+                    &source_documents,
+                    &segments,
+                    review_items.len(),
+                )?;
+                structure.chapters = super::import_hydration::effective_structure(
+                    &structure.chapters,
+                    &review_items,
+                )?;
+                Ok::<_, anyhow::Error>(structure)
             })
             .transpose()?;
-        let entity_extraction = (!mentions.is_empty())
-            .then(|| entity_extraction_report_from_records(&mentions, &review_items));
+        let mut summary = import_session_summary(&session)?;
+        if session.active_pass == "entity_extraction" {
+            summary.progress.processed_segments = state.completed.len();
+        }
+        let entity_extraction = (!state.completed.is_empty() || !mentions.is_empty()).then(|| {
+            entity_extraction_report_with_receipts(&mentions, &review_items, state.completed)
+        });
         let entity_consolidation = (!clusters.is_empty())
             .then(|| entity_consolidation_report_from_records(&clusters, &review_items));
         let characters = character_dossier_summaries_from_records(&character_dossiers)?;
@@ -204,7 +212,7 @@ impl SqliteSpindleService {
             .transpose()?;
 
         Ok(ImportStatusOutput {
-            session: import_session_summary(&session)?,
+            session: summary,
             structure,
             entity_extraction,
             entity_consolidation,
@@ -216,11 +224,9 @@ impl SqliteSpindleService {
                 .into_iter()
                 .map(import_review_item_summary)
                 .collect::<Result<Vec<_>>>()?,
-            hydration_report: session
-                .hydration_report
-                .clone()
-                .map(serde_json::from_value)
-                .transpose()?,
+            hydration_report: super::import_hydration::published_hydration_report(
+                session.hydration_report.as_ref(),
+            )?,
         })
     }
 
@@ -232,17 +238,17 @@ impl SqliteSpindleService {
         use crate::sqlite::import::extract::extract_entity_candidates;
         use crate::sqlite::import::prompts::{ImportExtractPrompt, build_entity_extraction_prompt};
         use crate::sqlite::import_service::{
-            entity_extraction_report_from_records, import_entity_kind_name, import_pass_name,
-            import_progress, import_review_item_kind_name, import_review_item_summary,
-            import_review_severity_name, import_review_status_name, import_session_status_name,
-            load_segment_text, structural_summary_from_records,
+            entity_extraction_report_with_receipts, import_entity_kind_name, import_pass_name,
+            import_review_item_kind_name, import_review_item_summary, import_review_severity_name,
+            import_review_status_name, structural_summary_from_records,
         };
         use crate::sqlite::repository::{
-            CreateImportEntityMentionParams, CreateImportReviewItemParams,
+            CreateImportEntityMentionParams, CreateImportReviewItemParams, ImportSegmentKey,
+            SegmentOutput,
         };
         use spindle_core::models::{
             ImportCorrectionPayload, ImportExtractEntitiesOutput, ImportPassName,
-            ImportReviewItemKind, ImportReviewSeverity, ImportReviewStatus, ImportSessionStatus,
+            ImportReviewItemKind, ImportReviewSeverity, ImportReviewStatus,
         };
         use std::collections::BTreeSet;
 
@@ -254,6 +260,7 @@ impl SqliteSpindleService {
             anyhow::bail!("import session does not belong to the requested project");
         }
 
+        let claim = self.repository.claim_extraction(&input.session_id).await?;
         let project = self.repository.get_project(&input.project_id).await?;
         let source_documents = self
             .repository
@@ -270,21 +277,11 @@ impl SqliteSpindleService {
             Some(input.segment_ids.iter().cloned().collect::<BTreeSet<_>>())
         };
 
-        let existing_mentions = self
-            .repository
-            .list_import_entity_mentions(&input.session_id)
-            .await?;
-        let mut completed_segment_ids = existing_mentions
-            .iter()
-            .map(|mention| mention.segment_id.clone())
-            .collect::<BTreeSet<_>>();
-        let mut review_items = self
-            .repository
-            .list_import_review_items(&input.session_id)
-            .await?;
-        let mut mentions = existing_mentions;
+        let state = self.repository.extraction_state(&input.session_id).await?;
+        let completed_segment_ids = state.completed.into_iter().collect::<BTreeSet<_>>();
+        let changed_segment_ids = state.changed.into_iter().collect::<BTreeSet<_>>();
         let mut processed_segments = 0usize;
-        let mut extraction_round = mentions.len() + 1;
+        let mut document_cache = None;
 
         for chapter in &structure.chapters {
             for scene in &chapter.scenes {
@@ -301,6 +298,10 @@ impl SqliteSpindleService {
                     break;
                 }
 
+                anyhow::ensure!(
+                    !changed_segment_ids.contains(&scene_segment_id),
+                    "segment {scene_segment_id} belongs to a different source revision. Restore the source or start a new import"
+                );
                 let segment_record = segments
                     .iter()
                     .find(|segment| segment.id == scene_segment_id)
@@ -309,18 +310,31 @@ impl SqliteSpindleService {
                     .iter()
                     .find(|document| document.id == segment_record.source_document_id)
                     .context("source document missing for scene extraction")?;
-                let segment_text = load_segment_text(source_document, segment_record)?;
-
+                let segment_text =
+                    checked_extraction_text(&mut document_cache, source_document, segment_record)?;
+                let key = ImportSegmentKey {
+                    project_id: input.project_id.clone(),
+                    session_id: input.session_id.clone(),
+                    segment_id: scene_segment_id,
+                    document_id: source_document.id.clone(),
+                    source_sha256: source_document.normalized_sha256.clone(),
+                    start: segment_record.start_offset,
+                    end: segment_record.end_offset,
+                };
+                let mut output = SegmentOutput {
+                    candidates: Vec::new(),
+                    warning: None,
+                };
                 let prompt = build_entity_extraction_prompt(&ImportExtractPrompt {
                     project_name: Some(&project.name),
                     chapter,
                     scene: Some(scene),
-                    text: &segment_text,
+                    text: segment_text,
                 });
                 match self
                     .repository
                     .model_router()
-                    .complete(&ModelRequest {
+                    .complete_for_acknowledgment(&ModelRequest {
                         route: "import_extract".to_string(),
                         prompt,
                         rating: None,
@@ -328,148 +342,75 @@ impl SqliteSpindleService {
                     })
                     .await
                 {
-                    Ok(_model_response) => {}
+                    Ok(()) => {}
                     // A provider safety refusal is deterministic for this
                     // segment+provider; retrying won't help and must not abort the
                     // whole import. Surface it as a Warning review item and fall
                     // through to the local (regex) extraction so the segment still
                     // yields what it can. Any other error still propagates.
-                    Err(err)
-                        if err
-                            .downcast_ref::<crate::ai::ContentPolicyRefusal>()
-                            .is_some() =>
-                    {
-                        let refusal = err
-                            .downcast_ref::<crate::ai::ContentPolicyRefusal>()
-                            .expect("matched above");
-                        let review = self
-                            .repository
-                            .create_import_review_item(CreateImportReviewItemParams {
-                                session_id: input.session_id.clone(),
-                                pass_name: import_pass_name(&ImportPassName::EntityExtraction),
-                                item_kind: import_review_item_kind_name(
-                                    &ImportReviewItemKind::Entity,
-                                ),
-                                severity: import_review_severity_name(
-                                    &ImportReviewSeverity::Warning,
-                                ),
-                                status: import_review_status_name(&ImportReviewStatus::Open),
-                                title: "Model refused entity extraction (content policy)"
-                                    .to_string(),
-                                description: format!(
-                                    "The import model ({}) refused this segment on content-policy grounds; local extraction still ran. Route import to an explicit-cleared agent (see `route_import_to_explicit`) to avoid this. Detail: {}",
-                                    refusal.endpoint, refusal.detail
-                                ),
-                                related_segment_ids: vec![segment_record.id.clone()],
-                                related_entity_ids: Vec::new(),
-                                confidence: None,
-                                proposed_correction: None,
-                                resolver_notes: None,
-                            })
-                            .await?;
-                        review_items.push(review);
-                    }
-                    Err(err) => return Err(err),
+                    Err(err) => match err.downcast::<crate::ai::ContentPolicyRefusal>() {
+                        Ok(refusal) => output.warning = Some(refusal),
+                        Err(err) => return Err(err),
+                    },
                 }
 
-                let candidates = extract_entity_candidates(&segment_text);
+                let candidates = extract_entity_candidates(segment_text);
                 for candidate in candidates {
-                    let mention = self
-                        .repository
-                        .create_import_entity_mention(CreateImportEntityMentionParams {
+                    let mention = CreateImportEntityMentionParams {
+                        session_id: input.session_id.clone(),
+                        segment_id: segment_record.id.clone(),
+                        entity_kind: import_entity_kind_name(&candidate.entity_kind),
+                        surface_form: candidate.surface_form.clone(),
+                        normalized_name: candidate.normalized_name.clone(),
+                        alias_hint: candidate.alias_hint.clone(),
+                        surrounding_text: candidate.surrounding_text.clone(),
+                        confidence: candidate.confidence,
+                        extraction_pass: format!("extract-{}", segment_record.source_order),
+                    };
+                    let review = if let Some(reason) = candidate.review_reason.as_ref() {
+                        Some(CreateImportReviewItemParams {
                             session_id: input.session_id.clone(),
-                            segment_id: segment_record.id.clone(),
-                            entity_kind: import_entity_kind_name(&candidate.entity_kind),
-                            surface_form: candidate.surface_form.clone(),
-                            normalized_name: candidate.normalized_name.clone(),
-                            alias_hint: candidate.alias_hint.clone(),
-                            surrounding_text: candidate.surrounding_text.clone(),
-                            confidence: candidate.confidence,
-                            extraction_pass: format!("extract-{}", extraction_round),
+                            pass_name: import_pass_name(&ImportPassName::EntityExtraction),
+                            item_kind: import_review_item_kind_name(&ImportReviewItemKind::Entity),
+                            severity: import_review_severity_name(
+                                &ImportReviewSeverity::RequiresReview,
+                            ),
+                            status: import_review_status_name(&ImportReviewStatus::Open),
+                            title: format!("Review extracted entity '{}'", candidate.surface_form),
+                            description: reason.clone(),
+                            related_segment_ids: vec![segment_record.id.clone()],
+                            related_entity_ids: Vec::new(),
+                            confidence: Some(candidate.confidence),
+                            proposed_correction: Some(serde_json::to_value(
+                                ImportCorrectionPayload::Entity {
+                                    entity_kind: candidate.entity_kind.clone(),
+                                    canonical_name: Some(candidate.surface_form.clone()),
+                                    merge_cluster_ids: Vec::new(),
+                                    split_aliases: candidate
+                                        .alias_hint
+                                        .clone()
+                                        .into_iter()
+                                        .collect(),
+                                },
+                            )?),
+                            resolver_notes: None,
                         })
-                        .await?;
-                    if let Some(reason) = candidate.review_reason.as_ref() {
-                        let review = self
-                            .repository
-                            .create_import_review_item(CreateImportReviewItemParams {
-                                session_id: input.session_id.clone(),
-                                pass_name: import_pass_name(&ImportPassName::EntityExtraction),
-                                item_kind: import_review_item_kind_name(
-                                    &ImportReviewItemKind::Entity,
-                                ),
-                                severity: import_review_severity_name(
-                                    &ImportReviewSeverity::RequiresReview,
-                                ),
-                                status: import_review_status_name(&ImportReviewStatus::Open),
-                                title: format!(
-                                    "Review extracted entity '{}'",
-                                    candidate.surface_form
-                                ),
-                                description: reason.clone(),
-                                related_segment_ids: vec![segment_record.id.clone()],
-                                related_entity_ids: vec![mention.id.clone()],
-                                confidence: Some(candidate.confidence),
-                                proposed_correction: Some(serde_json::to_value(
-                                    ImportCorrectionPayload::Entity {
-                                        entity_kind: candidate.entity_kind.clone(),
-                                        canonical_name: Some(candidate.surface_form.clone()),
-                                        merge_cluster_ids: Vec::new(),
-                                        split_aliases: candidate
-                                            .alias_hint
-                                            .clone()
-                                            .into_iter()
-                                            .collect(),
-                                    },
-                                )?),
-                                resolver_notes: None,
-                            })
-                            .await?;
-                        review_items.push(review);
-                    }
-                    mentions.push(mention);
+                    } else {
+                        None
+                    };
+                    output.candidates.push((mention, review));
                 }
-
-                completed_segment_ids.insert(scene_segment_id);
+                self.repository
+                    .finish_extraction_segment(claim.clone(), key, output)
+                    .await?;
                 processed_segments += 1;
-                extraction_round += 1;
             }
         }
 
-        let completed_segment_ids_vec = completed_segment_ids.into_iter().collect::<Vec<_>>();
-        let total_segments = segments
-            .iter()
-            .filter(|segment| segment.segment_type == "scene")
-            .count();
-        let progress = import_progress(
-            source_documents.len(),
-            source_documents.len(),
-            total_segments,
-            completed_segment_ids_vec.len(),
-            review_items.len(),
-            review_items
-                .iter()
-                .filter(|item| item.status == import_review_status_name(&ImportReviewStatus::Open))
-                .count(),
-        );
-        let session_status = if review_items
-            .iter()
-            .any(|item| item.status == import_review_status_name(&ImportReviewStatus::Open))
-        {
-            ImportSessionStatus::ReviewNeeded
-        } else {
-            ImportSessionStatus::Running
-        };
-        let _ = self
-            .repository
-            .update_import_session_state(
-                &input.session_id,
-                &import_pass_name(&ImportPassName::EntityExtraction),
-                serde_json::to_value(&progress)?,
-                &import_session_status_name(&session_status),
-            )
-            .await?;
-
-        let report = entity_extraction_report_from_records(&mentions, &review_items);
+        let state = self.repository.extraction_state(&input.session_id).await?;
+        let review_items = state.reviews;
+        let report =
+            entity_extraction_report_with_receipts(&state.mentions, &review_items, state.completed);
         Ok(ImportExtractEntitiesOutput {
             session_id: input.session_id,
             report,
@@ -505,22 +446,14 @@ impl SqliteSpindleService {
         };
         use std::collections::BTreeSet;
 
-        let session = self
-            .repository
-            .get_import_session(&input.session_id)
-            .await?;
-        if session.project_id.as_deref() != Some(input.project_id.as_str()) {
+        let state = self.repository.extraction_state(&input.session_id).await?;
+        if state.session.project_id.as_deref() != Some(input.project_id.as_str()) {
             anyhow::bail!("import session does not belong to the requested project");
         }
-
-        let mentions = self
-            .repository
-            .list_import_entity_mentions(&input.session_id)
-            .await?;
-        let mut review_items = self
-            .repository
-            .list_import_review_items(&input.session_id)
-            .await?;
+        // Consolidation cannot distinguish a partial legacy set from a
+        // complete one. Require receipts only for the mentions it will use.
+        let mentions = state.mentions;
+        let mut review_items = state.reviews;
         let entity_kind_filter = (!input.entity_kinds.is_empty()).then(|| {
             input
                 .entity_kinds
@@ -528,6 +461,19 @@ impl SqliteSpindleService {
                 .map(import_entity_kind_name)
                 .collect::<BTreeSet<_>>()
         });
+        for mention in &mentions {
+            if entity_kind_filter
+                .as_ref()
+                .is_some_and(|kinds| !kinds.contains(&mention.entity_kind))
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                state.completed.binary_search(&mention.segment_id).is_ok(),
+                "finish entity extraction for segment {} before consolidation",
+                mention.segment_id
+            );
+        }
         let clusters = consolidate_mentions(&mentions, entity_kind_filter.as_ref());
 
         for cluster in &clusters {
@@ -539,10 +485,9 @@ impl SqliteSpindleService {
                 })
                 .map(|mention| mention.surface_form.clone())
                 .collect::<Vec<_>>();
-            let _model_response = self
-                .repository
+            self.repository
                 .model_router()
-                .complete(&ModelRequest {
+                .complete_for_acknowledgment(&ModelRequest {
                     route: "import_synthesize".to_string(),
                     prompt: build_entity_consolidation_prompt(
                         parse_import_entity_kind(&cluster.entity_kind),
@@ -724,10 +669,9 @@ impl SqliteSpindleService {
             .iter()
             .flat_map(|dossier| dossier.review_notes.clone())
             .collect::<Vec<_>>();
-        let _model_response = self
-            .repository
+        self.repository
             .model_router()
-            .complete(&ModelRequest {
+            .complete_for_acknowledgment(&ModelRequest {
                 route: "import_synthesize".to_string(),
                 prompt: build_character_analysis_prompt(&character_names, &character_notes),
                 rating: None,
@@ -908,10 +852,9 @@ impl SqliteSpindleService {
             "extract world rules, institutions, terms, and system signals".to_string(),
             "preserve low-confidence inferences as reviewable outputs".to_string(),
         ];
-        let _model_response = self
-            .repository
+        self.repository
             .model_router()
-            .complete(&ModelRequest {
+            .complete_for_acknowledgment(&ModelRequest {
                 route: "import_synthesize".to_string(),
                 prompt: build_world_extraction_prompt(&ImportSynthesizePrompt {
                     structure: &structure,
@@ -1086,10 +1029,9 @@ impl SqliteSpindleService {
                 .to_string(),
             "preserve low-confidence narrative reads as review items".to_string(),
         ];
-        let _model_response = self
-            .repository
+        self.repository
             .model_router()
-            .complete(&ModelRequest {
+            .complete_for_acknowledgment(&ModelRequest {
                 route: "import_synthesize".to_string(),
                 prompt: build_narrative_analysis_prompt(&ImportSynthesizePrompt {
                     structure: &structure,
@@ -1261,10 +1203,9 @@ impl SqliteSpindleService {
             "compute the explicit manuscript resume point".to_string(),
             "defer canonical knowledge facts until hydration".to_string(),
         ];
-        let _model_response = self
-            .repository
+        self.repository
             .model_router()
-            .complete(&ModelRequest {
+            .complete_for_acknowledgment(&ModelRequest {
                 route: "import_synthesize".to_string(),
                 prompt: build_final_state_prompt(&ImportSynthesizePrompt {
                     structure: &structure,
@@ -1386,94 +1327,176 @@ impl SqliteSpindleService {
         &self,
         input: spindle_core::models::ImportApplyReviewDecisionsInput,
     ) -> Result<spindle_core::models::ImportApplyReviewDecisionsOutput> {
+        self.repository
+            .pool()
+            .application_transaction(true, || self.apply_import_review_batch(input))
+            .await
+    }
+
+    async fn apply_import_review_batch(
+        &self,
+        input: spindle_core::models::ImportApplyReviewDecisionsInput,
+    ) -> Result<spindle_core::models::ImportApplyReviewDecisionsOutput> {
+        use super::import_hydration::is_structural_review;
         use crate::sqlite::import_service::{
             import_progress, import_review_item_summary, import_review_status_name,
-            import_session_status_name,
+            import_session_status_name, structural_summary_from_records,
         };
         use crate::sqlite::repository::ResolveImportReviewItemParams;
         use spindle_core::models::{
             ImportApplyReviewDecisionsOutput, ImportReviewStatus, ImportSessionProgress,
             ImportSessionStatus,
         };
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         let session = self
             .repository
             .get_import_session(&input.session_id)
             .await?;
-        if session.project_id.as_deref() != Some(input.project_id.as_str()) {
-            anyhow::bail!("import session does not belong to the requested project");
-        }
-
-        let review_items = self
+        anyhow::ensure!(
+            session.project_id.as_deref() == Some(input.project_id.as_str()),
+            "import session does not belong to the requested project"
+        );
+        let mut reviews = self
             .repository
             .list_import_review_items(&input.session_id)
             .await?;
-        let review_items_by_id = review_items
+        let offsets = reviews
             .iter()
-            .cloned()
-            .map(|item| (item.id.clone(), item))
+            .enumerate()
+            .map(|(offset, item)| (item.id.clone(), offset))
             .collect::<BTreeMap<_, _>>();
-
-        let mut updated_review_items = Vec::new();
+        let applied = import_review_status_name(&ImportReviewStatus::Applied);
+        let mut seen = BTreeSet::new();
+        let mut updates = Vec::new();
+        let mut validate_structure = false;
         for decision in input.decisions {
-            let review_item = review_items_by_id
-                .get(&decision.review_item_id)
-                .with_context(|| format!("review item not found: {}", decision.review_item_id))?;
-            if review_item.session_id != input.session_id {
-                anyhow::bail!("review item does not belong to the requested import session");
-            }
-            let updated = self
-                .repository
-                .resolve_import_review_item(
-                    &review_item.id,
-                    ResolveImportReviewItemParams {
-                        status: import_review_status_name(&decision.resolution),
-                        proposed_correction: decision
-                            .correction
-                            .as_ref()
-                            .map(serde_json::to_value)
-                            .transpose()?
-                            .or_else(|| review_item.proposed_correction.clone()),
-                        resolver_notes: decision.resolver_notes.clone(),
-                    },
+            let &offset = offsets.get(&decision.review_item_id).with_context(|| {
+                format!(
+                    "review item not found in this session: {}",
+                    decision.review_item_id
                 )
+            })?;
+            anyhow::ensure!(
+                seen.insert(offset),
+                "multiple decisions for review item {}",
+                decision.review_item_id
+            );
+
+            let current = &mut reviews[offset];
+            let mut next = current.clone();
+            next.status = import_review_status_name(&decision.resolution);
+            if let Some(correction) = decision.correction {
+                next.proposed_correction = Some(serde_json::to_value(correction)?);
+            }
+            next.resolver_notes = decision.resolver_notes;
+            let next_is_structural = is_structural_review(&next);
+            // A published historical disposition can replay without accepting
+            // placement for the first time.
+            let published_legacy_replay = session.hydration_report.is_some()
+                && current.status == applied
+                && !current.structural_placement_accepted
+                && current.proposed_correction == next.proposed_correction;
+            next.structural_placement_accepted =
+                next_is_structural && next.status == applied && !published_legacy_replay;
+            let placement_changed = current.structural_placement_accepted
+                != next.structural_placement_accepted
+                || (next.structural_placement_accepted
+                    && current.proposed_correction != next.proposed_correction);
+            if placement_changed {
+                anyhow::ensure!(
+                    session.hydration_report.is_none(),
+                    "structural corrections are stale after hydration has applied; start a new import for placement changes"
+                );
+                validate_structure = true;
+            }
+            // Extraction distinguishes untouched Open rows from explicit review
+            // decisions by their update timestamp, even when the values match.
+            let structural = is_structural_review(current) || next_is_structural;
+            let changed = !structural
+                || placement_changed
+                || current.status != next.status
+                || current.proposed_correction != next.proposed_correction
+                || current.resolver_notes != next.resolver_notes;
+            *current = next;
+            updates.push((offset, changed));
+        }
+
+        let placement_target = if validate_structure || input.placement_target.is_some() {
+            self.resolve_review_placement_target(&session, input.placement_target.as_ref())
+                .await?
+        } else {
+            None
+        };
+        if validate_structure
+            || (input.placement_target.is_some() && session.hydration_report.is_none())
+        {
+            let segments = self
+                .repository
+                .list_import_segments(&input.session_id)
                 .await?;
+            let source = structural_summary_from_records(&[], &segments, 0)?;
+            self.validate_import_placement(placement_target.as_ref(), &source.chapters, &reviews)
+                .await?;
+        }
+
+        // Validate the combined effective decisions before any resolution write,
+        // so a two-scene swap can be accepted in one atomic batch.
+        let mut updated_review_items = Vec::with_capacity(updates.len());
+        let mut wrote_review = false;
+        for (offset, changed) in updates {
+            let review = &reviews[offset];
+            let updated = if changed {
+                wrote_review = true;
+                self.repository
+                    .resolve_import_review_item_with_placement(
+                        &review.id,
+                        ResolveImportReviewItemParams {
+                            status: review.status.clone(),
+                            proposed_correction: review.proposed_correction.clone(),
+                            resolver_notes: review.resolver_notes.clone(),
+                        },
+                        review.structural_placement_accepted,
+                    )
+                    .await?
+            } else {
+                review.clone()
+            };
             updated_review_items.push(import_review_item_summary(updated)?);
         }
 
-        let remaining_open_items = self
-            .repository
-            .list_import_review_items(&input.session_id)
-            .await?
-            .into_iter()
+        let remaining_open_items = reviews
+            .iter()
             .filter(|item| item.status == import_review_status_name(&ImportReviewStatus::Open))
             .count();
-        let next_status = if remaining_open_items == 0 {
-            ImportSessionStatus::ReadyToHydrate
-        } else {
-            ImportSessionStatus::ReviewNeeded
-        };
-        let existing_progress =
-            serde_json::from_value::<ImportSessionProgress>(session.progress.clone())
-                .unwrap_or_else(|_| import_progress(0, 0, 0, 0, 0, 0));
-        let updated_progress = import_progress(
-            existing_progress.total_documents,
-            existing_progress.processed_documents,
-            existing_progress.total_segments,
-            existing_progress.processed_segments,
-            existing_progress.total_review_items,
-            remaining_open_items,
-        );
-        let _ = self
-            .repository
-            .update_import_session_state(
-                &input.session_id,
-                &session.active_pass,
-                serde_json::to_value(updated_progress)?,
-                &import_session_status_name(&next_status),
-            )
-            .await?;
+        if wrote_review || (seen.is_empty() && session.hydration_report.is_none()) {
+            let next_status = if session.hydration_report.is_some() {
+                session.session_status
+            } else if remaining_open_items == 0 {
+                import_session_status_name(&ImportSessionStatus::ReadyToHydrate)
+            } else {
+                import_session_status_name(&ImportSessionStatus::ReviewNeeded)
+            };
+            let existing_progress =
+                serde_json::from_value::<ImportSessionProgress>(session.progress)
+                    .unwrap_or_else(|_| import_progress(0, 0, 0, 0, 0, 0));
+            let updated_progress = import_progress(
+                existing_progress.total_documents,
+                existing_progress.processed_documents,
+                existing_progress.total_segments,
+                existing_progress.processed_segments,
+                reviews.len(),
+                remaining_open_items,
+            );
+            self.repository
+                .update_import_session_state(
+                    &input.session_id,
+                    &session.active_pass,
+                    serde_json::to_value(updated_progress)?,
+                    &next_status,
+                )
+                .await?;
+        }
 
         Ok(ImportApplyReviewDecisionsOutput {
             session_id: input.session_id,
@@ -1481,4 +1504,29 @@ impl SqliteSpindleService {
             remaining_open_items,
         })
     }
+}
+
+/// Verify the same normalized bytes the slicer used, once per source in a
+/// sequential batch. A changed file must not inherit an old completion key.
+fn checked_extraction_text<'a>(
+    cache: &'a mut Option<(String, String)>,
+    document: &crate::sqlite::records::ImportSourceDocument,
+    segment: &crate::sqlite::records::ImportSegment,
+) -> Result<&'a str> {
+    if cache.as_ref().is_none_or(|(id, _)| id != &document.id) {
+        let source = std::fs::read_to_string(&document.normalized_text_ref)
+            .context("reading normalized import source")?;
+        anyhow::ensure!(
+            crate::sqlite::import::sha256_hex(source.as_bytes()) == document.normalized_sha256,
+            "normalized source digest changed for {}. Restore the original source or import separately",
+            document.id
+        );
+        *cache = Some((document.id.clone(), source));
+    }
+    let start = usize::try_from(segment.start_offset)?;
+    let end = usize::try_from(segment.end_offset)?;
+    cache
+        .as_ref()
+        .and_then(|(_, text)| text.get(start..end))
+        .context("invalid extraction segment offsets")
 }

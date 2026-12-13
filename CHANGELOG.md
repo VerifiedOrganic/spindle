@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.4.5 — 2026-12-12
+
+### Before upgrading
+
+Stop all writers and back up the workspace, database, and matching files together.
+Opening the workspace applies migrations through V0075. Keep the previous
+binaries with that backup. See [Upgrade and recovery](docs/upgrade-and-recovery.md)
+for rehearsal, interrupted writes, and rollback. Review any canon links already
+missing from older workspaces against your backups.
+
+### Manuscripts and imports
+
+- Keep other branches intact during restore, preserve text that looks like
+  encoded data, and check a version belongs to the scene being restored.
+  Save the previous prose when merging over a scene. A failed promotion
+  leaves the destination unchanged. A direct merge can still apply clean
+  changes and report the conflicts that remain.
+- Keep imports on the selected branch, track unfinished scene segments, and
+  apply accepted placement corrections. Use the same `operation_key` and
+  options to retry a keyed import into a new project.
+- EPUB preflight identifies missing planned scenes and blocks publication
+  within the affected range. Markdown previews and JSON backups remain available.
+
+### Drafts and model calls
+
+- Keep recovery files separate across runs and books. Redrafting keeps the
+  current prose until the replacement saves. Echo `handoff_id` whenever the
+  new host draft request supplies one. Interrupted revisions and checkpoints
+  can resume from their saved work.
+- Require the cleared draft route for Explicit revisions in hybrid mode.
+  Preserve deliberate repetition at continuation boundaries, flag incomplete
+  drafts, and attribute linked calls to the saved scene.
+- Preserve newer planning settings across concurrent requests and account
+  for sent requests even when the response is lost. Session caps remain opt-in.
+
+### Continuity and tools
+
+- Check conflicting project facts, order evolving facts by story position,
+  and keep inherited proposals, reader questions, and voice samples aligned
+  with the selected branch and revision.
+- Improve continuity warnings for knowledge, secrets, quantities, and time.
+  These checks cover specific patterns and still need human review.
+- Prevent delayed console responses from directing a decision to a different
+  project. Respect Bible search filters, handle Unicode research titles,
+  and align tool descriptions and schemas with the selected profile.
+
 ## 0.4.4 — 2026-12-08
 
 ### Fixed

@@ -1,6 +1,4 @@
 use super::*;
-use crate::sqlite::repository::{legacy_claim, legacy_snapshot_claim};
-use spindle_core::canon::*;
 
 /// Classify a name/alias set against an entity lookup. Exact means the whole
 /// name or an alias equals the query; token means a single query token equals
@@ -342,10 +340,19 @@ impl SqliteSpindleService {
             .active_branch_id_public(&input.project_id)
             .await?;
 
-        // 1. Clear everything on the active branch.
+        self.rebuild_search_index_for_branch(&input.project_id, &branch_id)
+            .await
+    }
+
+    pub(super) async fn rebuild_search_index_for_branch(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+    ) -> Result<RebuildSearchIndexOutput> {
+        // 1. Clear the selected branch's embeddings.
         let _cleared = self
             .repository
-            .rebuild_search_index_clear(&input.project_id)
+            .rebuild_search_index_clear_for_branch(project_id, branch_id)
             .await?;
 
         // 2. Re-embed each searchable entity. Each refresh_entity_index call
@@ -355,14 +362,14 @@ impl SqliteSpindleService {
 
         for character in self
             .repository
-            .list_characters_by_project_and_branch(&input.project_id, &branch_id)
+            .list_characters_by_project_and_branch(project_id, branch_id)
             .await?
         {
             let document = character_search_document(&character);
             self.repository
                 .refresh_search_embedding_for_entity(
-                    &input.project_id,
-                    &branch_id,
+                    project_id,
+                    branch_id,
                     &character.id,
                     &document,
                 )
@@ -371,12 +378,12 @@ impl SqliteSpindleService {
         }
         for location in self
             .repository
-            .list_locations_by_project_and_branch(&input.project_id, &branch_id)
+            .list_locations_by_project_and_branch(project_id, branch_id)
             .await?
         {
             self.refresh_entity_index(
-                &input.project_id,
-                &branch_id,
+                project_id,
+                branch_id,
                 &location.id,
                 "location",
                 &location.name,
@@ -387,12 +394,12 @@ impl SqliteSpindleService {
         }
         for rule in self
             .repository
-            .list_world_rules_by_project_and_branch(&input.project_id, &branch_id)
+            .list_world_rules_by_project_and_branch(project_id, branch_id)
             .await?
         {
             self.refresh_entity_index(
-                &input.project_id,
-                &branch_id,
+                project_id,
+                branch_id,
                 &rule.id,
                 "world_rule",
                 &rule.rule_name,
@@ -403,12 +410,12 @@ impl SqliteSpindleService {
         }
         for faction in self
             .repository
-            .list_factions_by_project_and_branch(&input.project_id, &branch_id)
+            .list_factions_by_project_and_branch(project_id, branch_id)
             .await?
         {
             self.refresh_entity_index(
-                &input.project_id,
-                &branch_id,
+                project_id,
+                branch_id,
                 &faction.id,
                 "faction",
                 &faction.name,
@@ -419,12 +426,12 @@ impl SqliteSpindleService {
         }
         for plot in self
             .repository
-            .list_plot_lines_by_project_and_branch(&input.project_id, &branch_id)
+            .list_plot_lines_by_project_and_branch(project_id, branch_id)
             .await?
         {
             self.refresh_entity_index(
-                &input.project_id,
-                &branch_id,
+                project_id,
+                branch_id,
                 &plot.id,
                 "plot_line",
                 &plot.name,
@@ -435,12 +442,12 @@ impl SqliteSpindleService {
         }
         for conflict in self
             .repository
-            .list_conflicts_by_project_and_branch(&input.project_id, &branch_id)
+            .list_conflicts_by_project_and_branch(project_id, branch_id)
             .await?
         {
             self.refresh_entity_index(
-                &input.project_id,
-                &branch_id,
+                project_id,
+                branch_id,
                 &conflict.id,
                 "conflict",
                 &conflict.name,
@@ -451,12 +458,12 @@ impl SqliteSpindleService {
         }
         for theme in self
             .repository
-            .list_themes_by_project_and_branch(&input.project_id, &branch_id)
+            .list_themes_by_project_and_branch(project_id, branch_id)
             .await?
         {
             self.refresh_entity_index(
-                &input.project_id,
-                &branch_id,
+                project_id,
+                branch_id,
                 &theme.id,
                 "theme",
                 &theme.theme_statement,
@@ -467,12 +474,12 @@ impl SqliteSpindleService {
         }
         for motif in self
             .repository
-            .list_motifs_by_project_and_branch(&input.project_id, &branch_id)
+            .list_motifs_by_project_and_branch(project_id, branch_id)
             .await?
         {
             self.refresh_entity_index(
-                &input.project_id,
-                &branch_id,
+                project_id,
+                branch_id,
                 &motif.id,
                 "motif",
                 &motif.name,
@@ -483,12 +490,12 @@ impl SqliteSpindleService {
         }
         for promise in self
             .repository
-            .list_narrative_promises_by_project_and_branch(&input.project_id, &branch_id)
+            .list_narrative_promises_by_project_and_branch(project_id, branch_id)
             .await?
         {
             self.refresh_entity_index(
-                &input.project_id,
-                &branch_id,
+                project_id,
+                branch_id,
                 &promise.id,
                 "narrative_promise",
                 &promise.promise_type,
@@ -1637,7 +1644,7 @@ impl SqliteSpindleService {
         // absent the fact is planned-and-pending, placed by book/chapter only
         // on the project's active branch, to be bound later via
         // bind_canonical_fact_to_scene.
-        let (branch_id, scene_id) = match input.scene_id.as_deref() {
+        let (branch_id, scene_id, scene_order) = match input.scene_id.as_deref() {
             Some(scene_id) => {
                 let scene = self.repository.get_scene(scene_id).await?;
                 if scene.project_id != input.project_id {
@@ -1647,12 +1654,16 @@ impl SqliteSpindleService {
                     .repository
                     .resolve_effective_scene_branch(&input.project_id, &scene.branch_id)
                     .await?;
-                (effective_branch_id, Some(scene.id.clone()))
+                let scene_order = (scene.book_number == input.book_number
+                    && scene.chapter_number == input.chapter_number)
+                    .then_some(scene.scene_order);
+                (effective_branch_id, Some(scene.id.clone()), scene_order)
             }
             None => (
                 self.repository
                     .active_branch_id_public(&input.project_id)
                     .await?,
+                None,
                 None,
             ),
         };
@@ -1718,73 +1729,18 @@ impl SqliteSpindleService {
         let mirror_placement = StoryPlacement {
             book_number: params.book_number,
             chapter_number: params.chapter_number,
-            scene_order: None,
+            scene_order,
             note: None,
         };
         let mirror_revision_id = format!(
             "legacy:canonical_fact:{}:{}:{}",
             params.branch_id, mirror_subject_id, mirror_predicate
         );
-        let mirror_nature = match params.scope.as_str() {
-            "invariant" => AttributeNature::Invariant,
-            "evolving" => AttributeNature::Evolving,
-            "conditional" => AttributeNature::Conditional,
-            _ => AttributeNature::Unknown,
-        };
-        let mirror_value =
-            if let Some(number) = params.value_number.filter(|value| value.is_finite()) {
-                Some(ClaimScalar::Decimal {
-                    value: number.to_string(),
-                    unit: params.unit.clone(),
-                })
-            } else if let Some(serde_json::Value::Bool(value)) = &params.value_json {
-                Some(ClaimScalar::Boolean { value: *value })
-            } else {
-                params
-                    .value_text
-                    .clone()
-                    .filter(|value| !value.trim().is_empty())
-                    .map(|value| ClaimScalar::Text { value })
-            };
         let (canonical_fact_id, superseded_fact_id) = self
             .repository
             .with_transaction(move |tx| {
-                let fact = tx.create_canonical_fact(params)?;
-                let mut mirror_claims = Vec::new();
-                let snapshot_index = mirror_claims.len();
-                mirror_claims.push(legacy_snapshot_claim(
-                    &fact.project_id,
-                    &fact.branch_id,
-                    &mirror_revision_id,
-                    mirror_scene_id.as_deref(),
-                    &mirror_placement,
-                    &mirror_subject_id,
-                    format!("legacy.canonical_fact.{}", fact.id),
-                    &fact,
-                    Some(0),
-                    snapshot_index,
-                )?);
-                if let Some(value) = mirror_value {
-                    let index = mirror_claims.len();
-                    mirror_claims.push(legacy_claim(
-                        &fact.project_id,
-                        &fact.branch_id,
-                        &mirror_revision_id,
-                        mirror_scene_id.as_deref(),
-                        &mirror_placement,
-                        ClaimEntity::Resolved {
-                            id: mirror_subject_id,
-                        },
-                        ClaimAssertion::Attribute {
-                            operation: AttributeOperation::Set,
-                            key: mirror_predicate,
-                            value,
-                            nature: mirror_nature,
-                        },
-                        Some(0),
-                        index,
-                    ));
-                }
+                let fact = tx
+                    .create_canonical_fact_with_correction(params, supersedes_fact_id.as_deref())?;
                 if let Some(secrecy) = secrecy.as_ref() {
                     let fact_text = crate::format::canonical_fact_hard_constraint(&fact).statement;
                     let normalized_fact = spindle_core::models::normalize_name(&fact_text);
@@ -1800,34 +1756,15 @@ impl SqliteSpindleService {
                         })?;
                     }
                 }
-                let superseded_fact_id = match supersedes_fact_id {
-                    Some(old) => {
-                        tx.supersede_canonical_fact(&fact.branch_id, &old, &fact.id)?;
-                        Some(old)
-                    }
-                    None => None,
-                };
-                let mut keys = vec![("canonical_fact".to_string(), fact.id.clone())];
-                if let Some(old) = &superseded_fact_id {
-                    let old_fact = tx.get_canonical_fact(old)?;
-                    let old_index = mirror_claims.len();
-                    mirror_claims.push(legacy_snapshot_claim(
-                        &fact.project_id,
-                        &fact.branch_id,
-                        &mirror_revision_id,
-                        mirror_scene_id.as_deref(),
-                        &mirror_placement,
-                        old_fact
-                            .subject_id
-                            .as_deref()
-                            .unwrap_or(fact.subject_id.as_deref().unwrap_or("project")),
-                        format!("legacy.canonical_fact.{}", old_fact.id),
-                        &old_fact,
-                        Some(0),
-                        old_index,
-                    )?);
-                    keys.push(("canonical_fact".to_string(), old.clone()));
-                }
+                let mut mirror_claims = Vec::new();
+                let mut keys = Vec::new();
+                tx.append_canonical_fact_mirror_claims(
+                    &fact,
+                    &mirror_revision_id,
+                    &mirror_placement,
+                    &mut mirror_claims,
+                    &mut keys,
+                )?;
                 let mirrored = tx.mirror_canon_claims(
                     &fact.project_id,
                     &fact.branch_id,
@@ -1835,15 +1772,16 @@ impl SqliteSpindleService {
                     mirror_scene_id.as_deref(),
                     mirror_claims,
                 )?;
-                if mirrored.is_some() {
+                if let Some(mirrored) = mirrored {
                     tx.mark_canon_source_rows_mapped(&fact.project_id, &fact.branch_id, keys)?;
+                    tx.mark_canonical_fact_mirror_events(&mirrored)?;
                 }
                 tx.resolve_validator_findings_for_validator(
                     &fact.project_id,
                     &fact.branch_id,
                     PhaseFourCacheId::CanonicalFactProseDrift.as_str(),
                 )?;
-                Ok((fact.id, superseded_fact_id))
+                Ok((fact.id, supersedes_fact_id))
             })
             .await?;
         Ok(RegisterCanonicalFactOutput {
@@ -1902,8 +1840,10 @@ impl SqliteSpindleService {
         &self,
         input: ListSceneVersionsInput,
     ) -> Result<ListSceneVersionsOutput> {
-        self.repository.get_project(&input.project_id).await?;
-        let versions = self.repository.list_scene_versions(&input.scene_id).await?;
+        let versions = self
+            .repository
+            .list_scene_versions_for_project(&input.project_id, &input.scene_id)
+            .await?;
         let summaries = versions
             .into_iter()
             .map(|v| SceneVersionSummary {
@@ -1924,14 +1864,13 @@ impl SqliteSpindleService {
         &self,
         input: RestoreSceneVersionInput,
     ) -> Result<RestoreSceneVersionOutput> {
-        self.repository.get_project(&input.project_id).await?;
-        let version = self
+        let (scene, version) = self
             .repository
-            .get_scene_version(&input.scene_version_id)
-            .await?;
-        let scene = self
-            .repository
-            .restore_scene_version_and_mark_reviews_stale(&input.scene_id, &version)
+            .restore_scene_version_for_project(
+                &input.project_id,
+                &input.scene_id,
+                &input.scene_version_id,
+            )
             .await?;
         Ok(RestoreSceneVersionOutput {
             scene_id: scene.id,

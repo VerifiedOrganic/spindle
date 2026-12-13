@@ -4,11 +4,14 @@ Load this reference when drafting a scene inside a supervised multi-chapter auth
 
 ## 1. Host Drafting Inside an Authoring Run
 
-During a supervised run in default `hybrid` mode (`mode: "hybrid"`), `authoring_execute_next` pauses at the scene drafting step (`draft book scene X.Y`) and returns a host-draft instruction:
+Explicit drafts and revisions always use a cleared `draft` route. For other ratings in default `hybrid` mode, `authoring_execute_next` pauses at `draft book scene X.Y` and returns a host-draft instruction.
 
-1. **Draft immediately**: A host-draft instruction means write and save the scene now using the context packet. Call `prepare_scene` first to load `drafting_packet_v1`, `voice_samples`, `style_directive`, and `recent_chapter_prose`. Do not stop to ask permission for routine drafting inside an authorized chapter range.
-2. **Save with continuity package**: Call `authoring_save_scene_draft` (instead of standalone `save_scene_draft`) with `authorship: "assistant"`, the complete prose, and its structured continuity package (`character_states`, `canonical_facts`, `relationship_updates`, `beats`, `continuity_notes`, and `knowledge_learned` including any `secret_of_fact_id`). If the scene introduces no durable canon changes, include a `continuity_notes` entry stating that explicitly.
-3. **Advance the run**: After `authoring_save_scene_draft` succeeds and any immediate style or consistency warnings are resolved, call `authoring_execute_next` to advance through post-save verification, commit, beat annotation, chapter summary, and checkpoint steps. Use `authoring_status` to inspect run phase, pending checkpoints, or blockers after a reconnect.
+1. **Check the host offer**. For a host replacement or any other host offer with an ID, pass the current `handoff_id` from `authoring_execute_next` to `authoring_save_scene_draft`. For an ordinary host save, omit `handoff_id` when the tool returns none.
+   - If the handoff is stale, discard the old reply, call `authoring_execute_next` for the current offer, and draft fresh prose if it returns a host offer. Saving the replacement manuscript consumes its ID. If publication is interrupted, call `authoring_execute_next` on the same run first so Spindle can publish the verified save.
+2. **Draft immediately**. A host-draft instruction means write and save the scene now using the context packet. Call `prepare_scene` first to load `drafting_packet_v1`, `voice_samples`, `style_directive`, and `recent_chapter_prose`. Do not stop to ask permission for routine drafting inside an authorized chapter range.
+3. **Save with continuity package**. Call `authoring_save_scene_draft` (instead of standalone `save_scene_draft`) with `authorship: "assistant"`, the complete prose, and its structured continuity package (`character_states`, `canonical_facts`, `relationship_updates`, `beats`, `continuity_notes`, and `knowledge_learned` including any `secret_of_fact_id`). If the scene introduces no durable canon changes, include a `continuity_notes` entry stating that explicitly.
+4. **Advance the run**. After `authoring_save_scene_draft` succeeds and any immediate style or consistency warnings are resolved, call `authoring_execute_next` to advance through post-save verification, commit, beat annotation, chapter summary, and checkpoint steps. Use `authoring_status` to inspect run phase, pending checkpoints, or blockers after a reconnect.
+   - For a host revision, address the reported findings and re-save with `authoring_save_scene_draft`. The save counts the revision attempt and queues verification.
 
 ## 2. Post-Commit Canon Mining Handoff
 

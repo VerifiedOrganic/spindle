@@ -15,16 +15,20 @@ pub struct ChapterSnapshot {
     pub chapter_id: String,
     pub scenes: BTreeMap<i32, PersistedScene>,
     pub chapter_plan: Option<ChapterPlanSnapshot>,
+    pub draft_plan: Option<spindle_core::models::AuthoringDraftPlan>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PersistedScene {
     pub scene_id: String,
     pub scene_order: i32,
+    pub replacement_revision: Option<i32>,
+    pub revision_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ChapterPlanSnapshot {
+    pub plan_id: Option<String>,
     pub synopsis: String,
     pub pov_character_id: Option<String>,
     pub scenes: Vec<PlannedSceneSnapshot>,
@@ -34,6 +38,7 @@ pub struct ChapterPlanSnapshot {
 pub struct PlannedSceneSnapshot {
     pub scene_order: i32,
     pub character_ids: Vec<String>,
+    pub content_rating: Option<spindle_core::models::ContentRating>,
     pub research_required: Option<bool>,
     pub research_tags: Vec<String>,
     pub explicit_query: Option<String>,
@@ -234,7 +239,17 @@ pub struct ReconcileOutcome {
     pub state: HarnessState,
     pub findings: Vec<Finding>,
     pub next_action: NextAction,
+    pending_draft: Option<PendingDraftRecovery>,
 }
+
+#[derive(Debug, Clone)]
+pub struct PendingDraftRecovery {
+    pub chapter_number: i32,
+    pub scene_order: i32,
+    pub scene_id: String,
+}
+
+const PENDING_DRAFT_RECOVERY: &str = "pending_draft_recovery";
 
 impl ReconcileOutcome {
     pub fn has_errors(&self) -> bool {
@@ -242,12 +257,22 @@ impl ReconcileOutcome {
             .iter()
             .any(|finding| finding.severity == FindingSeverity::Error)
     }
+
+    /// A saved scene at a staged slot is only a recovery candidate. A caller
+    /// must check the selected package and authoritative revision before it
+    /// can publish the phase advance. Other errors still block recovery.
+    pub fn pending_draft_recovery(&self) -> Option<&PendingDraftRecovery> {
+        self.pending_draft.as_ref().filter(|_| {
+            self.findings.iter().all(|finding| {
+                finding.severity != FindingSeverity::Error || finding.code == PENDING_DRAFT_RECOVERY
+            })
+        })
+    }
 }
 
 pub fn reconcile_state(mut state: HarnessState, snapshot: &ProjectSnapshot) -> ReconcileOutcome {
     state.normalize();
     let mut findings = validate_state_shape(&state);
-
     if state.active_branch_id != snapshot.active_branch_id {
         findings.push(Finding::error(
             "branch_mismatch",
@@ -256,8 +281,15 @@ pub fn reconcile_state(mut state: HarnessState, snapshot: &ProjectSnapshot) -> R
                 state.active_branch_id, snapshot.active_branch_id, snapshot.active_branch_name
             ),
         ));
+        return ReconcileOutcome {
+            state,
+            findings,
+            next_action: NextAction::Blocked,
+            pending_draft: None,
+        };
     }
 
+    let mut pending_draft = None;
     for chapter in &mut state.chapters {
         let Some(chapter_snapshot) = snapshot.chapters.get(&chapter.chapter_number) else {
             findings.push(Finding::error(
@@ -281,7 +313,13 @@ pub fn reconcile_state(mut state: HarnessState, snapshot: &ProjectSnapshot) -> R
         }
 
         reconcile_chapter_plan(chapter, chapter_snapshot, &mut findings);
-        reconcile_persisted_scenes(chapter, chapter_snapshot, &mut findings);
+        reconcile_persisted_scenes(
+            chapter,
+            chapter_snapshot,
+            state.artifact_run_id.as_deref(),
+            &mut findings,
+            &mut pending_draft,
+        );
         reconcile_summary_state(
             chapter,
             snapshot
@@ -308,6 +346,7 @@ pub fn reconcile_state(mut state: HarnessState, snapshot: &ProjectSnapshot) -> R
         state,
         findings,
         next_action,
+        pending_draft,
     }
 }
 
@@ -437,7 +476,10 @@ fn validate_state_shape(state: &HarnessState) -> Vec<Finding> {
                     ),
                 ));
             }
-            if scene.phase == ScenePhase::Pending && scene.scene_id.is_some() {
+            if scene.phase == ScenePhase::Pending
+                && scene.scene_id.is_some()
+                && scene.replacement_for_revision.is_none()
+            {
                 findings.push(Finding::error(
                     "phase_scene_id_mismatch",
                     format!(
@@ -532,6 +574,24 @@ fn reconcile_chapter_plan(
         scene.research_pack_empty = plan_scene.research_pack_empty;
         scene.research_tags_matched = plan_scene.research_tags_matched;
 
+        match &plan_scene.content_rating {
+            Some(rating) if rating != &scene.content_rating => findings.push(Finding::error(
+                "chapter_plan_content_rating_mismatch",
+                format!(
+                    "chapter {} scene {} rating differs between run ({}) and chapter plan ({}). Start a new run from the revised plan",
+                    chapter.chapter_number, scene.scene_order, scene.content_rating.as_str(), rating.as_str(),
+                ),
+            )),
+            None => findings.push(Finding::error(
+                "chapter_plan_content_rating_missing",
+                format!(
+                    "chapter {} scene {} has no content rating in the current plan. Correct the plan before drafting",
+                    chapter.chapter_number, scene.scene_order,
+                ),
+            )),
+            _ => (),
+        }
+
         if scene.character_ids != plan_scene.character_ids {
             findings.push(Finding::error(
                 "chapter_plan_character_mismatch",
@@ -547,11 +607,50 @@ fn reconcile_chapter_plan(
 fn reconcile_persisted_scenes(
     chapter: &mut crate::state::ChapterState,
     snapshot: &ChapterSnapshot,
+    run_id: Option<&str>,
     findings: &mut Vec<Finding>,
+    pending_draft: &mut Option<PendingDraftRecovery>,
 ) {
+    let chapter_number = chapter.chapter_number;
     for scene in &mut chapter.scenes {
-        match snapshot.scenes.get(&scene.scene_order) {
+        let persisted = snapshot.scenes.get(&scene.scene_order);
+        if let Some(source_revision) = scene.replacement_for_revision {
+            if let Some(persisted) = persisted.filter(|persisted| {
+                scene.phase == ScenePhase::Pending
+                    && scene.scene_id.as_deref() == Some(persisted.scene_id.as_str())
+            }) {
+                if persisted.replacement_revision == Some(source_revision) {
+                    continue;
+                }
+                // Only the matching selected package can prove that this run
+                // wrote the replacement before its phase was published.
+                if persisted
+                    .replacement_revision
+                    .is_some_and(|revision| revision > source_revision)
+                    && run_id.is_some()
+                    && persisted.revision_run_id.as_deref() == run_id
+                    && scene.scene_artifact_path.is_some()
+                {
+                    record_pending_draft(chapter_number, persisted, findings, pending_draft);
+                    continue;
+                }
+            }
+            findings.push(Finding::error(
+                "replacement_source_changed",
+                format!(
+                    "chapter {chapter_number} scene {} replacement source changed or is unavailable. Inspect the current manuscript, then call authoring_resolve_block with target_phase=redraft to request a replacement for the current revision",
+                    scene.scene_order,
+                ),
+            ));
+            continue;
+        }
+
+        match persisted {
             Some(persisted) => {
+                if scene.phase == ScenePhase::Pending && scene.scene_artifact_path.is_some() {
+                    record_pending_draft(chapter_number, persisted, findings, pending_draft);
+                    continue;
+                }
                 if let Some(existing_scene_id) = scene.scene_id.as_ref() {
                     if existing_scene_id != &persisted.scene_id {
                         findings.push(Finding::error(
@@ -618,6 +717,26 @@ fn reconcile_persisted_scenes(
     }
 }
 
+fn record_pending_draft(
+    chapter_number: i32,
+    persisted: &PersistedScene,
+    findings: &mut Vec<Finding>,
+    pending_draft: &mut Option<PendingDraftRecovery>,
+) {
+    pending_draft.get_or_insert_with(|| PendingDraftRecovery {
+        chapter_number,
+        scene_order: persisted.scene_order,
+        scene_id: persisted.scene_id.clone(),
+    });
+    findings.push(Finding::error(
+        PENDING_DRAFT_RECOVERY,
+        format!(
+            "chapter {chapter_number} scene {} has a selected draft requiring verified recovery before it can advance",
+            persisted.scene_order,
+        ),
+    ));
+}
+
 /// True when the harness has recorded actual run work on this scene — a saved
 /// artifact, verify/mine outcomes, spent revise budget, diagnostics, or a
 /// block. A scene whose phase was merely promoted from persisted bible reality
@@ -636,6 +755,19 @@ fn reconcile_summary_state(
     summary_exists: bool,
     findings: &mut Vec<Finding>,
 ) {
+    if chapter
+        .scenes
+        .iter()
+        .any(|scene| scene.replacement_for_revision.is_some())
+    {
+        if chapter.summary_saved {
+            findings.push(Finding::error(
+                "replacement_summary_selected",
+                format!("chapter {} has a summary selected for a draft pending replacement; request redraft again", chapter.chapter_number),
+            ));
+        }
+        return;
+    }
     let all_beats_annotated = chapter
         .scenes
         .iter()
@@ -768,10 +900,9 @@ fn validate_completion_order(state: &HarnessState, findings: &mut Vec<Finding>) 
     let mut saw_untouched_incomplete = false;
     for chapter in &state.chapters {
         if !chapter.summary_saved {
-            let untouched = chapter
-                .scenes
-                .iter()
-                .all(|scene| scene.phase == ScenePhase::Pending);
+            let untouched = chapter.scenes.iter().all(|scene| {
+                scene.phase == ScenePhase::Pending && scene.replacement_for_revision.is_none()
+            });
             saw_untouched_incomplete = saw_untouched_incomplete || untouched;
             continue;
         }
@@ -1060,12 +1191,15 @@ mod tests {
                     ChapterSnapshot {
                         chapter_id: "chapter:1".to_string(),
                         scenes: BTreeMap::new(),
+                        draft_plan: None,
                         chapter_plan: Some(ChapterPlanSnapshot {
+                            plan_id: None,
                             synopsis: "First".to_string(),
                             pov_character_id: Some("character:pov".to_string()),
                             scenes: vec![PlannedSceneSnapshot {
                                 scene_order: 1,
                                 character_ids: vec!["character:pov".to_string()],
+                                content_rating: Some(ContentRating::Teen),
                                 research_required: None,
                                 research_tags: vec![],
                                 explicit_query: None,
@@ -1080,12 +1214,15 @@ mod tests {
                     ChapterSnapshot {
                         chapter_id: "chapter:2".to_string(),
                         scenes: BTreeMap::new(),
+                        draft_plan: None,
                         chapter_plan: Some(ChapterPlanSnapshot {
+                            plan_id: None,
                             synopsis: "Second".to_string(),
                             pov_character_id: Some("character:pov".to_string()),
                             scenes: vec![PlannedSceneSnapshot {
                                 scene_order: 1,
                                 character_ids: vec!["character:pov".to_string()],
+                                content_rating: Some(ContentRating::Teen),
                                 research_required: None,
                                 research_tags: vec![],
                                 explicit_query: None,
@@ -1114,6 +1251,7 @@ mod tests {
                 PersistedScene {
                     scene_id: "scene:1".to_string(),
                     scene_order: 1,
+                    ..Default::default()
                 },
             );
 
@@ -1144,6 +1282,84 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_keeps_a_selected_pending_draft_for_verified_recovery() {
+        let mut state = HarnessState::from_seed(seed(), "bible_branch:main".to_string());
+        let path = "scenes/chapter-0001/scene-001.json";
+        state.chapters[0].scenes[0].scene_artifact_path = Some(path.to_owned());
+        let mut snapshot = snapshot();
+        snapshot.chapters.get_mut(&1).unwrap().scenes.insert(
+            1,
+            PersistedScene {
+                scene_id: "scene:1".to_owned(),
+                scene_order: 1,
+                ..Default::default()
+            },
+        );
+
+        let outcome = reconcile_state(state.clone(), &snapshot);
+        let recovery = outcome.pending_draft_recovery().unwrap();
+        assert_eq!(
+            (
+                recovery.chapter_number,
+                recovery.scene_order,
+                recovery.scene_id.as_str()
+            ),
+            (1, 1, "scene:1")
+        );
+        assert_eq!(outcome.next_action, NextAction::Blocked);
+        let chapter = &outcome.state.chapters[0];
+        assert_eq!(chapter.status, crate::state::ChapterStatus::Pending);
+        let scene = &chapter.scenes[0];
+        assert_eq!(scene.phase, ScenePhase::Pending);
+        assert!(scene.scene_id.is_none());
+        assert_eq!(scene.scene_artifact_path.as_deref(), Some(path));
+
+        snapshot.active_branch_id = "bible_branch:other".to_owned();
+        let mismatch = reconcile_state(state, &snapshot);
+        assert!(mismatch.pending_draft_recovery().is_none());
+        assert_eq!(
+            mismatch.state.chapters[0].scenes[0].phase,
+            ScenePhase::Pending
+        );
+    }
+
+    #[test]
+    fn legacy_shaped_selection_requires_recovery_regardless_of_artifact_root() {
+        let mut scoped = HarnessState::from_seed(seed(), "bible_branch:main".to_owned());
+        let path = "scenes/chapter-0001/scene-001-r1.json";
+        scoped.chapters[0].scenes[0].scene_artifact_path = Some(path.to_owned());
+        let mut legacy = scoped.clone();
+        legacy.artifacts_dir = "artifacts".to_owned();
+        let mut persisted = snapshot();
+        persisted.chapters.get_mut(&1).unwrap().scenes.insert(
+            1,
+            PersistedScene {
+                scene_id: "scene:1".to_owned(),
+                scene_order: 1,
+                ..Default::default()
+            },
+        );
+
+        for state in [legacy, scoped.clone()] {
+            let outcome = reconcile_state(state, &persisted);
+            assert!(outcome.pending_draft_recovery().is_some());
+            let scene = &outcome.state.chapters[0].scenes[0];
+            assert_eq!(scene.phase, ScenePhase::Pending);
+            assert_eq!(scene.scene_id, None);
+            assert_eq!(scene.scene_artifact_path.as_deref(), Some(path));
+        }
+
+        persisted.active_branch_id = "bible_branch:other".to_owned();
+        let mismatch = reconcile_state(scoped, &persisted);
+        assert!(mismatch.has_errors());
+        assert!(mismatch.pending_draft_recovery().is_none());
+        let scene = &mismatch.state.chapters[0].scenes[0];
+        assert_eq!(scene.phase, ScenePhase::Pending);
+        assert_eq!(scene.scene_id, None);
+        assert_eq!(scene.scene_artifact_path.as_deref(), Some(path));
+    }
+
+    #[test]
     fn completed_chapters_trigger_checkpoint() {
         let mut state = HarnessState::from_seed(seed(), "bible_branch:main".to_string());
         state.checkpoint_interval = 1;
@@ -1166,6 +1382,7 @@ mod tests {
                 PersistedScene {
                     scene_id: "scene:1".to_string(),
                     scene_order: 1,
+                    ..Default::default()
                 },
             );
 
@@ -1209,6 +1426,7 @@ mod tests {
                 PersistedScene {
                     scene_id: "scene:1".to_string(),
                     scene_order: 1,
+                    ..Default::default()
                 },
             );
         snapshot
@@ -1346,6 +1564,7 @@ mod tests {
                 PersistedScene {
                     scene_id: "scene:1".to_string(),
                     scene_order: 1,
+                    ..Default::default()
                 },
             );
 

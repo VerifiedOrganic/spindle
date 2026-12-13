@@ -241,9 +241,7 @@
 </main>
 <script>
 "use strict";
-// All state is module-local; no framework, no build. Every render path handles
-// the empty and error cases so a failed fetch never blanks a pane (defensive
-// rendering is the compensating control for having no JS test harness).
+// All state is module-local; no framework, no build.
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? "" : s)
@@ -308,36 +306,70 @@ async function readyMcp() {
   })().catch(error => { mcpReady = null; mcpSession = null; throw error; });
   return mcpReady;
 }
-async function callTool(name, args) {
-  await readyMcp();
+async function callTool(name, args, view, isResultCurrent = isCurrent) {
+  if (!isCurrent(view)) return;
+  try { await readyMcp(); }
+  catch (error) {
+    if (isCurrent(view)) throw error;
+    return;
+  }
+  // Initialization can outlast the selection that started the action.
+  if (!isCurrent(view)) return;
   const result = await rpc("tools/call", {name, arguments:args});
+  if (!isResultCurrent(view)) return;
   if (result.isError) throw new Error((result.content || []).map(c => c.text || "").join("\n"));
   if (result.structuredContent) return result.structuredContent;
   return JSON.parse((result.content || []).find(c => c.type === "text")?.text || "{}");
 }
-async function readResource(uri) {
+async function readResource(uri, view) {
+  if (!isCurrent(view)) return;
   await readyMcp();
+  if (!isCurrent(view)) return;
   const result = await rpc("resources/read", {uri});
+  if (!isCurrent(view)) return;
   return JSON.parse(result.contents.find(c => c.text != null).text);
 }
 function feedback(message, error = false) {
   $("feedback").textContent = message; $("feedback").className = error ? "err" : "";
 }
-async function perform(button, work) {
-  if (button.disabled) return;
+async function perform(button, view, work, isResultCurrent = isCurrent) {
+  if (button.disabled || !button.isConnected || !isCurrent(view)) return;
   const label = button.textContent;
   button.disabled = true; button.textContent = "Working…";
   try { await work(); }
-  catch (error) { feedback(error.message || String(error), true); }
-  finally { button.disabled = false; button.textContent = label; }
+  catch (error) { if (isResultCurrent(view)) feedback(error.message || String(error), true); }
+  finally { if (isCurrent(view)) { button.disabled = false; button.textContent = label; } }
 }
-const projectPickers = ["series", "editorial", "threads", "runs", "ms", "canon", "plan"];
-let activePane = "series", seriesOffset = 0, editorialOffset = 0;
-const renderEpoch = {};
+const projectPickers = {series:"series-project", editorial:"editorial-project", threads:"threads-project", runs:"runs-project", manuscript:"ms-project", canon:"canon-project", plan:"plan-project"};
+const paneOutputs = {series:"series-out", editorial:"editorial-out", threads:"threads-out", runs:"runs-status", manuscript:"ms-out", canon:"canon-out", plan:"plan-out"};
+let activePane = "series", selectedProject = null, seriesOffset = 0, editorialOffset = 0;
+let currentVisit = 0;
+// Each output has its own generation. Returning to a selection creates a new
+// view, even when its pane, project, and book match a previous visit.
+const views = new Map();
+function beginView(pane, project, book, output = paneOutputs[pane]) {
+  const view = {pane, project, book, output, visit:currentVisit};
+  views.set(output, view);
+  return view;
+}
+// A dispatched decision may complete after its queue rerenders within this visit.
+function isCurrentVisit(view) {
+  return view.visit === currentVisit && activePane === view.pane &&
+    $(projectPickers[view.pane]).value === view.project &&
+    (view.book === undefined || $("ms-book").value === view.book);
+}
+function isCurrent(view) {
+  return views.get(view.output) === view && isCurrentVisit(view);
+}
+function invalidateViews() {
+  currentVisit++;
+  for (const output of views.keys()) $(output).replaceChildren();
+  views.clear();
+  stopTimeline("idle");
+  feedback("");
+}
 function loading(id, text) {
-  const epoch = (renderEpoch[id] || 0) + 1; renderEpoch[id] = epoch;
   $(id).innerHTML = `<div class="loading" role="status">${esc(text)}</div>`;
-  return () => renderEpoch[id] === epoch;
 }
 
 function errorHTML(where, err) {
@@ -352,7 +384,7 @@ function pill(text) {
 // ── Project pickers (shared) ─────────────────────────────────────────────
 // Each pane has its own <select>; they load independently so one pane's fetch
 // failure never breaks the others.
-async function loadProjects(selectId, onChange) {
+async function loadProjects(selectId) {
   const sel = $(selectId);
   try {
     const data = await getJSON("/console/api/projects");
@@ -364,13 +396,13 @@ async function loadProjects(selectId, onChange) {
     sel.innerHTML = projects
       .map((p) => `<option value="${esc(p.project_id)}">${esc(p.name)} — ${esc(p.genre)}</option>`)
       .join("");
+    if (selectedProject !== null) sel.value = selectedProject;
     sel.onchange = () => {
-      projectPickers.forEach(prefix => { $(prefix + "-project").value = sel.value; });
+      selectedProject = sel.value;
+      Object.values(projectPickers).forEach(id => { $(id).value = selectedProject; });
       seriesOffset = 0; editorialOffset = 0;
-      $("episode-detail").replaceChildren(); $("usage-out").replaceChildren();
-      feedback("");
-      Object.keys(renderEpoch).forEach(id => renderEpoch[id]++);
-      onChange();
+      invalidateViews();
+      paneRenderers[activePane]();
     };
     return projects;
   } catch (err) {
@@ -383,7 +415,10 @@ async function loadProjects(selectId, onChange) {
 let currentEventSource = null;
 
 async function renderRuns() {
+  if (activePane !== "runs") return;
   const pid = $("runs-project").value;
+  const view = beginView("runs", pid);
+  stopTimeline("idle");
   const box = $("runs-status");
   if (!pid) { box.innerHTML = `<div class="empty">Pick a project.</div>`; return; }
   box.innerHTML = `<div class="muted">Loading run status…</div>`;
@@ -391,10 +426,12 @@ async function renderRuns() {
   try {
     data = await getJSON(`/console/api/status?project_id=${encodeURIComponent(pid)}`);
   } catch (err) {
+    if (!isCurrent(view)) return;
     box.innerHTML = errorHTML("run status", err);
     stopTimeline("error");
     return;
   }
+  if (!isCurrent(view)) return;
   if (!data.run_present || !data.run) {
     box.innerHTML = `<div class="empty">No authoring run for this project yet.</div>`;
     stopTimeline("no run");
@@ -402,7 +439,7 @@ async function renderRuns() {
   }
   const run = data.run;
   box.innerHTML = renderRunStatus(run);
-  startTimeline(run.run_id);
+  startTimeline(view, run.run_id);
 }
 
 function renderRunStatus(run) {
@@ -447,7 +484,8 @@ function renderRunStatus(run) {
   return head + chapters + (cpTable ? `<div style="margin-top:10px"><strong>Checkpoints</strong>${cpTable}</div>` : "");
 }
 
-function startTimeline(runId) {
+function startTimeline(view, runId) {
+  if (!isCurrent(view)) return;
   stopTimeline("reconnecting");
   const tl = $("timeline");
   tl.innerHTML = "";
@@ -456,8 +494,9 @@ function startTimeline(runId) {
   // server replays only newer rows (ADR 0002 D4).
   const es = new EventSource(`/events?topic=run:${encodeURIComponent(runId)}`);
   currentEventSource = es;
-  es.onopen = () => setSse("live");
-  es.onerror = () => setSse("reconnecting…"); // EventSource retries automatically
+  const current = () => isCurrent(view) && currentEventSource === es;
+  es.onopen = () => { if (current()) setSse("live"); };
+  es.onerror = () => { if (current()) setSse("reconnecting…"); }; // EventSource retries automatically
   // Known kinds from ADR 0002 D2. Consumers MUST ignore unknown kinds and
   // unknown payload keys (ADR 0002 D3.2) — a forward-compat rule. We render any
   // kind generically, so a kind added in a later phase shows up without a code
@@ -469,13 +508,12 @@ function startTimeline(runId) {
     "checkpoint_blocked","checkpoint_reviewed","replan_proposed","pass_skipped",
     "run_blocked","run_resumed","run_paused","run_completed",
   ]);
-  const handler = (kind) => (e) => appendEvent(e.lastEventId, kind, e.data, KNOWN.has(kind));
+  const handler = (kind) => (e) => {
+    if (current()) appendEvent(e.lastEventId, kind, e.data, KNOWN.has(kind));
+  };
   KNOWN.forEach((k) => es.addEventListener(k, handler(k)));
   // Generic listener for any kind not pre-registered (unknown-kind rule):
-  es.onmessage = (e) => {
-    // Default (unnamed) events only; named events are handled above.
-    appendEvent(e.lastEventId, "message", e.data, false);
-  };
+  es.onmessage = handler("message"); // Default (unnamed) events only.
 }
 
 function formatAntiSlop(data) {
@@ -511,6 +549,7 @@ function setSse(state) { $("sse-state").textContent = state; }
 function stopTimeline(state) {
   if (currentEventSource) { currentEventSource.close(); currentEventSource = null; }
   setSse(state || "idle");
+  $("timeline").innerHTML = '<div class="empty">No run selected.</div>';
 }
 
 // ── Manuscript pane ──────────────────────────────────────────────────────
@@ -532,15 +571,19 @@ function renderMarkdown(md) {
 }
 
 async function renderManuscript() {
+  if (activePane !== "manuscript") return;
   const pid = $("ms-project").value;
-  const book = parseInt($("ms-book").value, 10) || 1;
+  const selection = $("ms-book").value;
+  const view = beginView("manuscript", pid, selection);
+  const book = parseInt(selection, 10) || 1;
   const box = $("ms-out");
   if (!pid) { box.innerHTML = `<div class="empty">Pick a project.</div>`; return; }
   box.innerHTML = `<div class="muted">Compiling…</div>`;
   let data;
   try {
     data = await getJSON(`/console/api/manuscript?project_id=${encodeURIComponent(pid)}&book_number=${book}`);
-  } catch (err) { box.innerHTML = errorHTML("manuscript", err); return; }
+  } catch (err) { if (isCurrent(view)) box.innerHTML = errorHTML("manuscript", err); return; }
+  if (!isCurrent(view)) return;
   const missing = (data.missing_scenes || []);
   const head = `<div class="row"><span class="kv">${esc(data.scene_count)} scenes · ${esc(data.word_count)} words</span>
     ${missing.length ? `<span class="err">${missing.length} undrafted: ${esc(missing.join(", "))}</span>` : ""}</div>`;
@@ -552,15 +595,19 @@ async function renderManuscript() {
 }
 
 // ── Canon queue pane ─────────────────────────────────────────────────────
+const approvalViews = new WeakMap();
 async function renderCanon() {
+  if (activePane !== "canon") return;
   const pid = $("canon-project").value;
+  const view = beginView("canon", pid);
   const box = $("canon-out");
   if (!pid) { box.innerHTML = `<div class="empty">Pick a project.</div>`; return; }
   box.innerHTML = `<div class="muted">Loading staged canon deltas…</div>`;
   let data;
   try {
     data = await getJSON(`/console/api/canon_deltas?project_id=${encodeURIComponent(pid)}&status=staged`);
-  } catch (err) { box.innerHTML = errorHTML("canon deltas", err); return; }
+  } catch (err) { if (isCurrent(view)) box.innerHTML = errorHTML("canon deltas", err); return; }
+  if (!isCurrent(view)) return;
   const deltas = (data.deltas || []);
   if (!deltas.length) { box.innerHTML = `<div class="empty">No staged canon deltas.</div>`; return; }
   box.innerHTML = deltas.map((d) => `
@@ -576,18 +623,22 @@ async function renderCanon() {
       <div class="actions"><button data-queue="canon" data-project="${esc(pid)}" data-id="${esc(d.id)}" data-decision="apply">Add to canon</button>
       <button data-queue="canon" data-project="${esc(pid)}" data-id="${esc(d.id)}" data-decision="reject">Reject</button></div>
     </article>`).join("");
+  box.querySelectorAll("button[data-queue]").forEach(b => approvalViews.set(b, view));
 }
 
 // ── Plan queue pane ──────────────────────────────────────────────────────
 async function renderPlan() {
+  if (activePane !== "plan") return;
   const pid = $("plan-project").value;
+  const view = beginView("plan", pid);
   const box = $("plan-out");
   if (!pid) { box.innerHTML = `<div class="empty">Pick a project.</div>`; return; }
   box.innerHTML = `<div class="muted">Loading staged plan amendments…</div>`;
   let data;
   try {
     data = await getJSON(`/console/api/plan_amendments?project_id=${encodeURIComponent(pid)}&status=staged`);
-  } catch (err) { box.innerHTML = errorHTML("plan amendments", err); return; }
+  } catch (err) { if (isCurrent(view)) box.innerHTML = errorHTML("plan amendments", err); return; }
+  if (!isCurrent(view)) return;
   const amendments = (data.amendments || []);
   if (!amendments.length) { box.innerHTML = `<div class="empty">No staged plan amendments.</div>`; return; }
   box.innerHTML = amendments.map((a) => `
@@ -603,28 +654,32 @@ async function renderPlan() {
       <div class="actions"><button data-queue="plan" data-project="${esc(pid)}" data-id="${esc(a.id)}" data-decision="apply">Apply to plan</button>
       <button data-queue="plan" data-project="${esc(pid)}" data-id="${esc(a.id)}" data-decision="reject">Reject</button></div>
     </article>`).join("");
+  box.querySelectorAll("button[data-queue]").forEach(b => approvalViews.set(b, view));
 }
 
 const number = n => Number(n || 0).toLocaleString();
 const placement = p => p ? `Book ${p.book_number}, chapter ${p.chapter_number}` : "No contiguous release yet";
 const episodeArgs = (pid, episode) => ({project_id:pid, book_number:episode.book_number, chapter_number:episode.chapter_number});
-function pager(box, offset, next, render) {
+function pager(box, view, offset, next, render) {
   const row = document.createElement("div"); row.className = "actions";
   for (const [label, target] of [["Previous", Math.max(0, offset - 30)], ["Next", next]]) {
     const b = document.createElement("button"); b.textContent = label;
     b.disabled = label === "Previous" ? offset === 0 : next == null;
-    b.onclick = () => render(target); row.append(b);
+    b.onclick = () => { if (b.isConnected && isCurrent(view)) render(target); };
+    row.append(b);
   }
   box.append(row);
 }
 async function renderSeries(offset = seriesOffset) {
+  if (activePane !== "series") return;
   seriesOffset = offset;
   const pid = $("series-project").value, box = $("series-out");
+  const view = beginView("series", pid);
   if (!pid) { box.innerHTML = '<p class="empty">Create a project through your writing agent, then refresh the page.</p>'; return; }
-  const current = loading("series-out", "Loading episodes…");
+  loading("series-out", "Loading episodes…");
   try {
-    const data = await callTool("get_series_status", {project_id:pid, offset, limit:30});
-    if (!current()) return;
+    const data = await callTool("get_series_status", {project_id:pid, offset, limit:30}, view);
+    if (!isCurrent(view)) return;
     box.innerHTML = `<p class="series-summary"><strong>${esc(placement(data.published_through))}</strong><br>
       Released: ${number(data.released_episodes)} · Ready to release: ${number(data.ready_backlog)} · Drafted but unreleased: ${number(data.draft_backlog)}</p>`;
     if (!data.episodes.length) box.innerHTML += '<p class="empty">Plan the first chapter to begin your episode backlog.</p>';
@@ -634,22 +689,20 @@ async function renderSeries(offset = seriesOffset) {
       <td>${e.release_revision ? `Revision ${e.release_revision}${e.changed_since_release ? '<br><span class="note-text">Draft changed</span>' : ''}` : "Unreleased"}</td>
       <td><div class="actions"><button data-preview="${i}">${e.latest_release_id ? "Preview correction" : "Preview release"}</button>
       <button data-read="${i}">Run reader review</button>${e.latest_release_id ? `<button data-release="${i}">Read released version</button>` : ''}</div></td></tr>`).join("")}</tbody></table></div>`;
-    box.querySelectorAll("[data-preview]").forEach(b => b.onclick = () => perform(b, () => previewEpisode(pid, data.episodes[Number(b.dataset.preview)])));
-    box.querySelectorAll("[data-release]").forEach(b => b.onclick = () => perform(b, () => showRelease(data.episodes[Number(b.dataset.release)].latest_release_id, pid)));
-    box.querySelectorAll("[data-read]").forEach(b => b.onclick = () => perform(b, () => reviewEpisode(pid, data.episodes[Number(b.dataset.read)])));
-    pager(box, offset, data.next_offset, renderSeries);
+    box.querySelectorAll("[data-preview]").forEach(b => b.onclick = () => perform(b, view, () => previewEpisode(pid, data.episodes[Number(b.dataset.preview)])));
+    box.querySelectorAll("[data-release]").forEach(b => b.onclick = () => perform(b, view, () => showRelease(data.episodes[Number(b.dataset.release)].latest_release_id, pid)));
+    box.querySelectorAll("[data-read]").forEach(b => b.onclick = () => perform(b, view, () => reviewEpisode(pid, data.episodes[Number(b.dataset.read)])));
+    pager(box, view, offset, data.next_offset, renderSeries);
     if ($("usage").open) renderUsage();
-  } catch (err) { if (current()) box.innerHTML = errorHTML("series; refresh to retry", err); }
+  } catch (err) { if (isCurrent(view)) box.innerHTML = errorHTML("series; refresh to retry", err); }
 }
-async function loadEpisodeDetail(pid, message, tool, args) {
+async function loadEpisodeDetail(view, message, tool, args) {
   const box = $("episode-detail"); box.className = "episode-detail";
-  const current = loading("episode-detail", message);
-  const active = () => current() && $("series-project").value === pid;
+  loading("episode-detail", message);
   try {
-    const result = await callTool(tool, args);
-    return active() ? result : null;
+    return await callTool(tool, args, view);
   } catch (error) {
-    if (active()) {
+    if (isCurrent(view)) {
       box.innerHTML = errorHTML("episode details", error) + '<p>Use an episode action above to retry. If the connection expired, refresh the page first.</p>';
       box.scrollIntoView({block:"start"});
     }
@@ -657,9 +710,10 @@ async function loadEpisodeDetail(pid, message, tool, args) {
   }
 }
 async function previewEpisode(pid, episode) {
+  const view = beginView("series", pid, undefined, "episode-detail");
   const args = episodeArgs(pid, episode);
-  const preview = await loadEpisodeDetail(pid, "Preparing the release preview…", "prepare_episode_release", args);
-  if (!preview) return;
+  const preview = await loadEpisodeDetail(view, "Preparing the release preview…", "prepare_episode_release", args);
+  if (!isCurrent(view) || !preview) return;
   const box = $("episode-detail"); box.className = "episode-detail";
   box.innerHTML = `<h2>${esc(preview.snapshot.title)} · release preview</h2><p>${number(preview.snapshot.word_count)} words. This records an exact copy in your local workspace.</p>
     ${preview.blocking_issues.length ? `<p class="note">${esc(preview.blocking_issues.join("; "))}</p>` : ''}
@@ -667,35 +721,40 @@ async function previewEpisode(pid, episode) {
     <label for="release-note">${preview.previous_release_id ? "Correction note" : "Release note (optional)"}</label>
     <textarea id="release-note" maxlength="2000" placeholder="What changed in this revision?"></textarea>
     <div class="actions"><button id="record-release" class="primary" ${preview.blocking_issues.length ? 'disabled' : ''}>${preview.previous_release_id ? "Record correction revision" : "Record local release"}</button></div>`;
-  $("record-release").onclick = event => perform(event.currentTarget, async () => {
+  $("record-release").onclick = event => perform(event.currentTarget, view, async () => {
     const note = $("release-note").value.trim();
     if (preview.previous_release_id && !note) throw new Error("Add a correction note before recording the new revision.");
-    const release = await callTool("release_episode", {...args, expected_source_hash:preview.source_hash, previous_release_id:preview.previous_release_id, note:note || null});
+    const release = await callTool("release_episode", {...args, expected_source_hash:preview.source_hash, previous_release_id:preview.previous_release_id, note:note || null}, view);
+    if (!isCurrent(view)) return;
     feedback(`Local release revision ${release.revision} recorded. Its prose is preserved.`);
-    await renderSeries(); await showRelease(release.id, pid);
+    await renderSeries();
+    if (isCurrent(view)) return showRelease(release.id, pid);
   });
   box.scrollIntoView({block:"start"});
 }
 async function showRelease(id, pid) {
-  const release = await loadEpisodeDetail(pid, "Loading the released version…", "get_episode_release", {release_id:id});
-  if (!release) return;
+  const view = beginView("series", pid, undefined, "episode-detail");
+  const release = await loadEpisodeDetail(view, "Loading the released version…", "get_episode_release", {release_id:id});
+  if (!isCurrent(view) || !release) return;
   const box = $("episode-detail"); box.className = "episode-detail";
   box.innerHTML = `<h2>${esc(release.snapshot.title)} · revision ${release.revision}</h2>
     <p class="muted">Released ${esc(release.released_at)} · ${number(release.snapshot.word_count)} words</p>
     ${release.note ? `<p>${esc(release.note)}</p>` : ''}
     <div class="actions"><button id="download-release">Download Markdown</button>${release.previous_release_id ? '<button id="previous-release">Read previous revision</button>' : ''}</div>
     <div class="preview-prose"><div class="md">${renderMarkdown(release.snapshot.markdown)}</div></div>`;
-  $("download-release").onclick = () => {
+  $("download-release").onclick = event => {
+    if (!event.currentTarget.isConnected || !isCurrent(view)) return;
     const url = URL.createObjectURL(new Blob([release.snapshot.markdown], {type:"text/markdown;charset=utf-8"}));
     const a = document.createElement("a"); a.href = url; a.download = `book-${release.snapshot.book_number}-chapter-${release.snapshot.chapter_number}-r${release.revision}.md`;
     a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
-  if (release.previous_release_id) $("previous-release").onclick = e => perform(e.currentTarget, () => showRelease(release.previous_release_id, pid));
+  if (release.previous_release_id) $("previous-release").onclick = e => perform(e.currentTarget, view, () => showRelease(release.previous_release_id, pid));
   box.scrollIntoView({block:"start"});
 }
 async function reviewEpisode(pid, episode, force = false) {
-  const result = await loadEpisodeDetail(pid, "The reader is reviewing this episode with your configured model…", "read_episode", {...episodeArgs(pid, episode), force});
-  if (!result) return;
+  const view = beginView("series", pid, undefined, "episode-detail");
+  const result = await loadEpisodeDetail(view, "The reader is reviewing this episode with your configured model…", "read_episode", {...episodeArgs(pid, episode), force});
+  if (!isCurrent(view) || !result) return;
   const {outcome, memory} = result;
   $("episode-detail").innerHTML = `<h2>Reader review · ${esc(episode.title)}</h2><p>${pill(outcome.engagement)} ${memory.cached ? 'Previously saved reading' : 'New reading'}</p>
     ${outcome.skip_reason ? `<p class="note">${esc(outcome.skip_reason)}</p>` : ''}
@@ -706,62 +765,174 @@ async function reviewEpisode(pid, episode, force = false) {
     ${(outcome.open_questions || []).length ? `<h3>Open reader questions</h3><ul>${outcome.open_questions.map(q => `<li>${esc(q)}</li>`).join("")}</ul>` : ''}
     <ul>${(outcome.concerns || []).map(c => `<li>${esc(c.description)}</li>`).join("")}</ul>
     <div class="actions"><button id="open-editorial">Open editorial queue</button><button id="reread-episode">Run a fresh review</button></div>`;
-  $("open-editorial").onclick = () => switchPane("editorial");
-  $("reread-episode").onclick = e => perform(e.currentTarget, () => reviewEpisode(pid, episode, true));
+  $("open-editorial").onclick = e => { if (e.currentTarget.isConnected && isCurrent(view)) switchPane("editorial"); };
+  $("reread-episode").onclick = e => perform(e.currentTarget, view, () => reviewEpisode(pid, episode, true));
   $("episode-detail").scrollIntoView({block:"start"});
 }
 async function renderUsage() {
+  if (activePane !== "series" || !$("usage").open) return;
   const pid = $("series-project").value;
   if (!pid) return;
-  const current = loading("usage-out", "Loading recorded usage…");
+  const view = beginView("series", pid, undefined, "usage-out");
+  loading("usage-out", "Loading recorded usage…");
   try {
-    const data = await callTool("get_model_usage", {project_id:pid, limit:10});
-    if (!current()) return;
+    const data = await callTool("get_model_usage", {project_id:pid, limit:10}, view);
+    if (!isCurrent(view)) return;
     $("usage-out").innerHTML = `<p>${number(data.total_calls)} calls · ${number(data.known_input_tokens)} reported input tokens · ${number(data.known_output_tokens)} reported output tokens · ${(data.elapsed_ms/1000).toFixed(1)} seconds</p>
       <p class="muted">${number(data.calls_with_unknown_tokens)} calls have unknown token usage. ${number(data.unattributed_calls)} calls lack a project association and are excluded here. Token totals include only reported values.</p>`;
-  } catch (err) { if (current()) $("usage-out").innerHTML = errorHTML("usage", err); }
+  } catch (err) { if (isCurrent(view)) $("usage-out").innerHTML = errorHTML("usage", err); }
 }
+function isCurrentEditorialSelection(view) {
+  const current = views.get("editorial-out");
+  return current && current.editorialSelection === view.editorialSelection && isCurrent(current);
+}
+
+function editorialBasis({item, current_source_hash}) {
+  return {itemId:item.id, projectId:item.project_id, branchId:item.branch_id,
+    book:item.book_number, chapter:item.chapter_number, revision:item.revision, sourceHash:current_source_hash};
+}
+
+function sameEditorialBasis(a, b) {
+  return a.itemId === b.itemId && a.projectId === b.projectId && a.branchId === b.branchId &&
+    a.book === b.book && a.chapter === b.chapter && a.revision === b.revision && a.sourceHash === b.sourceHash;
+}
+
 async function renderEditorial(offset = editorialOffset) {
+  if (activePane !== "editorial") return;
   editorialOffset = offset;
   const pid = $("editorial-project").value, box = $("editorial-out");
+  const filter = $("editorial-filter").value || null;
+  const current = views.get("editorial-out");
+  const previousView = current?.editorialForms && isCurrent(current) &&
+    current.editorialSelection.filter === filter && current.editorialSelection.offset === offset ? current : null;
+  let view = previousView || beginView("editorial", pid);
+  const selection = previousView ? previousView.editorialSelection : {filter, offset, drafts:new Map()};
+  view.editorialSelection = selection;
+  const request = {};
+  selection.request = request;
   if (!pid) { box.innerHTML = '<p class="empty">Choose a project to review its editorial work.</p>'; return; }
-  const current = loading("editorial-out", "Loading editorial work…");
+  if (!previousView) loading("editorial-out", "Loading editorial work…");
   try {
-    const data = await callTool("get_editorial_queue", {project_id:pid, status:$("editorial-filter").value || null, offset, limit:30});
-    if (!current()) return;
+    const data = await callTool("get_editorial_queue", {project_id:pid, status:filter, offset, limit:30}, view);
+    if (!isCurrent(view) || selection.request !== request) return;
+    let editorFocus;
+    if (previousView) {
+      // Operators may keep editing while the updated queue is loading.
+      for (const [id, {note, status, basis}] of view.editorialForms) {
+        if (document.activeElement === note) {
+          editorFocus = {id, field:"note", range:[note.selectionStart, note.selectionEnd, note.selectionDirection]};
+        } else if (document.activeElement === status) editorFocus = {id, field:"status"};
+        if (note.value || status.value !== "accepted") {
+          selection.drafts.set(id, {note:note.value, status:status.value, basis});
+        } else selection.drafts.delete(id);
+      }
+      view = beginView("editorial", pid);
+      view.editorialSelection = selection;
+    }
+    view.editorialForms = new Map();
     box.innerHTML = data.items.length ? `<p class="muted">Items in this view: ${number(data.total)}</p>` : '<p class="empty">No items in this view. Run a reader review from Series to gather concerns.</p>';
     box.innerHTML += data.items.map((v, i) => `<article class="work-item">
       <h3>Book ${v.item.book_number}, chapter ${v.item.chapter_number} ${pill(v.item.status)}</h3>
       <p>${esc(v.item.description)}</p>
       ${v.source_changed ? '<p class="note">The source has changed since this concern was raised. Read the current chapter before deciding.</p>' : ''}
-      <details><summary>Chapter evidence and decision history</summary><p class="muted">This is a chapter-level concern; scene references identify what was read.</p><p>${esc(v.item.scene_ids.join(", "))}</p>
+      <details id="editorial-history-${i}"><summary>Chapter evidence and decision history</summary><p class="muted">This is a chapter-level concern; scene references identify what was read.</p><p>${esc(v.item.scene_ids.join(", "))}</p>
       <ol>${v.item.decisions.map(d => `<li>${esc(d.status)} — ${esc(d.note)} <span class="muted">${esc(d.recorded_at)}</span></li>`).join("")}</ol></details>
-      <button data-inspect="${i}">Read current chapter</button><div id="editorial-prose-${i}"></div>
+      <button id="editorial-inspect-${i}" data-inspect="${i}">Read current chapter</button><div id="editorial-prose-${i}"></div>
+      <p id="editorial-review-${i}" class="note" hidden>The concern or chapter changed since this draft was written. Review the decision history and read the current chapter before confirming your updated review.</p>
+      <button id="editorial-confirm-${i}" data-confirm="${i}" hidden disabled>Confirm updated review</button>
       <label for="editorial-note-${i}">Revision request or decision note</label>
       <textarea id="editorial-note-${i}" maxlength="2000" placeholder="What should change, or how was this addressed?"></textarea>
       <div class="actions"><label for="editorial-status-${i}">Decision</label><select id="editorial-status-${i}">
       ${[["accepted","Accept revision"],["deferred","Defer"],["resolved","Resolve"],["dismissed","Dismiss"],["open","Reopen"]].map(([value,label]) => `<option value="${value}">${label}</option>`).join("")}</select>
       <button data-editorial="${i}">Save decision</button></div></article>`).join("");
-    box.querySelectorAll("[data-inspect]").forEach(b => b.onclick = () => perform(b, async () => {
-      const i = Number(b.dataset.inspect), v = data.items[i];
-      const prose = await callTool("compile_manuscript", {project_id:pid, book_number:v.item.book_number, start_chapter:v.item.chapter_number, end_chapter:v.item.chapter_number, write_to_workspace:false});
-      if (current()) $("editorial-prose-"+i).innerHTML = `<div class="preview-prose"><div class="md">${renderMarkdown(prose.markdown)}</div></div>`;
-    }));
-    box.querySelectorAll("[data-editorial]").forEach(b => b.onclick = () => perform(b, async () => {
-      const i = Number(b.dataset.editorial), v = data.items[i];
-      const result = await callTool("decide_editorial_item", {project_id:pid, item_id:v.item.id, expected_revision:v.item.revision, reviewed_source_hash:v.current_source_hash, status:$("editorial-status-"+i).value, note:$("editorial-note-"+i).value});
-      feedback(`Editorial item ${result.status}.`); await renderEditorial();
-    }));
-    pager(box, offset, data.next_offset, renderEditorial);
-  } catch (err) { if (current()) box.innerHTML = errorHTML("editorial queue; refresh to retry", err); }
+    box.querySelectorAll("[data-editorial]").forEach(save => {
+      const i = Number(save.dataset.editorial), v = data.items[i];
+      const note = $("editorial-note-"+i), status = $("editorial-status-"+i);
+      const draft = selection.drafts.get(v.item.id);
+      const basis = editorialBasis(v);
+      const form = {note, status, basis:draft ? draft.basis : basis};
+      view.editorialForms.set(v.item.id, form);
+      if (draft) { note.value = draft.note; status.value = draft.status; }
+      const inspect = $("editorial-inspect-"+i), confirm = $("editorial-confirm-"+i), warning = $("editorial-review-"+i);
+      const needsReview = () => !sameEditorialBasis(form.basis, basis);
+      let previewBasis;
+      confirm.hidden = true;
+      confirm.disabled = true;
+      warning.hidden = !needsReview();
+      save.disabled = needsReview();
+      if (needsReview()) $("editorial-history-"+i).open = true;
+      inspect.onclick = () => perform(inspect, view, async () => {
+        previewBasis = undefined;
+        confirm.hidden = true;
+        confirm.disabled = true;
+        const prose = $("editorial-prose-"+i);
+        prose.innerHTML = "";
+        const snapshot = await callTool("get_editorial_queue", {project_id:pid, branch_id:basis.branchId,
+          status:filter, offset, limit:30, preview_item_id:basis.itemId}, view);
+        if (!isCurrent(view)) return;
+        const match = snapshot.items.find(entry => entry.item.id === basis.itemId);
+        const observed = match && editorialBasis(match);
+        const markdown = match?.chapter_preview?.markdown;
+        const hasPreview = observed?.sourceHash === null ? markdown === null :
+          typeof observed?.sourceHash === "string" && typeof markdown === "string";
+        if (basis.projectId !== pid || !hasPreview || !sameEditorialBasis(observed, basis)) {
+          prose.innerHTML = '<p class="note">The review basis has changed. Refresh the queue and read the chapter again.</p>';
+          return;
+        }
+        prose.innerHTML = markdown === null ? '<p class="note">The source chapter has been removed.</p>' :
+          `<div class="preview-prose"><div class="md">${renderMarkdown(markdown)}</div></div>`;
+        previewBasis = observed;
+        confirm.hidden = !needsReview();
+        confirm.disabled = confirm.hidden;
+      });
+      confirm.onclick = () => {
+        if (!isCurrent(view) || !confirm.isConnected || !previewBasis || !sameEditorialBasis(previewBasis, basis) || !needsReview()) return;
+        form.basis = previewBasis;
+        confirm.hidden = true;
+        confirm.disabled = true;
+        warning.hidden = true;
+        save.disabled = false;
+        save.focus();
+      };
+      save.onclick = () => perform(save, view, async () => {
+        if (needsReview()) return;
+        const submittedBasis = form.basis;
+        const args = {project_id:pid, item_id:v.item.id, expected_revision:submittedBasis.revision, reviewed_source_hash:submittedBasis.sourceHash, status:status.value, note:note.value};
+        const result = await callTool("decide_editorial_item", args, view, isCurrentEditorialSelection);
+        if (!result || !isCurrentEditorialSelection(view)) return;
+        feedback(`Editorial item ${result.status}.`);
+        const current = views.get("editorial-out");
+        const currentForm = current.editorialForms.get(v.item.id);
+        if (currentForm?.note.value === args.note && currentForm.status.value === args.status && sameEditorialBasis(currentForm.basis, submittedBasis)) {
+          currentForm.note.value = "";
+          currentForm.status.value = "accepted";
+        }
+        return renderEditorial(offset);
+      }, isCurrentEditorialSelection);
+    });
+    if (editorFocus) {
+      const field = view.editorialForms.get(editorFocus.id)?.[editorFocus.field];
+      if (field) {
+        field.focus({preventScroll:true});
+        if (editorFocus.range) field.setSelectionRange(...editorFocus.range);
+      }
+    }
+    pager(box, view, offset, data.next_offset, renderEditorial);
+  } catch (err) {
+    if (!isCurrent(view) || selection.request !== request) return;
+    if (previousView) feedback(`Could not refresh the editorial queue: ${err.message || err}`, true);
+    else box.innerHTML = errorHTML("editorial queue; refresh to retry", err);
+  }
 }
 async function renderThreads() {
+  if (activePane !== "threads") return;
   const pid = $("threads-project").value, box = $("threads-out");
+  const view = beginView("threads", pid);
   if (!pid) { box.innerHTML = '<p class="empty">Choose a project to follow its threads.</p>'; return; }
-  const current = loading("threads-out", "Loading promises, plot lines and character arcs…");
+  loading("threads-out", "Loading promises, plot lines and character arcs…");
   const groups = [["narrative-promises","Promises"],["plot-lines","Plot lines"],["character-arcs","Character arcs"]];
-  const results = await Promise.allSettled(groups.map(([path]) => readResource(`bible://projects/${pid}/${path}`)));
-  if (!current()) return;
+  const results = await Promise.allSettled(groups.map(([path]) => readResource(`bible://projects/${pid}/${path}`, view)));
+  if (!isCurrent(view)) return;
   box.innerHTML = groups.map(([path, title], i) => {
     const result = results[i];
     if (result.status === "rejected") return `<h3>${title}</h3>${errorHTML(title, result.reason)}`;
@@ -775,30 +946,31 @@ async function renderThreads() {
 }
 document.addEventListener("click", event => {
   const b = event.target.closest("button[data-queue]");
-  if (!b) return;
-  perform(b, async () => {
-    const kind = b.dataset.queue;
+  const view = approvalViews.get(b);
+  if (!view) return;
+  perform(b, view, async () => {
+    const kind = view.pane;
     const decision = {action:b.dataset.decision, [kind === "canon" ? "delta_id" : "amendment_id"]:b.dataset.id};
-    const result = await callTool(kind === "canon" ? "decide_canon_deltas" : "decide_plan_amendments", {project_id:b.dataset.project, decided_by:"operator", decisions:[decision]});
+    const result = await callTool(kind === "canon" ? "decide_canon_deltas" : "decide_plan_amendments", {project_id:view.project, decided_by:"operator", decisions:[decision]}, view, isCurrentVisit);
+    if (!result || !isCurrentVisit(view)) return;
     const failure = result.results.find(r => r.outcome === "failed" || r.outcome === "not_reached");
     if (failure) throw new Error(failure.error || "Decision was not applied. Refresh and review the item.");
     feedback(`${kind === "canon" ? "Canon" : "Plan"} proposal ${result.results[0]?.outcome || "decided"}.`);
-    await (kind === "canon" ? renderCanon() : renderPlan());
-  });
+    return paneRenderers[kind]();
+  }, isCurrentVisit);
 });
 
 // ── Pane switching + wiring ──────────────────────────────────────────────
 const paneRenderers = { series: renderSeries, editorial: renderEditorial, threads: renderThreads, runs: renderRuns, manuscript: renderManuscript, canon: renderCanon, plan: renderPlan };
 
 function switchPane(name) {
+  if (name !== activePane) invalidateViews();
   activePane = name;
   document.querySelectorAll("nav button").forEach((b) =>
     b.setAttribute("aria-pressed", String(b.dataset.pane === name)));
   document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active"));
   const pane = $("pane-" + name);
   if (pane) pane.classList.add("active");
-  // Runs owns the SSE stream; leaving it closes the stream (no background poll).
-  if (name !== "runs") stopTimeline("idle");
   // Refetch on pane switch (no polling loops except the SSE stream itself).
   const r = paneRenderers[name];
   if (r) r();
@@ -809,6 +981,14 @@ document.querySelectorAll("nav button").forEach((b) =>
 
 $("runs-refresh").addEventListener("click", renderRuns);
 $("ms-refresh").addEventListener("click", renderManuscript);
+function bookChanged() {
+  const view = views.get("ms-out");
+  if (!view || view.book === $("ms-book").value) return;
+  views.delete("ms-out");
+  $("ms-out").innerHTML = '<div class="empty">Compile the selected book.</div>';
+}
+$("ms-book").addEventListener("input", bookChanged);
+$("ms-book").addEventListener("change", bookChanged);
 $("canon-refresh").addEventListener("click", renderCanon);
 $("plan-refresh").addEventListener("click", renderPlan);
 
@@ -816,20 +996,19 @@ $("series-refresh").onclick = () => renderSeries();
 $("editorial-refresh").onclick = () => renderEditorial();
 $("editorial-filter").onchange = () => { editorialOffset = 0; renderEditorial(); };
 $("threads-refresh").onclick = renderThreads;
-$("usage").addEventListener("toggle", () => { if ($("usage").open) renderUsage(); });
+$("usage").addEventListener("toggle", () => {
+  if ($("usage").open) renderUsage();
+  else {
+    views.delete("usage-out");
+    $("usage-out").replaceChildren();
+  }
+});
 
-// Boot all project pickers before rendering the initial series view.
+// Render at boot completion if the active pane still needs its initial view.
 (async function boot() {
-  await Promise.all([
-    loadProjects("series-project", () => renderSeries()),
-    loadProjects("editorial-project", () => renderEditorial()),
-    loadProjects("threads-project", renderThreads),
-    loadProjects("runs-project", renderRuns),
-    loadProjects("ms-project", renderManuscript),
-    loadProjects("canon-project", renderCanon),
-    loadProjects("plan-project", renderPlan),
-  ]);
-  renderSeries();
+  await Promise.all(Object.values(projectPickers).map(loadProjects));
+  const view = views.get(paneOutputs[activePane]);
+  if (!view || !isCurrent(view)) paneRenderers[activePane]();
 })();
 </script>
 </body>

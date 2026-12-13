@@ -1,4 +1,46 @@
 use super::*;
+use spindle_core::models::DraftSaveReceipt;
+
+fn replayed_draft_output(
+    receipt: DraftSaveReceipt,
+    request_digest: &str,
+) -> Result<SaveSceneDraftOutput> {
+    anyhow::ensure!(
+        receipt.request_digest == request_digest,
+        "save operation ID was already accepted with different draft input"
+    );
+    Ok(receipt.output)
+}
+
+struct DraftSaveAdvisories {
+    tone_deviation: bool,
+    style_warnings: Vec<String>,
+    retcon_findings: Vec<spindle_core::models::RetconFinding>,
+    anti_slop: Option<spindle_core::style::antislop::AntiSlopReport>,
+}
+
+fn accepted_draft_output(
+    scene: &crate::sqlite::records::Scene,
+    created: bool,
+    advisories: DraftSaveAdvisories,
+) -> SaveSceneDraftOutput {
+    SaveSceneDraftOutput {
+        scene_id: scene.id.clone(),
+        status: if created { "saved" } else { "updated" }.to_owned(),
+        draft_origin: scene
+            .draft_origin
+            .clone()
+            .unwrap_or_else(|| "agent".to_owned()),
+        content_rating_valid: true,
+        chars_added: scene.full_text.len(),
+        temporal_findings: scan_temporal_findings(&scene.id, &scene.full_text, None),
+        tone_deviation: advisories.tone_deviation,
+        style_warnings: advisories.style_warnings,
+        retcon_findings: advisories.retcon_findings,
+        anti_slop: advisories.anti_slop,
+        ..SaveSceneDraftOutput::default()
+    }
+}
 
 impl SqliteSpindleService {
     /// Save scene draft — the minimal MVP version. Returns the scene id and
@@ -51,13 +93,9 @@ impl SqliteSpindleService {
     ///     candidate already exists for this scene (a subsequent operator edit
     ///     of an already-captured pair, which replaces it).
     ///
-    /// Provenance note (reported honestly): the only reliable DB signal for
-    /// agent authorship is `scene.draft_origin` starting with `agent:`, which is
-    /// stamped only on the explicit-agent draft save path. Non-explicit agent
-    /// drafts leave `draft_origin` NULL and are therefore NOT covered by
-    /// capture. To keep the operator-vs-operator boundary crisp, a capture
-    /// stamps `draft_origin = "operator"` so a later same-scene save is
-    /// recognized as operator-over-operator (replace, never a new pair).
+    /// Draft-route receipts at any rating stamp `agent:<id>`, and host AI
+    /// prose is stamped `assistant:host`. The draft transaction stamps changed
+    /// human prose as `operator`, so a subsequent edit replaces the pair.
     ///
     /// Degenerate guard: a scene whose agent draft OR operator edit exceeds
     /// [`STYLE_EDIT_MAX_CHARS`] skips capture with a `tracing::warn` (the pair
@@ -155,11 +193,6 @@ impl SqliteSpindleService {
             }
         }
 
-        // Re-stamp provenance so a subsequent same-scene operator save is
-        // recognized as operator-over-operator (replace, not a fresh pair).
-        self.repository
-            .update_scene_draft_origin(&scene.id, "operator")
-            .await?;
         Ok(())
     }
 
@@ -219,7 +252,20 @@ impl SqliteSpindleService {
         &self,
         input: SaveSceneDraftInput,
     ) -> Result<SaveSceneDraftOutput> {
-        self.save_scene_draft_with_seam(input, || async {}).await
+        let branch_id = self
+            .repository
+            .active_branch_id_public(&input.project_id)
+            .await?;
+        self.save_draft_on_branch(&branch_id, input).await
+    }
+
+    pub(in crate::sqlite) async fn save_draft_on_branch(
+        &self,
+        branch_id: &str,
+        input: SaveSceneDraftInput,
+    ) -> Result<SaveSceneDraftOutput> {
+        // Keep advisory preparation out of the supervisor's caller future.
+        Box::pin(self.save_draft_on_branch_with_seam(branch_id, input, || async {})).await
     }
 
     pub async fn save_scene_draft_with_seam<H, Fut>(
@@ -231,7 +277,52 @@ impl SqliteSpindleService {
         H: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        // Resolve placement BEFORE anything else runs. `chapter_id` is
+        let branch_id = self
+            .repository
+            .active_branch_id_public(&input.project_id)
+            .await?;
+        Box::pin(self.save_draft_on_branch_with_seam(&branch_id, input, before_scene_write)).await
+    }
+
+    async fn save_draft_on_branch_with_seam<H, Fut>(
+        &self,
+        branch_id: &str,
+        input: SaveSceneDraftInput,
+        before_scene_write: H,
+    ) -> Result<SaveSceneDraftOutput>
+    where
+        H: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        // A lost response is recoverable after the save changes its own
+        // source fingerprint, and after the generation grant expires.
+        let request_digest = if let Some(operation) = &input.save_operation {
+            anyhow::ensure!(
+                !operation.id.is_empty()
+                    && operation.id.len() <= 192
+                    && operation
+                        .id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+                "invalid draft save operation ID"
+            );
+            let digest = input.save_operation_digest()?;
+            if let Some(receipt) = self
+                .repository
+                .draft_save_receipt(&input.project_id, &operation.branch_id, &operation.id)
+                .await?
+            {
+                return replayed_draft_output(receipt, &digest);
+            }
+            anyhow::ensure!(
+                operation.branch_id == branch_id,
+                "active branch changed; reload the revision source"
+            );
+            Some(digest)
+        } else {
+            None
+        };
+        // Resolve placement before looking up or claiming a receipt. `chapter_id` is
         // documented as sufficient: derive the numeric placement from the
         // existing chapter. Naming neither is a validation error — silently
         // defaulting to book/chapter 0 here is what let a failed save burn an
@@ -283,18 +374,15 @@ impl SqliteSpindleService {
         //     never substituted for the prose. This uniform stamp is what unlocks
         //     style-edit capture for the non-explicit agent-draft majority (a
         //     NULL origin was never recognized as an agent draft).
-        //   * `host` — a hybrid host draft through `authoring_save_scene_draft`
-        //     (stamped by that handler after the save). The operator's own prose,
-        //     not an agent style signal.
-        //   * `operator` — re-stamped by `maybe_capture_style_edit` on capture so
-        //     a later same-scene save is operator-over-operator (replace, never a
-        //     fresh pair).
+        //   * `assistant:host` — the host AI composed or revised the prose.
+        //   * `operator` — the writer stamps this when a human save changes the
+        //     scene's prose. Metadata-only updates retain the existing origin.
         // The capture predicate keys on `starts_with("agent:")`, so both explicit
         // and non-explicit agent stamps trip it uniformly.
         let mut draft_origin = (input.authorship
             == spindle_core::models::DraftAuthorship::Assistant)
             .then(|| "assistant:host".to_string());
-        let mut originating_model_call_ids: Vec<String> = Vec::new();
+        let mut originating_generation_id = None;
         if matches!(
             input.content_rating,
             spindle_core::models::ContentRating::Explicit
@@ -375,15 +463,11 @@ impl SqliteSpindleService {
                         receipt.id
                     ),
                 }
-                originating_model_call_ids = receipt.model_call_ids.clone();
+                originating_generation_id = Some(receipt.id.clone());
                 receipt_claim = Some((receipt.id.clone(), scene_key));
                 draft_origin = Some(format!("agent:{}", receipt.agent_id));
-            } else if crate::sqlite::import_service::contains_explicit_sexual_prose(
-                &input.full_text,
-            ) {
-                anyhow::bail!(
-                    "generation_id is required when saving explicit sexual prose; call continue_generation with route \"draft\" and rating \"explicit\", then pass the returned generation_id"
-                );
+            } else {
+                Self::validate_explicit_draft_without_receipt(&input.full_text)?;
             }
         } else if input
             .generation_id
@@ -399,239 +483,178 @@ impl SqliteSpindleService {
                 .verified_revisable_draft_receipt(input.generation_id.as_deref())
                 .await?;
             if let Some(receipt) = receipt {
-                originating_model_call_ids = receipt.model_call_ids.clone();
+                originating_generation_id = Some(receipt.id);
                 draft_origin = Some(format!("agent:{}", receipt.agent_id));
             }
         }
 
-        let branch_id = self
-            .repository
-            .active_branch_id_public(&save_input.project_id)
-            .await?;
-
         self.repository
-            .check_active_run_scene_handoff_plan_revision(
-                &save_input.project_id,
-                &branch_id,
-                save_input.book_number,
-                save_input.chapter_number,
-                save_input.scene_order,
-            )
+            .validate_draft_handoff(branch_id, &save_input)
             .await?;
-
-        // Style-learning capture (evolution §3.9): snapshot the scene's prior
-        // state (provenance + prose) BEFORE this save overwrites it. Captured
-        // after the save succeeds. `draft_origin.is_some()` here means THIS save
-        // is itself an agent draft (the explicit-agent path stamped it above) —
-        // agent-over-agent, never captured.
-        let is_agent_save = draft_origin.is_some();
-        let prior_scene = self
-            .repository
-            .find_scene_by_natural_key(
-                &save_input.project_id,
-                &branch_id,
-                save_input.book_number,
-                save_input.chapter_number,
-                save_input.scene_order,
-            )
-            .await?;
-
-        // A changed human draft ceases to be AI-authored even when learning is
-        // disabled. Metadata-only saves retain the existing prose provenance.
-        if !is_agent_save
-            && prior_scene
-                .as_ref()
-                .is_none_or(|prior| prior.full_text != save_input.full_text)
-        {
-            draft_origin = Some("operator".to_string());
-        }
-
-        // Knowledge-learned package (design §2.3 path 2): validate every secret
-        // link BEFORE any write so an invalid link fails the save atomically —
-        // no scene row, no knowledge rows. `save_scene_draft` and
-        // `upsert_knowledge_fact` are separate transactions, so this pre-flight
-        // is what makes the package processing all-or-nothing. The validation is
-        // identical to `record_knowledge`'s boundary check: the id must reference
-        // an existing canonical fact that is actually marked secret.
-        for entry in &save_input.knowledge_learned {
-            // Character must exist and belong to this project (record_knowledge
-            // enforces the same, but validating up front keeps the package
-            // all-or-nothing).
-            let character = self.repository.get_character(&entry.character_id).await?;
-            if character.project_id != save_input.project_id {
-                anyhow::bail!(
-                    "knowledge_learned entry names character '{}', which does not belong to the requested project",
-                    entry.character_id
-                );
-            }
-            if let Some(fact_id) = entry.secret_of_fact_id.as_deref() {
-                let linked = self
-                    .repository
-                    .get_canonical_fact(fact_id)
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "secret_of_fact_id '{fact_id}' does not reference an existing canonical fact"
-                        )
-                    })?;
-                if !linked.secret {
-                    anyhow::bail!(
-                        "secret_of_fact_id '{fact_id}' references a canonical fact that is not marked secret"
-                    );
-                }
-            }
-        }
 
         before_scene_write().await;
 
-        let (mut scene, created) = match receipt_claim {
-            Some((receipt_id, scene_key)) => {
-                self.repository
-                    .save_scene_draft_with_receipt_claim(
-                        &save_input.project_id,
-                        &branch_id,
-                        &save_input,
-                        &receipt_id,
-                        &scene_key,
-                    )
-                    .await?
-            }
-            None => {
-                self.repository
-                    .save_scene_draft(&save_input.project_id, &branch_id, &save_input)
-                    .await?
-            }
-        };
-        if !originating_model_call_ids.is_empty() {
-            let project_id = save_input.project_id.clone();
-            let scene_id = scene.id.clone();
-            let _ = self
-                .repository
-                .pool()
-                .write(move |conn| {
-                    for call_id in &originating_model_call_ids {
-                        conn.execute(
-                            "UPDATE model_call
-                             SET scene_id = ?1,
-                                 project_id = COALESCE(project_id, ?3),
-                                 payload = json_set(
-                                     payload,
-                                     '$.scene_id', ?1,
-                                     '$.project_id', COALESCE(project_id, ?3)
-                                 )
-                             WHERE id = ?2
-                               AND (project_id = ?3 OR project_id IS NULL)
-                               AND scene_id IS NULL",
-                            rusqlite::params![scene_id, call_id, project_id],
-                        )?;
+        let is_agent_save = draft_origin.is_some();
+        let branch_for_write = branch_id.to_string();
+        let keyed = request_digest.is_some();
+        // Sample both scanner settings before the keyed save reserves the writer.
+        let anti_slop_config = keyed.then(load_project_anti_slop_config);
+        let persist = || {
+            self.repository.with_transaction(move |tx| {
+                if let (Some(operation), Some(digest)) =
+                    (&save_input.save_operation, &request_digest)
+                {
+                    if let Some(receipt) =
+                        tx.replay_draft_save(&save_input.project_id, operation)?
+                    {
+                        return Ok(Err(replayed_draft_output(receipt, digest)?));
                     }
-                    Ok(())
-                })
-                .await;
-        }
-
-        // Cutover evidence metadata: preserve the accepted revision bytes/hash
-        // so evidence-bound claims can be verified later. Best-effort and only
-        // active during dual-write/shadow-read/canon-read.
-        if !created || !scene.full_text.trim().is_empty() {
-            let revision_id = format!(
-                "scene-revision:{}:{}",
-                scene.id,
-                spindle_core::canon::exact_text_sha256(&scene.full_text)
-            );
-            if let Err(error) = self
-                .repository
-                .record_canon_scene_revision(
-                    &save_input.project_id,
-                    &branch_id,
-                    &scene.id,
-                    &revision_id,
-                    &scene.full_text,
-                )
-                .await
-            {
-                tracing::warn!(error = %error, "canon scene revision source map failed");
-            }
-        }
-
-        // Layered derived memory is derived, not canon: an edited scene marks
-        // its scene summary and every ancestor stale and queues lazy recompute.
-        if let Err(error) = self
-            .invalidate_layered_memory_for_scene(
-                &save_input.project_id,
-                &branch_id,
-                &scene.id,
-                "scene_edit",
-            )
-            .await
-        {
-            tracing::warn!(error = %error, "layered memory invalidation failed");
-        }
-
-        // Record the knowledge_learned package (design §2.3 path 2). Each entry
-        // is written through the SAME service path record_knowledge uses, stamped
-        // with THIS scene's placement so the reveal cursor is the scene's own
-        // position (flashback-safe). Secret links are already validated above.
-        for entry in &save_input.knowledge_learned {
-            self.record_knowledge(RecordKnowledgeInput {
-                project_id: save_input.project_id.clone(),
-                branch_id: Some(branch_id.clone()),
-                character_id: entry.character_id.clone(),
-                fact: entry.fact.clone(),
-                source_summary: entry.source_summary.clone().unwrap_or_default(),
-                learned_at: Some(spindle_core::models::StoryPlacement {
-                    book_number: scene.book_number,
-                    chapter_number: scene.chapter_number,
-                    scene_order: Some(scene.scene_order),
-                    note: None,
-                }),
-                confidence: None,
-                tags: Vec::new(),
-                reader_visible: entry.reader_visible.unwrap_or(true),
-                secret_of_fact_id: entry.secret_of_fact_id.clone(),
+                    let active: Option<String> = tx.raw_tx().query_row(
+                        "SELECT COALESCE(active_branch_id, (SELECT id FROM bible_branch
+                             WHERE project_id = project.id AND name = 'main'))
+                         FROM project WHERE id = ?1",
+                        [&save_input.project_id],
+                        |row| row.get(0),
+                    )?;
+                    anyhow::ensure!(
+                        active.as_deref() == Some(branch_for_write.as_str()),
+                        "active branch changed; reload the revision source"
+                    );
+                    let source = tx
+                        .find_scene_by_natural_key_in_tx(
+                            &save_input.project_id,
+                            &branch_for_write,
+                            save_input.book_number,
+                            save_input.chapter_number,
+                            save_input.scene_order,
+                        )?
+                        .context("revision source no longer exists; reload the manuscript scene")?;
+                    anyhow::ensure!(
+                        tx.draft_source_revision(&source)? == operation.source_revision,
+                        "revision source changed before saving; reload the current scene and retry"
+                    );
+                    tx.check_revision_grant(&save_input, &branch_for_write)?;
+                }
+                tx.validate_draft_research_query_pack(
+                    save_input.research_query_pack_input.as_deref(),
+                )?;
+                let (scene, created, prior_scene) = tx.persist_draft_in_tx(
+                    &branch_for_write,
+                    &save_input,
+                    receipt_claim
+                        .as_ref()
+                        .map(|(id, key)| (id.as_str(), key.as_str())),
+                    draft_origin.as_deref(),
+                )?;
+                if let Some(id) = originating_generation_id.as_deref() {
+                    tx.attribute_draft_generation(
+                        id,
+                        &scene,
+                        &explicit_receipt_scene_key(&save_input),
+                        None,
+                    )?;
+                }
+                for entry in &save_input.knowledge_learned {
+                    Self::record_knowledge_in_tx(
+                        tx,
+                        &branch_for_write,
+                        RecordKnowledgeInput {
+                            project_id: save_input.project_id.clone(),
+                            branch_id: None,
+                            character_id: entry.character_id.clone(),
+                            fact: entry.fact.clone(),
+                            source_summary: entry.source_summary.clone().unwrap_or_default(),
+                            // The reveal cursor uses the saved scene's placement, including flashbacks.
+                            learned_at: Some(StoryPlacement {
+                                book_number: scene.book_number,
+                                chapter_number: scene.chapter_number,
+                                scene_order: Some(scene.scene_order),
+                                note: None,
+                            }),
+                            confidence: None,
+                            tags: Vec::new(),
+                            reader_visible: entry.reader_visible.unwrap_or(true),
+                            secret_of_fact_id: entry.secret_of_fact_id.clone(),
+                        },
+                    )?;
+                }
+                tx.record_draft_research_usage(&scene, &save_input)?;
+                let receipt_source = request_digest
+                    .map(|digest| {
+                        Ok::<_, anyhow::Error>((digest, tx.draft_source_revision(&scene)?))
+                    })
+                    .transpose()?;
+                Ok(Ok((
+                    scene,
+                    created,
+                    prior_scene,
+                    save_input,
+                    receipt_source,
+                )))
             })
-            .await?;
-        }
+        };
+        let commit = || {
+            Box::pin(async move {
+                let (scene, created, prior_scene, save_input, receipt_source) =
+                    match persist().await? {
+                        Ok(written) => written,
+                        Err(replayed) => return Ok(Err(replayed)),
+                    };
+                let acknowledgment = match receipt_source {
+                    Some((request_digest, source_revision_after)) => {
+                        // The application transaction pins these reads to the writer.
+                        // In particular, retcon checks see the knowledge just recorded
+                        // at this scene, including its normalized branch overrides.
+                        let config = anti_slop_config
+                            .as_ref()
+                            .context("keyed draft has no anti-slop configuration")?;
+                        let advisories = Box::pin(self.draft_save_advisories(
+                            &scene,
+                            save_input.tone.as_deref(),
+                            config,
+                        ))
+                        .await;
+                        let receipt = DraftSaveReceipt {
+                            request_digest,
+                            source_revision_after,
+                            output: accepted_draft_output(&scene, created, advisories),
+                        };
+                        let operation = save_input
+                            .save_operation
+                            .clone()
+                            .context("keyed draft has no operation")?;
+                        let project_id = save_input.project_id.clone();
+                        Some(
+                            self.repository
+                                .with_transaction(move |tx| {
+                                    tx.record_draft_save(&project_id, &operation, &receipt)?;
+                                    Ok(receipt.output)
+                                })
+                                .await?,
+                        )
+                    }
+                    None => None,
+                };
+                Ok::<_, anyhow::Error>(Ok((
+                    scene,
+                    created,
+                    prior_scene,
+                    save_input,
+                    acknowledgment,
+                )))
+            })
+        };
+        let draft = if keyed {
+            Box::pin(self.repository.pool().application_transaction(true, commit)).await?
+        } else {
+            commit().await?
+        };
+        let (scene, created, prior_scene, save_input, acknowledgment) = match draft {
+            Ok(accepted) => accepted,
+            Err(replayed) => return Ok(replayed),
+        };
 
-        if !save_input.research_source_ids.is_empty()
-            || !save_input.research_note_ids.is_empty()
-            || !save_input.research_claim_ids.is_empty()
-        {
-            let run_id = self
-                .repository
-                .find_latest_authoring_run_id(&save_input.project_id)
-                .await?
-                .unwrap_or_else(|| "manual".to_string());
-
-            let query_pack_input = save_input
-                .research_query_pack_input
-                .clone()
-                .unwrap_or_else(|| "{}".to_string());
-
-            let context_hash = save_input.research_context_hash.clone().unwrap_or_default();
-
-            self.repository
-                .create_research_usage(
-                    &save_input.project_id,
-                    &branch_id,
-                    &run_id,
-                    None,
-                    &scene.id,
-                    &save_input.research_source_ids,
-                    &save_input.research_note_ids,
-                    &save_input.research_claim_ids,
-                    &query_pack_input,
-                    &context_hash,
-                )
-                .await?;
-        }
-
-        if let Some(origin) = draft_origin.as_deref() {
-            self.repository
-                .update_scene_draft_origin(&scene.id, origin)
-                .await?;
-            scene = self.repository.get_scene(&scene.id).await?;
-        }
+        self.refresh_committed_draft_derived_state(&scene).await;
 
         // Style-learning capture (evolution §3.9). Only an OPERATOR re-save over
         // an AGENT draft (or a subsequent operator edit of an already-captured
@@ -641,28 +664,41 @@ impl SqliteSpindleService {
             && !created
             && let Some(prior) = prior_scene.as_ref()
             && let Err(e) = self
-                .maybe_capture_style_edit(&branch_id, prior, &scene, &save_input)
+                .maybe_capture_style_edit(branch_id, prior, &scene, &save_input)
                 .await
         {
             tracing::warn!(scene_id = %scene.id, error = %e, "style-edit capture failed");
         }
 
-        // Match SurrealDB semantics: first save returns "saved", subsequent
-        // writes to the same (project, branch, scene_order) return "updated".
-        let status = if created { "saved" } else { "updated" };
+        if let Some(output) = acknowledgment {
+            return Ok(output);
+        }
+        let config = load_project_anti_slop_config();
+        let advisories =
+            Box::pin(self.draft_save_advisories(&scene, save_input.tone.as_deref(), &config)).await;
+        Ok(accepted_draft_output(&scene, created, advisories))
+    }
 
+    async fn draft_save_advisories(
+        &self,
+        scene: &crate::sqlite::records::Scene,
+        declared_tone: Option<&str>,
+        anti_slop_config: &crate::agent_config::AntiSlopProjectConfig,
+    ) -> DraftSaveAdvisories {
         // Genre-voice gate: scan the saved prose + declared tone against the
         // project style contract. Best-effort — a missing/empty contract just
         // yields no warnings, and an assembly error must not fail the save.
         // The contemplative-ending check is left to check_consistency, which
         // has the chapter context to know whether this is the last scene.
+        let project_id = &scene.project_id;
+        let branch_id = &scene.branch_id;
         let style_directive = self
-            .style_directive_for(&save_input.project_id, &branch_id)
+            .style_directive_for(project_id, branch_id)
             .await
             .unwrap_or_default();
         let style_hits = style_directive.scan(&spindle_core::style::StyleScanInput {
             prose: &scene.full_text,
-            declared_tone: save_input.tone.as_deref(),
+            declared_tone,
             is_chapter_end: false,
             content_rating: Some(scene.content_rating.as_str()),
         });
@@ -679,45 +715,96 @@ impl SqliteSpindleService {
         // configured.
         let chapter_prior = chapter_counters_before(
             &self.repository,
-            &save_input.project_id,
-            &branch_id,
+            project_id,
+            branch_id,
             scene.book_number,
             scene.chapter_number,
             scene.scene_order,
             Some(&scene.id),
         )
         .await;
-        let suppressions =
-            load_suppression_store(&self.repository, &save_input.project_id, &branch_id).await;
-        let anti_slop =
-            scan_scene_anti_slop_with(&scene.full_text, Some(&chapter_prior), Some(&suppressions));
+        let suppressions = load_suppression_store(&self.repository, project_id, branch_id).await;
+        let anti_slop = scan_scene_anti_slop_with(
+            &scene.full_text,
+            anti_slop_config,
+            Some(&chapter_prior),
+            Some(&suppressions),
+        );
 
-        Ok(SaveSceneDraftOutput {
-            scene_id: scene.id.clone(),
-            status: status.to_string(),
-            draft_origin: scene
-                .draft_origin
-                .clone()
-                .unwrap_or_else(|| "agent".to_string()),
-            pacing_warnings: Vec::new(),
-            agency_warning: None,
+        let retcon_findings = match self.scan_retcon_findings(project_id, scene).await {
+            Ok(findings) => findings,
+            Err(error) => {
+                tracing::warn!(scene_id = %scene.id, error = %error, "draft advisory retcon scan failed");
+                Vec::new()
+            }
+        };
+
+        DraftSaveAdvisories {
             tone_deviation,
             style_warnings,
-            content_rating_valid: true,
-            content_rating_warnings: Vec::new(),
-            diff: Vec::new(),
-            byte_offsets_changed: Vec::new(),
-            chars_added: scene.full_text.len(),
-            chars_deleted: 0,
-            world_rule_hits: Vec::new(),
-            voice_drift: Vec::new(),
-            retcon_findings: self
-                .scan_retcon_findings(&save_input.project_id, &scene)
-                .await?,
-            // A freshly saved scene is not yet clocked, so the scan is prose-only
-            // (no suppression to apply). Advisory `warning`s — never blocks a save.
-            temporal_findings: scan_temporal_findings(&scene.id, &scene.full_text, None),
+            retcon_findings,
             anti_slop,
-        })
+        }
+    }
+
+    pub(in crate::sqlite) fn validate_explicit_draft_without_receipt(
+        full_text: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !crate::sqlite::import_service::contains_explicit_sexual_prose(full_text),
+            "generation_id is required when saving explicit sexual prose; call continue_generation with route \"draft\" and rating \"explicit\", then pass the returned generation_id"
+        );
+        Ok(())
+    }
+
+    /// Refresh reconstructible evidence and memory after the draft commits.
+    pub(in crate::sqlite) async fn refresh_committed_draft_derived_state(
+        &self,
+        scene: &crate::sqlite::records::Scene,
+    ) {
+        self.publish_accepted_scene_revision(scene).await;
+
+        // Mark the scene summary and every ancestor stale and queue recompute.
+        if let Err(error) = self
+            .invalidate_layered_memory_for_scene(
+                &scene.project_id,
+                &scene.branch_id,
+                &scene.id,
+                "scene_edit",
+            )
+            .await
+        {
+            tracing::warn!(error = %error, "layered memory invalidation failed");
+        }
+    }
+
+    /// Publish the immutable accepted scene text for evidence-bound canon claims.
+    pub(super) async fn publish_accepted_scene_revision(
+        &self,
+        scene: &crate::sqlite::records::Scene,
+    ) {
+        // Cutover evidence metadata: preserve the accepted revision bytes/hash
+        // so evidence-bound claims can be verified later. Best-effort and only
+        // active during dual-write/shadow-read/canon-read.
+        if !scene.full_text.trim().is_empty() {
+            let revision_id = format!(
+                "scene-revision:{}:{}",
+                scene.id,
+                spindle_core::canon::exact_text_sha256(&scene.full_text)
+            );
+            if let Err(error) = self
+                .repository
+                .record_canon_scene_revision(
+                    &scene.project_id,
+                    &scene.branch_id,
+                    &scene.id,
+                    &revision_id,
+                    &scene.full_text,
+                )
+                .await
+            {
+                tracing::warn!(error = %error, "canon scene revision source map failed");
+            }
+        }
     }
 }

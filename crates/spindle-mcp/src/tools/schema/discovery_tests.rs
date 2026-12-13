@@ -246,3 +246,165 @@ fn projection_is_idempotent_and_preserves_all_validation_keywords() {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn voice_anchor_calls_match_published_rating_contract() {
+    let mut router = router().await;
+    router.tool_profile = Some("workflow-write".to_owned());
+    let project_args = serde_json::json!({
+        "name": "Voice anchor schema test",
+        "project_type": "novel",
+        "genre": "fantasy",
+        "reader_contract": {"promise": "A new story"}
+    });
+    let project = structured_json(
+        router
+            .call_tool("create_project", project_args.as_object())
+            .await
+            .unwrap(),
+    );
+
+    let descriptors = router.list_tools();
+    let save_input = serde_json::json!({
+        "project_id": project["project_id"],
+        "kind": "narrator_voice",
+        "content_rating": "general",
+        "excerpt": "She counted the steps before the bell"
+    });
+    let list_input = serde_json::json!({
+        "project_id": project["project_id"],
+        "max_rating": "general"
+    });
+    let mut failures = Vec::new();
+    for (name, args) in [
+        ("save_voice_anchor", save_input),
+        ("list_voice_anchors", list_input),
+    ] {
+        let descriptor = descriptors.iter().find(|tool| tool.name == name).unwrap();
+        let result = structured_json(
+            router
+                .call_tool(name, args.as_object())
+                .await
+                .expect("router should accept lowercase ratings"),
+        );
+        let anchor = if name == "save_voice_anchor" {
+            &result["anchor"]
+        } else {
+            &result["anchors"][0]
+        };
+        assert_eq!(anchor["content_rating"], "general");
+        let output_schema = Value::Object(
+            (**descriptor
+                .output_schema
+                .as_ref()
+                .expect("inline output schema"))
+            .clone(),
+        );
+        let input_schema = Value::Object((*descriptor.input_schema).clone());
+        let output = jsonschema::validator_for(&output_schema).unwrap();
+        let input = jsonschema::validator_for(&input_schema).unwrap();
+        let violations: Vec<_> = [
+            ("output", output.validate(&result).err()),
+            ("input", input.validate(&args).err()),
+        ]
+        .into_iter()
+        .filter_map(|(side, error)| error.map(|error| format!("{side}: {error}")))
+        .collect();
+        failures.extend(violations.iter().map(|e| format!("{name}: {e}")));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn voice_anchor_input_accepts_legacy_case_and_output_only_advertises_wire_ratings() {
+    let ratings = [
+        ("general", "General", "gENeraL"),
+        ("teen", "Teen", "TEeN"),
+        ("mature", "Mature", "MaTUrE"),
+        ("explicit", "Explicit", "EXpLIciT"),
+    ];
+    for profile in [None, Some("workflow-write")] {
+        let mut router = router().await;
+        router.tool_profile = profile.map(str::to_owned);
+        let args = serde_json::json!({
+            "name":"Rating profiles", "project_type":"novel", "genre":"fantasy",
+            "reader_contract":{"promise":"A new story"}
+        });
+        let project = structured_json(
+            router
+                .call_tool("create_project", args.as_object())
+                .await
+                .unwrap(),
+        );
+        let tools = router.list_tools();
+        let mut failures = Vec::new();
+        let mut anchor_ids = Vec::new();
+        for (name, field) in [
+            ("save_voice_anchor", "content_rating"),
+            ("list_voice_anchors", "max_rating"),
+        ] {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            let input_schema = Value::Object((*tool.input_schema).clone());
+            let output_schema = Value::Object((**tool.output_schema.as_ref().unwrap()).clone());
+            let input = jsonschema::validator_for(&input_schema).unwrap();
+            let output = jsonschema::validator_for(&output_schema).unwrap();
+            let mut args = serde_json::json!({ "project_id":project["project_id"] });
+            let save = name == "save_voice_anchor";
+            if save {
+                args["kind"] = "narrator_voice".into();
+            }
+            for (rank, (canonical, legacy, mixed)) in ratings.into_iter().enumerate() {
+                // A repeated excerpt updates one anchor. Keep each rating's
+                // sample independent while exercising all three spellings.
+                if save {
+                    args["excerpt"] = format!("The bell rang at station {rank}.").into();
+                }
+                for rating in [canonical, legacy, mixed] {
+                    args[field] = rating.into();
+                    let result =
+                        structured_json(router.call_tool(name, args.as_object()).await.unwrap());
+                    let mut invalid_output = result.clone();
+                    if save {
+                        assert_eq!(result["anchor"]["content_rating"], canonical);
+                        let id = result["anchor"]["id"].as_str().unwrap();
+                        if rating == canonical {
+                            assert!(!anchor_ids.iter().any(|other| other == id));
+                            anchor_ids.push(id.to_owned());
+                        } else {
+                            assert_eq!(anchor_ids[rank], id);
+                        }
+                        invalid_output["anchor"]["content_rating"] = legacy.into();
+                    } else {
+                        let anchors = result["anchors"].as_array().unwrap();
+                        assert_eq!(anchors.len(), rank + 1, "{profile:?} {rating}");
+                        for (idx, &(expected, _, _)) in ratings[..=rank].iter().enumerate() {
+                            assert!(
+                                anchors.iter().any(|a| {
+                                    a["id"] == anchor_ids[idx] && a["content_rating"] == expected
+                                }),
+                                "{profile:?} {rating} missing {expected}"
+                            );
+                        }
+                        invalid_output["anchors"][0]["content_rating"] = legacy.into();
+                    }
+                    if !input.is_valid(&args)
+                        || !output.is_valid(&result)
+                        || output.is_valid(&invalid_output)
+                    {
+                        failures.push(format!("{profile:?} {name} {rating}"));
+                    }
+                }
+            }
+            for invalid in ["", "general ", "tëen", "matured", "unrated"] {
+                args[field] = invalid.into();
+                assert!(!input.is_valid(&args), "{name}: accepted {invalid}");
+                let call = router.call_tool(name, args.as_object()).await;
+                assert!(
+                    call.is_err() || call.unwrap().is_error == Some(true),
+                    "{name}: {invalid}"
+                );
+            }
+        }
+        assert!(failures.is_empty(), "mismatches {failures:?}");
+    }
+}

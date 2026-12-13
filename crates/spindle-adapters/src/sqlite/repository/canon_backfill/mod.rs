@@ -1151,6 +1151,7 @@ fn backfill_branch_in_tx(
         let mut fact_event_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut newly_mapped_fact_ids: BTreeSet<String> = BTreeSet::new();
 
+        let fact_scene_positions = super::canon::fact_scene_positions_in_conn(tx, project_id)?;
         for fact in &legacy.canonical_facts {
             let raw_snap = serde_json::to_string(fact)?;
             if let Some(existing) = check_already_mapped_in_tx(
@@ -1180,28 +1181,44 @@ fn backfill_branch_in_tx(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("project:{project_id}"));
 
-            let effective_pos = fact
-                .scene_id
-                .as_ref()
-                .and_then(|sid| scene_positions.get(sid).copied())
-                .or_else(|| {
-                    fact.valid_from
-                        .as_ref()
-                        .map(|p| p.clone().into_core())
-                        .and_then(|p| story_placement_to_canon_position(&p))
-                });
+            let (book, chapter, order) = super::canon::fact_position(fact, &fact_scene_positions);
+            let established = CanonPositionV1::new(book, chapter, order.max(1)).ok();
+            let validity_bound = |bound: &StoredStoryPlacement| {
+                let placement = bound.clone().into_core();
+                CanonPositionV1::new(
+                    placement.book_number,
+                    placement.chapter_number,
+                    placement.scene_order.unwrap_or(i32::MAX),
+                )
+                .ok()
+            };
+            let effective_pos = established.max(fact.valid_from.as_ref().and_then(validity_bound));
+            let valid_until = fact.valid_until.as_ref().and_then(validity_bound);
 
             let nature = scope_to_attribute_nature(&fact.scope);
-            let pred_event_id = fact
-                .supersedes_fact_id
-                .as_ref()
-                .and_then(|old_id| fact_event_ids.get(old_id))
-                .and_then(|ids| ids.first().cloned());
-            let pred_meta_event_id = fact
-                .supersedes_fact_id
-                .as_ref()
-                .and_then(|old_id| fact_event_ids.get(old_id))
-                .and_then(|ids| ids.get(1).cloned());
+            let mut pred_event_id = None;
+            let mut pred_meta_event_id = None;
+            if let Some(old_id) = &fact.supersedes_fact_id
+                && let Some(old_events) = fact_event_ids.get(old_id)
+            {
+                let snapshot_key = format!("legacy.canonical_fact.{old_id}");
+                for id in old_events {
+                    let key: Option<String> = tx
+                        .query_row(
+                            "SELECT json_extract(data, '$.payload.assertion.key')
+                         FROM canon_event WHERE id = ?1",
+                            [id],
+                            |row| row.get(0),
+                        )
+                        .optional_inner()?
+                        .flatten();
+                    if key.as_deref() == Some(snapshot_key.as_str()) {
+                        pred_meta_event_id = Some(id.clone());
+                    } else if key.is_some() {
+                        pred_event_id = Some(id.clone());
+                    }
+                }
+            }
 
             let mut drafts = vec![
                 assertion_draft(
@@ -1232,7 +1249,7 @@ fn backfill_branch_in_tx(
                         nature,
                     },
                     TemporalScope::Current,
-                    None,
+                    established,
                     Some(1),
                     None,
                     fact.scene_id.clone(),
@@ -1242,14 +1259,22 @@ fn backfill_branch_in_tx(
                 ),
             ];
 
-            if is_non_root && fact.superseded_by.is_none() {
-                drafts.push(legacy_whole_record_mask_draft(
+            if is_non_root
+                && fact.superseded_by.is_none()
+                && valid_until.is_none_or(|end| effective_pos.is_none_or(|start| start <= end))
+            {
+                let mut draft = legacy_whole_record_mask_draft(
                     "canonical_fact",
                     &subject_id,
                     &natural_key,
                     false,
                     "child branch canonical_fact natural-key override",
-                ));
+                );
+                if let CanonEventPayloadV1::CoverageMask { mask } = &mut draft.payload {
+                    mask.start_position = effective_pos;
+                    mask.end_position = valid_until;
+                }
+                drafts.push(draft);
             }
 
             let ev_ids = emit_backfill_events_and_source_map_in_tx(

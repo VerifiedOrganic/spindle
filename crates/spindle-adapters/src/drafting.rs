@@ -315,25 +315,29 @@ pub(crate) fn render_hard_constraints_markdown(constraints: &[PacketConstraint])
 fn render_packet_item_markdown(label: &str, item: &PacketItem, speaker: Option<&str>) -> String {
     let text = item.text.trim();
     match label {
-        "approved prose example (not canon)" => {
-            let quoted = text
-                .lines()
-                .map(|line| format!("> {line}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let header = match speaker.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(sp) => {
-                    format!(
-                        "Voice anchor ({sp} — cadence/tone reference only, NOT canon; match rhythm and voice, do NOT copy props, plot beats, or dialogue):"
-                    )
-                }
-                None => "Voice anchor (cadence/tone reference only, NOT canon; match rhythm and voice, do NOT copy props, plot beats, or dialogue):".to_string(),
-            };
-            format!("{header}\n{quoted}\n")
-        }
+        "approved prose example (not canon)" => render_approved_exemplar_markdown(text, speaker),
         "prior scene tail" => format!("RECENT CHAPTER PROSE / PRIOR SCENE TAIL\n{text}\n"),
         _ => format!("- [{label}] {text}\n"),
     }
+}
+
+pub(crate) fn render_approved_exemplar_markdown(excerpt: &str, speaker: Option<&str>) -> String {
+    let quoted = excerpt
+        .trim()
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let speaker_prefix = speaker
+        .map(str::trim)
+        .filter(|speaker| !speaker.is_empty())
+        .map(|speaker| format!("{speaker} — "))
+        .unwrap_or_default();
+    let guidance = concat!(
+        "cadence/tone reference only, NOT canon; match rhythm and voice, ",
+        "do NOT copy props, plot beats, or dialogue"
+    );
+    format!("Voice anchor ({speaker_prefix}{guidance}):\n{quoted}\n")
 }
 
 fn render_messages(sections: &[String; 6], system: &str) -> DraftMessages {

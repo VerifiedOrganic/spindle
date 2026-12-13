@@ -170,7 +170,7 @@ fn advance_summary(
         .as_ref()
         .map(|proposal| proposal_summary(proposal, include_payloads))
         .transpose()?;
-    let (source, attempts_used, repaired) = match report.generation_receipt {
+    let (source, attempts_used, repaired) = match &report.generation_receipt {
         Some(receipt) => (
             Some(receipt.source),
             receipt.attempts_used,
@@ -186,6 +186,7 @@ fn advance_summary(
         source,
         attempts_used,
         repaired,
+        generation_receipt: report.generation_receipt,
         findings: report.findings,
         author_questions: report.author_questions,
         host_request: report.host_request.as_ref().map(host_request_summary),
@@ -654,7 +655,11 @@ impl SqliteSpindleService {
                 "The attempt needs an author decision before acceptance. Review the proposal and author_questions, then decide or regenerate.".to_string()
             }
             PlanningSessionOutcome::ModelOutputRejected => {
-                "The model output was rejected after the single allowed repair. Retry with action=repair_last_proposal and a new retry_key (after adjusting the route/budget), or stage directly via host_request with action=stage_host_artifact.".to_string()
+                if report.host_request.is_some() {
+                    "The attempt could not stage. Retry with a new retry_key, or use host_request to submit a validated artifact with action=stage_host_artifact.".to_string()
+                } else {
+                    "The attempt could not stage. Start a new attempt with the current session settings and a new retry_key.".to_string()
+                }
             }
             PlanningSessionOutcome::BudgetExhausted => {
                 "The planning session budget ceiling was reached (caps apply across the whole session). Pass budget={} to clear session caps, raise the ceiling above current usage, or omit budget to keep the stored ceiling, then retry.".to_string()

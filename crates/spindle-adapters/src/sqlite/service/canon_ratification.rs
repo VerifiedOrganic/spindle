@@ -1,5 +1,10 @@
 use super::*;
 
+enum CanonDeltaApplication {
+    Record(Option<String>),
+    Searchable { table: &'static str, id: String },
+}
+
 impl SqliteSpindleService {
     // ── Canon-delta ratification (list + decide/apply dispatcher, ADR 0001 D3) ─
 
@@ -87,7 +92,7 @@ impl SqliteSpindleService {
     ) -> Result<Vec<String>> {
         let mut scenes = self
             .repository
-            .list_scenes_by_project_and_branch(project_id, branch_id)
+            .list_scenes_resolved_for_branch(project_id, branch_id)
             .await?;
         scenes.retain(|scene| {
             scene.book_number == range.book_number
@@ -148,6 +153,7 @@ impl SqliteSpindleService {
         use spindle_core::models::{CanonDeltaDecisionResult, DecideCanonDeltasOutput};
 
         self.repository.get_project(&input.project_id).await?;
+        let active = self.repository.get_active_branch(&input.project_id).await?;
         let decided_by = input
             .decided_by
             .as_deref()
@@ -177,7 +183,15 @@ impl SqliteSpindleService {
 
         let mut offenders: Vec<String> = Vec::new();
         let mut preflighted: Vec<Preflighted> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for decision in &input.decisions {
+            if !seen.insert(&decision.delta_id) {
+                offenders.push(format!(
+                    "duplicate decision for delta '{}'",
+                    decision.delta_id
+                ));
+                continue;
+            }
             let action = match decision.action.trim().to_ascii_lowercase().as_str() {
                 "apply" => Action::Apply,
                 "reject" => Action::Reject,
@@ -204,6 +218,13 @@ impl SqliteSpindleService {
                 offenders.push(format!(
                     "delta '{}' does not belong to project '{}'",
                     decision.delta_id, input.project_id
+                ));
+                continue;
+            }
+            if delta.branch_id != active.id {
+                offenders.push(format!(
+                    "delta '{}' does not belong to the active branch",
+                    decision.delta_id
                 ));
                 continue;
             }
@@ -273,68 +294,101 @@ impl SqliteSpindleService {
                 });
                 continue;
             }
-            match item.action {
-                Action::Reject => {
-                    self.repository
-                        .decide_canon_delta(
-                            &item.delta_id,
+            // Each decision has its own commit boundary. An earlier success
+            // survives a later failure, but the fact and its decision never part.
+            let result = self
+                .repository
+                .pool()
+                .application_transaction(true, || async {
+                    let branch = self.repository.get_active_branch(&input.project_id).await?;
+                    anyhow::ensure!(
+                        branch.id == item.delta.branch_id,
+                        "active branch changed before decision"
+                    );
+                    let current = self
+                        .repository
+                        .read_canon_delta_public(&item.delta_id)
+                        .await?
+                        .context("canon delta disappeared before decision")?;
+                    anyhow::ensure!(
+                        current.project_id == item.delta.project_id
+                            && current.branch_id == item.delta.branch_id
+                            && current.status == "staged"
+                            && current.updated_at == item.delta.updated_at
+                            && current.payload == item.delta.payload
+                            && current.scene_id == item.delta.scene_id
+                            && current.delta_class == item.delta.delta_class
+                            && current.target_id == item.delta.target_id,
+                        "canon delta changed after pre-flight"
+                    );
+                    let (decision, payload, application) = match item.action {
+                        Action::Reject => (
                             CanonDeltaDecision::Rejected,
-                            &decided_by,
-                            // Record an edited payload only when the operator
-                            // actually corrected it; a plain reject keeps the
-                            // staged payload intact.
                             item.edited.then(|| item.effective_payload.clone()),
-                        )
-                        .await?;
-                    rejected_count += 1;
-                    results.push(CanonDeltaDecisionResult {
-                        delta_id: item.delta_id,
-                        outcome: "rejected".to_string(),
-                        error: None,
-                        applied_record_id: None,
-                        note: item.note,
-                    });
-                }
-                Action::Apply => {
-                    match Box::pin(self.apply_canon_delta(&item.delta, &item.effective_payload))
-                        .await
-                    {
-                        Ok(applied_record_id) => {
-                            // Record the decision (with the edited payload so the
-                            // row reflects exactly what was applied).
-                            self.repository
-                                .decide_canon_delta(
-                                    &item.delta_id,
-                                    CanonDeltaDecision::Applied,
-                                    &decided_by,
-                                    Some(item.effective_payload.clone()),
-                                )
+                            CanonDeltaApplication::Record(None),
+                        ),
+                        Action::Apply => {
+                            // Branch inheritance, mutable targets and the source can all
+                            // change between batch validation and this writer lease.
+                            Box::pin(self.preflight_apply_delta(&current, &item.effective_payload))
                                 .await?;
-                            applied_count += 1;
-                            results.push(CanonDeltaDecisionResult {
-                                delta_id: item.delta_id,
-                                outcome: "applied".to_string(),
-                                error: None,
-                                applied_record_id,
-                                note: item.note,
-                            });
+                            let application =
+                                Box::pin(self.apply_canon_delta(&current, &item.effective_payload))
+                                    .await?;
+                            (
+                                CanonDeltaDecision::Applied,
+                                Some(item.effective_payload.clone()),
+                                application,
+                            )
                         }
-                        Err(err) => {
-                            // Real write failure after pre-flight: stop honestly.
-                            // Earlier applies stay applied; this row stays staged.
-                            failed_count += 1;
-                            results.push(CanonDeltaDecisionResult {
-                                delta_id: item.delta_id,
-                                outcome: "failed".to_string(),
-                                error: Some(format!("{err:#}")),
-                                applied_record_id: None,
-                                note: item.note,
-                            });
-                            stopped = true;
+                    };
+                    self.repository
+                        .decide_canon_delta(&item.delta_id, decision, &decided_by, payload)
+                        .await?;
+                    Ok(application)
+                })
+                .await;
+            let (outcome, error, applied_record_id) = match result {
+                Ok(application) if matches!(item.action, Action::Apply) => {
+                    applied_count += 1;
+                    let id = match application {
+                        CanonDeltaApplication::Record(id) => id,
+                        CanonDeltaApplication::Searchable { table, id } => {
+                            if let Err(error) = self
+                                .repository
+                                .flush_entity_embedding(
+                                    &input.project_id,
+                                    &item.delta.branch_id,
+                                    table,
+                                    &id,
+                                )
+                                .await
+                            {
+                                // The decision is final. The durable queue retains failed refreshes.
+                                tracing::warn!(entity = %id, table, %error, "canon committed with pending search refresh");
+                            }
+                            Some(id)
                         }
-                    }
+                    };
+                    ("applied", None, id)
                 }
-            }
+                Ok(_) => {
+                    rejected_count += 1;
+                    ("rejected", None, None)
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    stopped = true;
+                    ("failed", Some(format!("{err:#}")), None)
+                }
+            };
+            results.push(CanonDeltaDecisionResult {
+                delta_id: item.delta_id,
+                outcome: outcome.into(),
+                error,
+                applied_record_id,
+                note: item.note,
+            });
         }
 
         Ok(DecideCanonDeltasOutput {
@@ -359,9 +413,29 @@ impl SqliteSpindleService {
             CreateNarrativePromiseInput, RecordKnowledgeInput, UpdateRelationshipInput,
         };
 
+        self.repository.validate_canon_delta_source(delta).await?;
+        for (name, expected) in [
+            ("project_id", &delta.project_id),
+            ("scene_id", &delta.scene_id),
+            ("branch_id", &delta.branch_id),
+        ] {
+            if let Some(value) = payload.get(name).filter(|value| !value.is_null()) {
+                anyhow::ensure!(
+                    value.as_str() == Some(expected),
+                    "payload {name} conflicts with the mined scene"
+                );
+            }
+        }
+        // In-place mutations must not change inherited or unrelated records.
+        let check_owner = |project: &str, branch: &str| -> Result<()> {
+            anyhow::ensure!(
+                project == delta.project_id && branch == delta.branch_id,
+                "the target is not owned by the proposal's project and branch"
+            );
+            Ok(())
+        };
         let normalized = self.normalize_canon_delta_payload(delta, payload).await?;
         let payload = &normalized;
-        let scene = &delta.scene_id;
         match delta.delta_class.as_str() {
             "canonical_fact" => {
                 self.build_register_fact_input(delta, payload).await?;
@@ -372,42 +446,45 @@ impl SqliteSpindleService {
             }
             "promise_payoff_candidate" | "promise_reinforced" => {
                 let promise_id = self.canon_delta_promise_id(delta, payload)?;
-                self.repository
+                let promise = self
+                    .repository
                     .get_narrative_promise(&promise_id)
                     .await
                     .with_context(|| format!("narrative_promise '{promise_id}' does not exist"))?;
+                check_owner(&promise.project_id, &promise.branch_id)?;
             }
             "relationship_shift" => {
                 let input: UpdateRelationshipInput =
                     self.deser_with_provenance(delta, payload).await?;
-                self.repository
-                    .get_character(&input.character_a_id)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "relationship character '{}' does not exist",
-                            input.character_a_id
-                        )
-                    })?;
-                self.repository
-                    .get_character(&input.character_b_id)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "relationship character '{}' does not exist",
-                            input.character_b_id
-                        )
-                    })?;
+                for id in [input.character_a_id, input.character_b_id] {
+                    let character =
+                        self.repository.get_character(&id).await.with_context(|| {
+                            format!("relationship character '{id}' does not exist")
+                        })?;
+                    anyhow::ensure!(
+                        character.project_id == delta.project_id,
+                        "relationship characters must belong to the proposal's project"
+                    );
+                }
             }
             "character_state" => {
                 let input: CommitCharacterStateInput =
                     self.deser_with_provenance(delta, payload).await?;
-                self.repository
+                let character = self
+                    .repository
                     .get_character(&input.character_id)
                     .await
                     .with_context(|| {
                         format!("character '{}' does not exist", input.character_id)
                     })?;
+                anyhow::ensure!(
+                    character.project_id == delta.project_id,
+                    "character must belong to the proposal's project"
+                );
+                anyhow::ensure!(
+                    input.anchor.is_none(),
+                    "a mined character state must use its scene placement"
+                );
             }
             "knowledge_learned" => {
                 let input: RecordKnowledgeInput =
@@ -441,6 +518,7 @@ impl SqliteSpindleService {
                     .get_conflict(&conflict_id)
                     .await
                     .with_context(|| format!("conflict '{conflict_id}' does not exist"))?;
+                check_owner(&conflict.project_id, &conflict.branch_id)?;
                 if delta.delta_class == "consequence_delivered" {
                     let index = self.canon_delta_index(payload, "consequence_index")?;
                     if index >= conflict.stated_consequences.len() {
@@ -466,6 +544,7 @@ impl SqliteSpindleService {
                     .get_character_arc(&arc_id)
                     .await
                     .with_context(|| format!("character_arc '{arc_id}' does not exist"))?;
+                check_owner(&arc.project_id, &arc.branch_id)?;
                 let label = self.canon_delta_milestone_label(payload)?;
                 if !arc.milestones.iter().any(|m| m.label == label) {
                     anyhow::bail!("arc '{arc_id}' has no milestone labelled '{label}'");
@@ -500,19 +579,17 @@ impl SqliteSpindleService {
             }
             other => anyhow::bail!("unknown canon delta class '{other}'"),
         }
-        let _ = scene;
         Ok(())
     }
 
     /// Apply one pre-flighted `apply` decision by dispatching to the class's
-    /// existing write service method. Returns the fresh record id for classes
-    /// that create a row (`canonical_fact`, `promise_planted`, `entity_candidate`),
-    /// or `None` for in-place updates. Never a novel write path.
-    pub(super) async fn apply_canon_delta(
+    /// existing write service method. Returns the record ID and, for searchable
+    /// creations, the table whose queued refresh is owned by this decision.
+    async fn apply_canon_delta(
         &self,
         delta: &crate::sqlite::records::StoredCanonDelta,
         payload: &serde_json::Value,
-    ) -> Result<Option<String>> {
+    ) -> Result<CanonDeltaApplication> {
         use spindle_core::models::{
             AnnotateSceneBeatsInput, CommitCharacterStateInput, CommitQuantityStateInput,
             CreateCharacterInput, CreateLocationInput, CreateNarrativePromiseInput,
@@ -522,65 +599,74 @@ impl SqliteSpindleService {
 
         let normalized = self.normalize_canon_delta_payload(delta, payload).await?;
         let payload = &normalized;
-        match delta.delta_class.as_str() {
+        let record_id = match delta.delta_class.as_str() {
             "canonical_fact" => {
                 let input = self.build_register_fact_input(delta, payload).await?;
                 let out = self.register_canonical_fact(input).await?;
-                Ok(Some(out.canonical_fact_id))
+                Some(out.canonical_fact_id)
             }
             "promise_planted" => {
                 let input: CreateNarrativePromiseInput =
                     self.deser_with_provenance(delta, payload).await?;
                 let out = self.create_narrative_promise(input).await?;
-                Ok(Some(out.narrative_promise_id))
+                return Ok(CanonDeltaApplication::Searchable {
+                    table: "narrative_promise",
+                    id: out.narrative_promise_id,
+                });
             }
             "promise_payoff_candidate" | "promise_reinforced" => {
                 let promise_id = self.canon_delta_promise_id(delta, payload)?;
                 let status = self.canon_delta_promise_status(delta, payload)?;
-                self.update_promise_status(UpdatePromiseStatusInput {
-                    narrative_promise_id: promise_id,
-                    status,
-                    note: None,
-                    source_scene_id: Some(delta.scene_id.clone()),
-                    ..Default::default()
-                })
-                .await?;
-                Ok(None)
+                self.repository
+                    .update_promise_status_for_mined_scene(
+                        &UpdatePromiseStatusInput {
+                            narrative_promise_id: promise_id,
+                            status,
+                            note: None,
+                            source_scene_id: Some(delta.scene_id.clone()),
+                            ..Default::default()
+                        },
+                        &delta.branch_id,
+                    )
+                    .await?;
+                None
             }
             "relationship_shift" => {
                 let input: UpdateRelationshipInput =
                     self.deser_with_provenance(delta, payload).await?;
                 self.update_relationship_with_source(input, "canon_delta")
                     .await?;
-                Ok(None)
+                None
             }
             "character_state" => {
                 let input: CommitCharacterStateInput =
                     self.deser_with_provenance(delta, payload).await?;
                 let out = self.commit_character_state(input).await?;
-                Ok(Some(out.state_id))
+                Some(out.state_id)
             }
             "knowledge_learned" => {
                 let input: RecordKnowledgeInput =
                     self.deser_with_provenance(delta, payload).await?;
                 let out = self.record_knowledge(input).await?;
-                Ok(Some(out.fact.knowledge_fact_id))
+                Some(out.fact.knowledge_fact_id)
             }
             "beat_annotation" => {
                 let input: AnnotateSceneBeatsInput =
                     self.deser_with_provenance(delta, payload).await?;
-                let out = self.annotate_scene_beats(input).await?;
-                Ok(Some(out.scene_annotation_id))
+                let out = self
+                    .annotate_scene_beats_on_branch(input, &delta.branch_id)
+                    .await?;
+                Some(out.scene_annotation_id)
             }
             "try_fail_cycle" | "consequence_delivered" | "escalation_demonstrated" => {
-                self.apply_conflict_delta(delta, payload).await
+                self.apply_conflict_delta(delta, payload).await?
             }
-            "arc_milestone_reached" => self.apply_arc_milestone_delta(delta, payload).await,
+            "arc_milestone_reached" => self.apply_arc_milestone_delta(delta, payload).await?,
             "quantity_change" => {
                 let input: CommitQuantityStateInput =
                     self.deser_with_provenance(delta, payload).await?;
                 let out = self.commit_quantity_state(input).await?;
-                Ok(Some(out.quantity_state_id))
+                Some(out.quantity_state_id)
             }
             "entity_candidate" => {
                 let kind = payload
@@ -588,30 +674,32 @@ impl SqliteSpindleService {
                     .and_then(|v| v.as_str())
                     .map(|k| k.trim().to_ascii_lowercase())
                     .unwrap_or_default();
-                match kind.as_str() {
+                let (table, id) = match kind.as_str() {
                     "character" => {
                         let input: CreateCharacterInput =
                             self.deser_with_provenance(delta, payload).await?;
                         let out = self.create_character(input).await?;
-                        Ok(Some(out.character_id))
+                        ("character", out.character_id)
                     }
                     "location" => {
                         let input: CreateLocationInput =
                             self.deser_with_provenance(delta, payload).await?;
                         let out = self.create_location(input).await?;
-                        Ok(Some(out.location_id))
+                        ("location", out.location_id)
                     }
                     "term" => {
                         let input: CreateTermInput =
                             self.deser_with_provenance(delta, payload).await?;
                         let out = self.create_term(input).await?;
-                        Ok(Some(out.term_id))
+                        ("term", out.term_id)
                     }
                     other => anyhow::bail!("entity_candidate kind '{other}' is not creatable"),
-                }
+                };
+                return Ok(CanonDeltaApplication::Searchable { table, id });
             }
             other => anyhow::bail!("unknown canon delta class '{other}'"),
-        }
+        };
+        Ok(CanonDeltaApplication::Record(record_id))
     }
 
     /// Apply a conflict-touching delta (`try_fail_cycle`, `consequence_delivered`,
@@ -931,10 +1019,9 @@ impl SqliteSpindleService {
 
     /// Merge the delta's provenance (project_id + the mined scene's
     /// book_number/chapter_number/scene_order + scene_id) into the payload
-    /// object, then deserialize into the target DTO. Provenance is injected only
-    /// where the payload does not already carry it, so an operator edit can
-    /// override. Reads the mined scene once for the numeric position fields the
-    /// quantity/fact DTOs require (they live on the scene, not the delta row).
+    /// object, then deserialize into the target DTO. Preflight rejects conflicts
+    /// with the recorded project and source. Operator edits can override numeric
+    /// placement. Missing placement comes from the source scene.
     pub(super) async fn deser_with_provenance<T: serde::de::DeserializeOwned>(
         &self,
         delta: &crate::sqlite::records::StoredCanonDelta,
@@ -946,12 +1033,14 @@ impl SqliteSpindleService {
             other => anyhow::bail!("canon delta payload must be a JSON object (got {other})"),
         };
         let scene = self.repository.get_scene(&delta.scene_id).await?;
-        object
-            .entry("project_id".to_string())
-            .or_insert_with(|| serde_json::Value::String(delta.project_id.clone()));
-        object
-            .entry("scene_id".to_string())
-            .or_insert_with(|| serde_json::Value::String(delta.scene_id.clone()));
+        object.insert(
+            "project_id".into(),
+            serde_json::Value::String(delta.project_id.clone()),
+        );
+        object.insert(
+            "scene_id".into(),
+            serde_json::Value::String(delta.scene_id.clone()),
+        );
         object
             .entry("book_number".to_string())
             .or_insert(serde_json::Value::Number(scene.book_number.into()));
@@ -986,12 +1075,14 @@ impl SqliteSpindleService {
             other => anyhow::bail!("canonical_fact payload must be a JSON object (got {other})"),
         };
         let scene = self.repository.get_scene(&delta.scene_id).await?;
-        object
-            .entry("project_id".to_string())
-            .or_insert_with(|| serde_json::Value::String(delta.project_id.clone()));
-        object
-            .entry("scene_id".to_string())
-            .or_insert_with(|| serde_json::Value::String(delta.scene_id.clone()));
+        object.insert(
+            "project_id".into(),
+            serde_json::Value::String(delta.project_id.clone()),
+        );
+        object.insert(
+            "scene_id".into(),
+            serde_json::Value::String(delta.scene_id.clone()),
+        );
         object
             .entry("book_number".to_string())
             .or_insert(serde_json::Value::Number(scene.book_number.into()));

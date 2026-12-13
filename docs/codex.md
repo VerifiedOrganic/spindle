@@ -103,14 +103,17 @@ SPINDLE_TOOL_PROFILE = "workflow-write"
 `workflow-write` (48 tools, and the default when `SPINDLE_TOOL_PROFILE` is
 unset) covers the everyday writing loop: voice anchors (`save_voice_anchor`,
 `list_voice_anchors`), character snapshots, knowledge updates, scene clocks,
-and the writer's saved position. For supervised multi-chapter runs use
-`workflow-authoring` (80 tools).
+and the writer's saved position. For supervised multi-chapter runs and serial
+releases use `workflow-authoring` (80 tools). `full` also supports serial releases.
 
-For imports, planning, or mixed sessions, switch profiles in the same session
-without restarting by calling `use_profile`, for example
+For imports, planning, or mixed sessions, call `use_profile` with
 `{"profile":"workflow-import"}`, or `{"profile":"full"}` for all 179
-model-facing tools. You can also set `SPINDLE_TOOL_PROFILE` to the profile
-name. Unsetting it starts `workflow-write`, not `full`.
+model-facing tools. When Codex connects as a secondary, a profile switch
+requires all of its tools in the secondary's upstream catalog. If it returns
+`profile_not_available`, set `SPINDLE_TOOL_PROFILE` under
+`[mcp_servers.spindle.env]` for this Codex server and restart its connection
+so it requests that profile from the primary. Unsetting the variable starts
+`workflow-write`. See [Tool profiles](tool-profiles.md#profiles-across-processes).
 
 ### Register with `codex mcp add` instead
 

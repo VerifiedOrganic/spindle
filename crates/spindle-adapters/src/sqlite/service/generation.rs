@@ -1,4 +1,10 @@
 use super::*;
+use crate::ai::RequestContext;
+use crate::sqlite::{
+    records::StoredGenerationReceipt,
+    repository::{GenerationParent, GenerationScope},
+};
+use rusqlite::OptionalExtension;
 
 impl SqliteSpindleService {
     /// In-place scene revision: save the new prose through the
@@ -232,59 +238,75 @@ impl SqliteSpindleService {
         })
     }
 
-    /// Drive a model-router continuation against a truncated prior output.
-    /// Records the combined `prior_output + response.output` in the
-    /// in-memory receipt cache so subsequent `save_scene_draft` /
-    /// `revise_generation` calls can reference it by `generation_id`.
-    /// Mirrors services/mod.rs:476..503 in 705b835^.
+    /// Continue a truncated model response and record the link to its receipt.
     pub async fn continue_generation(
         &self,
         input: spindle_core::models::ContinueGenerationInput,
     ) -> Result<spindle_core::models::ContinueGenerationOutput> {
-        use crate::ai::RequestContext;
         use spindle_core::models::ContinueGenerationOutput;
 
-        let context = RequestContext {
-            project_id: input.project_id.clone(),
-            book_id: input.book_id.clone(),
-            chapter_id: input.chapter_id.clone(),
-            scene_id: input.scene_id.clone(),
-            run_id: input.run_id.clone(),
-            prompt_template_id: input.prompt_template_id.clone(),
-            prompt_version: input.prompt_version.clone(),
-            context_packet_hash: input.context_packet_hash.clone(),
+        let mut context = RequestContext {
+            project_id: input.project_id,
+            book_id: input.book_id,
+            chapter_id: input.chapter_id,
+            scene_id: input.scene_id,
+            run_id: input.run_id,
+            prompt_template_id: input.prompt_template_id,
+            prompt_version: input.prompt_version,
+            context_packet_hash: input.context_packet_hash,
         };
-        let context_ref = if context.is_empty() {
-            None
+        let rating = input.rating.as_deref().map(normalize_generation_rating);
+        let (parent_agent, parent) = if let Some(id) = input.parent_generation_id.as_deref() {
+            let (hold, parent) = self
+                .repository
+                .hold_generation_parent(id)
+                .await
+                .with_context(|| format!("invalid parent_generation_id {id:?}"))?;
+            if context.run_id.is_none() {
+                context.run_id = parent.run_id.clone();
+            }
+            anyhow::ensure!(
+                parent.route == input.route
+                    && parent.rating == rating
+                    && GenerationScope::from(&parent) == GenerationScope::from(&context),
+                "parent_generation_id {id:?} has a different generation scope",
+            );
+            (
+                Some(parent.agent_id),
+                Some(GenerationParent::Continuation(hold)),
+            )
         } else {
-            Some(&context)
+            self.resolve_generation_run(&mut context).await?;
+            let normalized_prior = normalized_generation_text(&input.prior_output);
+            let parent = (!normalized_prior.is_empty()).then(|| {
+                GenerationParent::ExactOutput(generation_sha256_hex(normalized_prior.as_bytes()))
+            });
+            (None, parent)
         };
+        let scope = GenerationScope::from(&context);
         let response = self
             .repository
             .model_router()
-            .complete_continuation(
+            .complete_continuation_with_parent(
                 &input.route,
                 input.rating.as_deref(),
-                context_ref,
+                (!context.is_empty()).then_some(&context),
                 &input.original_prompt,
                 &input.prior_output,
+                parent_agent.as_deref(),
+                true,
             )
             .await?;
-        let mut call_ids = self
-            .model_call_ids_for_prior_output(&input.route, &input.prior_output)
-            .await;
-        if let Some(call_id) = response.call_id.clone()
-            && !call_ids.contains(&call_id)
-        {
-            call_ids.push(call_id);
-        }
+
         let receipt = self
-            .register_generation_receipt_with_calls(
+            .register_scoped_generation_receipt(
                 &input.route,
                 input.rating.as_deref(),
                 &response.model_name,
                 &format!("{}{}", input.prior_output, response.output),
-                call_ids,
+                response.call_id.into_iter().collect(),
+                scope,
+                parent,
             )
             .await?;
         Ok(ContinueGenerationOutput {
@@ -320,61 +342,68 @@ impl SqliteSpindleService {
             anyhow::bail!("edit_instructions must not be empty");
         }
 
-        let inherited_context = if let Some(last_call_id) = source_receipt.model_call_ids.last() {
-            let call_id = last_call_id.clone();
-            self.repository
-                .pool()
-                .read(move |conn| {
-                    Ok(conn
-                        .query_row(
-                            "SELECT project_id, scene_id, run_id FROM model_call WHERE id = ?1",
-                            rusqlite::params![call_id],
-                            |row| {
-                                Ok(crate::ai::RequestContext {
-                                    project_id: row.get(0)?,
-                                    scene_id: row.get(1)?,
-                                    run_id: row.get(2)?,
-                                    ..Default::default()
-                                })
-                            },
-                        )
-                        .ok()
-                        .filter(|ctx| !ctx.is_empty()))
-                })
-                .await
-                .unwrap_or(None)
-        } else {
-            None
+        let (hold, source) = self
+            .repository
+            .hold_generation_parent(&source_receipt.id)
+            .await?;
+        anyhow::ensure!(
+            source.route == source_receipt.route
+                && source.rating == source_receipt.rating
+                && source.agent_id == source_receipt.agent_id
+                && source.non_draft_template.is_none(),
+            "generation_id {:?} does not identify the verified scene draft",
+            source.id,
+        );
+        let mut context = RequestContext {
+            project_id: source.project_id.clone(),
+            scene_id: source.scene_id.clone(),
+            run_id: source.run_id.clone(),
+            ..Default::default()
         };
+        // Claiming an originally unplaced call may supply its project and
+        // scene. A revision can target that scene while retaining its run.
+        if let Some(recorded) = self
+            .recorded_generation_context(source.model_call_ids.last().map(String::as_str))
+            .await?
+            && recorded.run_id == context.run_id
+            && context
+                .project_id
+                .as_ref()
+                .is_none_or(|id| recorded.project_id.as_ref() == Some(id))
+            && context
+                .scene_id
+                .as_ref()
+                .is_none_or(|id| recorded.scene_id.as_ref() == Some(id))
+        {
+            context.project_id = context.project_id.or(recorded.project_id);
+            context.scene_id = context.scene_id.or(recorded.scene_id);
+        }
+        let scope = GenerationScope::from(&context);
 
         let prompt = build_generation_revision_prompt(
-            &source_receipt.output_text,
+            &source.output_text,
             edit_instructions,
             input.context.as_deref(),
         );
         let response = self
             .repository
             .model_router()
-            .complete(&ModelRequest {
+            .complete_for_generation(&ModelRequest {
                 route: source_receipt.route.clone(),
                 prompt,
                 rating: source_receipt.rating.clone(),
-                context: inherited_context,
+                context: (!context.is_empty()).then_some(context),
             })
             .await?;
-        let mut call_ids = source_receipt.model_call_ids.clone();
-        if let Some(call_id) = response.call_id.clone()
-            && !call_ids.contains(&call_id)
-        {
-            call_ids.push(call_id);
-        }
         let receipt = self
-            .register_generation_receipt_with_calls(
+            .register_scoped_generation_receipt(
                 &source_receipt.route,
                 source_receipt.rating.as_deref(),
                 &response.model_name,
                 &response.output,
-                call_ids,
+                response.call_id.into_iter().collect(),
+                scope,
+                Some(GenerationParent::Revision(hold)),
             )
             .await?;
 
@@ -388,51 +417,61 @@ impl SqliteSpindleService {
         })
     }
 
-    pub(super) async fn model_call_ids_for_prior_output(
+    async fn recorded_generation_context(
         &self,
-        route: &str,
-        prior_output: &str,
-    ) -> Vec<String> {
-        let normalized = normalized_generation_text(prior_output);
-        if normalized.is_empty() {
-            return Vec::new();
-        }
-        let prior_sha = generation_sha256_hex(normalized.as_bytes());
-        if let Ok(receipts) = self.generation_receipts.read()
-            && let Some(found) = receipts
-                .values()
-                .rev()
-                .find(|r| r.route == route && r.output_sha256 == prior_sha)
-        {
-            return found.model_call_ids.clone();
-        }
-        let route_owned = route.to_string();
+        call_id: Option<&str>,
+    ) -> Result<Option<RequestContext>> {
+        let Some(call_id) = call_id.map(str::to_owned) else {
+            return Ok(None);
+        };
         self.repository
             .pool()
             .read(move |conn| {
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT model_call_ids FROM generation_receipt
-                         WHERE route = ?1 AND output_sha256 = ?2
-                         ORDER BY created_at DESC LIMIT 1",
-                        rusqlite::params![route_owned, prior_sha],
-                        |row| row.get(0),
-                    )
-                    .ok();
-                Ok(raw
-                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-                    .unwrap_or_default())
+                conn.query_row(
+                    "SELECT project_id, scene_id, run_id FROM model_call WHERE id = ?1",
+                    [call_id],
+                    |row| {
+                        Ok(RequestContext {
+                            project_id: row.get(0)?,
+                            scene_id: row.get(1)?,
+                            run_id: row.get(2)?,
+                            ..Default::default()
+                        })
+                    },
+                )
+                .optional()
+                .map(|context| context.filter(|context| !context.is_empty()))
             })
             .await
-            .unwrap_or_default()
+    }
+
+    pub(super) async fn resolve_generation_run(&self, context: &mut RequestContext) -> Result<()> {
+        // Use the same active-run default for both the receipt and telemetry.
+        if context.run_id.is_none()
+            && let Some(project_id) = context.project_id.clone()
+        {
+            context.run_id =
+                self.repository
+                    .pool()
+                    .read(move |conn| {
+                        conn.query_row(
+                    "SELECT id FROM authoring_run WHERE project_id = ?1 AND status = 'active'
+                     ORDER BY updated_at DESC LIMIT 1",
+                    [project_id],
+                    |row| row.get(0),
+                ).optional()
+                    })
+                    .await?;
+        }
+        Ok(())
     }
 
     /// Register a receipt for a model-router output. Persists the row in the
     /// `generation_receipt` table (migration V0032) so the `generation_id`
     /// survives a primary restart, and also seeds an in-memory read-through
-    /// cache (up to `MAX_GENERATION_RECEIPTS`, evicting oldest FIFO). Mirrors
-    /// the SurrealDB reference so the `generation_id` shape
-    /// (`model_generation:{seq}:{12-char-sha-prefix}`) is stable.
+    /// cache (up to `MAX_GENERATION_RECEIPTS`, evicting oldest FIFO). The
+    /// `model_generation:` identifier is opaque and remains unique across
+    /// processes so restarting cannot renew an older generation's grant.
     ///
     /// The persisted row carries a `GENERATION_RECEIPT_TTL` expiry stamped from
     /// the current wall clock; the `verified_*` lookups enforce it on read.
@@ -456,74 +495,79 @@ impl SqliteSpindleService {
         output: &str,
         model_call_ids: Vec<String>,
     ) -> Result<GenerationReceiptRecord> {
-        use std::sync::atomic::Ordering;
+        let context = self
+            .recorded_generation_context(model_call_ids.last().map(String::as_str))
+            .await?;
+        let scope = context
+            .as_ref()
+            .map(GenerationScope::from)
+            .unwrap_or_default();
+        self.register_scoped_generation_receipt(
+            route,
+            rating,
+            agent_id,
+            output,
+            model_call_ids,
+            scope,
+            None,
+        )
+        .await
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn register_scoped_generation_receipt(
+        &self,
+        route: &str,
+        rating: Option<&str>,
+        agent_id: &str,
+        output: &str,
+        model_call_ids: Vec<String>,
+        scope: GenerationScope,
+        parent: Option<GenerationParent>,
+    ) -> Result<GenerationReceiptRecord> {
         let output_text = normalized_generation_text(output);
         let output_sha256 = generation_sha256_hex(output_text.as_bytes());
-        let sequence = self
-            .generation_receipt_counter
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
         let id = format!(
-            "model_generation:{sequence}:{}",
-            output_sha256.chars().take(12).collect::<String>()
+            "model_generation:{}:{}",
+            ulid::Ulid::new(),
+            &output_sha256[..12]
         );
         let receipt = GenerationReceiptRecord {
             id: id.clone(),
-            route: route.to_string(),
+            route: route.to_owned(),
             rating: rating.map(normalize_generation_rating),
-            agent_id: agent_id.to_string(),
-            output_sha256: output_sha256.clone(),
-            output_text: output_text.clone(),
+            agent_id: agent_id.to_owned(),
+            output_sha256,
+            output_text,
             explicit_capable_agent: self.agent_supports_rating(agent_id, "explicit")?,
-            model_call_ids: model_call_ids.clone(),
         };
 
-        // Persist (source of truth across restarts). A DB write failure must not
-        // silently drop the receipt into an unrecoverable state: the in-memory
-        // cache below still serves same-process reads, and a warn surfaces the
-        // degradation. (The cross-process guarantee is only lost if the write
-        // failed, which is itself logged.)
         let created_at = chrono::Utc::now();
-        let expires_at = created_at + GENERATION_RECEIPT_TTL;
-        if let Err(err) = self
-            .repository
-            .insert_generation_receipt(
-                &id,
-                None,
-                None,
-                route,
-                agent_id,
-                receipt.rating.as_deref(),
-                receipt.explicit_capable_agent,
-                &output_sha256,
-                &output_text,
-                created_at,
-                expires_at,
+        self.repository
+            .persist_generation_receipt(
+                StoredGenerationReceipt {
+                    id: id.clone(),
+                    project_id: scope.project_id,
+                    branch_id: None,
+                    route: receipt.route.clone(),
+                    agent_id: receipt.agent_id.clone(),
+                    rating: receipt.rating.clone(),
+                    explicit_capable: receipt.explicit_capable_agent,
+                    output_sha256: receipt.output_sha256.clone(),
+                    output_text: receipt.output_text.clone(),
+                    created_at,
+                    expires_at: created_at + GENERATION_RECEIPT_TTL,
+                    claimed_scene_key: None,
+                    parent_generation_id: None,
+                    parent_is_revision: false,
+                    run_id: scope.run_id,
+                    scene_id: scope.scene_id,
+                    non_draft_template: scope.non_draft_template,
+                    model_call_ids,
+                },
+                parent,
             )
-            .await
-        {
-            tracing::warn!(
-                error = %err,
-                generation_id = %id,
-                "failed to persist generation receipt; it will not survive a restart"
-            );
-        } else if !model_call_ids.is_empty() {
-            let receipt_id = id.clone();
-            let call_ids_json =
-                serde_json::to_string(&model_call_ids).unwrap_or_else(|_| "[]".to_string());
-            let _ = self
-                .repository
-                .pool()
-                .write(move |conn| {
-                    conn.execute(
-                        "UPDATE generation_receipt SET model_call_ids = ?1 WHERE id = ?2",
-                        rusqlite::params![call_ids_json, receipt_id],
-                    )?;
-                    Ok(())
-                })
-                .await;
-        }
+            .await?;
 
         let mut receipts = self
             .generation_receipts
@@ -587,25 +631,6 @@ impl SqliteSpindleService {
                 anyhow::anyhow!("generation_id {generation_id:?} was not found or has expired")
             })?;
 
-        let stored_id = stored.id.clone();
-        let model_call_ids = self
-            .repository
-            .pool()
-            .read(move |conn| {
-                let raw: Option<String> = conn
-                    .query_row(
-                        "SELECT model_call_ids FROM generation_receipt WHERE id = ?1",
-                        rusqlite::params![stored_id],
-                        |row| row.get(0),
-                    )
-                    .ok();
-                Ok(raw
-                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-                    .unwrap_or_default())
-            })
-            .await
-            .unwrap_or_default();
-
         let receipt = GenerationReceiptRecord {
             id: stored.id,
             route: stored.route,
@@ -614,7 +639,6 @@ impl SqliteSpindleService {
             output_sha256: stored.output_sha256,
             output_text: stored.output_text,
             explicit_capable_agent: stored.explicit_capable,
-            model_call_ids,
         };
         self.generation_receipts
             .write()
@@ -865,80 +889,28 @@ impl SqliteSpindleService {
         })
     }
 
-    /// Promote an alternative branch to the project's main and switch the
-    /// active branch onto it. Wraps `merge_branch` against the project's
-    /// `main` branch in the per-project design (see Risk #6).
-    ///
-    /// Reference: services/mod.rs:8034..8086 in 705b835^. The reference
-    /// post-merge call did `switch_active_branch(project, RecordId::new(
-    /// "bible_branch", "main"))` — here we look up the per-project main
-    /// branch by name first, then switch to its id.
-    ///
-    /// Conflict behavior: if the underlying merge reports a conflict,
-    /// `select_alternative` bails with a descriptive error rather than
-    /// silently leaving the branch un-promoted. The caller is expected
-    /// to resolve the conflict and re-run.
+    /// Promote an alternative and select main in one writer transaction.
+    /// The promotion requires every scene conflict to be resolved.
     pub async fn select_alternative(
         &self,
         input: spindle_core::models::SelectAlternativeInput,
     ) -> Result<spindle_core::models::SelectAlternativeOutput> {
+        use super::branch_snapshots::MergePolicy;
         use spindle_core::models::{MergeBranchInput, SelectAlternativeOutput};
 
-        let project = self.repository.get_project(&input.project_id).await?;
-        let branch = self.repository.get_branch(&input.branch_id).await?;
-        if branch
-            .project_id
-            .as_deref()
-            .is_some_and(|id| id != project.id)
-        {
-            anyhow::bail!(
-                "selected branch {} does not belong to project {}",
-                branch.id,
-                project.id
-            );
-        }
-
-        // Per-project main lookup (Risk #6): resolve "this project's main
-        // branch" by name. Captured up front so we can use the same id
-        // for both the merge target and the post-merge active-branch
-        // switch.
-        let main_branch = self
-            .repository
-            .list_branches_by_project(&project.id)
-            .await?
-            .into_iter()
-            .find(|b| b.name == "main")
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "project {} has no main branch; cannot select alternative",
-                    project.id
-                )
-            })?;
-
         let merged = self
-            .merge_branch(MergeBranchInput {
-                project_id: input.project_id.clone(),
-                source_branch_id: input.branch_id.clone(),
-                target_branch_id: Some(main_branch.id.clone()),
-                merge_type: "fast_forward".to_string(),
-            })
+            .merge_branch_with_policy(
+                MergeBranchInput {
+                    project_id: input.project_id,
+                    source_branch_id: input.branch_id,
+                    target_branch_id: None,
+                    merge_type: "fast_forward".to_string(),
+                },
+                MergePolicy::RequireClean,
+            )
             .await?;
-        if merged.has_conflicts {
-            let position = merged
-                .conflicts
-                .first()
-                .map(|c| format!("{}:{}:{}", c.book_number, c.chapter_number, c.scene_order))
-                .unwrap_or_else(|| "unknown position".to_string());
-            anyhow::bail!(
-                "select_alternative is blocked by an unresolved scene conflict at {position}"
-            );
-        }
-        self.repository
-            .switch_active_branch(&project.id, &main_branch.id)
-            .await?;
-
         Ok(SelectAlternativeOutput {
-            selected_branch_id: input.branch_id,
+            selected_branch_id: merged.source_branch_id,
             target_branch_id: merged.target_branch_id,
             merge_type: merged.merge_type,
         })

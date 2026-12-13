@@ -202,15 +202,15 @@ pub struct SemanticCandidateSetV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SemanticEvidenceSpanV1 {
-    /// Scene this evidence belongs to.
+    /// Source scene ID.
     pub scene_id: String,
-    /// SHA-256 of the scene revision the evidence was anchored in.
+    /// Source revision SHA-256.
     pub scene_sha256: String,
-    /// Inclusive byte offset where the evidence starts.
+    /// First byte, inclusive.
     pub start_byte: usize,
-    /// Exclusive byte offset where the evidence ends.
+    /// End byte, exclusive.
     pub end_byte: usize,
-    /// Exact scene substring at the byte span.
+    /// Exact text at this span.
     pub exact_quote: String,
 }
 

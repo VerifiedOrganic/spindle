@@ -414,109 +414,225 @@ impl SqliteSpindleService {
         &self,
         input: CreateSavePointInput,
     ) -> Result<CreateSavePointOutput> {
-        let project = self.repository.get_project(&input.project_id).await?;
-        let branch_id = project
-            .active_branch_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("project has no active branch"))?
-            .to_string();
-        let branch = self.repository.get_branch(&branch_id).await?;
-        let sp = self
-            .repository
-            .create_save_point(
-                &input.project_id,
-                &branch_id,
-                &input.name,
-                input.description.clone(),
-            )
-            .await?;
+        let id = format!("save_point:{}", ulid::Ulid::new());
+        self.create_save_point_with_id(input, None, &id).await
+    }
 
-        // Persist the snapshot file + sha256/record_count metadata. Mirrors
-        // `persist_save_point_snapshot` (`services/mod.rs:1618..1716` in
-        // 705b835^). On any failure we delete the save_point row so the
-        // database stays consistent with the on-disk view.
-        if let Err(err) = self
-            .persist_save_point_snapshot(&input.project_id, &branch.name, &sp.id, &input.name)
+    /// Publish a previously reserved checkpoint identity. Reconciliation can
+    /// supply the same ID after an interruption. An explicit branch fences
+    /// the request against a concurrent selection change.
+    pub async fn create_save_point_with_id(
+        &self,
+        input: CreateSavePointInput,
+        expected_branch_id: Option<&str>,
+        save_point_id: &str,
+    ) -> Result<CreateSavePointOutput> {
+        self.create_save_point_checked(input, expected_branch_id, save_point_id, None)
             .await
-        {
-            let _ = self.repository.delete_save_point(&sp.id).await;
-            return Err(err);
-        }
+    }
 
+    pub(super) async fn create_save_point_checked(
+        &self,
+        input: CreateSavePointInput,
+        expected_branch_id: Option<&str>,
+        save_point_id: &str,
+        expected_checkpoint_input: Option<&crate::sqlite::repository::CheckpointKey>,
+    ) -> Result<CreateSavePointOutput> {
+        let checkpoint_image = if let Some(key) = expected_checkpoint_input {
+            Some(self.repository.capture_checkpoint_pre_image(key).await?)
+        } else {
+            None
+        };
+        use crate::sqlite::repository::SnapshotVersion;
+        // A checkpoint owner may retry after registration finished.
+        let existing = self.repository.find_save_point(save_point_id).await?;
+        if let Some(saved) = existing {
+            anyhow::ensure!(
+                saved.project_id == input.project_id
+                    && expected_branch_id.is_none_or(|branch| saved.branch_id == branch)
+                    && saved.name == input.name
+                    && saved.description == input.description
+                    && saved.snapshot_format.as_deref() == Some(SnapshotVersion::Current.format()),
+                "reserved save point identity already belongs to another checkpoint"
+            );
+            let (_, payload) = self.read_save_point_file(&saved)?;
+            self.repository
+                .verify_published_snapshot_rows(
+                    &saved.project_id,
+                    &saved.branch_id,
+                    decode_v2_branch_snapshot(&payload)?,
+                )
+                .await?;
+            return Ok(CreateSavePointOutput {
+                save_point_id: saved.id,
+                branch_id: saved.branch_id,
+            });
+        }
+        let pre_image = match checkpoint_image {
+            Some(image) => image,
+            None => {
+                self.repository
+                    .capture_branch_pre_image(&input.project_id, expected_branch_id, None)
+                    .await?
+            }
+        };
+        let publication =
+            self.publish_save_point_file(&pre_image, save_point_id, input.name, input.description)?;
+        self.repository
+            .register_save_point_publication(&pre_image, &publication)
+            .await?;
         Ok(CreateSavePointOutput {
-            save_point_id: sp.id,
-            branch_id: sp.branch_id,
+            save_point_id: save_point_id.into(),
+            branch_id: pre_image.branch_id,
         })
     }
 
-    /// Walk the project, write the snapshot JSON to `data_dir/save-points/`,
-    /// then update the save_point row with the file path + sha256 + record
-    /// count metadata. Mirrors `persist_save_point_snapshot` in
-    /// `services/mod.rs:1618..1716` in 705b835^.
-    pub(super) async fn persist_save_point_snapshot(
+    /// Write and verify a local, immutable snapshot before its database
+    /// pointer becomes visible. Retrying a reserved identity can adopt the
+    /// already published file if it still matches the DB pre-image.
+    pub(super) fn publish_save_point_file(
         &self,
-        project_id: &str,
-        branch_name: &str,
+        pre_image: &crate::sqlite::repository::branch_restore::BranchPreImage,
         save_point_id: &str,
-        save_point_name: &str,
-    ) -> Result<()> {
-        use std::collections::BTreeMap;
+        name: String,
+        description: Option<String>,
+    ) -> Result<crate::sqlite::repository::branch_restore::SavePointPublication> {
+        use crate::sqlite::repository::{
+            SnapshotVersion,
+            branch_restore::{
+                DEPENDENCY_MANIFEST_VERSION, PRE_VOICE_ORIGIN_MANIFEST_VERSION,
+                SavePointPublication,
+            },
+        };
+        use serde_json::{Value, json};
+        use std::io::Write;
 
-        const SAVE_POINT_SNAPSHOT_FORMAT: &str = "spindle-save-point-v1";
+        let id = save_point_id
+            .strip_prefix("save_point:")
+            .context("invalid save point ID")?;
+        let id: ulid::Ulid = id.parse().context("invalid save point ID")?;
+        let relative_path = format!("save-points/{id}.json");
+        let path = self.repository.data_dir().join(&relative_path);
+        let parent = path.parent().expect("snapshot path has a parent");
+        std::fs::create_dir_all(parent)?;
+        // Sync the containing directory entry as well as the file and its
+        // immediate directory. A crash can leave an unregistered file, but
+        // can never leave a registered pointer to an unfinished write.
+        sync_save_point_directory(self.repository.data_dir())?;
 
-        let snapshot_relative_path = format!(
-            "save-points/{}-{}-{}.json",
-            slugify_filename_component(branch_name),
-            slugify_filename_component(save_point_name),
-            save_point_id.replace(':', "-"),
-        );
-
-        let mut extra_metadata: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-        extra_metadata.insert(
-            "save_point_id".to_string(),
-            serde_json::Value::String(save_point_id.to_string()),
-        );
-        extra_metadata.insert(
-            "save_point_name".to_string(),
-            serde_json::Value::String(save_point_name.to_string()),
-        );
-        extra_metadata.insert(
-            "branch_name".to_string(),
-            serde_json::Value::String(branch_name.to_string()),
-        );
-        extra_metadata.insert(
-            "snapshot_created_at".to_string(),
-            serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
-        );
-
-        let artifact = self
-            .build_project_export_payload(project_id, SAVE_POINT_SNAPSHOT_FORMAT, extra_metadata)
-            .await?;
-        let snapshot_bytes = serde_json::to_vec_pretty(&artifact.payload)?;
-        let snapshot_sha256 = crate::sqlite::import::sha256_hex(&snapshot_bytes);
-
-        let snapshot_path = self.repository.data_dir().join(&snapshot_relative_path);
-        if let Some(parent) = snapshot_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        let now = chrono::Utc::now();
+        let record_counts: std::collections::BTreeMap<&String, usize> = pre_image
+            .snapshot
+            .rows_by_table
+            .iter()
+            .map(|(table, rows)| (table, rows.len()))
+            .collect();
+        let records = record_counts.values().sum();
+        let expected = json!({
+            "format": SnapshotVersion::Current.format(),
+            "dependency_manifest_version": DEPENDENCY_MANIFEST_VERSION,
+            "project_id": pre_image.project_id,
+            "branch_id": pre_image.branch_id,
+            "branch_name": pre_image.branch_name,
+            "save_point_id": save_point_id,
+            "save_point_name": name,
+            "description": description,
+            "snapshot_created_at": now.to_rfc3339(),
+            "record_counts": record_counts,
+            "tables": pre_image.snapshot.rows_by_table,
+        });
+        let expected_bytes = serde_json::to_vec_pretty(&expected)?;
+        if !path.try_exists()? {
+            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+            temporary.write_all(&expected_bytes)?;
+            temporary.as_file().sync_all()?;
+            match persist_save_point_file(temporary, &path) {
+                Ok(_) => (),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(err) => return Err(err.into()),
+            }
         }
-        std::fs::write(&snapshot_path, &snapshot_bytes)?;
-
-        if let Err(err) = self
-            .repository
-            .update_save_point_snapshot(
-                save_point_id,
-                &snapshot_relative_path,
-                SAVE_POINT_SNAPSHOT_FORMAT,
-                artifact.exported_records as i64,
-                &snapshot_sha256,
-            )
-            .await
+        // This also handles a retry after the rename and before DB publication.
+        // The stable file is never overwritten with a different pre-image.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .sync_all()?;
+        sync_save_point_directory(parent)?;
+        let actual_bytes = std::fs::read(&path)?;
+        let mut actual: Value = serde_json::from_slice(&actual_bytes)?;
+        let actual_timestamp = actual
+            .get("snapshot_created_at")
+            .and_then(Value::as_str)
+            .context("published snapshot lacks its capture time")?;
+        let created_at = chrono::DateTime::parse_from_rfc3339(actual_timestamp)?.timestamp_micros();
+        if actual["dependency_manifest_version"].as_u64() == Some(PRE_VOICE_ORIGIN_MANIFEST_VERSION)
         {
-            let _ = std::fs::remove_file(&snapshot_path);
-            return Err(err);
+            // Compare an interrupted old publication in the current schema.
+            // Registration still retains the hash of the original file bytes.
+            let snapshot = decode_v2_branch_snapshot(&actual)?;
+            actual["tables"] = serde_json::to_value(snapshot.rows_by_table)?;
+            actual["dependency_manifest_version"] = json!(DEPENDENCY_MANIFEST_VERSION);
         }
+        actual["snapshot_created_at"] = expected["snapshot_created_at"].clone();
+        anyhow::ensure!(
+            actual == expected,
+            "published save point {save_point_id} has a different pre-image; retry with a new checkpoint identity"
+        );
 
-        Ok(())
+        Ok(SavePointPublication {
+            id: save_point_id.into(),
+            name,
+            description,
+            relative_path,
+            sha256: crate::sqlite::import::sha256_hex(&actual_bytes),
+            records,
+            created_at,
+        })
+    }
+
+    pub(super) fn read_save_point_file(
+        &self,
+        save_point: &crate::sqlite::records::SavePoint,
+    ) -> Result<(
+        crate::sqlite::repository::SnapshotVersion,
+        serde_json::Value,
+    )> {
+        use crate::sqlite::repository::SnapshotVersion;
+        let format = save_point
+            .snapshot_format
+            .as_deref()
+            .context("save point has no persisted snapshot format")?;
+        let version = [SnapshotVersion::Legacy, SnapshotVersion::Current]
+            .into_iter()
+            .find(|version| version.format() == format)
+            .context("save point snapshot format is unsupported")?;
+        let relative_path = save_point
+            .snapshot_file_path
+            .as_deref()
+            .context("save point has no persisted snapshot file")?;
+        let snapshot_path = self.repository.data_dir().join(relative_path);
+        let snapshot_bytes = std::fs::read(&snapshot_path).with_context(|| {
+            format!(
+                "failed to read save point snapshot {}",
+                snapshot_path.display()
+            )
+        })?;
+        let sha256 = crate::sqlite::import::sha256_hex(&snapshot_bytes);
+        anyhow::ensure!(
+            save_point.snapshot_sha256.as_deref() == Some(&sha256),
+            "save point snapshot hash does not match persisted metadata"
+        );
+        let payload = serde_json::from_slice(&snapshot_bytes)
+            .context("failed to parse save point snapshot json")?;
+        validate_save_point_snapshot_payload(
+            &payload,
+            &save_point.project_id,
+            &save_point.id,
+            &save_point.branch_id,
+            version,
+        )?;
+        Ok((version, payload))
     }
 
     pub async fn create_pacing_config(
@@ -545,13 +661,27 @@ impl SqliteSpindleService {
         &self,
         input: CreateCharacterArcInput,
     ) -> Result<CreateCharacterArcOutput> {
-        self.repository.get_project(&input.project_id).await?;
-        let arc = self.repository.create_character_arc(&input).await?;
+        let branch_id = self
+            .repository
+            .active_branch_id_public(&input.project_id)
+            .await?;
+        self.create_character_arc_on_branch(&branch_id, input).await
+    }
+
+    pub(super) async fn create_character_arc_on_branch(
+        &self,
+        branch_id: &str,
+        input: CreateCharacterArcInput,
+    ) -> Result<CreateCharacterArcOutput> {
+        let arc = self
+            .repository
+            .create_character_arc_on_branch(branch_id, &input)
+            .await?;
         // SurrealDB service spins up a paired pacing_tracker on arc creation;
         // mirror that here.
         let tracker = self
             .repository
-            .create_pacing_tracker(&input.project_id, &arc.id)
+            .create_pacing_tracker_on_branch(branch_id, &input.project_id, &arc.id)
             .await?;
         Ok(CreateCharacterArcOutput {
             character_arc_id: arc.id,
@@ -563,8 +693,23 @@ impl SqliteSpindleService {
         &self,
         input: CreateTimelineEventInput,
     ) -> Result<CreateTimelineEventOutput> {
-        self.repository.get_project(&input.project_id).await?;
-        let event = self.repository.create_timeline_event(&input).await?;
+        let branch_id = self
+            .repository
+            .active_branch_id_public(&input.project_id)
+            .await?;
+        self.create_timeline_event_on_branch(&branch_id, input)
+            .await
+    }
+
+    pub(super) async fn create_timeline_event_on_branch(
+        &self,
+        branch_id: &str,
+        input: CreateTimelineEventInput,
+    ) -> Result<CreateTimelineEventOutput> {
+        let event = self
+            .repository
+            .create_timeline_event_on_branch(branch_id, &input)
+            .await?;
         self.resolve_phase_four_caches(
             &event.project_id,
             &event.branch_id,
@@ -632,6 +777,15 @@ impl SqliteSpindleService {
         if scene.project_id != input.project_id {
             anyhow::bail!("scene does not belong to the requested project");
         }
+        self.annotate_scene_beats_on_branch(input, &scene.branch_id)
+            .await
+    }
+
+    pub(super) async fn annotate_scene_beats_on_branch(
+        &self,
+        input: AnnotateSceneBeatsInput,
+        branch_id: &str,
+    ) -> Result<AnnotateSceneBeatsOutput> {
         let beats: Vec<AnnotatedBeat> = input
             .beats
             .into_iter()
@@ -644,8 +798,8 @@ impl SqliteSpindleService {
             .repository
             .annotate_scene_beats(
                 &input.project_id,
-                &scene.branch_id,
-                &scene.id,
+                branch_id,
+                &input.scene_id,
                 input.motif_ids,
                 input.theme_ids,
                 input.conflict_ids,
@@ -660,6 +814,15 @@ impl SqliteSpindleService {
 
     /// Plan or replan a chapter — upserts chapter_plan + chapter_outline.
     pub async fn plan_chapter(&self, input: PlanChapterInput) -> Result<PlanChapterOutput> {
+        let (output, _) = self.plan_chapter_with_revision_floor(input, None).await?;
+        Ok(output)
+    }
+
+    pub(super) async fn plan_chapter_with_revision_floor(
+        &self,
+        input: PlanChapterInput,
+        revision_floor: Option<i64>,
+    ) -> Result<(PlanChapterOutput, Option<i64>)> {
         self.repository.get_project(&input.project_id).await?;
 
         // Validate the planned scenes' tone/beat descriptors against the style
@@ -677,10 +840,88 @@ impl SqliteSpindleService {
             Err(_) => Vec::new(),
         };
 
-        let plan = self.repository.plan_chapter(&input).await?;
-        Ok(PlanChapterOutput {
-            chapter_plan_id: plan.id,
-            style_warnings,
-        })
+        let plan = self
+            .repository
+            .plan_chapter_with_revision_floor(&input, revision_floor)
+            .await?;
+        Ok((
+            PlanChapterOutput {
+                chapter_plan_id: plan.id,
+                style_warnings,
+            },
+            plan.plan_revision,
+        ))
     }
+}
+
+#[cfg(not(windows))]
+fn sync_save_point_directory(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(windows))]
+fn persist_save_point_file(
+    temporary: tempfile::NamedTempFile,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    temporary
+        .persist_noclobber(path)
+        .map(|_| ())
+        .map_err(|error| error.error)
+}
+
+#[cfg(windows)]
+fn sync_save_point_directory(_path: &std::path::Path) -> std::io::Result<()> {
+    // Windows commits the directory change with the write-through move below.
+    Ok(())
+}
+
+#[cfg(windows)]
+fn persist_save_point_file(
+    temporary: tempfile::NamedTempFile,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, destination: *const u16, flags: u32) -> i32;
+        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    }
+
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let parent = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("missing save point filename"))?;
+        Ok(parent
+            .join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect())
+    }
+
+    let existing = wide(temporary.path())?;
+    let destination = wide(path)?;
+    // Both buffers are nul-terminated and live through each call. The
+    // same-volume move refuses to overwrite an existing checkpoint.
+    if unsafe { SetFileAttributesW(existing.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0
+        || unsafe {
+            MoveFileExW(
+                existing.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
