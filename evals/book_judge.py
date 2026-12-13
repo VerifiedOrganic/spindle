@@ -131,6 +131,15 @@ def public_chapters(chapters, description):
     return result
 
 
+def register_visible_comparison(comparisons, brief_id, pair, audience, manuscript_digests):
+    comparison = (pair, audience, tuple(sorted(manuscript_digests)))
+    previous = comparisons.setdefault(comparison, brief_id)
+    if previous != brief_id:
+        raise ValueError(
+            f"duplicate visible comparison for {pair} in briefs {previous!r} and {brief_id!r}"
+        )
+
+
 def load_manifest(data):
     manifest = versioned_object(parse_json(data), "manifest")
     arms = validate_arms(manifest.get("arms"))
@@ -188,13 +197,9 @@ def load_manifest(data):
 
         manuscripts = {arm: sha256(json_bytes(matched[arm]["chapters"])) for arm in arms}
         for pair in combinations(arms, 2):
-            visible_books = tuple(sorted(manuscripts[arm] for arm in pair))
-            comparison = (pair, reference["audience"], visible_books)
-            previous = comparisons.setdefault(comparison, brief_id)
-            if previous != brief_id:
-                raise ValueError(
-                    f"duplicate visible comparison for {pair} in briefs {previous!r} and {brief_id!r}"
-                )
+            register_visible_comparison(
+                comparisons, brief_id, pair, reference["audience"], (manuscripts[arm] for arm in pair)
+            )
     return arms, briefs
 
 
@@ -332,6 +337,7 @@ def verified_assignments(key_path):
 
     groups = {(brief, pair): [] for brief in brief_ids for pair in combinations(arms, 2)}
     assignments = {}
+    comparisons = {}
     for packet_id, entry in packets.items():
         if not re.fullmatch(r"[0-9a-f]{24}", packet_id) or not isinstance(entry, dict):
             raise ValueError("invalid private packet assignment")
@@ -362,13 +368,18 @@ def verified_assignments(key_path):
             raise ValueError(f"invalid book labels for packet {packet_id}")
         order = tuple(labels[book["label"]] for book in books)
         pair = tuple(arm for arm in arms if arm in order)
-        group = groups.get((nonblank(entry.get("brief_id"), "brief_id"), pair))
+        brief_id = nonblank(entry.get("brief_id"), "brief_id")
+        group = groups.get((brief_id, pair))
         if group is None:
             raise ValueError(f"unknown matchup in packet {packet_id}")
         chapters = {
             book["label"]: public_chapters(book.get("chapters"), f"packet {packet_id}")
             for book in books
         }
+        register_visible_comparison(
+            comparisons, brief_id, pair, nonblank(packet.get("audience"), f"packet {packet_id} audience"),
+            (sha256(json_bytes(chapter_list)) for chapter_list in chapters.values()),
+        )
         group.append((order, packet_id))
         assignments[packet_id] = {
             "labels": labels,

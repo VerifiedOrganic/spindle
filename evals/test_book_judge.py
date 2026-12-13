@@ -194,12 +194,45 @@ class BookJudgeTest(unittest.TestCase):
         self.assertIn("stock-two", result.stderr)
         self.assertFalse(self.output.exists())
 
+    def test_book_judge_rejects_a_duplicate_visible_pair_in_retained_v1_packets(self):
+        data = manifest()
+        books = data["books"]
+        books[3]["chapters"] = books[1]["chapters"]
+        books[4]["chapters"] = books[0]["chapters"]
+
+        # The original v1 packer allowed these two separately valid briefs
+        # in one tree. Assemble that retained schema without a Git dependency.
+        self.pack({**data, "books": books[:3]})
+        second_output = self.root / "second-comparison"
+        write_json(self.manifest_path, {**data, "books": books[3:]})
+        result = self.command("pack", self.manifest_path, second_output, "--seed", "second-order")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        second = read_json(second_output / "private" / "key.json")
+        key = read_json(self.key)
+        self.assertEqual((key["schema_version"], second["schema_version"]), (1, 1))
+        key["brief_ids"].extend(second["brief_ids"])
+        key["packets"].update(second["packets"])
+        write_json(self.manifest_path, data)
+        key["manifest_sha256"] = hashlib.sha256(self.manifest_path.read_bytes()).hexdigest()
+        write_json(self.key, key)
+        for folder in (second_output / "readers").iterdir():
+            folder.rename(self.output / "readers" / folder.name)
+
+        for brief in key["brief_ids"]:
+            for number, folder in enumerate(self.pair_folders(brief=brief)):
+                self.save_review(self.review(folder, f"{brief}-{number}"))
+        self.rejects_score("duplicate visible comparison")
+
     def test_book_judge_counts_same_manuscripts_with_a_different_audience_as_distinct(self):
         data = manifest()
         for book, source in zip(data["books"][3:], data["books"][:3]):
             book["audience"] = "Readers aged ten to twelve."
             book["chapters"] = source["chapters"]
         self.assertEqual(self.pack(data)["packet_count"], 12)
+        for brief in ("brief-one", "brief-two"):
+            for number, folder in enumerate(self.pair_folders(brief=brief)):
+                self.save_review(self.review(folder, f"{brief}-{number}"))
+        self.assertEqual(self.scored_pair()["wins"], {"stock-one": 2, "stock-two": 0})
 
     def test_book_judge_rejects_a_reused_receipt_even_with_different_hash_case(self):
         data = manifest()
