@@ -4326,7 +4326,11 @@ impl SqliteSpindleService {
             estimate_value_tokens(&research)
         };
 
-        let bundle_tokens = if intent == PrepareSceneIntent::Revise {
+        // Whenever the compulsory prefix and incumbent both fit, exhaust the
+        // supplementary context before considering any cut to the saved prose.
+        let preserve_full_incumbent = had_existing_prose
+            && existing_prose_tokens <= effective_budget.saturating_sub(hard_constraint_tokens);
+        let bundle_tokens = if intent == PrepareSceneIntent::Revise || preserve_full_incumbent {
             // Charge the full compulsory prefix, including the scene context heading.
             let bundle_hard_tokens = untruncated_section_tokens
                 .get("hard_constraints")
@@ -4438,8 +4442,6 @@ impl SqliteSpindleService {
             }
         }
 
-        let preserve_full_incumbent = planned_guidance_trimmed
-            && existing_prose_tokens <= effective_budget.saturating_sub(hard_constraint_tokens);
         if estimated_tokens > effective_budget
             && existing_prose.is_some()
             && !preserve_full_incumbent
@@ -4534,7 +4536,10 @@ impl SqliteSpindleService {
                 });
             }
         }
-        if estimated_tokens > effective_budget && existing_prose.is_some() {
+        if estimated_tokens > effective_budget
+            && existing_prose.is_some()
+            && !preserve_full_incumbent
+        {
             let other_tokens = estimated_tokens
                 .saturating_sub(existing_prose_tokens)
                 .max(hard_constraint_tokens);

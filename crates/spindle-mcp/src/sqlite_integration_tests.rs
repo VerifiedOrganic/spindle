@@ -16458,6 +16458,239 @@ async fn oversized_plan_revision_preserves_full_saved_prose_and_rating() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incumbent_budget_threshold_preserves_revision_source() {
+    assert_incumbent_budget_threshold("revise").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incumbent_budget_threshold_preserves_continuation_source() {
+    assert_incumbent_budget_threshold("continue").await;
+}
+
+async fn assert_incumbent_budget_threshold(intent: &str) {
+    use spindle_core::models::{CreateWorldRuleInput, PrepareSceneOutput};
+
+    let synopsis = "The sentry circles the tower until daylight. ".repeat(112);
+    let fx = draft_parse_fixture(&synopsis).await;
+    let repo = fx._svc.repository();
+    let plan = repo
+        .list_chapter_plans_by_project(&fx.project_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let closing = "End when Mara gives Maëlys the watch bell.";
+    let plan_id = plan.id.clone();
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE chapter_plan SET scenes = json_set(scenes, '$[0].content_rating', 'general', '$[0].beat_structure', json(?1)) WHERE id = ?2",
+                [serde_json::json!([closing]).to_string(), plan_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let rule = "The bronze bell rings only at dawn, even if the gate is open.";
+    fx._svc
+        .create_world_rule(CreateWorldRuleInput {
+            project_id: fx.project_id.clone(),
+            rule_name: "Bell law".into(),
+            rule_type: "magic".into(),
+            description: rule.into(),
+            scan_pattern: None,
+            relevance_tags: Vec::new(),
+            established_in: None,
+        })
+        .await
+        .unwrap();
+    let incumbent = "Mara kept one hand on the rail and waited for the boards to dry. ".repeat(30)
+        + "\n\nWhen Maëlys climbed the last step, Mara held out the bell.";
+    let saved = fx
+        ._svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: fx.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            summary: "Mara gives Maëlys the bell.".into(),
+            full_text: incumbent.clone(),
+            content_rating: ContentRating::Mature,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let router = fx.router.with_profile(Some("full".into()));
+    let request = serde_json::json!({
+        "project_id": fx.project_id, "branch_id": plan.branch_id, "scene_id": saved.scene_id,
+        "intent": intent, "budget_tokens": 9000,
+    });
+    let input = serde_json::from_value(request.clone()).unwrap();
+    let roomy = fx._svc.prepare_scene(input).await.unwrap();
+    assert_eq!(
+        roomy.scene_purpose.chapter_synopsis.as_deref(),
+        Some(synopsis.as_str())
+    );
+    assert_eq!(roomy.existing_prose.as_deref(), Some(incumbent.as_str()));
+    assert!(!roomy.scene.characters.is_empty());
+
+    // At this budget the full plan, compulsory prefix, and saved text fit,
+    // while some supplementary material must make way.
+    let prose_chars = incumbent.chars().count();
+    let prose_tokens = prose_chars / 4;
+    let plan_threshold = roomy.coverage.hard_constraint_tokens + prose_tokens;
+    let mut omitted_plan = None;
+    for budget in plan_threshold - 2..=plan_threshold + 4 {
+        let mut args = request.clone();
+        args["budget_tokens"] = serde_json::json!(budget);
+        let result = router
+            .call_tool("prepare_scene", args.as_object())
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false), "budget {budget}: {result:?}");
+        let prepared: PrepareSceneOutput =
+            serde_json::from_value(result.structured_content.unwrap()).unwrap();
+        assert!(prepared.coverage.estimated_tokens <= budget);
+        assert_eq!(prepared.scene_purpose.expected_beats, [closing]);
+        assert_eq!(prepared.scene_purpose.content_rating, ContentRating::Mature);
+        assert!(
+            prepared
+                .hard_constraints
+                .iter()
+                .any(|c| c.id == "Bell law" && c.statement == rule)
+        );
+        assert!(
+            prepared.existing_prose.as_deref() == Some(incumbent.as_str()),
+            "{intent} retained {} of {prose_chars} characters at budget {budget}, compulsory prefix {}, omissions {:?}",
+            prepared
+                .existing_prose
+                .as_deref()
+                .map_or(0, |text| text.chars().count()),
+            prepared.coverage.hard_constraint_tokens,
+            prepared.coverage.truncated_sections,
+        );
+        assert!(
+            prepared.coverage.estimated_tokens
+                >= prepared.coverage.hard_constraint_tokens + prose_tokens
+        );
+        let truncated = &prepared.coverage.truncated_sections;
+        assert!(!truncated.iter().any(|section| section == "existing_prose"));
+        assert!(
+            !prepared
+                .coverage
+                .unavailable_passes
+                .iter()
+                .any(|pass| pass.pass == "existing_prose")
+        );
+        if budget < plan_threshold {
+            assert!(prepared.scene_purpose.chapter_synopsis.is_none());
+            assert!(
+                truncated
+                    .iter()
+                    .any(|section| section == "planned_guidance")
+            );
+            assert!(
+                prepared
+                    .coverage
+                    .unavailable_passes
+                    .iter()
+                    .any(|pass| pass.pass == "planned_guidance")
+            );
+            omitted_plan = Some((args, prepared));
+        } else {
+            assert_eq!(
+                prepared.scene_purpose.chapter_synopsis.as_deref(),
+                Some(synopsis.as_str())
+            );
+            assert!(truncated.iter().any(|section| section == "characters"));
+            assert!(prepared.scene.characters.is_empty());
+        }
+    }
+
+    let (mut replay_args, omitted_plan) = omitted_plan.unwrap();
+    replay_args["approved_context"] = serde_json::json!({
+        "expected_preparation_id": omitted_plan.preparation_id,
+        "expected_context_revision_token": omitted_plan.context_revision_token,
+        "max_content_rating": "mature",
+    });
+    let replay = router
+        .call_tool("prepare_scene", replay_args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(replay.is_error, Some(false), "{replay:?}");
+    assert_eq!(
+        replay.structured_content.unwrap(),
+        serde_json::to_value(&omitted_plan).unwrap()
+    );
+
+    let mut too_small = request.clone();
+    too_small["budget_tokens"] = serde_json::json!(prose_tokens - 12);
+    let partial = router
+        .call_tool("prepare_scene", too_small.as_object())
+        .await
+        .unwrap();
+    assert_eq!(partial.is_error, Some(false), "{partial:?}");
+    let partial: PrepareSceneOutput =
+        serde_json::from_value(partial.structured_content.unwrap()).unwrap();
+    assert!(partial.coverage.estimated_tokens <= partial.coverage.budget_tokens);
+    assert!(
+        partial
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "existing_prose")
+    );
+    assert!(
+        partial
+            .hard_constraints
+            .iter()
+            .any(|c| c.id == "Bell law" && c.statement == rule)
+    );
+    assert_ne!(partial.existing_prose.as_deref(), Some(incumbent.as_str()));
+    if intent == "revise" {
+        assert!(
+            partial
+                .coverage
+                .unavailable_passes
+                .iter()
+                .any(|pass| pass.pass == "existing_prose")
+        );
+    }
+
+    too_small["budget_tokens"] = serde_json::json!(12);
+    let refused = router
+        .call_tool("prepare_scene", too_small.as_object())
+        .await
+        .unwrap();
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert!(format!("{:?}", refused.content).contains("too small to fit hard constraints"));
+    assert!(refused.structured_content.is_none());
+
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE chapter_plan SET synopsis = synopsis || ' The chapel door stays shut.' WHERE id = ?1",
+                [plan.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stale = router
+        .call_tool("prepare_scene", replay_args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(stale.is_error, Some(true), "{stale:?}");
+    assert!(stale.structured_content.is_none());
+    assert_eq!(
+        repo.get_scene(&saved.scene_id).await.unwrap().full_text,
+        incumbent
+    );
+    fx.ct.cancel();
+    fx.server_handle.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_report_pointer_commit_preserves_the_previously_selected_report() {
     let fx = mining_run_fixture("", Some("disabled")).await;
     host_draft_and_save_scene_1(&fx, "The river kept the secret.").await;
