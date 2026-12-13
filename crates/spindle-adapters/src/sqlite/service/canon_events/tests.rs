@@ -4605,3 +4605,6 @@ async fn promise_rewind_rolls_back_the_journal_if_visibility_cannot_be_written()
         before
     );
 }
+
+#[path = "tests/journal_identity.rs"]
+mod journal_identity;
