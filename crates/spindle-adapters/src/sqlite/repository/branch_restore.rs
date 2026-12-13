@@ -15,6 +15,7 @@ use search::RewindSearchDocument;
 type SnapshotRow = Map<String, Value>;
 type RowsByTable = BTreeMap<String, Vec<SnapshotRow>>;
 type RowKey = Vec<String>;
+const STATE_RESTORE_ORDER: &str = "$state_restore_order";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SnapshotVersion {
@@ -233,7 +234,8 @@ impl Repository {
                             continue;
                         }
                         let columns = load_columns(conn, table.name)?;
-                        let indexed = index_rows(&columns, rows)?;
+                        let mut indexed = index_rows(&columns, rows)?;
+                        take_state_restore_order(table.name, snapshot.version, &mut indexed)?;
                         for row in indexed.values() {
                             validate_snapshot_ownership(
                                 conn, &project_id, &branch_id, *table, row,
@@ -711,13 +713,16 @@ fn capture_branch_rows(
                 "{column} IN (SELECT id FROM {table} WHERE project_id = ?1 AND branch_id = ?2)"
             ),
         };
-        let rows = read_rows(
+        let mut rows = read_rows(
             conn,
             table.name,
             &columns,
             &filter,
             params![project_id, branch_id],
         )?;
+        if table.name == "character_state" {
+            capture_state_restore_order(conn, project_id, branch_id, &mut rows)?;
+        }
         let mut keyed = Vec::with_capacity(rows.len());
         for row in rows {
             validate_recorded_scope(conn, table, project_id, branch_id, &row)?;
@@ -730,6 +735,43 @@ fn capture_branch_rows(
         );
     }
     Ok(rows_by_table)
+}
+
+fn capture_state_restore_order(
+    conn: &Connection,
+    project_id: &str,
+    branch_id: &str,
+    rows: &mut [SnapshotRow],
+) -> Result<()> {
+    // Rowid breaks equal-time ties between states of one character, including
+    // when a later snapshot inherits a field from a different story position.
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, accepted_order FROM (
+             SELECT id, ROW_NUMBER() OVER (state_time ORDER BY rowid) AS accepted_order,
+                    COUNT(*) OVER state_time AS observations
+             FROM character_state WHERE project_id = ?1 AND branch_id = ?2
+             WINDOW state_time AS (PARTITION BY character_id, created_at)
+         ) WHERE observations > 1",
+    )?;
+    let mut order = stmt
+        .query_map(params![project_id, branch_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    for row in rows {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .context("character state lacks its identity")?;
+        if let Some(rank) = order.remove(id) {
+            row.insert(STATE_RESTORE_ORDER.into(), Value::from(rank));
+        }
+    }
+    anyhow::ensure!(
+        order.is_empty(),
+        "character state order left its capture scope"
+    );
+    Ok(())
 }
 
 /// Clock stamps predate using the parent as the ownership boundary. Older
@@ -1028,6 +1070,66 @@ fn index_rows(
     Ok(indexed)
 }
 
+fn take_state_restore_order(
+    table: &str,
+    version: SnapshotVersion,
+    rows: &mut BTreeMap<RowKey, SnapshotRow>,
+) -> Result<Vec<Vec<String>>> {
+    if table != "character_state"
+        || version != SnapshotVersion::Current
+        || !rows
+            .values()
+            .any(|row| row.contains_key(STATE_RESTORE_ORDER))
+    {
+        return Ok(Vec::new());
+    }
+    // Once a checkpoint records precedence, every tied group must record
+    // each observation exactly once. Pre-order checkpoints have no markers.
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for row in rows.values_mut() {
+        let rank = row
+            .remove(STATE_RESTORE_ORDER)
+            .map(|value| {
+                value
+                    .as_i64()
+                    .context("invalid saved character state order")
+            })
+            .transpose()?;
+        let character_id = row
+            .get("character_id")
+            .and_then(Value::as_str)
+            .context("ordered character state lacks its character")?;
+        let created_at = row
+            .get("created_at")
+            .and_then(Value::as_i64)
+            .context("ordered character state lacks its timestamp")?;
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .context("ordered character state lacks its identity")?;
+        groups
+            .entry((character_id, created_at))
+            .or_default()
+            .push((rank, id));
+    }
+    let mut order = Vec::new();
+    for mut group in groups.into_values() {
+        if let [(rank, _)] = group.as_slice() {
+            anyhow::ensure!(rank.is_none(), "untied character state has a saved order");
+            continue;
+        }
+        group.sort_unstable();
+        for (index, (rank, _)) in group.iter().enumerate() {
+            anyhow::ensure!(
+                *rank == Some(i64::try_from(index + 1)?),
+                "incomplete or duplicate saved character state order"
+            );
+        }
+        order.push(group.into_iter().map(|(_, id)| id.to_owned()).collect());
+    }
+    Ok(order)
+}
+
 struct BranchRestoreTransaction<'a> {
     conn: &'a Connection,
     pre_image: &'a BranchPreImage,
@@ -1041,6 +1143,7 @@ struct TablePlan {
     inserted: BTreeMap<RowKey, SnapshotRow>,
     deleted: BTreeSet<RowKey>,
     parked: BTreeSet<RowKey>,
+    state_order: Vec<Vec<String>>,
 }
 
 struct RestorePlan {
@@ -1157,7 +1260,12 @@ impl BranchRestoreTransaction<'_> {
         table: RestoreTable,
     ) -> Result<TablePlan> {
         let columns = load_columns(self.conn, table.name)?;
-        let live = index_rows(&columns, &self.pre_image.snapshot.rows_by_table[table.name])?;
+        let mut live = index_rows(&columns, &self.pre_image.snapshot.rows_by_table[table.name])?;
+        if table.name == "character_state" {
+            for row in live.values_mut() {
+                row.remove(STATE_RESTORE_ORDER);
+            }
+        }
         let mut desired = if let Some(rows) = snapshot.rows_by_table.get(table.name) {
             index_rows(&columns, rows)?
         } else {
@@ -1170,6 +1278,7 @@ impl BranchRestoreTransaction<'_> {
             // rows, apart from attachments whose owned parent is removed.
             live.clone()
         };
+        let state_order = take_state_restore_order(table.name, snapshot.version, &mut desired)?;
 
         if let Owner::Parent {
             table: owner_table,
@@ -1287,6 +1396,7 @@ impl BranchRestoreTransaction<'_> {
             inserted,
             deleted,
             parked: BTreeSet::new(),
+            state_order,
         };
         result.plan_slots(self.conn, snapshot.version)?;
         Ok(result)
@@ -2021,6 +2131,12 @@ impl RestorePlan {
         }
         let mut effects = RewoundCompositeEffects::default();
         for table in &self.tables {
+            let mut reordered_states = BTreeSet::new();
+            for group in &table.state_order {
+                if restore_state_row_order(tx, group)? {
+                    reordered_states.extend(group.iter().map(String::as_str));
+                }
+            }
             for (id, row) in table.retained.iter().chain(&table.inserted) {
                 let actual = lookup_row(tx, table.table.name, &table.columns, row, self.version)?
                     .with_context(|| {
@@ -2057,7 +2173,12 @@ impl RestorePlan {
                     }
                 }
                 let previous = table.live.get(id);
-                if previous != Some(&actual) {
+                if previous != Some(&actual)
+                    || actual
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| reordered_states.contains(id))
+                {
                     if let Some(previous) = previous {
                         effects.observe_row(table.table.name, previous);
                     }
@@ -2095,6 +2216,52 @@ impl RestorePlan {
         }
         Ok(effects)
     }
+}
+
+fn restore_state_row_order(conn: &Connection, ordered_ids: &[String]) -> Result<bool> {
+    let mut lookup = conn.prepare_cached("SELECT rowid FROM character_state WHERE id = ?1")?;
+    let actual = ordered_ids
+        .iter()
+        .map(|id| lookup.query_row([id], |row| row.get::<_, i64>(0)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if actual.is_sorted() {
+        return Ok(false);
+    }
+    // Reuse this group's existing SQLite slots. A retained row may need to
+    // move ahead of an inserted row, including when all the saved cells match.
+    let mut desired = actual.clone();
+    desired.sort_unstable();
+    let mut scratch: i64 = conn.query_row("SELECT MAX(rowid) FROM character_state", [], |row| {
+        row.get(0)
+    })?;
+    let mut moves = Vec::new();
+    let mut move_row =
+        conn.prepare_cached("UPDATE character_state SET rowid = ?1 WHERE id = ?2 AND rowid = ?3")?;
+    for ((id, from), &to) in ordered_ids.iter().zip(actual).zip(&desired) {
+        if from != to {
+            scratch = scratch
+                .checked_add(1)
+                .context("character state order exhausted rowid")?;
+            anyhow::ensure!(
+                move_row.execute(params![scratch, id, from])? == 1,
+                "character state {id} changed while restoring its order"
+            );
+            moves.push((id, scratch, to));
+        }
+    }
+    for (id, from, to) in moves {
+        anyhow::ensure!(
+            move_row.execute(params![to, id, from])? == 1,
+            "character state {id} did not keep its restored order"
+        );
+    }
+    for (id, to) in ordered_ids.iter().zip(desired) {
+        anyhow::ensure!(
+            lookup.query_row([id], |row| row.get::<_, i64>(0))? == to,
+            "character state {id} changed after restoring its order"
+        );
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

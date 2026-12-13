@@ -6120,3 +6120,237 @@ async fn t73_story_start_merge_keeps_scene_donors_separate_from_authored_fields(
     assert_eq!(late.status, [handover]);
     assert_eq!(late.goals, [goal]);
 }
+
+const T78_EARLIER_GOAL: &str = "Inez checks the one empty stall.";
+const T78_LATEST_GOAL: &str = "Inez checks the two empty stalls.";
+const T78_EARLIER_ID: &str = "character_state:01M9R0GT7PZZZZZZZZZZZZZZZZ";
+
+async fn t78_checkpoint(f: &CraftFixture, name: &str) -> String {
+    f.svc
+        .create_save_point(spindle_core::models::CreateSavePointInput {
+            project_id: f.project.project_id.clone(),
+            name: name.into(),
+            description: None,
+        })
+        .await
+        .unwrap()
+        .save_point_id
+}
+
+async fn t78_restore(f: &CraftFixture, save_point_id: String) {
+    let output = f
+        .svc
+        .restore_save_point(spindle_core::models::RestoreSavePointInput {
+            project_id: f.project.project_id.clone(),
+            save_point_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(output.status, "restored");
+}
+
+async fn t78_state_history_with_inverted_ids(f: &CraftFixture, branch: &str, same_time: bool) {
+    let states = f
+        .svc
+        .repository()
+        .list_character_state_history_for_branch(&f.project.project_id, branch)
+        .await
+        .unwrap();
+    let mut copies: Vec<_> = states
+        .iter()
+        .filter(|state| state.branch_id == branch && state.scene_order == 2)
+        .collect();
+    assert_eq!(copies.len(), 2);
+    copies.sort_by_key(|state| state.rowid);
+    assert_eq!(copies[0].goals, [T78_EARLIER_GOAL]);
+    assert_eq!(copies[1].goals, [T78_LATEST_GOAL]);
+    if same_time {
+        assert_eq!(copies[0].created_at, copies[1].created_at);
+    } else {
+        assert!(copies[0].created_at < copies[1].created_at);
+    }
+
+    // Same-millisecond ULIDs allow either key order. Force the inverted
+    // ordering to keep the round-trip probe deterministic.
+    let latest_id = copies[1].id.clone();
+    let earlier_id = copies[0].id.clone();
+    f.svc
+        .repository()
+        .pool()
+        .write(move |conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE character_state SET id = ?1 WHERE id = ?2",
+                    ["character_state:01M9R0GT7P0000000000000000", &latest_id],
+                )?,
+                1
+            );
+            assert_eq!(
+                conn.execute(
+                    "UPDATE character_state SET id = ?1 WHERE id = ?2",
+                    [T78_EARLIER_ID, &earlier_id],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn t78_accept_two_states(f: &CraftFixture, status: &str) {
+    let child = t54_child_branch(f, "Two author updates").await;
+    t54_switch_branch(f, &child).await;
+    let source = f.save_scene(2, ContentRating::General).await;
+    t73_patch_state(f, Some(&source), Some(T78_EARLIER_GOAL), Some(status)).await;
+    t73_patch_state(f, Some(&source), Some(T78_LATEST_GOAL), None).await;
+    t54_merge_branch(f, child, 1).await;
+    t78_state_history_with_inverted_ids(f, &f.project.branch_id, true).await;
+}
+
+#[tokio::test]
+async fn t78_restore_preserves_same_merge_live_precedence() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::General).await;
+    review_commit_marker(&f, target, "The original assignment.").await;
+    let initial = t78_checkpoint(&f, "Before").await;
+
+    let status = "Inez carries the stall ledger.";
+    t78_accept_two_states(&f, status).await;
+    let before = t73_prepared_state(&f, 8).await;
+    assert_eq!(before.goals, [T78_LATEST_GOAL]);
+    assert_eq!(before.status, [status]);
+    let accepted = t78_checkpoint(&f, "Accepted").await;
+    t78_restore(&f, initial).await;
+    let rewound = t73_prepared_state(&f, 8).await;
+    assert_eq!(rewound.goals, ["The original assignment."]);
+    t78_restore(&f, accepted).await;
+    let after = t73_prepared_state(&f, 8).await;
+    assert_eq!(after.goals, [T78_LATEST_GOAL]);
+    assert_eq!(after.status, [status]);
+}
+
+#[tokio::test]
+async fn t78_restore_orders_inserted_history_before_the_retained_latest_state() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::General).await;
+    let status = "Inez has already counted the market stalls.";
+    t78_accept_two_states(&f, status).await;
+    let accepted = t78_checkpoint(&f, "Keep both observations").await;
+
+    f.svc
+        .repository()
+        .pool()
+        .write(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "DELETE FROM character_state WHERE id = ?1",
+                    [T78_EARLIER_ID]
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let retained = t73_prepared_state(&f, 8).await;
+    assert_eq!(retained.goals, [T78_LATEST_GOAL]);
+    t78_restore(&f, accepted.clone()).await;
+    t78_restore(&f, accepted).await;
+
+    let restored = t73_prepared_state(&f, 8).await;
+    assert_eq!(restored.goals, [T78_LATEST_GOAL]);
+    assert_eq!(restored.status, [status]);
+    let history = f
+        .svc
+        .repository()
+        .list_character_state_history_for_branch(&f.project.project_id, &f.project.branch_id)
+        .await
+        .unwrap();
+    assert!(history.iter().any(|state| {
+        state.id == T78_EARLIER_ID && state.goals == [T78_EARLIER_GOAL] && state.status == [status]
+    }));
+
+    let child = t54_child_branch(&f, "Status update after restore").await;
+    t54_switch_branch(&f, &child).await;
+    let next_status = "Inez posts the new stall assignments.";
+    t73_patch_state(&f, Some(&target), None, Some(next_status)).await;
+    t54_merge_branch(&f, child, 0).await;
+    let remerged = t73_prepared_state(&f, 8).await;
+    assert_eq!(remerged.goals, [T78_LATEST_GOAL]);
+    assert_eq!(remerged.status, [next_status]);
+}
+
+#[tokio::test]
+async fn t78_merge_keeps_the_newer_timestamp_after_restoring_a_source_branch() {
+    let f = CraftFixture::new().await;
+    f.save_scene(2, ContentRating::General).await;
+    let child = t54_child_branch(&f, "Restore this source before merge").await;
+    t54_switch_branch(&f, &child).await;
+    let scene = f.save_scene(2, ContentRating::General).await;
+    let initial = t78_checkpoint(&f, "Before the state edits").await;
+
+    t73_patch_state(&f, Some(&scene), Some(T78_EARLIER_GOAL), None).await;
+    t73_patch_state(&f, Some(&scene), Some(T78_LATEST_GOAL), None).await;
+    t78_state_history_with_inverted_ids(&f, &child, false).await;
+    let accepted = t78_checkpoint(&f, "Two edits at different times").await;
+    t78_restore(&f, initial).await;
+    t78_restore(&f, accepted).await;
+    assert_eq!(t73_prepared_state(&f, 8).await.goals, [T78_LATEST_GOAL]);
+
+    t54_merge_branch(&f, child, 1).await;
+    assert_eq!(t73_prepared_state(&f, 8).await.goals, [T78_LATEST_GOAL]);
+}
+
+#[tokio::test]
+async fn t78_restore_accepts_old_checkpoints_and_rejects_incomplete_recorded_order() {
+    use crate::sqlite::repository::{BranchRestoreSnapshot, SnapshotVersion};
+
+    let f = CraftFixture::new().await;
+    f.save_scene(2, ContentRating::General).await;
+    t78_accept_two_states(&f, "Inez carries the ledger.").await;
+    let id = t78_checkpoint(&f, "Record receipt").await;
+    let repo = f.svc.repository();
+    let record = repo.get_save_point(&id).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(repo.data_dir().join(record.snapshot_file_path.unwrap())).unwrap(),
+    )
+    .unwrap();
+    let snapshot = BranchRestoreSnapshot {
+        version: SnapshotVersion::Current,
+        rows_by_table: serde_json::from_value(payload["tables"].clone()).unwrap(),
+    };
+    let mut older = snapshot.clone();
+    let mut markers = 0;
+    for row in older.rows_by_table.get_mut("character_state").unwrap() {
+        if row.remove("$state_restore_order").is_some() {
+            markers += 1;
+        }
+    }
+    assert_eq!(markers, 2);
+    repo.restore_branch_snapshot(&f.project.project_id, &f.project.branch_id, &older)
+        .await
+        .unwrap();
+    assert_eq!(t73_prepared_state(&f, 8).await.goals, [T78_LATEST_GOAL]);
+
+    for invalid_rank in [None, Some(2.into())] {
+        let mut malformed = snapshot.clone();
+        let earlier = malformed
+            .rows_by_table
+            .get_mut("character_state")
+            .unwrap()
+            .iter_mut()
+            .find(|row| row.get("id").and_then(serde_json::Value::as_str) == Some(T78_EARLIER_ID))
+            .unwrap();
+        match invalid_rank {
+            None => earlier.remove("$state_restore_order"),
+            Some(rank) => earlier.insert("$state_restore_order".into(), rank),
+        };
+        assert!(
+            repo.restore_branch_snapshot(&f.project.project_id, &f.project.branch_id, &malformed)
+                .await
+                .is_err()
+        );
+        assert_eq!(t73_prepared_state(&f, 8).await.goals, [T78_LATEST_GOAL]);
+    }
+}

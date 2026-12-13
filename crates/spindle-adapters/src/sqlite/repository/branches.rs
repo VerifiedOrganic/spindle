@@ -611,10 +611,10 @@ impl Repository {
             notes_json: String,
             authored_fields: Option<String>,
         }
-        // Preserve the original write order, including history copied across
-        // positions, so subsequent partial patches find their original donors.
+        // Preserve source precedence when accepted rows share one timestamp.
+        // Restore can allocate new rowids after loading rows at distinct times.
         let mut states_owned = source_states.to_vec();
-        states_owned.sort_by_key(|state| state.rowid);
+        states_owned.sort_by_key(|state| (state.created_at, state.rowid));
         let state_rows = states_owned
             .iter()
             .map(|s| {
