@@ -6,7 +6,10 @@ use crate::execution::{
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
-    model::{CallToolResult, InitializeResult, ReadResourceResult, ServerCapabilities},
+    model::{
+        CallToolResult, InitializeResult, ListToolsResult, PaginatedRequestParams,
+        ReadResourceResult, ServerCapabilities, Tool,
+    },
     service::RequestContext,
 };
 use serde_json::{Value, json};
@@ -30,6 +33,8 @@ pub(crate) struct DraftFixture {
     pub briefing_outline: Option<Value>,
     pub briefing_facts: Vec<Value>,
     pub prepared_context: Option<Value>,
+    pub advertise_guarded_prepare: bool,
+    pub echo_prepare_request: bool,
     pub finding: &'static str,
     pub persisted_plan: Option<&'static str>,
     pub configured_model: &'static str,
@@ -59,6 +64,8 @@ impl DraftFixture {
             briefing_outline: None,
             briefing_facts: Vec::new(),
             prepared_context: None,
+            advertise_guarded_prepare: true,
+            echo_prepare_request: false,
             finding: "Use a concrete ending.",
             persisted_plan: None,
             configured_model: "fixture-v1",
@@ -112,6 +119,26 @@ impl ServerHandler for DraftFixture {
                 .enable_resources()
                 .build(),
         )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, ErrorData> {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"project_id": {"type": "string"}},
+        });
+        if self.advertise_guarded_prepare {
+            schema["properties"]["approved_context"] = json!({"type": "object"});
+        }
+        let schema = Arc::new(schema.as_object().unwrap().clone());
+        Ok(ListToolsResult::with_all_items(vec![Tool::new(
+            "prepare_scene",
+            "Assemble a bounded preparation packet",
+            schema,
+        )]))
     }
 
     async fn read_resource(
@@ -246,9 +273,18 @@ impl ServerHandler for DraftFixture {
                 }]
             }),
             "get_scene_context" => self.context.clone(),
-            "prepare_scene" => self.prepared_context.clone().ok_or_else(|| {
-                ErrorData::internal_error("fixture preparation unavailable", None)
-            })?,
+            "prepare_scene" => {
+                let mut response = self.prepared_context.clone().ok_or_else(|| {
+                    ErrorData::internal_error("fixture preparation unavailable", None)
+                })?;
+                if self.echo_prepare_request {
+                    response["intent"] = args["intent"].clone();
+                    for key in ["book_number", "chapter_number", "scene_order"] {
+                        response["placement"][key] = args[key].clone();
+                    }
+                }
+                response
+            }
             "test_agent" if self.refuse_extraction && args["prompt_template_id"] == EXTRACT => {
                 return Err(ErrorData::internal_error(
                     "fixture extraction unavailable",

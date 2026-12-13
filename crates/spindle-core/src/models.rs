@@ -2485,6 +2485,19 @@ impl<'de> Deserialize<'de> for PrepareSceneIntent {
     }
 }
 
+/// Approval carried from a scene preparation to a guarded reread.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScenePreparationApproval {
+    /// Preparation identifier for the approved project, branch, placement, and intent.
+    pub expected_preparation_id: String,
+    /// Context revision token returned by the same approved preparation.
+    pub expected_context_revision_token: String,
+    /// Refuse context above this approved rating.
+    #[schemars(with = "ContentRatingInput")]
+    pub max_content_rating: ContentRating,
+}
+
 /// Input parameters for `prepare_scene`, assembling a bounded scene preparation packet.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct PrepareSceneInput {
@@ -2523,6 +2536,9 @@ pub struct PrepareSceneInput {
     /// Optional research query to attach relevant project research claims and artifacts.
     #[serde(default)]
     pub research_query: Option<String>,
+    /// Refuse the request without returning context if any approved bound has changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_context: Option<ScenePreparationApproval>,
 }
 
 /// Dependency hashes captured when a scene preparation packet is assembled.

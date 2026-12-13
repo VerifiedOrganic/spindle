@@ -4817,6 +4817,7 @@ mod secret_knowledge_gating {
                 intent: None,
                 budget_tokens: None,
                 research_query: None,
+                approved_context: None,
             })
             .await
             .unwrap();
@@ -5331,6 +5332,7 @@ mod secret_knowledge_gating {
                 intent: None,
                 budget_tokens: None,
                 research_query: None,
+                approved_context: None,
             })
             .await
             .unwrap();
@@ -5658,6 +5660,7 @@ mod secret_knowledge_gating {
                 intent: None,
                 budget_tokens: None,
                 research_query: None,
+                approved_context: None,
             })
             .await
             .unwrap();
@@ -5878,6 +5881,7 @@ mod secret_knowledge_gating {
                 intent: None,
                 budget_tokens: None,
                 research_query: None,
+                approved_context: None,
             })
             .await
             .unwrap();

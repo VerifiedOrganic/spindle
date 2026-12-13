@@ -3458,11 +3458,19 @@ impl SqliteSpindleService {
         // Guidance, excerpts and their revision tokens must describe one view.
         // Keep an enclosing read or write transaction when a caller provides it.
         let pool = self.repository.pool();
+        let guarded = input.approved_context.is_some();
         let prepare = self.prepare_scene_in_snapshot(input);
-        if pool.in_read_snapshot() || pool.in_application_transaction() {
+        let result = if pool.in_read_snapshot() || pool.in_application_transaction() {
             prepare.await
         } else {
             pool.read_snapshot(prepare).await
+        };
+        if guarded {
+            result.map_err(|_| {
+                anyhow::anyhow!("approved scene context is unavailable or has changed")
+            })
+        } else {
+            result
         }
     }
 
@@ -3788,6 +3796,13 @@ impl SqliteSpindleService {
             }
         };
 
+        if let Some(approval) = &input.approved_context {
+            anyhow::ensure!(
+                craft::rating_clears(&content_rating, Some(&approval.max_content_rating)),
+                "prepared scene exceeds the approved rating"
+            );
+        }
+
         let mut expected_beats = planned_scene
             .map(|ps| ps.beat_structure.clone())
             .unwrap_or_default();
@@ -4034,6 +4049,15 @@ impl SqliteSpindleService {
                 .as_bytes()
             )[..16]
         );
+
+        if let Some(approval) = &input.approved_context {
+            // The approval, dependency tokens, and packet share the enclosing read snapshot.
+            anyhow::ensure!(
+                preparation_id == approval.expected_preparation_id
+                    && context_revision_token == approval.expected_context_revision_token,
+                "prepared scene does not match the approved placement, intent, and revision"
+            );
+        }
 
         let mut existing_prose = match intent {
             PrepareSceneIntent::Revise | PrepareSceneIntent::Continue => target_scene

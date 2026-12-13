@@ -211,6 +211,7 @@ impl CraftFixture {
             intent: Some(PrepareSceneIntent::Draft),
             budget_tokens: Some(24_000),
             research_query: None,
+            approved_context: None,
         }
     }
 

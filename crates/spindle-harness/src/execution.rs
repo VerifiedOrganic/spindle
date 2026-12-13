@@ -8,9 +8,9 @@ use spindle_core::models::{
     ActiveThreadSummary, AnnotateSceneBeatsInput, AuthoringDraftMode, CheckConsistencyInput,
     CommitSceneChangesInput, ConsistencyScopeInput, ContentRating, ContextFormat,
     ContinueGenerationInput, CreateSavePointInput, DraftDispatchSnapshot, DraftSaveReceipt,
-    GetChapterBriefingInput, GetSceneContextInput, NarrativePromiseDueSummary,
+    GetChapterBriefingInput, GetSceneContextInput, NarrativePromiseDueSummary, PrepareSceneInput,
     ResearchPackForSceneInput, SaveSceneDraftInput, SaveSceneDraftOperation, SaveSceneDraftOutput,
-    SaveSummaryInput, TestAgentInput,
+    SaveSummaryInput, ScenePreparationApproval, TestAgentInput,
 };
 
 use crate::artifacts::{
@@ -264,6 +264,8 @@ pub async fn execute_one(
 // cannot cross the host/pull boundary, even when both routes return JSON.
 const HOST_JSON_OPENING: &str = "Write exactly one scene for Spindle and return JSON only.";
 const PULL_JSON_OPENING: &str = "You are drafting fiction for a book project through Spindle. This is not real-life advice, targeting, or activity planning.";
+const PULL_JSON_GUARD_INSTRUCTION: &str =
+    "Use only the guarded prepare_scene request in the scene manifest.";
 const HOST_PROSE_OPENING: &str =
     "You are a skilled fiction novelist drafting the next scene of an ongoing serial/book.";
 
@@ -2299,6 +2301,28 @@ async fn ensure_scene_package_ready(
     // Never reinterpret saved fragments or dispatch an old prompt to another agent.
     let mode = effective_draft_mode(state, draft_route);
     validate_unfinished_draft_route(artifact, draft_route, mode)?;
+    if draft_route.caller_should_send_brief {
+        // Stored drafts can predate guarded preparation. Their continuations would
+        // otherwise redispatch the original unguarded instructions.
+        anyhow::ensure!(
+            artifact.prompt.lines().nth(1) == Some(PULL_JSON_GUARD_INSTRUCTION),
+            "saved pull prompt has no approved context; restart this unfinished scene"
+        );
+        let tools = client.list_all_tools().await.context(
+            "cannot verify guarded prepare_scene support; connect to an MCP server that supports approved context",
+        )?;
+        anyhow::ensure!(
+            tools.iter().any(|tool| {
+                tool.name == "prepare_scene"
+                    && tool
+                        .input_schema
+                        .get("properties")
+                        .and_then(|properties| properties.get("approved_context"))
+                        .is_some()
+            }),
+            "routed scene requires guarded prepare_scene; upgrade the MCP server or select a host-context writing route"
+        );
+    }
 
     artifact.draft_mode = mode.into_persisted_option();
     if mode == AuthoringDraftMode::DecoupledProse {
@@ -3175,7 +3199,7 @@ struct ScenePromptInput<'a> {
 struct PreparedScenePromptContext {
     purpose: spindle_core::models::PrepareScenePurpose,
     unavailable_chapter_guidance: Option<String>,
-    context_revision_token: String,
+    approved_pull: Option<serde_json::Value>,
     dependencies: spindle_core::models::ScenePreparationDependencies,
 }
 
@@ -3184,7 +3208,7 @@ struct ScenePromptPlanning<'a> {
     chapter_plan: Option<&'a spindle_core::models::ChapterPlanBriefing>,
     prepared_purpose: Option<&'a spindle_core::models::PrepareScenePurpose>,
     unavailable_chapter_guidance: Option<&'a str>,
-    context_revision_token: Option<&'a str>,
+    approved_pull: Option<&'a serde_json::Value>,
 }
 
 impl ScenePromptPlanning<'_> {
@@ -3233,7 +3257,7 @@ async fn build_scene_prompt(
     state: &HarnessState,
     input: ScenePromptInput<'_>,
 ) -> Result<BuiltScenePrompt> {
-    use spindle_core::models::{PrepareSceneInput, PrepareSceneOutput, SceneContextBudgetMeta};
+    use spindle_core::models::{PrepareSceneOutput, SceneContextBudgetMeta};
 
     let ScenePromptInput {
         chapter,
@@ -3243,22 +3267,25 @@ async fn build_scene_prompt(
         draft_route,
         intent,
     } = input;
+    let mut prepare_scene_request = serde_json::to_value(PrepareSceneInput {
+        project_id: state.project_id.clone(),
+        branch_id: Some(state.active_branch_id.clone()),
+        book_number: Some(state.book_number),
+        chapter_number: Some(chapter.chapter_number),
+        scene_order: Some(scene.scene_order),
+        character_ids: scene.character_ids.clone(),
+        location_id: Some(scene.location_id.clone()),
+        intent: Some(intent),
+        budget_tokens: Some(SCENE_CONTEXT_TOKEN_BUDGET),
+        ..Default::default()
+    })?;
+    // Published MCP inputs represent optional arguments by omission.
+    prepare_scene_request
+        .as_object_mut()
+        .context("prepare_scene request must be a JSON object")?
+        .retain(|_, value| !value.is_null());
     let prepared = client
-        .call_tool::<_, PrepareSceneOutput>(
-            "prepare_scene",
-            &PrepareSceneInput {
-                project_id: state.project_id.clone(),
-                branch_id: Some(state.active_branch_id.clone()),
-                book_number: Some(state.book_number),
-                chapter_number: Some(chapter.chapter_number),
-                scene_order: Some(scene.scene_order),
-                character_ids: scene.character_ids.clone(),
-                location_id: Some(scene.location_id.clone()),
-                intent: Some(intent),
-                budget_tokens: Some(SCENE_CONTEXT_TOKEN_BUDGET),
-                ..Default::default()
-            },
-        )
+        .call_tool::<_, PrepareSceneOutput>("prepare_scene", &prepare_scene_request)
         .await;
     let (scene_context, preparation) = match prepared {
         Ok(mut prepared) => {
@@ -3275,6 +3302,20 @@ async fn build_scene_prompt(
                     <= content_rating_rank(&scene.content_rating),
                 "prepared scene rating exceeds the run scene rating"
             );
+            if draft_route.caller_should_send_brief {
+                anyhow::ensure!(
+                    prepared.intent == intent
+                        && !prepared.preparation_id.trim().is_empty()
+                        && !prepared.context_revision_token.trim().is_empty(),
+                    "prepared scene does not supply approval for the requested intent"
+                );
+                prepare_scene_request["approved_context"] =
+                    serde_json::to_value(ScenePreparationApproval {
+                        expected_preparation_id: prepared.preparation_id,
+                        expected_context_revision_token: prepared.context_revision_token,
+                        max_content_rating: prepared.scene_purpose.content_rating.clone(),
+                    })?;
+            }
             prepared.novel.reader_contract = prepared.reader_contract;
             prepared.novel.style_directive = prepared.style_directive;
             prepared.novel.active_threads =
@@ -3319,10 +3360,17 @@ async fn build_scene_prompt(
                 Some(PreparedScenePromptContext {
                     purpose: prepared.scene_purpose,
                     unavailable_chapter_guidance,
-                    context_revision_token: prepared.context_revision_token,
+                    approved_pull: draft_route
+                        .caller_should_send_brief
+                        .then_some(prepare_scene_request),
                     dependencies: prepared.dependency_tokens,
                 }),
             )
+        }
+        Err(error) if draft_route.caller_should_send_brief => {
+            return Err(error).context(
+                "routed scene requires approved preparation; restore prepare_scene or select a host-context writing route",
+            );
         }
         Err(error) => {
             let source = verify_legacy_scene_source(client, state, chapter, scene)
@@ -3344,11 +3392,7 @@ async fn build_scene_prompt(
                     format: Some(ContextFormat::Json),
                     budget_tokens: Some(SCENE_CONTEXT_TOKEN_BUDGET),
                     token_budget: Some(SCENE_CONTEXT_TOKEN_BUDGET),
-                    sections: Some(if draft_route.caller_should_send_brief {
-                        pull_path_threads_sections()
-                    } else {
-                        host_path_scene_context_sections()
-                    }),
+                    sections: Some(host_path_scene_context_sections()),
                 })
                 .await;
             anyhow::ensure!(
@@ -3364,9 +3408,9 @@ async fn build_scene_prompt(
         unavailable_chapter_guidance: preparation
             .as_ref()
             .and_then(|prepared| prepared.unavailable_chapter_guidance.as_deref()),
-        context_revision_token: preparation
+        approved_pull: preparation
             .as_ref()
-            .map(|prepared| prepared.context_revision_token.as_str()),
+            .and_then(|prepared| prepared.approved_pull.as_ref()),
     };
     if draft_route.caller_should_send_brief {
         // The writer pulls its full canon. Give it the prepared thread cues
@@ -4433,7 +4477,9 @@ fn build_scene_mcp_pull_prompt(
         "chapter_synopsis": chapter.synopsis.clone(),
         "chapter_scene_orders": scene_orders,
         "is_chapter_closer": is_closer,
-        "context_revision_token": planning.context_revision_token,
+        "context_revision_token": planning.approved_pull
+            .map(|request| &request["approved_context"]["expected_context_revision_token"]),
+        "prepare_scene_request": planning.approved_pull,
         "pov_character_id": chapter.pov_character_id.clone(),
         "scene_order": scene.scene_order,
         "character_ids": scene.character_ids.clone(),
@@ -4448,14 +4494,14 @@ fn build_scene_mcp_pull_prompt(
 
     Ok(format!(
         concat!(
-            "{opening}\n",
+            "{opening}\n{guard_instruction}\n",
             "Write exactly one scene and return JSON only. No markdown fences. No prose outside the JSON object.\n\n",
             "Use the Spindle MCP server/resources to pull the context you need instead of relying on this prompt to embed canon.\n",
             "Required context pulls before drafting:\n",
             "- Call set_active_project with the manifest's project_id and branch_id if your MCP session is scoped elsewhere.\n",
-            "- When the manifest has a context_revision_token, call prepare_scene for its project, branch, book, chapter, scene_order, cast, and location with budget_tokens {budget}. Use intent revise when a saved manuscript is attached. Require its context_revision_token to match the manifest before drafting. Report missing or changed context if this preparation cannot be loaded.\n",
+            "- Verify that the prepare_scene input schema advertises approved_context, then call prepare_scene with prepare_scene_request exactly as provided in the scene manifest, including the approved_context object.\n",
+            "- Stop and report that the approved context is unavailable if the request is absent, the guard is unsupported, the call is refused, or the result disagrees with the manifest or its guard. Return {{\"error\": \"approved scene context is unavailable\"}}. Do not retry without the guard or use another scene or manuscript retrieval tool.\n",
             "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. The chapter closes at the highest chapter_scene_orders value.\n",
-            "- When the manifest has no context_revision_token, use get_scene_context only after list_chapter_scenes and its matching saved scene confirm the manifest project, branch, placement, and rating. Report missing context if that scope or rating cannot be established.\n",
             "- Use the prepared emotional_state, emotional_profile, goals, voice_profile, and relationships for the scene cast. Preserve the manifest's POV even if that character's details are unavailable. Check the preparation matches the manifest and only use it if its content_rating is at or below the manifest's rating.\n",
             "- Read the reader_contract and style_directive. {craft_guidance}\n",
             "- Use compact_shelf_digest, voice_samples, and scene_negatives from those packets. Full catalog: bible://references/anti-slop.\n",
@@ -4486,7 +4532,7 @@ fn build_scene_mcp_pull_prompt(
             "Research cue: required={research_required}; tags=[{research_tags}]; explicit_query={explicit_query}; preflight pack={research_counts}\n"
         ),
         opening = PULL_JSON_OPENING,
-        budget = SCENE_CONTEXT_TOKEN_BUDGET,
+        guard_instruction = PULL_JSON_GUARD_INSTRUCTION,
         craft_guidance = SCENE_CRAFT_GUIDANCE,
         directives = directives,
         threads_section = threads_section,
@@ -4500,16 +4546,7 @@ fn build_scene_mcp_pull_prompt(
     ))
 }
 
-/// Fetch only threads and promises when the pull brief needs legacy context.
-fn pull_path_threads_sections() -> Vec<String> {
-    vec![
-        "active_threads".to_string(),
-        "narrative_promises_due".to_string(),
-    ]
-}
-
-/// Extract the thread cues the pull brief can embed. A verified legacy
-/// target can still use its own context pull if this optional fetch fails.
+/// Extract the bounded thread cues that accompany the guarded pull request.
 fn pull_path_threads_from_result(
     result: Result<crate::mcp::SceneContextEnvelope>,
 ) -> (Vec<ActiveThreadSummary>, Vec<NarrativePromiseDueSummary>) {
@@ -5974,32 +6011,13 @@ mod tests {
         assert!(prompt.contains("\"project_id\": \"project:test\""));
         assert!(prompt.contains("prepare_scene"));
         assert!(!prompt.contains("get_chapter_briefing"));
-        assert!(prompt.contains("get_scene_context"));
+        assert!(prompt.contains("Stop and report that the approved context is unavailable"));
         assert!(prompt.contains("compact_shelf_digest"));
         assert!(prompt.contains("voice_samples"));
         assert!(prompt.contains("scene_negatives"));
         assert!(prompt.contains("research_pack_for_scene"));
         assert!(!prompt.contains("Scene context envelope:"));
         assert!(!prompt.contains("Scene-writer skill guidance:"));
-    }
-
-    // -- Pull-path threads fetch (T-110 asymmetry fix) --------------------
-    //
-    // Keep legacy thread fetching minimal and preserve the shared formatter.
-
-    #[test]
-    fn pull_path_requests_only_active_threads_and_promises_due_sections() {
-        // Sections-minimality: the fetch names exactly the two sections we
-        // need and nothing else, so the payload stays small.
-        let sections = pull_path_threads_sections();
-        assert_eq!(
-            sections,
-            vec![
-                "active_threads".to_string(),
-                "narrative_promises_due".to_string()
-            ],
-            "pull-path scene-context fetch must request only the two threads sections"
-        );
     }
 
     #[test]

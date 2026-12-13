@@ -87,6 +87,17 @@ impl Run {
 }
 
 fn fixture(pull: bool) -> DraftFixture {
+    if pull {
+        let mut server = scene_handoff_fixture(true, 1);
+        server.source_text = Some(INCUMBENT);
+        server.echo_prepare_request = true;
+        server
+    } else {
+        legacy_fixture(false)
+    }
+}
+
+fn legacy_fixture(pull: bool) -> DraftFixture {
     let mut fixture = DraftFixture::new(
         pull,
         serde_json::to_value(sample_envelope(vec![], vec![])).unwrap(),
@@ -1507,8 +1518,8 @@ async fn scene_handoff_keeps_generic_closer_hook_without_a_prepared_turn() {
 }
 
 #[tokio::test]
-async fn scene_handoff_pull_fallback_skips_unscoped_linked_beats() {
-    let mut server = fixture(true);
+async fn scene_handoff_legacy_host_fallback_skips_unscoped_linked_beats() {
+    let mut server = legacy_fixture(false);
     server.source_scene_order = 2;
     server.briefing_outline = Some(serde_json::json!({
         "chapter_id": "chapter:gate", "branch_id": "branch:main", "format": "markdown",
@@ -1528,7 +1539,7 @@ async fn scene_handoff_pull_fallback_skips_unscoped_linked_beats() {
     assert!(!prompt.contains("CLOSER WORDING"));
     assert!(!prompt.contains("get_chapter_briefing"));
     assert!(prompt.contains("No chapter guidance was supplied for this scene."));
-    assert!(prompt.contains("get_scene_context"));
+    assert!(prompt.starts_with(HOST_JSON_OPENING));
     assert_eq!(server.calls("get_scene_context").len(), 1);
 }
 #[tokio::test]
@@ -1549,7 +1560,8 @@ async fn scene_handoff_pull_does_not_reuse_revision_after_preparation_changes() 
     unchanged.refuse_save = true;
     let unchanged_response = unchanged.prepared_context.as_mut().unwrap();
     unchanged_response["intent"] = serde_json::json!("revise");
-    unchanged_response["preparation_id"] = serde_json::json!("prep:rerun");
+    // Coverage estimates can vary without changing the approved preparation.
+    unchanged_response["coverage"]["estimated_tokens"] = serde_json::json!(901);
     let same = run
         .execute(true, &unchanged.connect().await)
         .await
@@ -1582,8 +1594,14 @@ async fn scene_handoff_pull_does_not_reuse_revision_after_preparation_changes() 
         scene_handoff_manifest(&prompt)["context_revision_token"],
         "revision:2"
     );
-    assert!(prompt.contains("Require its context_revision_token to match the manifest"));
-    assert!(!prompt.contains("prep:updated"));
+    assert_eq!(
+        scene_handoff_manifest(&prompt)["prepare_scene_request"]["approved_context"],
+        serde_json::json!({
+            "expected_preparation_id": "prep:updated",
+            "expected_context_revision_token": "revision:2",
+            "max_content_rating": "mature"
+        })
+    );
     assert_ne!(
         run.artifact().revision_identity.unwrap().plan_digest,
         initial_plan_digest
@@ -1618,4 +1636,128 @@ async fn generated_summary_save_identifies_the_branch_that_supplied_the_run() {
     assert_eq!(args[0]["arc_advances"][0], "She made a decision.");
     assert!(!state.active_branch_id.is_empty());
     assert_eq!(args[0]["generated_for_branch"], state.active_branch_id);
+}
+
+#[tokio::test]
+async fn scene_handoff_guarded_pull_copies_exact_preflight_request() {
+    for revision in [false, true] {
+        let run = Run::new(revision, false);
+        let mut server = scene_handoff_fixture(true, 1);
+        let intent = if revision { "revise" } else { "draft" };
+        server.prepared_context.as_mut().unwrap()["intent"] = serde_json::json!(intent);
+        run.execute(revision, &server.connect().await)
+            .await
+            .unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        let manifest = scene_handoff_manifest(&prompt);
+        let pull = &manifest["prepare_scene_request"];
+        let mut preflight = server.calls("prepare_scene")[0].clone();
+        preflight
+            .as_object_mut()
+            .unwrap()
+            .remove("approved_context");
+        let mut delivered = pull.clone();
+        let guard = delivered
+            .as_object_mut()
+            .expect("routed writer needs a copyable prepare_scene request")
+            .remove("approved_context");
+        assert_eq!(delivered, preflight);
+        assert!(
+            delivered
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|value| !value.is_null()),
+            "omitted optional arguments must not be sent as null"
+        );
+        assert_eq!(delivered["intent"], intent);
+        assert_eq!(delivered["scene_order"], 1);
+        assert_eq!(
+            guard,
+            Some(serde_json::json!({
+                "expected_preparation_id": "prep:fixture",
+                "expected_context_revision_token": "revision:1",
+                "max_content_rating": "mature"
+            }))
+        );
+        assert!(
+            prompt.contains("call prepare_scene with prepare_scene_request exactly as provided")
+        );
+        assert!(prompt.contains("schema advertises approved_context"));
+        assert!(prompt.contains("Stop and report that the approved context is unavailable"));
+        assert!(!prompt.contains("use get_scene_context"));
+        assert!(server.calls("get_scene_context").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn scene_handoff_guarded_pull_refuses_legacy_preflight_failure() {
+    let server = legacy_fixture(true);
+    let result = Run::new(false, false)
+        .execute(false, &server.connect().await)
+        .await;
+    assert!(
+        result.is_err(),
+        "routed provider dispatched without approved preparation"
+    );
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("routed scene requires approved preparation"));
+    assert!(server.calls("test_agent").is_empty());
+    assert!(server.calls("get_scene_context").is_empty());
+}
+
+#[tokio::test]
+async fn scene_handoff_guarded_pull_rejects_server_without_advertised_support() {
+    let run = Run::new(false, false);
+    let mut server = scene_handoff_fixture(true, 1);
+    server.advertise_guarded_prepare = false;
+    let result = run.execute(false, &server.connect().await).await;
+    assert!(
+        result.is_err(),
+        "routed writer dispatched against an MCP server that ignores the guard"
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("guarded prepare_scene")
+    );
+    assert!(server.calls("test_agent").is_empty());
+}
+
+#[tokio::test]
+async fn scene_handoff_guarded_pull_refuses_pre_upgrade_continuation() {
+    let run = Run::new(false, false);
+    let mut server = scene_handoff_fixture(true, 1);
+    server.interrupt = true;
+    let error = run
+        .execute(false, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("fixture continuation interrupted"));
+
+    // A partial generation saved by a previous release has no guarded request.
+    let mut state = run.state();
+    let store = ArtifactStore::for_state(&run.state_path, &state);
+    let mut artifact = run.artifact();
+    artifact.prompt =
+        format!("{PULL_JSON_OPENING}\nScene manifest:\n{{\"project_id\": \"project:test\"}}\n\n");
+    store.save_json(&run.artifact_path(), &artifact).unwrap();
+    state.save_with_artifacts(&run.state_path, &store).unwrap();
+
+    let resumed = scene_handoff_fixture(true, 1);
+    let result = run.execute(false, &resumed.connect().await).await;
+    assert!(
+        result.is_err(),
+        "continued a pre-upgrade unguarded scene pull"
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("restart this unfinished scene")
+    );
+    assert!(resumed.calls("test_agent").is_empty());
+    assert!(resumed.calls("continue_generation").is_empty());
+    assert!(resumed.calls("save_scene_draft").is_empty());
 }
