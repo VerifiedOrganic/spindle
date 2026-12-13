@@ -934,7 +934,7 @@ Refinery builds the SQLite schema by applying the 81 SQL files in
 | V0058 | `semantic_continuity_cache` validated judge report cache for experimental semantic continuity lane |
 | V0059 | `voice_anchor` branch-scoped voice anchor bank (`save_voice_anchor`, `list_voice_anchors`) |
 | V0060 | `authoring_run.draft_mode` supporting `legacy_json` and `decoupled_prose` |
-| V0061 | Import extraction completion per session, pass, and source slice, including empty results, with a view of current completions |
+| V0061 | Import extraction completion per session, pass, and source slice, including empty results, with a view of current scene entity extractions |
 | V0062 | Planning settings revision separate from usage and outcome updates |
 | V0063 | Authoring scene revision stamps and continuity receipts for recovery without replaying side effects |
 | V0064 | Per-dispatch planning usage reservations and delivery status, with legacy spend allowances and interrupted attempts carried forward |
