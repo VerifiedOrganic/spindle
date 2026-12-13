@@ -23012,6 +23012,14 @@ async fn summary_host_rewrite_masks_parent_after_a_deliberately_empty_local_revi
         .list_book_digests_by_project_and_branch(&fx.project_id, &child)
         .await
         .unwrap();
+    let scheduler_rows = repo
+        .authoring_summary_snapshot(&fx.project_id, &child, 1, 1, 1)
+        .await
+        .unwrap();
+    assert!(
+        scheduler_rows.is_empty(),
+        "scheduler counted an invalidated review {scheduler_rows:?}"
+    );
     let all = repo
         .list_all_chapter_summaries(&fx.project_id)
         .await
@@ -23067,4 +23075,54 @@ async fn summary_host_rewrite_masks_parent_after_a_deliberately_empty_local_revi
     );
     assert_ne!(generated.summary, "Dena accepted the watch.");
     assert!(!warnings.iter().any(|s| s.contains(id)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_host_rewrite_keeps_other_chapters_in_the_book_digest() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    let handoff = execute_next(&fx).await;
+    assert!(
+        handoff["message"]
+            .as_str()
+            .unwrap()
+            .contains("Host draft required"),
+        "{handoff}"
+    );
+    let second = fx
+        .svc
+        .save_summary(
+            serde_json::from_value(serde_json::json!({
+                "project_id": fx.project_id, "book_number": 1, "chapter_number": 2,
+                "summary": "The quay is deserted."
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .chapter_summary_id;
+    host_review_recovery_summary(&fx, "The original crossing.", &[]).await;
+    let mut input = host_run_target_save(&fx);
+    input.full_text = "Dena did not cross the river.".into();
+    fx.router
+        .handle_authoring_save_scene_draft_with_seam(input, || async {})
+        .await
+        .unwrap();
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    let digests = repo
+        .list_book_digests_by_project_and_branch(&fx.project_id, &branch.id)
+        .await
+        .unwrap();
+    assert_eq!(digests.len(), 1);
+    assert_eq!(digests[0].last_chapter_covered, 2);
+    assert_eq!(digests[0].synopsis, "Ch 2: The quay is deserted.");
+    let summaries = repo
+        .list_all_chapter_summaries(&fx.project_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        summaries.iter().map(|s| &s.id).collect::<Vec<_>>(),
+        [&second]
+    );
+    shutdown(fx).await;
 }

@@ -859,6 +859,7 @@ impl Repository {
                 let mut stmt = conn.prepare_cached(
                     "SELECT chapter_number, id, reviewed_prose_digest FROM chapter_summary
                  WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3
+                   AND suppresses_inherited IS NULL
                    AND chapter_number BETWEEN ?4 AND ?5",
                 )?;
                 let mut rows = stmt.query(rusqlite::params![
