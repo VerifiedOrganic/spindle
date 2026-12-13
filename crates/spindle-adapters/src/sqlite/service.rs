@@ -773,6 +773,7 @@ fn decode_v2_branch_snapshot(
             outline.insert("origin".into(), Value::Null);
         }
     }
+    snapshot.upgrade_drafting_cues()?;
     if let Some(annotations) = snapshot.rows_by_table.get_mut("scene_beat_annotation")
         && let Some(first) = annotations.first()
     {

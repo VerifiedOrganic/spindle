@@ -3288,3 +3288,274 @@ async fn scene_craft_previous_prose_elides_higher_rated_tails_and_recent_text_in
         }
     }
 }
+
+async fn checkpoint_with_pre_v77_cues() -> (
+    CraftFixture,
+    spindle_core::models::CreateSavePointInput,
+    String,
+    spindle_core::models::StandaloneCheckpoint,
+    String,
+) {
+    use spindle_core::models::{
+        CreateSavePointInput, SaveVoiceAnchorInput, StandaloneCheckpoint, VoiceAnchorKind,
+    };
+    let f = CraftFixture::new().await;
+    let scene_id = f.save_scene(3, ContentRating::General).await;
+    review_commit_marker(&f, scene_id.clone(), "show the council the original log").await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(scene_id.clone()),
+            ..voice("terse", "The lake will keep its own record.")
+        },
+    )
+    .await;
+    f.svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            kind: Some(VoiceAnchorKind::NarratorVoice),
+            scene_id: Some(scene_id.clone()),
+            excerpt: Some("Even the ferry stayed put.".into()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    f.svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            kind: Some(VoiceAnchorKind::NarratorVoice),
+            excerpt: Some("In winter she took the train.".into()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let repo = f.svc.repository();
+    repo.pool()
+        .write(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE character_state DROP COLUMN drafting_source;
+            ALTER TABLE character_state DROP COLUMN authored_fields;
+            ALTER TABLE character_voice_profile DROP COLUMN drafting_source;
+            ALTER TABLE voice_anchor DROP COLUMN drafting_source;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let request = CreateSavePointInput {
+        project_id: f.project.project_id.clone(),
+        name: "Winter manifest".into(),
+        description: None,
+    };
+    let old = f.svc.create_save_point(request.clone()).await.unwrap();
+    let scope = StandaloneCheckpoint {
+        run_id: "winter-manifest".into(),
+        branch_id: f.project.branch_id.clone(),
+        book_number: 1,
+        start_chapter: 1,
+        end_chapter: 1,
+        sampled_scene_ids: Some(vec![scene_id]),
+    };
+    let key = repo
+        .checkpoint_key(&f.project.project_id, &scope)
+        .await
+        .unwrap();
+    let reservation = repo.begin_checkpoint(&key).await.unwrap();
+    repo.pool()
+        .write(|conn| {
+            conn.execute_batch(include_str!(
+                "../../../../../migrations/V0077__drafting_cue_sources.sql"
+            ))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    (
+        f,
+        request,
+        old.save_point_id,
+        scope,
+        reservation.save_point_id,
+    )
+}
+
+#[tokio::test]
+async fn scene_craft_pre_v77_cue_snapshot_restores_without_certifying_a_newer_source() {
+    use spindle_core::models::RestoreSavePointInput;
+    let (f, _, id, scope, _) = checkpoint_with_pre_v77_cues().await;
+    let source = &scope.sampled_scene_ids.as_ref().unwrap()[0];
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source.clone()),
+            ..voice("different", "A change after migration.")
+        },
+    )
+    .await;
+    let result = f
+        .svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: f.project.project_id.clone(),
+            save_point_id: id,
+        })
+        .await;
+    assert!(result.is_ok(), "legacy restore: {:?}", result.err());
+    let source = source.clone();
+    f.svc.repository().pool().read(move|conn|{
+        for (table,column) in [("character_state","scene_id"),("character_voice_profile","established_in_scene_id"),("voice_anchor","scene_id")] {
+            let expected=serde_json::json!({"scene_id":source}).to_string();
+            let sql=format!("SELECT drafting_source FROM {table} WHERE {column}=?1");
+            let evidence:Option<String>=conn.query_row(&sql,[&source],|r| r.get(0))?;
+            assert_eq!(evidence.as_deref(),Some(expected.as_str()),"{table}");
+        }
+        let unstamped:i64=conn.query_row("SELECT count(*) FROM voice_anchor WHERE scene_id IS NULL AND drafting_source IS NULL",[],|r|r.get(0))?;
+        assert_eq!(unstamped,1);
+        let masks:i64=conn.query_row("SELECT count(*) FROM character_state WHERE authored_fields IS NOT NULL",[],|r|r.get(0))?;
+        assert_eq!(masks,0);
+        Ok(())
+    }).await.unwrap();
+    let revised = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let reply = serde_json::to_string(&revised).unwrap();
+    assert!(!reply.contains("A change after migration."));
+    assert!(reply.contains("The lake will keep its own record."));
+}
+
+#[tokio::test]
+async fn scene_craft_pre_v77_cue_checkpoint_keeps_its_identity_until_authorship_changes() {
+    let (f, _, _, scope, before) = checkpoint_with_pre_v77_cues().await;
+    let repo = f.svc.repository();
+    let key = repo
+        .checkpoint_key(&f.project.project_id, &scope)
+        .await
+        .unwrap();
+    let migrated = repo.begin_checkpoint(&key).await.unwrap();
+    assert_eq!(
+        migrated.save_point_id, before,
+        "a link-only migration is not a new review"
+    );
+
+    // A source with the same link but more information must have its own identity.
+    repo.pool()
+        .write(|conn| {
+            let n = conn.execute(
+                "UPDATE character_state SET authored_fields=json_object('emotional_state',json('false'),'goals',json('true'),'notes',json('false'),'status',json('false'),'source_summary',json('false')) WHERE scene_id IS NOT NULL",
+                [],
+            )?;
+            assert!(n > 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let changed_key = repo
+        .checkpoint_key(&f.project.project_id, &scope)
+        .await
+        .unwrap();
+    assert_ne!(
+        repo.begin_checkpoint(&changed_key)
+            .await
+            .unwrap()
+            .save_point_id,
+        before
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_pre_v77_cue_publication_retry_preserves_the_published_file() {
+    let (f, request, id, _, _) = checkpoint_with_pre_v77_cues().await;
+    let repo = f.svc.repository();
+    let path = repo.data_dir().join(
+        repo.get_save_point(&id)
+            .await
+            .unwrap()
+            .snapshot_file_path
+            .unwrap(),
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    let mut mixed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let anchors = mixed["tables"]["voice_anchor"].as_array_mut().unwrap();
+    assert_eq!(anchors.len(), 2);
+    assert!(anchors.iter().all(|v| v.get("drafting_source").is_none()));
+    let saved = f
+        .svc
+        .create_save_point_with_id(request.clone(), Some(&f.project.branch_id), &id)
+        .await
+        .unwrap();
+    assert_eq!(saved.save_point_id, id);
+    let unpublished = id.clone();
+    repo.pool()
+        .write(move |conn| {
+            conn.execute("DELETE FROM save_point WHERE id=?1", [unpublished])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    anchors[1]["drafting_source"] = serde_json::Value::Null;
+    std::fs::write(&path, serde_json::to_vec_pretty(&mixed).unwrap()).unwrap();
+    assert!(
+        f.svc
+            .create_save_point_with_id(request.clone(), Some(&f.project.branch_id), &id)
+            .await
+            .is_err()
+    );
+    std::fs::write(&path, &bytes).unwrap();
+    let retried = f
+        .svc
+        .create_save_point_with_id(request, Some(&f.project.branch_id), &id)
+        .await
+        .unwrap();
+    assert_eq!(retried.save_point_id, id);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn scene_craft_pre_v77_cue_legacy_rows_do_not_inherit_later_authorship() {
+    use crate::sqlite::repository::{BranchRestoreSnapshot, SnapshotVersion};
+
+    let (f, _, id, scope, _) = checkpoint_with_pre_v77_cues().await;
+    let repo = f.svc.repository();
+    let path = repo.data_dir().join(
+        repo.get_save_point(&id)
+            .await
+            .unwrap()
+            .snapshot_file_path
+            .unwrap(),
+    );
+    let old: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let source = &scope.sampled_scene_ids.as_ref().unwrap()[0];
+    let mut snapshot = BranchRestoreSnapshot {
+        version: SnapshotVersion::Legacy,
+        rows_by_table: serde_json::from_value(old["tables"].clone()).unwrap(),
+    };
+    snapshot
+        .rows_by_table
+        .retain(|name, _| matches!(name.as_str(), "character_state" | "character_voice_profile"));
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source.clone()),
+            ..voice("strident", "Only on the newer page.")
+        },
+    )
+    .await;
+    repo.pool().write(|conn|{
+        let n=conn.execute("UPDATE character_state SET authored_fields=json_object('emotional_state',json('true'),'goals',json('true'),'notes',json('false'),'status',json('false'),'source_summary',json('false')) WHERE scene_id IS NOT NULL",[])?;
+        assert!(n>0);
+        Ok(())
+    }).await.unwrap();
+    repo.restore_branch_snapshot(&f.project.project_id, &f.project.branch_id, &snapshot)
+        .await
+        .unwrap();
+
+    let source = source.clone();
+    repo.pool().read(move|conn|{
+        let evidence:String=conn.query_row("SELECT drafting_source FROM character_voice_profile WHERE established_in_scene_id=?1",[&source],|row|row.get(0))?;
+        let authors:i64=conn.query_row("SELECT count(*) FROM character_state WHERE authored_fields IS NOT NULL",[],|row|row.get(0))?;
+        assert_eq!((serde_json::from_str::<serde_json::Value>(&evidence).unwrap(),authors),(serde_json::json!({"scene_id":source}),0));
+        Ok(())
+    }).await.unwrap();
+}

@@ -504,6 +504,78 @@ impl BranchPreImage {
     }
 }
 
+/// Reproduce only the link that V0077 could establish at migration time.
+/// SQL stores these JSON objects as text. Never derive an old cue's rating,
+/// revision or field mask from the current manuscript.
+fn migrated_cue_source(table: &str, row: &SnapshotRow) -> Value {
+    let link = if table == "character_voice_profile" {
+        "established_in_scene_id"
+    } else {
+        "scene_id"
+    };
+    match row.get(link).and_then(Value::as_str) {
+        Some(id) => Value::String(serde_json::json!({"scene_id":id}).to_string()),
+        None => Value::Null,
+    }
+}
+
+const CUE_TABLES: [&str; 3] = ["character_state", "character_voice_profile", "voice_anchor"];
+
+fn populate_legacy_cue(table: &str, row: &mut SnapshotRow) {
+    if !row.contains_key("drafting_source") {
+        row.insert("drafting_source".into(), migrated_cue_source(table, row));
+    }
+    if table == "character_state" {
+        row.entry("authored_fields").or_insert(Value::Null);
+    }
+}
+
+impl BranchRestoreSnapshot {
+    /// V2 snapshots capture whole tables with uniform columns. Both state
+    /// columns arrived together. Reject partial or mixed rows before upgrade.
+    pub(crate) fn upgrade_drafting_cues(&mut self) -> Result<()> {
+        for table in CUE_TABLES {
+            let Some(rows) = self.rows_by_table.get_mut(table) else {
+                continue;
+            };
+            let Some(first) = rows.first() else {
+                continue;
+            };
+            let has_source = first.contains_key("drafting_source");
+            for row in rows {
+                anyhow::ensure!(
+                    row.contains_key("drafting_source") == has_source
+                        && (table != "character_state"
+                            || row.contains_key("authored_fields") == has_source),
+                    "{table} snapshot rows use incomplete or mixed drafting cue columns"
+                );
+                if !has_source {
+                    populate_legacy_cue(table, row);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Link-only values and SQL null defaults added by V0077 leave checkpoint
+/// identity unchanged. A retained source or a real authored mask still
+/// contributes to the digest, including an explicitly empty mask.
+fn cue_digest_rows<'a>(table: &str, rows: &'a [SnapshotRow]) -> Cow<'a, [SnapshotRow]> {
+    let mut normalized = Cow::Borrowed(rows);
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(source) = row.get("drafting_source")
+            && *source == migrated_cue_source(table, row)
+        {
+            normalized.to_mut()[index].remove("drafting_source");
+        }
+        if table == "character_state" && row.get("authored_fields") == Some(&Value::Null) {
+            normalized.to_mut()[index].remove("authored_fields");
+        }
+    }
+    normalized
+}
+
 // Keep the digest of older checkpoints when newly tracked outline provenance
 // is unknown. Any recorded origin or source rating participates in the digest.
 fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_, [SnapshotRow]>> {
@@ -511,6 +583,9 @@ fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_,
     rows_by_table
         .iter()
         .map(|(table, rows)| {
+            if CUE_TABLES.contains(&table.as_str()) {
+                return (table.as_str(), cue_digest_rows(table, rows));
+            }
             if table == "scene_beat_annotation"
                 && rows
                     .iter()
@@ -1084,6 +1159,14 @@ impl BranchRestoreTransaction<'_> {
         let mut retained = BTreeMap::new();
         let mut inserted = BTreeMap::new();
         for (key, mut row) in desired {
+            if snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+                && CUE_TABLES.contains(&table.name)
+            {
+                // Columns absent from a retained legacy row would otherwise
+                // keep the live row's newer source or explicit patch mask.
+                populate_legacy_cue(table.name, &mut row);
+            }
             if table.name == "chapter_outline"
                 && snapshot.version == SnapshotVersion::Legacy
                 && snapshot.rows_by_table.contains_key(table.name)
