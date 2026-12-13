@@ -2369,3 +2369,102 @@ fn standalone_workflow_stays_out_of_windows_markdown_resources() {
     assert!(!guidance.contains("commit_scene"));
     assert_eq!(guidance, hosted_scene_writer_guidance(&lf));
 }
+
+#[tokio::test]
+async fn chapter_placement_promotes_a_quiet_closer_without_the_packet() {
+    use serde_json::json;
+    for (pull, decoupled) in [(true, false), (false, false), (false, true)] {
+        let mut server = scene_handoff_fixture(pull, 8);
+        server.briefing_plan = Some(json!({
+            "synopsis": "Obsolete briefing.",
+            "scenes": [{"scene_order":8,"summary":"Obsolete scene","purpose":"Obsolete purpose"},
+                {"scene_order":13,"summary":"Obsolete later scene","purpose":"Obsolete close"}]
+        }));
+        let prepared = server.prepared_context.as_mut().unwrap();
+        prepared["drafting_packet_v1"] = json!(null);
+        prepared["scene_purpose"]["chapter_placement"] = json!({
+            "planned_scene_count":2,"is_closer":true
+        });
+        prepared["context_revision_token"] = json!("revision:promoted");
+        prepared["coverage"]["unavailable_passes"] = json!([
+            {"pass":"drafting_packet_v1","reason":"assigned POV has no character context"}
+        ]);
+        prepared["scene_purpose"]["pov_character_id"] = json!("character:inez");
+        scene_handoff_dispatch(&server, decoupled, 8, "character:inez")
+            .await
+            .unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        assert!(prompt.contains("At the chapter close, follow ending directions"));
+        assert!(prompt.contains("character:inez"));
+        assert!(!prompt.contains("Obsolete"));
+        if decoupled {
+            assert!(prompt.contains("Planned scenes in chapter: 2"));
+            assert!(prompt.contains(&format!(
+                "Planned beats for the closing scene: {OFFER_TO_HELP}"
+            )));
+        } else {
+            let manifest = scene_handoff_manifest(&prompt);
+            assert_eq!(manifest["is_chapter_closer"], true);
+            if pull {
+                assert_eq!(manifest["context_revision_token"], "revision:promoted");
+                assert!(manifest["chapter_scene_orders"].is_null());
+                assert!(prompt.contains("Use is_chapter_closer for chapter placement"));
+            } else {
+                assert!(prompt.contains(OFFER_TO_HELP));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn chapter_placement_after_clearing_the_plan_uses_run_order_instead_of_a_stale_briefing() {
+    use serde_json::json;
+    let mut stale = Vec::new();
+    for (pull, decoupled) in [(true, false), (false, false), (false, true)] {
+        for order in [2, 8] {
+            let mut server = scene_handoff_fixture(pull, order);
+            server.briefing_plan = Some(json!({
+                "synopsis": "Obsolete briefing.",
+                "scenes": [{"scene_order":2,"summary":"Obsolete scene","purpose":"Obsolete close"}]
+            }));
+            let prepared = server.prepared_context.as_mut().unwrap();
+            prepared["drafting_packet_v1"] = json!(null);
+            prepared["context_revision_token"] = json!("revision:cleared");
+            prepared["dependency_tokens"]["plan_revision_hash"] = json!("plan:cleared");
+            prepared["coverage"]["unavailable_passes"] = json!([
+                {"pass":"drafting_packet_v1","reason":"assigned POV has no character context"}
+            ]);
+            let purpose = prepared["scene_purpose"].as_object_mut().unwrap();
+            purpose.insert("pov_character_id".into(), json!("character:inez"));
+            purpose.insert(
+                "chapter_placement".into(),
+                json!({"planned_scene_count":0,"is_closer":false}),
+            );
+            purpose.remove("planned_purpose");
+            purpose.remove("scene_summary");
+            purpose.insert("expected_beats".into(), json!([]));
+            scene_handoff_dispatch(&server, decoupled, order, "character:inez")
+                .await
+                .unwrap();
+            let prompt = scene_handoff_prompt(&server);
+            assert!(!prompt.contains("Obsolete"));
+            let closes = prompt.contains("At the chapter close, follow ending directions");
+            if closes != (order == 8) {
+                stale.push((pull, decoupled, order));
+            }
+            if decoupled {
+                assert!(prompt.contains("Planned scenes in chapter: 2"));
+            } else if pull {
+                let manifest = scene_handoff_manifest(&prompt);
+                assert!(
+                    !manifest["chapter_scene_orders"].is_array()
+                        || manifest["chapter_scene_orders"] == json!([2, 8])
+                );
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "wrong chapter close for (pull, decoupled, scene): {stale:?}"
+    );
+}

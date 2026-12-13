@@ -3939,13 +3939,16 @@ impl SqliteSpindleService {
         }
         .map(str::to_owned);
 
-        let chapter_placement = chapter_plan.as_ref().and_then(|plan| {
-            let last_order = plan.scenes.iter().map(|scene| scene.scene_order).max()?;
-            Some(spindle_core::models::PrepareSceneChapterPlacement {
-                planned_scene_count: plan.scenes.len() as u32,
-                is_closer: scene_order == last_order,
-            })
-        });
+        // A plan with zero scenes is a current decision. Sending it lets the
+        // writer distinguish a cleared plan from a legacy missing field.
+        let chapter_placement =
+            chapter_plan
+                .as_ref()
+                .map(|plan| spindle_core::models::PrepareSceneChapterPlacement {
+                    planned_scene_count: plan.scenes.len() as u32,
+                    is_closer: plan.scenes.iter().map(|scene| scene.scene_order).max()
+                        == Some(scene_order),
+                });
         let mut scene_purpose = PrepareScenePurpose {
             chapter_placement,
             chapter_synopsis,
@@ -5795,7 +5798,8 @@ fn build_drafting_packet_v1_for_prepare_scene(
     let scene_index = scene_order as u32;
     let planned_scene_count = purpose
         .chapter_placement
-        .map(|slot| slot.planned_scene_count);
+        .map(|slot| slot.planned_scene_count)
+        .filter(|&count| count > 0);
     let is_closer = purpose.chapter_placement.is_some_and(|slot| slot.is_closer);
 
     let char_name = |id: &str| -> String {

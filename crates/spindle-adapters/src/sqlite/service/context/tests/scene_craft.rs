@@ -5600,3 +5600,47 @@ async fn chapter_placement_survives_a_narrow_cast_and_a_revised_plan() {
         placement(&complete.scene_purpose)
     );
 }
+
+#[tokio::test]
+async fn chapter_placement_records_an_explicitly_cleared_plan_without_a_packet() {
+    let f = CraftFixture::new().await;
+    f.save_scene(8, ContentRating::General).await;
+    let mut request = f.prepare_input(8);
+    request.intent = Some(PrepareSceneIntent::Revise);
+    request.character_ids = vec![f.rowan.clone()];
+    let before = f.svc.prepare_scene(request.clone()).await.unwrap();
+    assert!(before.scene_purpose.chapter_placement.unwrap().is_closer);
+    assert!(before.drafting_packet_v1.is_none());
+
+    f.svc
+        .plan_chapter(PlanChapterInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            pov_character_id: Some(f.inez.clone()),
+            synopsis: String::new(),
+            scenes: vec![],
+            target_theme_ids: vec![],
+            target_conflict_ids: vec![],
+            target_plot_line_ids: vec![],
+        })
+        .await
+        .unwrap();
+
+    let fresh = f.svc.prepare_scene(request.clone()).await.unwrap();
+    assert_ne!(fresh.context_revision_token, before.context_revision_token);
+    assert!(fresh.drafting_packet_v1.is_none());
+    let empty = Some(spindle_core::models::PrepareSceneChapterPlacement {
+        planned_scene_count: 0,
+        is_closer: false,
+    });
+    assert_eq!(fresh.scene_purpose.chapter_placement, empty);
+    request.approved_context = Some(spindle_core::models::ScenePreparationApproval {
+        expected_preparation_id: fresh.preparation_id,
+        expected_context_revision_token: fresh.context_revision_token,
+        max_content_rating: ContentRating::General,
+    });
+    let approved = f.svc.prepare_scene(request).await.unwrap();
+    assert!(approved.drafting_packet_v1.is_none());
+    assert_eq!(approved.scene_purpose.chapter_placement, empty);
+}

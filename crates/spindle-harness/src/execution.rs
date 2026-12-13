@@ -3239,34 +3239,32 @@ impl ScenePromptPlanning<'_> {
         chapter: &ChapterState,
         scene_order: i32,
     ) -> ScenePromptChapterPlacement {
-        if let Some((count, is_closer)) = self.prepared_chapter_placement {
+        if let Some((count, is_closer)) = self.prepared_chapter_placement
+            && count > 0
+        {
             return ScenePromptChapterPlacement {
                 planned_scene_count: count as usize,
                 is_closer,
                 legacy_scene_orders: None,
             };
         }
-        let orders = self.scene_orders(chapter);
+        // A current empty plan supersedes earlier briefing orders. Only
+        // the run's own scenes can then establish the chapter boundary.
+        let orders: Vec<_> = match (self.prepared_chapter_placement, self.chapter_plan) {
+            (None, Some(plan)) if !plan.scenes.is_empty() => {
+                plan.scenes.iter().map(|scene| scene.scene_order).collect()
+            }
+            _ => chapter
+                .scenes
+                .iter()
+                .map(|scene| scene.scene_order)
+                .collect(),
+        };
         ScenePromptChapterPlacement {
             planned_scene_count: orders.len(),
             is_closer: orders.iter().max() == Some(&scene_order),
             legacy_scene_orders: Some(orders),
         }
-    }
-
-    fn scene_orders(&self, chapter: &ChapterState) -> Vec<i32> {
-        self.chapter_plan
-            .filter(|plan| !plan.scenes.is_empty())
-            .map_or_else(
-                || {
-                    chapter
-                        .scenes
-                        .iter()
-                        .map(|scene| scene.scene_order)
-                        .collect()
-                },
-                |plan| plan.scenes.iter().map(|scene| scene.scene_order).collect(),
-            )
     }
 
     fn turn(&self, scene_order: i32) -> Option<ScenePromptTurn<'_>> {

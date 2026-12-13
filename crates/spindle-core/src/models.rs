@@ -2629,7 +2629,7 @@ pub struct PrepareScenePurpose {
     /// Scope this guidance to the chapter. Individual scene beats remain separate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_guidance: Option<PrepareSceneChapterGuidance>,
-    /// Current chapter placement when the effective plan contains scenes.
+    /// Current placement, including a count of zero for a plan cleared by the author.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_placement: Option<PrepareSceneChapterPlacement>,
     /// Point-of-view character identifier for the scene, if assigned.
