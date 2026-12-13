@@ -896,12 +896,11 @@ unchanged.
 
 ## Migration ledger
 
-SQLite migrations are the source of truth for the schema
-(`crates/spindle-adapters/migrations/`: 58 SQL files, `V0001` through
-`V0060`, applied in strict numeric order by Refinery with `abort_missing`; two
-numbers, `V0035` and `V0046`, are intentionally absent). See the
-[migrations README](../crates/spindle-adapters/migrations/README.md). Key
-continuity, editorial, and authoring migrations:
+Refinery builds the SQLite schema by applying the 81 SQL files in
+`crates/spindle-adapters/migrations/` in version order from `V0001` through
+`V0083` with `abort_missing` semantics.
+`V0035` and `V0046` are intentional gaps documented in the
+[migrations README](../crates/spindle-adapters/migrations/README.md).
 
 | Migration | Adds |
 | --- | --- |
@@ -918,7 +917,7 @@ continuity, editorial, and authoring migrations:
 | V0029 | `plan_amendment` staging queue + `chapter_plan.plan_revision` (ADR 0003) |
 | V0030 | authoring-run `replan_policy` + per-chapter `replan_status`/`replan_detail` |
 | V0031 | style-learning-from-edits (`project.style_learning` + edit candidates) |
-| V0032 to V0040 | Import/alias/world/deep-check cache & operational infrastructure (intentionally skips `V0035`; `V0039` deep-check cache) |
+| V0032 to V0040 | Generation receipts, research archiving, receipt-to-scene binding, minimum scene word count, character aliases, scene-optional canon facts, deep-check cache, and promise status history (skips `V0035`) |
 | V0041 | `model_call` telemetry ledger (`get_model_usage`) |
 | V0042 to V0045 | Serial-episode releases, reader memory, editorial queue, and `anti_slop_suppression` (`V0045`) |
 | V0047 | `model_call` attribution columns (`scene_id`, `run_id`, `route`, `prompt_template_id`, `prompt_version`, `context_packet_hash`, `temperature`, `top_p`, `max_tokens`) |
@@ -927,14 +926,37 @@ continuity, editorial, and authoring migrations:
 | V0050 | planning apply attempts, operation audit/output fields and deferred semantic-index refresh queue |
 | V0051 | append-only canon event store (`canon_claim`, `canon_decision`, `canon_event`, `canon_source_map`, rebuildable `canon_projection_state`, `canon_projection_checkpoint`) |
 | V0052 | planning route-generation attempt ledger (`planning_generation_attempt`) with prompt/schema hashes, usage receipts, JSON-pointer findings and host-fallback envelopes |
-| V0053 | `scene_commit_receipts` atomic `commit_scene` idempotency and prose-source receipts |
+| V0053 | Durable `scene_commit_receipt` for idempotent `commit_scene` writes |
 | V0054 | `canon_cutover_state` per-project cutover tracking (`legacy` \| `dual_write` \| `shadow_read` \| `canon_read`) |
 | V0055 | `memory_summary`, `memory_summary_dependency`, and `memory_recompute_job` layered derived memory |
 | V0056 | provider/dimension-aware embedding index generations: variable-length `search_embedding`, generation registry, per-project active/previous state, legacy 64-dimension preservation |
 | V0057 | optional calendar leap-year rule (`calendar_leap_rule`) |
 | V0058 | `semantic_continuity_cache` validated judge report cache for experimental semantic continuity lane |
-| V0059 | `voice_anchors` branch-scoped voice anchor bank (`save_voice_anchor`, `list_voice_anchors`) |
+| V0059 | `voice_anchor` branch-scoped voice anchor bank (`save_voice_anchor`, `list_voice_anchors`) |
 | V0060 | `authoring_run.draft_mode` supporting `legacy_json` and `decoupled_prose` |
+| V0061 | Import extraction completion per session, pass, and source slice, including empty results, with a view of current completions |
+| V0062 | Planning settings revision separate from usage and outcome updates |
+| V0063 | Authoring scene revision stamps and continuity receipts for recovery without replaying side effects |
+| V0064 | Per-dispatch planning usage reservations and delivery status, with legacy spend allowances and interrupted attempts carried forward |
+| V0065 | Source kind and authored branch on search embeddings and refresh entries, plus storage for retired legacy embeddings |
+| V0066 | Scene source fingerprints for newly mined canon proposals |
+| V0067 | Explicit voice anchor origin IDs unique within a project and branch |
+| V0068 | Atomic draft revision save receipts keyed by project, branch, and operation |
+| V0069 | Explicit acceptance flag for structural placement in import reviews |
+| V0070 | Import hydration intent and report per session and target branch, preserving previously published reports |
+| V0071 | Entity table added to semantic refresh queue keys |
+| V0072 | Import hydration operation keys bound to request digests and destinations, surviving destination deletion |
+| V0073 | Checkpoint operation receipts with save-point IDs reserved before publication |
+| V0074 | Monotonic scene replacement revisions, run-scene references to replaced revisions, and scene commit handoffs |
+| V0075 | Generation receipt lineage and dispatch holds, with legacy model-call associations retained where supported by receipt evidence |
+| V0076 | Authored or derived origin on chapter outlines |
+| V0077 | Drafting sources on character states, voice profiles, and voice anchors, plus authored-field tracking for character states |
+| V0078 | Scene beat intensity provenance and its original rewrite invalidation trigger |
+| V0079 | Source content rating for chapter outline guidance |
+| V0080 | Reviewed prose digest on chapter summaries for adoption during an authoring run |
+| V0081 | Empty chapter summary markers that suppress inherited summaries |
+| V0082 | Physical scene prose revision stamps and triggers, superseding the original intensity invalidation trigger |
+| V0083 | Detached promise history preserves descendant edits on owner-branch rewind, with persistent promise journal ordering |
 
 ## Where to make changes
 
