@@ -26,6 +26,16 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(inputs, len(compact([{k: tool[k] for k in ('name', 'description', 'inputSchema')}])))
         self.assertGreater(full - inputs, 5000)
 
+    def test_readme_profile_counts_match_shipped_tools(self):
+        profiles = json.loads((ROOT / 'tools/generated-profiles.json').read_text(encoding='utf-8'))
+        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+        section = readme.partition('| Profile | Tools | For |')[2].split('\n\n', 1)[0]
+        rows = []
+        for line in section.strip().splitlines()[1:]:
+            name, count, _ = (cell.strip() for cell in line.strip('|').split('|'))
+            rows.append((name.split('`')[1], int(count)))
+        self.assertCountEqual(rows, [(p['name'], len(p['tools'])) for p in profiles])
+
     def test_documented_profile_measurements_match_snapshots(self):
         budgets = json.loads((ROOT / 'tools/profile-budgets.json').read_text(encoding='utf-8'))
         budget_profiles = set(budgets['compatibility']) - {'default'}

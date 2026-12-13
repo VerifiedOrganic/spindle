@@ -646,10 +646,14 @@ complete `response-template.json` separately and place the responses in a
 new flat `responses` directory, one uniquely named JSON file per reading.
 
 ```sh
-python3 evals/book_judge.py score "$STUDY/readings/private/key.json" "$STUDY/responses"
+python3 evals/book_judge.py score "$STUDY/readings/private/key.json" "$STUDY/responses" \
+  --manifest "$STUDY/manifest.json"
 ```
 
-The scorer checks packet identity, reported coverage, and quotations against
+Keep the original manifest byte for byte. With `--manifest`, the scorer
+checks the key and reading assignments against the original study. Without
+it, the scorer can check the packet set only against its own key. Both
+modes check packet identity, reported coverage and quotations against
 the cited chapter. Inspect the comments as well as the totals. An authentic
 quote can still support a poor interpretation. A brief earns a win for one
 version only when both complete readings choose it. Report ties, order

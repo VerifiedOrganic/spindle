@@ -88,8 +88,8 @@ keep their profiles, and a restart returns to the startup profile.
 `full` composes every model-facing skill and reference unit: the union of all
 other profiles plus the `continuity-editor` and `canon-steward` units that no
 smaller profile enables. Use it when one session needs every workflow at once
-without switching. It has 179 tools and the highest context cost in the table
-above. Prefer the smallest profile that covers the work.
+without switching. It has the highest context cost in the table above.
+Prefer the smallest profile that covers the work.
 
 ### Skills outside the active profile
 

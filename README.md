@@ -285,6 +285,14 @@ explicit offload config.
 
 ## Continuity and quality checks
 
+A chapter ends with a truce. Two chapters later the characters are still
+arguing as if the truce never happened. To investigate, use
+[`prepare_book_review`](docs/book-review.md) in the `release` or `full`
+profile. It maps the current draft, points to open promises and shows which
+chapters still need a fresh read. Read the scenes around the break to decide
+whether the truce failed on the page or a reaction is missing. The scan
+leaves your manuscript and review decisions unchanged.
+
 | Check | What it catches | Kind |
 |---|---|---|
 | Story clocks and chronology | Time that doesn't add up within and between scenes, read from clocks, calendars, meals, bells, and signaled ellipses | Deterministic |
@@ -389,9 +397,9 @@ reconnect it so it can request the required profile from the primary. See
 | `revision` | 35 | Branches, alternatives, and history |
 | `style` | 44 | Style profiles |
 | `research` | 16 | Sources, claims, and research packs |
-| `release` | 64 | Editorial review, export, and bible lookup |
+| `release` | 65 | Whole-book review, scene editing, export, and bible lookup |
 | `setup` | 10 | New-book setup only |
-| `full` | 179 | Everything at once, at the largest context cost |
+| `full` | 180 | Everything at once, at the largest context cost |
 
 ### Skills
 
