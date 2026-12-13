@@ -10,6 +10,7 @@
 //!
 //! Nothing in this module touches the database; everything is pure.
 
+use crate::sqlite::records::promise_status_is_closed;
 use std::collections::{BTreeMap, BTreeSet};
 
 use spindle_core::context_bundle::{estimate_json_tokens, estimate_text_tokens};
@@ -2736,7 +2737,7 @@ pub fn promise_timing_verdict(
     let planted_index = story_index_from_placement(&promise.planted_at);
     let chapters_since_plant = (current_index - planted_index).max(0) / SCENE_RADIX;
 
-    if promise.status == "paid_off" || promise.status == "abandoned" {
+    if promise_status_is_closed(&promise.status) {
         return PromiseTimingVerdict {
             urgency: PromiseUrgency::Resolved,
             chapters_since_plant,
@@ -4777,7 +4778,7 @@ pub fn build_open_threads(
 ) -> Vec<String> {
     let mut open_promises: Vec<(&NarrativePromise, PromiseUrgency)> = promises
         .iter()
-        .filter(|p| p.status != "paid_off" && p.status != "abandoned")
+        .filter(|p| !promise_status_is_closed(&p.status))
         .map(|p| (p, promise_timing_verdict(p, current_index).urgency))
         .collect();
     // Most pressing first (urgency rank desc), ties broken by id ascending.

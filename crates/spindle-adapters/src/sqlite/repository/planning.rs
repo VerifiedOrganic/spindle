@@ -1582,7 +1582,9 @@ impl ValidatorContext {
             &scope.branch_id,
             |promise, effective| {
                 let closed = promise.archived_at.is_some()
-                    || matches!(promise.status_at(cursor), Some("paid_off" | "abandoned"));
+                    || promise
+                        .status_at(cursor)
+                        .is_some_and(records::promise_status_is_closed);
                 self.promises.insert(
                     self.normalize_str(&promise.id),
                     ValidatorPromiseDef {

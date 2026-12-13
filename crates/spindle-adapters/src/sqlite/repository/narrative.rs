@@ -1,6 +1,7 @@
 use super::canon_backfill::mark_legacy_rows_mapped_in_conn;
 use super::canon_policy::{legacy_claim, legacy_snapshot_claim, mirror_legacy_claims_in_tx};
 use super::*;
+use crate::sqlite::records::canonical_promise_status;
 use spindle_core::canon::*;
 
 pub(super) fn visit_narrative_promises_in_conn(
@@ -13,15 +14,52 @@ pub(super) fn visit_narrative_promises_in_conn(
         "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise
          WHERE project_id = ?1 AND branch_id = ?2 ORDER BY created_at"
     );
+    let lineage = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
     visit_branch_scoped_in_conn(
         conn,
         &sql,
         project_id,
         branch_id,
-        |row| NarrativePromise::try_from(row),
+        |row| scope_promise_history(conn, &lineage, NarrativePromise::try_from(row)?),
         |promise| (promise.promise_type.clone(), promise.description.clone()),
         visit,
     )
+}
+
+/// Return the branch view of an audit journal shared by an inherited promise.
+fn scope_promise_history(
+    conn: &rusqlite::Connection,
+    lineage: &[String],
+    mut promise: NarrativePromise,
+) -> rusqlite::Result<NarrativePromise> {
+    let initial = promise.initial_status().to_owned();
+    let mut visible = Vec::with_capacity(promise.status_history.len());
+    for event in std::mem::take(&mut promise.status_history) {
+        let in_scope = match (&event.source_branch_id, &event.source_scene_id) {
+            (Some(branch_id), _) => lineage.contains(branch_id),
+            (None, Some(scene_id)) => conn
+                .prepare_cached("SELECT branch_id FROM scene WHERE id = ?1 AND project_id = ?2")?
+                .query_row([scene_id, &promise.project_id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional_inner()?
+                .is_some_and(|branch_id| lineage.contains(&branch_id)),
+            // Older scene-less entries have no way to distinguish branches.
+            (None, None) => true,
+        };
+        if in_scope {
+            visible.push(event);
+        }
+    }
+    if let Some(first) = visible.first_mut() {
+        first.previous_status.clone_from(&initial);
+    }
+    promise.status_history = visible;
+    promise.status = promise
+        .recorded_status_at(i64::MAX)
+        .0
+        .map_or(initial, str::to_owned);
+    Ok(promise)
 }
 
 impl Repository {
@@ -458,6 +496,13 @@ impl Repository {
         &self,
         input: &spindle_core::models::UpdatePromiseStatusInput,
     ) -> Result<()> {
+        self.update_promise_status_and_read(input).await.map(drop)
+    }
+
+    pub(crate) async fn update_promise_status_and_read(
+        &self,
+        input: &spindle_core::models::UpdatePromiseStatusInput,
+    ) -> Result<String> {
         self.update_promise_status_with_source(input, None).await
     }
 
@@ -468,13 +513,14 @@ impl Repository {
     ) -> Result<()> {
         self.update_promise_status_with_source(input, Some(branch_id))
             .await
+            .map(drop)
     }
 
     async fn update_promise_status_with_source(
         &self,
         input: &spindle_core::models::UpdatePromiseStatusInput,
         mined_branch_id: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         use crate::format::{CHAPTER_RADIX, SCENE_RADIX, story_index, story_index_from_placement};
         use spindle_core::models::PromiseStatusEvent;
         anyhow::ensure!(
@@ -486,14 +532,14 @@ impl Repository {
         self.inner
             .pool
             .write(move |conn| {
-                Ok((|| -> Result<()> {
+                Ok((|| -> Result<String> {
                     let tx = conn.savepoint()?;
                     let mut promise = tx.query_row(
                         &format!("SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise WHERE id = ?1"),
                         [&input.narrative_promise_id], |row| NarrativePromise::try_from(row))?;
                     let mut at = input.at;
                     let mut source_scene_id = input.source_scene_id.clone();
-                    let normalized_status = input.status.trim().to_ascii_lowercase();
+                    let status = canonical_promise_status(&input.status).to_owned();
                     let source_branch_id = if let Some(scene_id) = &input.source_scene_id {
                         let scene = if let Some(branch_id) = &mined_branch_id {
                             let scope = super::canon::mining::MiningScope::load(&tx, &promise.project_id, scene_id)?;
@@ -503,13 +549,8 @@ impl Repository {
                         } else {
                             let scene = tx.query_row(&format!("SELECT {SCENE_COLUMNS} FROM scene WHERE id = ?1"),
                                 [scene_id], |row| Scene::try_from(row))?;
-                            let scene_lineage =
-                                resolve_branch_lineage_in_conn(&tx, Some(&scene.project_id), &scene.branch_id)?;
-                            anyhow::ensure!(
-                                scene.project_id == promise.project_id
-                                    && scene_lineage.iter().any(|b| b == &promise.branch_id),
-                                "promise evidence must belong to the same project and branch"
-                            );
+                            anyhow::ensure!(scene.project_id == promise.project_id,
+                                "promise evidence must belong to the same project and branch");
                             scene
                         };
                         if let Some(at) = &at {
@@ -519,14 +560,19 @@ impl Repository {
                         }
                         at = Some(StoryPlacement { book_number: scene.book_number, chapter_number: scene.chapter_number,
                             scene_order: Some(scene.scene_order), note: at.and_then(|p| p.note) });
-                        Some(mined_branch_id.clone().unwrap_or(scene.branch_id))
-                    } else if let Some(at) = &at
-                        && matches!(normalized_status.as_str(), "payoff" | "paid" | "paid_off" | "paid-off" | "fulfilled" | "resolved")
-                    {
+                        if let Some(branch_id) = mined_branch_id {
+                            branch_id
+                        } else {
+                            resolve_effective_scene_branch_in_conn(&tx, &promise.project_id, &scene.branch_id)?
+                        }
+                    } else {
                         let branch_id = resolve_effective_scene_branch_in_conn(
                             &tx, &promise.project_id, &promise.branch_id,
                         )?;
-                        if let Some(order) = at.scene_order {
+                        if status == "paid_off"
+                            && let Some(at) = &at
+                            && let Some(order) = at.scene_order
+                        {
                             source_scene_id = tx
                                 .query_row(
                                     "SELECT id FROM scene WHERE project_id = ?1 AND branch_id = ?2
@@ -536,10 +582,12 @@ impl Repository {
                                 )
                                 .optional_inner()?;
                         }
-                        Some(branch_id)
-                    } else {
-                        None
+                        branch_id
                     };
+                    let lineage = resolve_branch_lineage_in_conn(&tx, Some(&promise.project_id), &source_branch_id)?;
+                    anyhow::ensure!(lineage.contains(&promise.branch_id),
+                        "promise evidence must belong to the same project and branch");
+                    let mut scoped = scope_promise_history(&tx, &lineage, promise.clone())?;
                     if let Some(at) = &at {
                         anyhow::ensure!(at.book_number > 0 && (0..CHAPTER_RADIX as i32).contains(&at.chapter_number)
                             && at.scene_order.is_none_or(|s| (0..SCENE_RADIX as i32).contains(&s)),
@@ -548,8 +596,8 @@ impl Repository {
                             >= story_index_from_placement(&promise.planted_at), "promise event cannot precede its planting");
                     }
                     if let Some(id) = &input.replaces_event_id {
-                        anyhow::ensure!(promise.status_history.iter().any(|e| &e.id == id)
-                            && !promise.status_history.iter().any(|e| e.replaces_event_id.as_ref() == Some(id)),
+                        anyhow::ensure!(scoped.status_history.iter().any(|e| &e.id == id)
+                            && !scoped.status_history.iter().any(|e| e.replaces_event_id.as_ref() == Some(id)),
                             "replacement must name a current event of this promise");
                     }
                     let source_scene_revision = source_scene_id
@@ -557,92 +605,93 @@ impl Repository {
                         .map(|id| super::scenes::read_draft_source_in_conn(&tx, id).map(|(_, revision)| revision))
                         .transpose()?;
                     let now = chrono::Utc::now();
-                    let mirror_at = at.clone();
-                    let mirror_project_id = promise.project_id.clone();
-                    let mirror_branch_id = promise.branch_id.clone();
-                    let mirror_promise_id = promise.id.clone();
-                    let mirror_status = input.status.clone();
-                    let mirror_replaces_event_id = input.replaces_event_id.clone();
-                    let mirror_source_scene_id = input.source_scene_id.clone();
-                    promise.status_history.push(PromiseStatusEvent {
-                        id: mint_id("promise_event"), previous_status: promise.status.clone(),
-                        status: input.status.clone(), at, source_scene_id, source_branch_id, source_scene_revision,
+                    let event = PromiseStatusEvent {
+                        id: mint_id("promise_event"), previous_status: scoped.status.clone(),
+                        status: status.clone(), at: at.clone(), source_scene_id: source_scene_id.clone(),
+                        source_branch_id: Some(source_branch_id.clone()), source_scene_revision,
                         note: input.note, replaces_event_id: input.replaces_event_id, recorded_at: now.to_rfc3339(),
-                    });
-                    let status = promise.status_at(i64::MAX).unwrap_or(&input.status);
-                    tx.execute("UPDATE narrative_promise SET status = ?1, status_history = ?2, updated_at = ?3 WHERE id = ?4",
-                        rusqlite::params![status, serde_json::to_string(&promise.status_history)?, timestamp_to_micros(now), &promise.id])?;
-                    let operation = match normalized_status.as_str() {
+                    };
+                    scoped.status_history.push(event.clone());
+                    scoped.status = scoped.recorded_status_at(i64::MAX).0.unwrap_or(&status).to_owned();
+                    promise.status_history.push(event.clone());
+
+                    let wrote_on_owner = source_branch_id == promise.branch_id;
+                    if wrote_on_owner {
+                        tx.execute(
+                            "UPDATE narrative_promise SET status = ?1, status_history = ?2, updated_at = ?3 WHERE id = ?4",
+                            rusqlite::params![scoped.status, serde_json::to_string(&promise.status_history)?, timestamp_to_micros(now), &promise.id],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE narrative_promise SET status_history = ?1 WHERE id = ?2",
+                            rusqlite::params![serde_json::to_string(&promise.status_history)?, &promise.id],
+                        )?;
+                    }
+                    let operation = match status.trim().to_ascii_lowercase().as_str() {
                         "plant" | "planted" => PromiseOperation::Plant,
-                        "payoff" | "paid" | "paid_off" | "paid-off" | "fulfilled" => {
-                            PromiseOperation::Payoff
-                        }
-                        "abandon" | "abandoned" => PromiseOperation::Abandon,
+                        "paid_off" => PromiseOperation::Payoff,
+                        "abandoned" => PromiseOperation::Abandon,
                         _ => PromiseOperation::Reinforce,
                     };
-                    let revision_id = format!(
-                        "legacy:promise:{}:{}:{}:{mirror_replaces_event_id:?}",
-                        mirror_promise_id, mirror_status, mirror_at.is_some()
-                    );
-                    let placement = mirror_at.unwrap_or(StoryPlacement {
+                    let revision_id = format!("legacy:{}", event.id);
+                    let placement = at.unwrap_or(StoryPlacement {
                         book_number: 1,
                         chapter_number: 1,
                         scene_order: None,
                         note: None,
                     });
                     let claim = legacy_claim(
-                        &mirror_project_id,
-                        &mirror_branch_id,
+                        &promise.project_id,
+                        &source_branch_id,
                         &revision_id,
-                        mirror_source_scene_id.as_deref(),
+                        source_scene_id.as_deref(),
                         &placement,
                         ClaimEntity::Resolved {
-                            id: mirror_promise_id.clone(),
+                            id: promise.id.clone(),
                         },
                         ClaimAssertion::Promise {
                             operation,
                             thread: ClaimEntity::Resolved {
-                                id: mirror_promise_id.clone(),
+                                id: promise.id.clone(),
                             },
                         },
                         None,
                         1,
                     );
                     let snapshot_claim = legacy_snapshot_claim(
-                        &mirror_project_id,
-                        &mirror_branch_id,
+                        &promise.project_id,
+                        &source_branch_id,
                         &revision_id,
-                        mirror_source_scene_id.as_deref(),
+                        source_scene_id.as_deref(),
                         &placement,
-                        &mirror_promise_id,
+                        &promise.id,
                         "legacy.narrative_promise".to_string(),
-                        &promise,
+                        &scoped,
                         None,
                         0,
                     )?;
                     let mirrored = mirror_legacy_claims_in_tx(
                         &tx,
-                        &mirror_project_id,
-                        &mirror_branch_id,
+                        &promise.project_id,
+                        &source_branch_id,
                         &revision_id,
-                        mirror_source_scene_id.as_deref(),
+                        source_scene_id.as_deref(),
                         vec![snapshot_claim, claim],
                     )?;
-                    if mirrored.is_some() {
+                    if wrote_on_owner && mirrored.is_some() {
                         mark_legacy_rows_mapped_in_conn(
                             &tx,
-                            &mirror_project_id,
-                            &mirror_branch_id,
+                            &promise.project_id,
+                            &source_branch_id,
                             &[("narrative_promise".to_string(), promise.id.clone())],
                             timestamp_to_micros(chrono::Utc::now()),
                         )?;
                     }
                     tx.commit()?;
-                    Ok(())
+                    Ok(scoped.status)
                 })())
             })
-            .await??;
-        Ok(())
+            .await?
     }
 
     pub async fn list_plot_lines_by_project(&self, project_id: &str) -> Result<Vec<PlotLine>> {

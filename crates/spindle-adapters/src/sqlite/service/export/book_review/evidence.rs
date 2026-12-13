@@ -1,6 +1,6 @@
 use super::*;
 use crate::format::{SCENE_RADIX, story_index, story_index_from_placement};
-use crate::sqlite::records::{NarrativePromise, SceneBeatAnnotation};
+use crate::sqlite::records::{NarrativePromise, SceneBeatAnnotation, canonical_promise_status};
 use spindle_core::drafting::BookAdvisoryPromiseV1;
 use spindle_core::models::{PromiseStatusEvent, StoryPlacement};
 
@@ -176,7 +176,7 @@ pub(super) fn review_promise(
         cursor.is_some_and(|cursor| story_index_from_placement(&promise.planted_at) <= cursor);
     let (recorded_status, event) = cursor
         .filter(|_| planted)
-        .map(|cursor| scoped_status(promise, cursor, scope.linked_events))
+        .map(|cursor| promise.recorded_status_at(cursor))
         .unwrap_or_default();
     let status = recorded_status.filter(|_| event.is_none_or(|event| event.at.is_some()));
     let planned_later = payoff
@@ -192,10 +192,10 @@ pub(super) fn review_promise(
         BookReviewPromiseState::Upcoming
     } else {
         match status
-            .map(|status| status.trim().to_ascii_lowercase())
+            .map(|status| canonical_promise_status(status).trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("paid_off" | "paid" | "paid-off" | "payoff" | "fulfilled" | "resolved") => {
+            Some("paid_off") => {
                 if event
                     .and_then(|event| scope.event_text_sha256(event))
                     .is_some()
@@ -205,7 +205,7 @@ pub(super) fn review_promise(
                     BookReviewPromiseState::Unknown
                 }
             }
-            Some("abandoned" | "abandon") => BookReviewPromiseState::Resolved,
+            Some("abandoned") => BookReviewPromiseState::Resolved,
             Some("deferred" | "defer") if event_note.is_some() || planned_later => {
                 BookReviewPromiseState::Deferred
             }
@@ -311,62 +311,6 @@ fn chapter_end_position(at: &StoryPlacement) -> i64 {
         at.chapter_number,
         at.scene_order.unwrap_or(SCENE_RADIX as i32 - 1),
     )
-}
-
-/// Apply branch visibility before interpreting corrections. A scoped undated
-/// transition can make the state unknown, while a foreign event can never
-/// cancel an applicable dated status.
-fn scoped_status<'a>(
-    promise: &'a NarrativePromise,
-    cursor: i64,
-    linked_events: &BTreeMap<String, LinkedEventEvidence>,
-) -> (Option<&'a str>, Option<&'a PromiseStatusEvent>) {
-    let visible = |event: &PromiseStatusEvent| {
-        (event.source_scene_id.is_none() && event.source_branch_id.is_none())
-            || linked_events.contains_key(&event.id)
-    };
-    let superseded: BTreeSet<&str> = promise
-        .status_history
-        .iter()
-        .filter(|event| visible(event))
-        .filter_map(|event| event.replaces_event_id.as_deref())
-        .collect();
-    let mut selected = None;
-    let mut undated = None;
-    let mut foreign = false;
-    for (index, event) in promise.status_history.iter().enumerate() {
-        if superseded.contains(event.id.as_str()) {
-            continue;
-        }
-        let position = event.at.as_ref().map(chapter_end_position);
-        if position.is_some_and(|position| position > cursor) {
-            continue;
-        }
-        if !visible(event) {
-            foreign = true;
-        } else if let Some(position) = position {
-            if selected.is_none_or(|(last, _, _)| position >= last) {
-                selected = Some((position, index, event));
-            }
-        } else {
-            undated = Some((index, event));
-        }
-    }
-    let dated = selected.map(|(_, index, event)| (index, event));
-    if let Some((_, event)) = dated
-        .into_iter()
-        .chain(undated)
-        .max_by_key(|(index, _)| *index)
-    {
-        return (Some(&event.status), Some(event));
-    }
-    let initial = promise
-        .status_history
-        .first()
-        .map_or(promise.status.as_str(), |event| {
-            event.previous_status.as_str()
-        });
-    ((!foreign && initial == "planted").then_some(initial), None)
 }
 
 fn nonblank(text: Option<&str>) -> Option<&str> {

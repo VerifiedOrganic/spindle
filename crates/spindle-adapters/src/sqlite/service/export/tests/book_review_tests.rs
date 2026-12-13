@@ -528,9 +528,9 @@ async fn book_review_does_not_credit_a_payoff_from_another_branch() {
     .await
     .unwrap();
 
-    for (branch_id, expected) in [
-        (Some(project.branch_id.clone()), "unknown"),
-        (None, "resolved"),
+    for (branch_id, expected, recorded_status) in [
+        (Some(project.branch_id.clone()), "due", "planted"),
+        (None, "resolved", "paid_off"),
     ] {
         let out = serde_json::to_value(
             svc.prepare_book_review(PrepareBookReviewInput {
@@ -548,6 +548,7 @@ async fn book_review_does_not_credit_a_payoff_from_another_branch() {
             .find(|row| row["kind"] == "promise")
             .unwrap();
         assert_eq!(row["state"], expected);
+        assert_eq!(row["recorded_status"], recorded_status);
         assert_eq!(
             row["evidence"].as_array().unwrap().len(),
             if expected == "resolved" { 3 } else { 2 }
@@ -1013,6 +1014,476 @@ async fn book_review_only_credits_a_sequel_payoff_at_its_actual_book_position() 
             assert_eq!(event["scene_id"], scene["scene_id"]);
             assert_eq!(event["text_sha256"], scene["text_sha256"]);
         }
+    }
+}
+
+#[tokio::test]
+async fn promise_scope_book_review_child_abandonment_without_scene_leaves_main_due() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project_id = &fixture.project.project_id;
+    let status_for = |branch_id| async {
+        let review = serde_json::to_value(
+            svc.prepare_book_review(PrepareBookReviewInput {
+                branch_id,
+                ..input(&fixture.project)
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        review["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["promise_id"] == fixture.promise_id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        status_for(Some(fixture.project.branch_id.clone())).await["state"],
+        "due"
+    );
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project_id.clone(),
+            parent_branch_id: Some(fixture.project.branch_id.clone()),
+            name: "Abandon ledger in side draft".into(),
+            branch_type: "alternative".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    publication_draft(&svc, project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+    publication_draft(&svc, project_id, 1, 1, 2, PUBLICATION_SECOND_PROSE).await;
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: "abandoned".into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: None,
+            note: None,
+        }),
+        note: Some("This draft intentionally leaves the question unanswered.".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let side = status_for(Some(child.branch_id)).await;
+    assert_eq!(side["recorded_status"], "abandoned", "{side}");
+    assert_eq!(side["state"], "resolved");
+    let main = status_for(Some(fixture.project.branch_id.clone())).await;
+    assert_eq!(
+        main["state"], "due",
+        "the parent still has a due promise: {main}"
+    );
+    assert_eq!(main["recorded_status"], "planted", "{main}");
+}
+
+async fn promise_scope_branch(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    parent_branch_id: &str,
+    name: &str,
+) -> String {
+    svc.create_branch(CreateBranchInput {
+        project_id: project_id.into(),
+        parent_branch_id: Some(parent_branch_id.into()),
+        name: name.into(),
+        branch_type: "alternative".into(),
+        description: None,
+    })
+    .await
+    .unwrap()
+    .branch_id
+}
+
+#[tokio::test]
+async fn promise_scope_inherited_scene_records_child_status_without_lending_prose() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let id = &project.project_id;
+    let child = promise_scope_branch(&svc, id, &project.branch_id, "Ledger alternative").await;
+    let sibling = promise_scope_branch(&svc, id, &project.branch_id, "Ledger sibling").await;
+    let grandchild = promise_scope_branch(&svc, id, &child, "Ledger descendant").await;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: id.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    fixture
+        .record(&svc, 1, Some(2), Some(fixture.scene_id.clone()))
+        .await;
+    let journal = svc
+        .repository()
+        .get_narrative_promise(&fixture.promise_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        journal.status_history[0].source_branch_id.as_deref(),
+        Some(child.as_str())
+    );
+    assert_eq!(
+        journal.status_history[0].source_scene_id.as_deref(),
+        Some(fixture.scene_id.as_str())
+    );
+
+    for (branch, recorded_status, state) in [
+        (&child, "paid_off", "unknown"),
+        (&grandchild, "paid_off", "unknown"),
+        (&sibling, "planted", "due"),
+        (&project.branch_id, "planted", "due"),
+    ] {
+        svc.switch_branch(SwitchBranchInput {
+            project_id: id.clone(),
+            branch_id: branch.clone(),
+        })
+        .await
+        .unwrap();
+        if branch != &project.branch_id {
+            publication_draft(&svc, id, 1, 1, 1, PUBLICATION_PROSE).await;
+            publication_draft(&svc, id, 1, 1, 2, PUBLICATION_SECOND_PROSE).await;
+        }
+        let result =
+            serde_json::to_value(svc.prepare_book_review(input(project)).await.unwrap()).unwrap();
+        let row = result["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["promise_id"] == fixture.promise_id)
+            .unwrap();
+        assert_eq!(row["recorded_status"], recorded_status, "{row}");
+        assert_eq!(row["state"], state, "{row}");
+        let status_event = row["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["role"] == "status_event");
+        if recorded_status == "paid_off" {
+            let event = status_event.unwrap();
+            assert_eq!(event["record_id"], journal.status_history[0].id);
+            assert!(event["text_sha256"].is_null());
+        } else {
+            assert!(status_event.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn promise_scope_undated_sibling_event_preserves_recap_serial_and_memory() {
+    use spindle_core::memory::{ThreadRetrievalPolicyV1, ThreadUrgencyV1};
+    use spindle_core::models::ExportRecapInput;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let id = &project.project_id;
+    let child = promise_scope_branch(&svc, id, &project.branch_id, "Undated decision").await;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: id.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    let update = svc
+        .update_promise_status(UpdatePromiseStatusInput {
+            narrative_promise_id: fixture.promise_id.clone(),
+            status: "abandoned".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(update.status, "abandoned");
+    let journal = svc
+        .repository()
+        .get_narrative_promise(&fixture.promise_id)
+        .await
+        .unwrap();
+    assert!(journal.status_history[0].at.is_none());
+
+    let placement = StoryPlacement {
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: Some(2),
+        note: None,
+    };
+    for (branch, open) in [(&project.branch_id, true), (&child, false)] {
+        svc.switch_branch(SwitchBranchInput {
+            project_id: id.clone(),
+            branch_id: branch.clone(),
+        })
+        .await
+        .unwrap();
+        let recap = svc
+            .export_recap(ExportRecapInput {
+                project_id: id.clone(),
+                book_number: 1,
+                through_chapter: 1,
+                write_to_workspace: false,
+            })
+            .await
+            .unwrap();
+        let (_, hanging) = recap
+            .markdown
+            .split_once("## Questions still hanging")
+            .unwrap();
+        assert_eq!(
+            hanging.contains("Recover the lost ledger"),
+            open,
+            "{hanging}"
+        );
+
+        let serial = svc.story_so_far(id, branch, 1, 1, 2).await.unwrap();
+        assert_eq!(
+            serial.contains("promise: Recover the lost ledger"),
+            open,
+            "{serial}"
+        );
+        let memory = svc
+            .retrieve_open_threads_layered(
+                id,
+                branch,
+                &placement,
+                &Default::default(),
+                &ThreadRetrievalPolicyV1 {
+                    max_total: 5,
+                    page_offset: 0,
+                    class_quotas: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let thread = memory
+            .selected
+            .iter()
+            .find(|thread| thread.thread_id == fixture.promise_id);
+        if open {
+            let thread = thread.expect("the ledger should remain in main's memory");
+            assert_eq!(thread.urgency, ThreadUrgencyV1::DueSoon);
+            assert!(thread.source_event_ids.is_empty());
+        } else {
+            assert!(thread.is_none());
+        }
+    }
+    assert_eq!(
+        journal.status_history[0].source_branch_id.as_deref(),
+        Some(child.as_str())
+    );
+}
+
+#[tokio::test]
+async fn promise_scope_sibling_corrections_do_not_compete_for_the_parent_event() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let id = &project.project_id;
+    let placement = StoryPlacement {
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: Some(2),
+        note: None,
+    };
+    let update = |status: &str, replaces_event_id| UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: status.into(),
+        at: Some(placement.clone()),
+        replaces_event_id,
+        ..Default::default()
+    };
+    svc.update_promise_status(update("reinforced", None))
+        .await
+        .unwrap();
+    let original = svc
+        .repository()
+        .get_narrative_promise(&fixture.promise_id)
+        .await
+        .unwrap()
+        .status_history[0]
+        .id
+        .clone();
+    let child = promise_scope_branch(&svc, id, &project.branch_id, "Close ledger").await;
+    let sibling = promise_scope_branch(&svc, id, &project.branch_id, "Defer ledger").await;
+    let mut reset = None;
+    for (branch, outcome) in [(&child, "abandoned"), (&sibling, "deferred")] {
+        svc.switch_branch(SwitchBranchInput {
+            project_id: id.clone(),
+            branch_id: branch.clone(),
+        })
+        .await
+        .unwrap();
+        if let Some(foreign) = reset.take() {
+            assert!(
+                svc.update_promise_status(update(outcome, Some(foreign)))
+                    .await
+                    .is_err()
+            );
+        }
+        let corrected = svc
+            .update_promise_status(update(outcome, Some(original.clone())))
+            .await
+            .unwrap();
+        assert_eq!(corrected.status, outcome);
+        assert!(
+            svc.update_promise_status(update(outcome, Some(original.clone())))
+                .await
+                .is_err()
+        );
+        reset = svc
+            .repository()
+            .get_narrative_promise(&fixture.promise_id)
+            .await
+            .unwrap()
+            .status_history
+            .last()
+            .map(|event| event.id.clone());
+    }
+
+    for (branch, status) in [
+        (&project.branch_id, "reinforced"),
+        (&child, "abandoned"),
+        (&sibling, "deferred"),
+    ] {
+        let scoped = svc
+            .repository()
+            .list_narrative_promises_by_project_and_branch(id, branch)
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped[0].status_at(crate::format::story_index(1, 1, 2)),
+            Some(status)
+        );
+    }
+}
+
+#[tokio::test]
+async fn promise_scope_memory_uses_status_at_its_cursor() {
+    use spindle_core::memory::{ThreadRetrievalPolicyV1, ThreadUrgencyV1};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    fixture.record(&svc, 3, Some(1), None).await;
+    for (chapter_number, expected) in [
+        (1, ThreadUrgencyV1::DueSoon),
+        (3, ThreadUrgencyV1::Resolved),
+    ] {
+        let memory = svc
+            .retrieve_open_threads_layered(
+                &project.project_id,
+                &project.branch_id,
+                &StoryPlacement {
+                    book_number: 1,
+                    chapter_number,
+                    scene_order: Some(2),
+                    note: None,
+                },
+                &Default::default(),
+                &ThreadRetrievalPolicyV1 {
+                    max_total: 5,
+                    page_offset: 0,
+                    class_quotas: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(memory.selected[0].urgency, expected);
+    }
+}
+
+#[tokio::test]
+async fn promise_scope_writer_cues_use_status_at_the_scene() {
+    use spindle_core::models::{CreateLocationInput, GetSceneContextInput, GetWriterStateInput};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project_id = &fixture.project.project_id;
+    publication_plan(&svc, project_id, 1, 3, &[1]).await;
+    let future = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            chapter_number: 3,
+            scene_order: 1,
+            full_text: PUBLICATION_SECOND_PROSE.into(),
+            summary: "The ledger is returned.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    fixture
+        .record(&svc, 3, Some(1), Some(future.scene_id.clone()))
+        .await;
+    let location = svc
+        .create_location(CreateLocationInput {
+            project_id: project_id.clone(),
+            name: "The old quay".into(),
+            kind: "harbor".into(),
+            realm: None,
+            summary: "A landing for ferries.".into(),
+            initial_state: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    for (chapter_number, scene_order, scene_id, due) in [
+        (1, 2, fixture.scene_id, true),
+        (3, 1, future.scene_id, false),
+    ] {
+        let state = svc
+            .get_writer_state(GetWriterStateInput {
+                project_id: project_id.clone(),
+                branch_id: None,
+                at_scene_id: Some(scene_id),
+                format: None,
+                budget_tokens: None,
+                include_subjects: Some(false),
+                include_recent_activity: Some(false),
+                recent_activity_limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .open_promises_due_now
+                .iter()
+                .any(|p| p.narrative_promise_id == fixture.promise_id),
+            due
+        );
+
+        let context = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: project_id.clone(),
+                book_number: 1,
+                chapter_number,
+                chapter_id: None,
+                scene_order,
+                character_ids: Vec::new(),
+                max_character_count: None,
+                location_id: location.location_id.clone(),
+                format: None,
+                budget_tokens: None,
+                token_budget: None,
+                sections: Some(vec!["narrative_promises_due".into()]),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            context
+                .novel
+                .narrative_promises_due
+                .iter()
+                .any(|p| p.narrative_promise_id == fixture.promise_id),
+            due
+        );
     }
 }
 

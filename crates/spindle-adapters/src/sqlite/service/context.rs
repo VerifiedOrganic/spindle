@@ -1,4 +1,5 @@
 use super::*;
+use crate::sqlite::records::promise_status_is_closed;
 
 mod craft;
 
@@ -418,27 +419,27 @@ impl SqliteSpindleService {
         };
 
         let open_promises_due_now = if let Some(scene) = cursor_scene.as_ref() {
+            let cursor = format::story_index_from_scene(scene);
             self.repository
                 .list_narrative_promises_by_project_and_branch(&project.id, &branch_id)
                 .await?
                 .into_iter()
-                .filter(|promise| promise.status != "paid_off")
-                .filter(|promise| {
-                    format::story_index_from_placement(&promise.planted_at)
-                        <= format::story_index(
-                            scene.book_number,
-                            scene.chapter_number,
-                            scene.scene_order,
-                        )
-                })
-                .map(|promise| WriterStateNarrativePromiseSummary {
-                    narrative_promise_id: promise.id,
-                    promise_type: promise.promise_type,
-                    description: promise.description,
-                    status: promise.status,
-                    planted_at: promise.planted_at.into_core(),
-                    planned_payoff: promise.planned_payoff.map(|p| p.into_core()),
-                    notes: promise.notes,
+                .filter(|promise| promise.archived_at.is_none())
+                .filter_map(|promise| {
+                    let status = promise.status_at(cursor)?;
+                    if promise_status_is_closed(status) {
+                        return None;
+                    }
+                    let status = status.to_owned();
+                    Some(WriterStateNarrativePromiseSummary {
+                        narrative_promise_id: promise.id,
+                        promise_type: promise.promise_type,
+                        description: promise.description,
+                        status,
+                        planted_at: promise.planted_at.into_core(),
+                        planned_payoff: promise.planned_payoff.map(|p| p.into_core()),
+                        notes: promise.notes,
+                    })
                 })
                 .collect()
         } else {
@@ -1946,14 +1947,24 @@ impl SqliteSpindleService {
                 .list_narrative_promises_by_project_and_branch(&input.project_id, &active_branch.id)
                 .await?
                 .into_iter()
-                .filter(|promise| promise.status != "paid_off")
-                .map(|promise| {
-                    narrative_promise_due_summary(
+                .filter(|promise| promise.archived_at.is_none())
+                .filter_map(|mut promise| {
+                    let status = if story_index_from_placement(&promise.planted_at) > cursor {
+                        // Upcoming plants are planning context for the writer.
+                        promise.initial_status()
+                    } else {
+                        promise.status_at(cursor)?
+                    };
+                    if promise_status_is_closed(status) {
+                        return None;
+                    }
+                    promise.status = status.to_owned();
+                    Some(narrative_promise_due_summary(
                         &promise,
                         input.book_number,
                         input.chapter_number,
                         input.scene_order,
-                    )
+                    ))
                 })
                 .collect::<Vec<_>>()
         } else {

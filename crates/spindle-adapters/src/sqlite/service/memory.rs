@@ -1,6 +1,7 @@
 //! Layered derived-memory build, invalidation, and retrieval services (P2 PR G).
 
 use super::*;
+use crate::sqlite::records::promise_status_is_closed;
 use crate::sqlite::row::timestamp_to_micros;
 use sha2::{Digest, Sha256};
 use spindle_core::memory::*;
@@ -73,13 +74,13 @@ fn open_thread_ids_at(
 ) -> Vec<String> {
     let mut out = Vec::new();
     for promise in promises {
-        if promise.project_id != project_id || promise.branch_id != branch_id {
+        if promise.project_id != project_id || promise.archived_at.is_some() {
             continue;
         }
         let Some(status) = promise.status_at(index) else {
             continue;
         };
-        if status != "paid_off" && status != "abandoned" {
+        if !promise_status_is_closed(status) {
             out.push(promise.id.clone());
         }
     }
@@ -685,10 +686,14 @@ impl SqliteSpindleService {
             .list_plot_lines_by_project_and_branch(project_id, branch_id)
             .await?;
         let mut threads = Vec::new();
-        for promise in promises {
+        for mut promise in promises
+            .into_iter()
+            .filter(|promise| promise.archived_at.is_none())
+        {
             let Some(status) = promise.status_at(cursor_index) else {
                 continue;
             };
+            promise.status = status.to_owned();
             let verdict = crate::format::promise_timing_verdict(&promise, cursor_index);
             let urgency = match verdict.urgency {
                 crate::format::PromiseUrgency::Overdue => ThreadUrgencyV1::Overdue,
@@ -709,11 +714,7 @@ impl SqliteSpindleService {
                 thread_id: promise.id.clone(),
                 kind: ThreadKindV1::Promise,
                 label: truncate_chars(&promise.description, 140),
-                urgency: if status == "paid_off" || status == "abandoned" {
-                    ThreadUrgencyV1::Resolved
-                } else {
-                    urgency
-                },
+                urgency,
                 due_position,
                 planned: promise.planned_payoff.is_some(),
                 blocked: false,

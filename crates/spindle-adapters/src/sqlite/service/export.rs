@@ -1,4 +1,5 @@
 use super::*;
+use crate::sqlite::records::{canonical_promise_status, promise_status_is_closed};
 use crate::sqlite::repository::ManuscriptSnapshot;
 use std::collections::BTreeMap;
 
@@ -1188,7 +1189,8 @@ impl SqliteSpindleService {
         let mut paid: Vec<_> = promises
             .iter()
             .filter(|promise| {
-                promise.archived_at.is_none() && promise.status_at(cursor) == Some("paid_off")
+                promise.archived_at.is_none()
+                    && promise.status_at(cursor).map(canonical_promise_status) == Some("paid_off")
             })
             .filter(|promise| !names_secret(&promise.description))
             .collect();
@@ -1200,7 +1202,7 @@ impl SqliteSpindleService {
             .filter(|promise| {
                 promise
                     .status_at(cursor)
-                    .is_some_and(|status| status != "paid_off" && status != "abandoned")
+                    .is_some_and(|status| !promise_status_is_closed(status))
             })
             .filter(|promise| !names_secret(&promise.description))
             .collect();

@@ -13868,3 +13868,161 @@ async fn planning_intent_review_c_current_checkpoint_restores_authored_provenanc
     assert_eq!(outline.content, original);
     assert_eq!(outline.beats[0].summary, original);
 }
+
+#[tokio::test]
+async fn promise_scope_child_payoff_cannot_close_parent_obligation() {
+    let (_tmp, svc, session, _root, proposal, promise_id) = planning_intent_review_fixture().await;
+    let scope = session.scope.unwrap();
+    let missing = |findings: Vec<PlanningFinding>| {
+        findings.iter().any(|f| {
+            f.code == "missing_scheduled_promise_payoff" && f.related_refs == [promise_id.clone()]
+        })
+    };
+    assert!(missing(
+        svc.repository
+            .validate_planning_stage_input(proposal.clone(), None)
+            .await
+            .unwrap()
+    ));
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: scope.project_id.clone(),
+            parent_branch_id: Some(scope.branch_id.clone()),
+            name: "Child ending only".into(),
+            branch_type: "alternative".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: scope.project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    svc.plan_chapter(planning_intent_direct_plan(
+        &scope.project_id,
+        3,
+        "Ada recovers the ledger.",
+    ))
+    .await
+    .unwrap();
+    let ending = svc
+        .save_scene_draft(spindle_core::models::SaveSceneDraftInput {
+            project_id: scope.project_id.clone(),
+            book_number: 1,
+            chapter_number: 3,
+            scene_order: 2,
+            full_text:
+                "Ada slid the ledger from the ferryman's coat and called for the harbor guard."
+                    .into(),
+            summary: "Ada finds the ledger on this branch.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: promise_id.clone(),
+        status: "paid_off".into(),
+        source_scene_id: Some(ending.scene_id),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let journal = svc
+        .repository
+        .get_narrative_promise(&promise_id)
+        .await
+        .unwrap();
+    assert_eq!(journal.branch_id, scope.branch_id);
+    assert_eq!(
+        journal.status_history[0].source_branch_id.as_deref(),
+        Some(child.branch_id.as_str())
+    );
+    let child_session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Plan the child ending.".into(),
+            scope: Some(PlanningScope {
+                project_id: scope.project_id.clone(),
+                branch_id: child.branch_id,
+            }),
+        })
+        .await
+        .unwrap();
+    let mut child_proposal = proposal.clone();
+    child_proposal.session_id = child_session.id;
+    child_proposal.scope = child_session.scope;
+    child_proposal.intent_hash = child_session.intent_hash;
+    child_proposal.parents.clear();
+    assert!(!missing(
+        svc.repository
+            .validate_planning_stage_input(child_proposal, None)
+            .await
+            .unwrap()
+    ));
+
+    svc.switch_branch(SwitchBranchInput {
+        project_id: scope.project_id,
+        branch_id: scope.branch_id,
+    })
+    .await
+    .unwrap();
+    let parent = svc
+        .repository
+        .validate_planning_stage_input(proposal, None)
+        .await
+        .unwrap();
+    assert!(
+        missing(parent.clone()),
+        "a foreign branch must leave the parent payoff due: {parent:?}"
+    );
+}
+
+#[tokio::test]
+async fn promise_scope_planning_honors_terminal_status_spelling() {
+    let (_tmp, svc, _session, _root, proposal, promise_id) = planning_intent_review_fixture().await;
+    let missing = |findings: Vec<PlanningFinding>| {
+        findings.iter().any(|f| {
+            f.code == "missing_scheduled_promise_payoff" && f.related_refs == [promise_id.clone()]
+        })
+    };
+    let in_scope = |status: &str| UpdatePromiseStatusInput {
+        narrative_promise_id: promise_id.clone(),
+        status: status.into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 3,
+            scene_order: Some(2),
+            note: None,
+        }),
+        ..Default::default()
+    };
+    let initial = svc
+        .repository
+        .validate_planning_stage_input(proposal.clone(), None)
+        .await
+        .unwrap();
+    assert!(missing(initial));
+    svc.update_promise_status(in_scope("paid_off"))
+        .await
+        .unwrap();
+    let canonical = svc
+        .repository
+        .validate_planning_stage_input(proposal.clone(), None)
+        .await
+        .unwrap();
+    assert!(!missing(canonical));
+    svc.update_promise_status(in_scope("paid-off"))
+        .await
+        .unwrap();
+    let alias = svc
+        .repository
+        .validate_planning_stage_input(proposal, None)
+        .await
+        .unwrap();
+    assert!(
+        !missing(alias.clone()),
+        "the accepted paid-off spelling is terminal: {alias:?}"
+    );
+}

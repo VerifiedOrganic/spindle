@@ -1086,27 +1086,59 @@ impl<'a> TryFrom<&Row<'a>> for NarrativePromise {
     }
 }
 
+/// Normalize known terminal spellings while preserving other authored statuses.
+pub(crate) fn canonical_promise_status(status: &str) -> &str {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "payoff" | "paid" | "paid_off" | "paid-off" | "fulfilled" | "resolved" => "paid_off",
+        "abandon" | "abandoned" => "abandoned",
+        _ => status,
+    }
+}
+
+pub(crate) fn promise_status_is_closed(status: &str) -> bool {
+    matches!(canonical_promise_status(status), "paid_off" | "abandoned")
+}
+
 impl NarrativePromise {
+    pub(crate) fn initial_status(&self) -> &str {
+        self.status_history
+            .first()
+            .map_or(self.status.as_str(), |event| event.previous_status.as_str())
+    }
+
     /// Reader-visible state at a story cursor. An undated transition cannot
     /// establish historical state; a later dated event can establish it again.
     pub fn status_at(&self, cursor: i64) -> Option<&str> {
+        let (status, event) = self.recorded_status_at(cursor);
+        status.filter(|_| event.is_none_or(|event| event.at.is_some()))
+    }
+
+    /// Reports the winning event even if undated so review can show the
+    /// author's decision while keeping its historical placement unverified.
+    pub(crate) fn recorded_status_at(
+        &self,
+        cursor: i64,
+    ) -> (
+        Option<&str>,
+        Option<&spindle_core::models::PromiseStatusEvent>,
+    ) {
         use crate::format::{SCENE_RADIX, story_index, story_index_from_placement};
         if story_index_from_placement(&self.planted_at) > cursor {
-            return None;
+            return (None, None);
         }
         let superseded: std::collections::HashSet<&str> = self
             .status_history
             .iter()
             .filter_map(|event| event.replaces_event_id.as_deref())
             .collect();
-        let mut selected = None;
-        let mut latest_unknown = None;
+        let mut dated = None;
+        let mut undated = None;
         for (index, event) in self.status_history.iter().enumerate() {
             if superseded.contains(event.id.as_str()) {
                 continue;
             }
             let Some(at) = &event.at else {
-                latest_unknown = Some(index);
+                undated = Some((index, event));
                 continue;
             };
             let position = story_index(
@@ -1114,21 +1146,20 @@ impl NarrativePromise {
                 at.chapter_number,
                 at.scene_order.unwrap_or((SCENE_RADIX - 1) as i32),
             );
-            if position <= cursor && selected.is_none_or(|(pos, _, _)| position >= pos) {
-                selected = Some((position, index, event.status.as_str()));
+            if position <= cursor && dated.is_none_or(|(last, _, _)| position >= last) {
+                dated = Some((position, index, event));
             }
         }
-        if let Some((_, index, status)) = selected {
-            return latest_unknown
-                .filter(|unknown| *unknown > index)
-                .is_none()
-                .then_some(status);
+        let dated = dated.map(|(_, index, event)| (index, event));
+        if let Some((_, event)) = dated
+            .into_iter()
+            .chain(undated)
+            .max_by_key(|(index, _)| *index)
+        {
+            return (Some(&event.status), Some(event));
         }
-        let initial = self
-            .status_history
-            .first()
-            .map_or(self.status.as_str(), |e| e.previous_status.as_str());
-        (latest_unknown.is_none() && initial == "planted").then_some(initial)
+        let initial = self.initial_status();
+        ((initial == "planted").then_some(initial), None)
     }
 }
 

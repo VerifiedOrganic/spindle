@@ -437,12 +437,10 @@ impl SqliteSpindleService {
         &self,
         input: UpdatePromiseStatusInput,
     ) -> Result<UpdatePromiseStatusOutput> {
-        self.repository.update_promise_status(&input).await?;
         let status = self
             .repository
-            .get_narrative_promise(&input.narrative_promise_id)
-            .await?
-            .status;
+            .update_promise_status_and_read(&input)
+            .await?;
         Ok(UpdatePromiseStatusOutput {
             narrative_promise_id: input.narrative_promise_id,
             status,
