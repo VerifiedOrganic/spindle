@@ -38,6 +38,25 @@ pub struct HostDraftSnapshot {
 }
 
 impl HostDraftSnapshot {
+    const REVISION_HANDOFF_PREFIX: &str = "host-revision-v1.";
+
+    /// Make a fresh, opaque reply ID for the exact current manuscript.
+    pub fn new_revision_handoff_id(source_revision: &str) -> String {
+        format!(
+            "{}{}.{source_revision}",
+            Self::REVISION_HANDOFF_PREFIX,
+            ulid::Ulid::new()
+        )
+    }
+
+    /// Bind new IDs to the digest while keeping older opaque IDs readable.
+    pub fn revision_handoff_source(id: &str) -> Option<&str> {
+        let (_, source_revision) = id
+            .strip_prefix(Self::REVISION_HANDOFF_PREFIX)?
+            .split_once('.')?;
+        Some(source_revision)
+    }
+
     /// Reject stale replies before writing their files, then check the
     /// current SQLite handoff again whenever selection or prose may change.
     pub fn verify_reply(
@@ -76,6 +95,7 @@ struct SelectedDraft {
     path: Option<String>,
     save: Option<SelectedDraftSave>,
     handoff: Option<HostRevisionHandoff>,
+    legacy_revision_offer: bool,
 }
 
 /// The manuscript observed by a keep-existing repair before it writes a new package.
@@ -205,6 +225,7 @@ impl AuthoringDraftWrite {
             path,
             save,
             handoff,
+            legacy_revision_offer,
         } = self.target.selected_draft_in_tx(conn)?;
         let Some(host) = &self.host else {
             anyhow::ensure!(
@@ -232,6 +253,27 @@ impl AuthoringDraftWrite {
                 handoff.as_ref(),
                 self.target.replacement_for_revision.is_some(),
             )?;
+            let bound_source = match handoff.as_ref() {
+                Some(HostRevisionHandoff::Issued(id)) => {
+                    HostDraftSnapshot::revision_handoff_source(id)
+                }
+                _ => None,
+            };
+            if let Some(expected_source) = bound_source {
+                let scene_id = self.target.expected_scene_id.as_deref()
+                    .context("host revision has lost its saved scene. Call authoring_execute_next for a fresh handoff")?;
+                let (_, actual_source) = super::scenes::read_draft_source_in_conn(conn, scene_id)
+                    .context("cannot read the revision source. Call authoring_execute_next for a fresh handoff")?;
+                anyhow::ensure!(
+                    actual_source == expected_source,
+                    "host revision source changed. Call authoring_execute_next for a fresh handoff and revise the current manuscript"
+                );
+            } else {
+                anyhow::ensure!(
+                    !legacy_revision_offer,
+                    "the older host revision handoff has no saved source identity. Call authoring_execute_next for a fresh handoff before sending revised prose"
+                );
+            }
         }
         Ok(handoff.is_some())
     }
@@ -459,7 +501,10 @@ impl AuthoringWriteTarget {
     fn selected_draft_in_tx(&self, conn: &rusqlite::Connection) -> Result<SelectedDraft> {
         Ok(conn.query_row(
             "SELECT scene_artifact_path, draft_diagnostics -> '$.selected_draft_save',
-                    draft_diagnostics -> '$.host_revision_handoff'
+                    draft_diagnostics -> '$.host_revision_handoff',
+                    COALESCE(phase = 'draft_saved' AND verify_status = 'findings', 0)
+                     AND (json_extract(draft_diagnostics, '$.handoff_plan') IS NOT NULL
+                          OR json_extract(draft_diagnostics, '$.handoff_plan_revision') IS NOT NULL)
              FROM authoring_run_scene
              WHERE authoring_run_id = ?1 AND chapter_number = ?2 AND scene_order = ?3",
             rusqlite::params![self.run_id, self.chapter_number, self.scene_order],
@@ -468,6 +513,7 @@ impl AuthoringWriteTarget {
                     path: row.get(0)?,
                     save: row::opt_json(row, 1)?,
                     handoff: row::opt_json(row, 2)?,
+                    legacy_revision_offer: row.get(3)?,
                 })
             },
         )?)

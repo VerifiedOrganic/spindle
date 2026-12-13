@@ -141,6 +141,164 @@ async fn ordinary_host_can_repair_missing_selected_artifact_with_findings() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issued_host_revision_recovers_an_accepted_save_without_rewriting_prose() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let position = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+    let offer = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(offer["handoff_id"].is_string());
+    let saved_prose = "The warden made space beside the lamp.";
+    let mut reply = serde_json::json!({
+        "project_id": fx.project_id, "run_id": fx.run_id, "handoff_id": offer["handoff_id"],
+        "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": saved_prose, "summary": "The warden made space.",
+        "content_rating": "general", "tone": "solemn", "continuity_notes": ["No durable changes."]
+    });
+    let (published, committed) = tokio::sync::oneshot::channel();
+    let save = fx.router.handle_authoring_save_scene_draft_with_seams(
+        serde_json::from_value(reply.clone()).unwrap(),
+        || async {},
+        || async {
+            published.send(()).unwrap();
+            std::future::pending::<()>().await;
+        },
+    );
+    tokio::select! {
+        result = save => panic!("host save returned before publication: {result:?}"),
+        result = committed => result.unwrap(),
+    }
+
+    let repo = fx.svc.repository();
+    let (_, _, scenes, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    let scene_id = scenes[0].scene_id.as_deref().unwrap();
+    assert_eq!(scenes[0].revise_attempts, 0);
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        saved_prose
+    );
+    let status = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap();
+    assert_eq!(status.is_error, Some(true), "{status:?}");
+    assert!(format!("{status:?}").contains("_keep_existing_"));
+
+    reply["full_text"] = "A delayed host must not rewrite the accepted prose.".into();
+    let stale = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    assert_eq!(stale.is_error, Some(true), "{stale:?}");
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        saved_prose
+    );
+
+    reply["handoff_id"] = serde_json::Value::Null;
+    reply["full_text"] = "_keep_existing_".into();
+    let recovered = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    assert_eq!(recovered.is_error, Some(false), "{recovered:?}");
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        saved_prose
+    );
+    let (_, _, recovered, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(recovered[0].revise_attempts, 1);
+    assert!(recovered[0].verify_status.is_none());
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_host_revision_offer_requires_reissue_before_saving_fresh_prose() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let position = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+    let first = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    let repo = fx.svc.repository();
+    let id = fx.run_id.clone();
+    repo.pool()
+        .write(move |conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE authoring_run_scene SET draft_diagnostics =
+             json_remove(draft_diagnostics, '$.host_revision_handoff') WHERE authoring_run_id = ?1",
+                    [&id],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, _, scenes, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    let scene_id = scenes[0].scene_id.as_deref().unwrap();
+    let original = repo.get_scene(scene_id).await.unwrap().full_text;
+    let mut reply = serde_json::json!({
+        "project_id": fx.project_id, "run_id": fx.run_id,
+        "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": "The warden made space beside the lamp.", "summary": "The warden made space.",
+        "content_rating": "general", "tone": "solemn", "continuity_notes": ["No durable changes."]
+    });
+    let refused = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert!(
+        format!("{refused:?}").contains("older host revision handoff"),
+        "{refused:?}"
+    );
+    assert_eq!(repo.get_scene(scene_id).await.unwrap().full_text, original);
+    assert_eq!(
+        verify_status(&fx).await["chapters"][0]["scenes"][0]["revise_attempts"],
+        0
+    );
+
+    let fresh = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(fresh["handoff_id"].is_string());
+    assert_ne!(fresh["handoff_id"], first["handoff_id"]);
+    reply["handoff_id"] = fresh["handoff_id"].clone();
+    let accepted = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    assert_eq!(accepted.is_error, Some(false), "{accepted:?}");
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        reply["full_text"].as_str().unwrap()
+    );
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_agent_revision_publication_rechecks_live_authority() {
     for race in [
         RecoveryPublicationRace::Plan,

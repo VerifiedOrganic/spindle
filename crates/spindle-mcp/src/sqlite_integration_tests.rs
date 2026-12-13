@@ -5775,6 +5775,15 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
         "hand-off must list the findings, got {handoff:?}"
     );
 
+    let repeated_offer = fx
+        .router
+        .call_tool("authoring_execute_next", exec_args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(handoff["handoff_id"].is_string());
+    assert_eq!(repeated_offer["handoff_id"], handoff["handoff_id"]);
     let handoff_text = handoff["message"].as_str().unwrap();
     assert!(
         handoff_text.contains(&format!("bible://{scene_id}")),
@@ -5793,9 +5802,30 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
     );
     assert!(!handoff_text.contains("À minuit, 雪が降った。"));
 
-    // Host re-saves with a fixed "solemn" tone: resets verify_status + counts.
-    let save_fixed = serde_json::json!({
+    // An independent save can change this exact slot while the host writes.
+    let mut intervening = SaveSceneDraftInput {
+        project_id: fx.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: 1,
+        full_text: "The author privately added this ending after the handoff.".into(),
+        summary: "Independent author edit.".into(),
+        content_rating: ContentRating::General,
+        tone: Some("grim".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        fx.svc
+            .save_scene_draft(intervening.clone())
+            .await
+            .unwrap()
+            .scene_id,
+        scene_id
+    );
+
+    let mut save_fixed = serde_json::json!({
         "project_id": fx.project_id,
+        "handoff_id": handoff["handoff_id"],
         "run_id": fx.run_id,
         "book_number": 1,
         "chapter_number": 1,
@@ -5806,13 +5836,114 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
         "tone": "solemn",
         "continuity_notes": ["No durable canon."]
     });
-    fx.router
-        .call_tool(
-            "authoring_save_scene_draft",
-            Some(save_fixed.as_object().unwrap()),
+    let stale = fx
+        .router
+        .call_tool("authoring_save_scene_draft", save_fixed.as_object())
+        .await
+        .unwrap();
+    let after = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    assert_eq!(
+        after["full_text"], intervening.full_text,
+        "stale reply overwrote the author's edit: {stale:?}"
+    );
+    assert_eq!(stale.is_error, Some(true), "{stale:?}");
+    assert!(format!("{stale:?}").contains("revision source changed"));
+    assert_eq!(
+        verify_status(&fx).await["chapters"][0]["scenes"][0]["revise_attempts"],
+        0
+    );
+
+    // A second same-rating edit wins after the issuer reads the scene but
+    // before it publishes authority. The returned offer must cover the edit.
+    intervening.full_text = "The author changed the saved line during handoff issuance.".into();
+    let fresh = fx
+        .router
+        .handle_authoring_execute_next_with_seam(
+            serde_json::from_value(exec_args.clone()).unwrap(),
+            || async {
+                fx.svc.save_scene_draft(intervening.clone()).await.unwrap();
+            },
         )
         .await
         .unwrap();
+    let source = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    let current_revision = source["draft_source_revision"].as_str().unwrap();
+    assert_eq!(source["full_text"], intervening.full_text);
+    assert!(
+        fresh
+            .message
+            .contains(&format!("draft_source_revision={current_revision}"))
+    );
+    let fresh = serde_json::to_value(fresh).unwrap();
+    assert!(fresh["handoff_id"].is_string());
+    assert_ne!(fresh["handoff_id"], handoff["handoff_id"]);
+    let repeated = fx
+        .router
+        .call_tool("authoring_save_scene_draft", save_fixed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(repeated.is_error, Some(true), "{repeated:?}");
+    save_fixed["handoff_id"] = serde_json::Value::Null;
+    let omitted = fx
+        .router
+        .call_tool("authoring_save_scene_draft", save_fixed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(omitted.is_error, Some(true), "{omitted:?}");
+    save_fixed["handoff_id"] = fresh["handoff_id"].clone();
+
+    // Change the rating and prose after preflight, inside the explicit seam
+    // between preliminary authorization and the SQLite write.
+    intervening.content_rating = ContentRating::Mature;
+    intervening.full_text = "The author made a newer, Mature-rated edit.".into();
+    let error = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seam(
+            serde_json::from_value(save_fixed.clone()).unwrap(),
+            || async {
+                // A new task represents the independent author and does not
+                // inherit the host write's task-local authority.
+                let svc = fx.svc.clone();
+                let edit = intervening.clone();
+                tokio::spawn(async move { svc.save_scene_draft(edit).await.unwrap() })
+                    .await
+                    .unwrap();
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("revision source changed"),
+        "{error:#}"
+    );
+    let after = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    assert_eq!(after["content_rating"], ContentRating::Mature.as_db_str());
+    assert_eq!(after["full_text"], intervening.full_text);
+    assert_eq!(
+        verify_status(&fx).await["chapters"][0]["scenes"][0]["revise_attempts"],
+        0
+    );
+
+    // An operator can reconcile the manuscript, acquire its current handoff,
+    // and resave with the repaired tone.
+    intervening.content_rating = ContentRating::General;
+    fx.svc.save_scene_draft(intervening).await.unwrap();
+    let fresh = fx
+        .router
+        .call_tool("authoring_execute_next", exec_args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(fresh["handoff_id"].is_string());
+    assert_ne!(fresh["handoff_id"], save_fixed["handoff_id"]);
+    save_fixed["handoff_id"] = fresh["handoff_id"].clone();
+    let saved = fx
+        .router
+        .call_tool("authoring_save_scene_draft", save_fixed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(saved.is_error, Some(false), "{saved:?}");
 
     let st = verify_status(&fx).await;
     let scene = &st["chapters"][0]["scenes"][0];

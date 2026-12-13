@@ -109,6 +109,7 @@ enum RunPublicationGuard {
         chapter_number: i32,
         expected_plan: AuthoringHandoffPlan,
         pending_revision_operation: Option<String>,
+        revision_source: Option<(String, String)>,
     },
     Checkpoint {
         sampled_reviews: Vec<(String, String)>,
@@ -1066,12 +1067,14 @@ impl Repository {
             expected_plan_revisions,
             handoff_plan,
             None,
+            None,
         )
         .await
     }
 
     /// A routed revision can be accepted after the host reads the run snapshot
-    /// without changing the run revision. Check that receipt in the handoff transaction.
+    /// without changing the run revision. Check that receipt and the exact
+    /// source read for this host offer in the handoff transaction.
     #[allow(clippy::too_many_arguments)]
     pub async fn try_issue_authoring_revision_handoff(
         &self,
@@ -1083,6 +1086,7 @@ impl Repository {
         expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
         (chapter_number, expected_plan): (i32, AuthoringHandoffPlan),
         pending_revision_operation: Option<String>,
+        revision_source: Option<(String, String)>,
     ) -> Result<bool> {
         self.try_publish_authoring_run_checked(
             run,
@@ -1095,6 +1099,7 @@ impl Repository {
                 chapter_number,
                 expected_plan,
                 pending_revision_operation,
+                revision_source,
             }),
         )
         .await
@@ -1221,6 +1226,7 @@ impl Repository {
                 chapter_number,
                 expected_plan,
                 pending_revision_operation,
+                revision_source,
             }) = &guard
             {
                 let (current_plan, _) = current_handoff_plan_in_conn(
@@ -1244,6 +1250,15 @@ impl Repository {
                     .is_some()
                 {
                     return Ok(false);
+                }
+                if let Some((scene_id, expected_revision)) = revision_source {
+                    let (_, actual_revision) = super::scenes::read_draft_source_in_conn(
+                        tx, scene_id,
+                    )
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                    if &actual_revision != expected_revision {
+                        return Ok(false);
+                    }
                 }
             }
 

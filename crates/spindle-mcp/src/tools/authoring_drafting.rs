@@ -49,18 +49,23 @@ fn issue_host_handoff(
     plan_revision: Option<i64>,
     plan: &AuthoringHandoffPlan,
     replacement_plan: Option<AuthoringDraftPlan>,
+    revision_source: Option<&str>,
 ) -> Option<String> {
     let handoff_id = match diagnostics.host_revision_handoff.as_ref() {
         Some(HostRevisionHandoff::Issued(id))
             if diagnostics.handoff_plan.as_ref() == Some(plan)
                 && diagnostics.handoff_plan_revision == plan_revision
                 && diagnostics.handoff_draft_plan == replacement_plan
+                && HostDraftSnapshot::revision_handoff_source(id) == revision_source
                 && diagnostics.superseded_handoff_plan_revision.is_none() =>
         {
             Some(id.clone())
         }
-        None if replacement_plan.is_none() => None,
-        _ => Some(ulid::Ulid::new().to_string()),
+        None if replacement_plan.is_none() && revision_source.is_none() => None,
+        _ => Some(match revision_source {
+            Some(revision) => HostDraftSnapshot::new_revision_handoff_id(revision),
+            None => ulid::Ulid::new().to_string(),
+        }),
     };
     diagnostics.handoff_plan_revision = plan_revision;
     diagnostics.handoff_plan = Some(plan.clone());
@@ -480,7 +485,7 @@ impl ToolRouter {
             attempts += 1;
             if attempts > 4 {
                 anyhow::bail!(
-                    "authoring_execute_next failed to persist a consistent run/plan handoff snapshot after {} attempts due to concurrent plan or run updates",
+                    "authoring_execute_next failed to persist a consistent run/plan handoff snapshot after {} attempts due to concurrent plan, run, or manuscript updates",
                     attempts - 1
                 );
             }
@@ -984,6 +989,7 @@ impl ToolRouter {
                                 current_plan_revision,
                                 &handoff_plan,
                                 replacement_plan,
+                                None,
                             );
                         } else if let Some(ref mut diag) = sc_state.draft_diagnostics {
                             diag.superseded_handoff_plan_revision = None;
@@ -1063,9 +1069,10 @@ impl ToolRouter {
                     .context("host revision requires a saved manuscript scene")?;
                 let book_number = outcome.state.book_number;
                 let branch_id = &outcome.state.active_branch_id;
-                let source = repo.get_scene(scene_id).await.context(
-                    "cannot read the revision source. Reload or restore the manuscript scene",
-                )?;
+                let (source, source_revision) =
+                    repo.get_scene_draft_source(scene_id).await.context(
+                        "cannot read the revision source. Reload or restore the manuscript scene",
+                    )?;
                 anyhow::ensure!(
                     source.project_id == project_id
                         && &source.branch_id == branch_id
@@ -1110,6 +1117,7 @@ impl ToolRouter {
                                 current_plan_revision,
                                 &handoff_plan,
                                 None,
+                                Some(&source_revision),
                             );
                         } else if let Some(ref mut diag) = sc_state.draft_diagnostics {
                             diag.superseded_handoff_plan_revision = None;
@@ -1136,6 +1144,7 @@ impl ToolRouter {
                         plan_revisions,
                         (*chapter_number, handoff_plan),
                         awaiting_receipt,
+                        Some((scene_id.to_string(), source_revision.clone())),
                     )
                     .await?
                 {
@@ -1175,9 +1184,10 @@ impl ToolRouter {
                          checks:\n{findings_block}\n\nCall prepare_scene with intent=revise, \
                          project_id={project_id}, branch_id={branch_id}, scene_id={scene_id}, \
                          book_number={book_number}, chapter_number={chapter_number}, and scene_order={scene_order}. \
-                         If existing_prose is missing or listed in coverage.truncated_sections, \
-                         read the current full_text from bible://{scene_id}. If the source changes to \
-                         a different placement or a rating above {scene_rating}, reopen the run before editing. \
+                         Read bible://{scene_id} and confirm draft_source_revision={source_revision}. \
+                         Use its full_text as the revision source, including when existing_prose is missing \
+                         or listed in coverage.truncated_sections. \
+                         If the revision differs, call authoring_execute_next to get a fresh handoff before editing. \
                          Preserve unaffected passages and make localized changes that resolve the findings. \
                          Re-save with authoring_save_scene_draft using the same placement, \
                          run_id={run_id}, and content_rating={scene_rating}, then call authoring_execute_next. \

@@ -68,7 +68,8 @@ impl Repository {
     // Scene
     // =========================================================================
 
-    pub(crate) async fn get_scene_draft_source(&self, id: &str) -> Result<(Scene, String)> {
+    /// Read the manuscript and its revision digest from the same SQLite snapshot.
+    pub async fn get_scene_draft_source(&self, id: &str) -> Result<(Scene, String)> {
         let id = id.to_owned();
         self.inner
             .pool
