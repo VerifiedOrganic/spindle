@@ -5406,6 +5406,75 @@ mod secret_knowledge_gating {
             "Was their explicit intimacy safe?"
         ));
 
+        // A replacement draft can have a lower planned rating than the
+        // existing scene at the same placement.
+        svc.save_scene_draft(spindle_core::models::SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            scene_order: 1,
+            full_text: "Kael waited by the rail until the shift changed.".into(),
+            summary: "Kael waited for the shift.".into(),
+            location_id: Some(loc.location_id.clone()),
+            content_rating: ContentRating::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let legacy = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 2,
+                chapter_id: None,
+                scene_order: 1,
+                character_ids: vec![kael.clone()],
+                max_character_count: None,
+                location_id: loc.location_id.clone(),
+                format: Some(ContextFormat::Json),
+                budget_tokens: None,
+                token_budget: None,
+                sections: Some(vec![
+                    "active_threads".into(),
+                    "narrative_promises_due".into(),
+                ]),
+            })
+            .await
+            .unwrap();
+        assert!(
+            legacy
+                .novel
+                .active_threads
+                .iter()
+                .any(|thread| { thread.statement.contains("EXPLICIT_QUESTION_SECRET") })
+        );
+        let scoped = svc
+            .prepare_scene(PrepareSceneInput {
+                project_id: proj.project_id.clone(),
+                branch_id: Some(branch.id.clone()),
+                book_number: Some(1),
+                chapter_number: Some(2),
+                scene_order: Some(1),
+                character_ids: vec![kael.clone()],
+                location_id: Some(loc.location_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(scoped.scene_purpose.content_rating, ContentRating::General);
+        assert!(
+            scoped
+                .scene_purpose
+                .active_threads
+                .iter()
+                .any(|thread| { thread.statement == "Why did Kestrel buy the berths?" })
+        );
+        assert!(
+            !serde_json::to_string(&scoped)
+                .unwrap()
+                .contains("EXPLICIT_QUESTION_SECRET")
+        );
+
         let ctx_explicit_ok = svc
             .get_scene_context(GetSceneContextInput {
                 project_id: proj.project_id.clone(),

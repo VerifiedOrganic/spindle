@@ -979,6 +979,13 @@ fn scene_handoff_fixture(pull: bool, scene_order: i32) -> DraftFixture {
     legacy["voice_samples"] = json!([{
         "speaker": "Tess", "excerpt": "UNAVAILABLE EXAMPLE", "source": "stale voice anchor"
     }]);
+    legacy["novel"]["active_threads"] = json!([
+        {
+            "id": "question:private", "kind": "reader_question",
+            "name": "Prior reader question", "statement": "HIGHER RATED READER QUESTION",
+            "status": "open"
+        }
+    ]);
     let mut server = DraftFixture::new(pull, legacy);
     response["reader_contract"] = response["novel"]["reader_contract"].take();
     response["style_directive"] = response["novel"]["style_directive"].take();
@@ -1004,6 +1011,11 @@ fn scene_handoff_fixture(pull: bool, scene_order: i32) -> DraftFixture {
                 "character_ids": ["character:dave", "character:ricky"],
                 "pov_character_id": "character:dave",
                 "content_rating": "mature",
+                "active_threads": [{
+                    "id": "question:safe", "kind": "reader_question",
+                    "name": "Prior reader question", "statement": "Who closed the north gate?",
+                    "status": "open"
+                }],
                 "expected_beats": [if scene_order == 8 { OFFER_TO_HELP } else { "Read the disputed entry." }]
             },
             "coverage": {"budget_tokens": 7000, "estimated_tokens": 900, "hard_constraint_tokens": 100},
@@ -1087,6 +1099,8 @@ async fn scene_handoff_host_json_preserves_scoped_cues_and_turn() {
     assert!(!prompt.contains("UNAVAILABLE EXAMPLE"));
     assert!(!prompt.contains("WRONG MANUSCRIPT FROM PREPARATION"));
     assert!(!prompt.contains("UNSCOPED BRIEFING VOICE"));
+    assert!(!prompt.contains("HIGHER RATED READER QUESTION"));
+    assert!(prompt.contains("Who closed the north gate?"));
     let requests = server.calls("prepare_scene");
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
@@ -1171,7 +1185,8 @@ async fn scene_handoff_pull_requests_current_scoped_cues() {
     }
     assert!(!prompt.contains("UNAVAILABLE EXAMPLE"));
     assert!(!prompt.contains("Check the knot twice."));
-    assert!(server.calls("prepare_scene").is_empty());
+    assert_eq!(server.calls("prepare_scene").len(), 1);
+    assert!(server.calls("get_scene_context").is_empty());
 }
 
 #[tokio::test]
@@ -1241,4 +1256,18 @@ async fn scene_handoff_decoupled_extracts_only_scoped_fact_values() {
     let extraction = calls[1]["test_prompt"].as_str().unwrap();
     assert!(extraction.contains("ledger_custodian (current: Dave guarded the ledger)"));
     assert!(!extraction.contains("UNSCOPED CUSTODIAN"));
+}
+
+#[tokio::test]
+async fn scene_handoff_pull_uses_prepared_reader_question_for_lower_rated_run() {
+    let mut server = scene_handoff_fixture(true, 8);
+    server.source_rating = "Explicit";
+    server.source_scene_order = 8;
+    scene_handoff_dispatch(&server, true, 8, "character:dave")
+        .await
+        .unwrap();
+    let prompt = scene_handoff_prompt(&server);
+    assert!(!prompt.contains("HIGHER RATED READER QUESTION"));
+    assert!(prompt.contains("Who closed the north gate?"));
+    assert!(server.calls("get_scene_context").is_empty());
 }

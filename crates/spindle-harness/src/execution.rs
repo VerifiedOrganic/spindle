@@ -3166,48 +3166,6 @@ async fn build_scene_prompt(
 ) -> Result<BuiltScenePrompt> {
     use spindle_core::models::{PrepareSceneInput, PrepareSceneOutput, SceneContextBudgetMeta};
 
-    if draft_route.caller_should_send_brief {
-        // Pull path: the drafting agent fetches its own full canon via MCP, so
-        // the host does NOT embed scene context here. It does, however, run a
-        // deliberately minimal `get_scene_context` fetch naming only the two
-        // threads sections (see `pull_path_threads_sections`) so the shared
-        // "## Threads to advance" block carries real data instead of empty
-        // slices — resolving the T-110 host/pull asymmetry. The fetch is
-        // best-effort: on error the block is simply omitted and the brief still
-        // builds (the agent pulls its own context regardless). No retry.
-        let scene_context = client
-            .get_scene_context(&GetSceneContextInput {
-                project_id: state.project_id.clone(),
-                book_number: state.book_number,
-                chapter_number: chapter.chapter_number,
-                chapter_id: None,
-                scene_order: scene.scene_order,
-                character_ids: scene.character_ids.clone(),
-                max_character_count: None,
-                location_id: scene.location_id.clone(),
-                format: Some(ContextFormat::Json),
-                budget_tokens: Some(SCENE_CONTEXT_TOKEN_BUDGET),
-                token_budget: Some(SCENE_CONTEXT_TOKEN_BUDGET),
-                sections: Some(pull_path_threads_sections()),
-            })
-            .await;
-        let (active_threads, promises_due) = pull_path_threads_from_result(scene_context);
-        let prompt = build_scene_mcp_pull_prompt(
-            state,
-            chapter,
-            scene,
-            research_pack,
-            &active_threads,
-            &promises_due,
-        )?;
-        return Ok(BuiltScenePrompt {
-            prompt,
-            extraction_cast_roster: Vec::new(),
-            extraction_location_label: None,
-            extraction_evolving_fact_keys: Vec::new(),
-        });
-    }
-
     let prepared = client
         .call_tool::<_, PrepareSceneOutput>(
             "prepare_scene",
@@ -3245,7 +3203,7 @@ async fn build_scene_prompt(
             prepared.novel.active_threads =
                 std::mem::take(&mut prepared.scene_purpose.active_threads);
             (
-                crate::mcp::SceneContextEnvelope {
+                Ok(crate::mcp::SceneContextEnvelope {
                     hard_constraints: prepared.hard_constraints,
                     standards: String::new(),
                     novel: prepared.novel,
@@ -3259,7 +3217,7 @@ async fn build_scene_prompt(
                     compact_shelf_digest: prepared.compact_shelf_digest,
                     voice_samples: prepared.voice_samples,
                     scene_negatives: prepared.scene_negatives,
-                },
+                }),
                 Some(prepared.scene_purpose),
             )
         }
@@ -3283,9 +3241,13 @@ async fn build_scene_prompt(
                     format: Some(ContextFormat::Json),
                     budget_tokens: Some(SCENE_CONTEXT_TOKEN_BUDGET),
                     token_budget: Some(SCENE_CONTEXT_TOKEN_BUDGET),
-                    sections: Some(host_path_scene_context_sections()),
+                    sections: Some(if draft_route.caller_should_send_brief {
+                        pull_path_threads_sections()
+                    } else {
+                        host_path_scene_context_sections()
+                    }),
                 })
-                .await?;
+                .await;
             anyhow::ensure!(
                 source == verify_legacy_scene_source(client, state, chapter, scene).await?,
                 "legacy scene source changed while loading context"
@@ -3293,6 +3255,27 @@ async fn build_scene_prompt(
             (context, None)
         }
     };
+    if draft_route.caller_should_send_brief {
+        // The writer pulls its full canon. Give it the prepared thread cues
+        // without embedding manuscript context into the brief.
+        let (active_threads, promises_due) = pull_path_threads_from_result(scene_context);
+        let prompt = build_scene_mcp_pull_prompt(
+            state,
+            chapter,
+            scene,
+            research_pack,
+            &active_threads,
+            &promises_due,
+        )?;
+        return Ok(BuiltScenePrompt {
+            prompt,
+            extraction_cast_roster: Vec::new(),
+            extraction_location_label: None,
+            extraction_evolving_fact_keys: Vec::new(),
+        });
+    }
+
+    let scene_context = scene_context?;
     let mut research_section = String::new();
     if let Some(pack) = research_pack
         .filter(|p| !p.sources.is_empty() || !p.notes.is_empty() || !p.claims.is_empty())
@@ -4384,13 +4367,7 @@ fn build_scene_mcp_pull_prompt(
     ))
 }
 
-/// Section names the pull path requests from `get_scene_context` so the
-/// "## Threads to advance" block can carry real data instead of empty slices
-/// (fixes the T-110 host/pull asymmetry). Only `narrative_promises_due` is an
-/// individually-gated novel section in the service; `active_threads` is
-/// ungated (always hydrated whenever the chapter has a plan), so naming it is
-/// harmless intent-documentation that does not enlarge the payload. Naming
-/// exactly these two — and no other section — keeps the fetch minimal.
+/// Fetch only threads and promises when the pull brief needs legacy context.
 fn pull_path_threads_sections() -> Vec<String> {
     vec![
         "active_threads".to_string(),
@@ -4398,12 +4375,8 @@ fn pull_path_threads_sections() -> Vec<String> {
     ]
 }
 
-/// Project a `get_scene_context` result into the `(active_threads,
-/// promises_due)` slices the pull prompt's threads block consumes. On success
-/// the scene context's novel layer is unpacked; on error the block must never
-/// fail the brief (the drafting agent will pull full context itself), so this
-/// logs at warn level via the existing tracing pattern and yields empty
-/// slices. No retry.
+/// Extract the thread cues the pull brief can embed. A verified legacy
+/// target can still use its own context pull if this optional fetch fails.
 fn pull_path_threads_from_result(
     result: Result<crate::mcp::SceneContextEnvelope>,
 ) -> (Vec<ActiveThreadSummary>, Vec<NarrativePromiseDueSummary>) {
@@ -5735,14 +5708,7 @@ mod tests {
 
     // -- Pull-path threads fetch (T-110 asymmetry fix) --------------------
     //
-    // The pull path cannot be exercised end-to-end because `McpHarnessClient`
-    // is a concrete struct wrapping a live MCP transport with no trait seam to
-    // fake `get_scene_context` (see the report). The testable seams are the two
-    // pure helpers the pull path is built on: the sections request it issues,
-    // and the "response/error -> (threads, promises)" projection that feeds the
-    // shared formatter. These tests pin sections-minimality (test 2), the
-    // success projection that lets the block render (test 1), and the
-    // fetch-failure tolerance that yields empty slices (test 3).
+    // Keep legacy thread fetching minimal and preserve the shared formatter.
 
     #[test]
     fn pull_path_requests_only_active_threads_and_promises_due_sections() {
