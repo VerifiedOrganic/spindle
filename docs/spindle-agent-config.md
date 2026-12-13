@@ -388,10 +388,21 @@ Grok's system prompt is built in layers:
 1. The route's `system_prompt`.
 2. The explicit drafting directive, for `route = "draft"` with
    `rating = "explicit"`, the same one HTTP agents get.
-3. An MCP usage hint telling Grok to call `set_active_project` first and then
-   use the read tools as needed.
-4. A Spindle Context block with the request's `project_id`, `book_id`,
-   `chapter_id`, and `scene_id`.
+3. Instructions for the selected workflow. Standalone drafting includes
+   a Spindle Context block with the available project, book, chapter and
+   scene IDs. Grok can look up additional canon for that draft.
+
+For a supervised scene that pulls its own context, the manifest provides the
+project and branch. The writer must use the exact `prepare_scene_request`
+with `approved_context`. If that check fails, the writer must return the
+specified error and leave the draft unsaved. When the manifest requests
+research, `research_pack_for_scene` is limited to that scene after approval.
+The host handles saves. The writer returns a JSON scene package.
+
+When the host supplies the material for a JSON draft, continuity extraction
+or chapter summary, the instructions limit Grok to that material without
+additional tool calls. These instructions guide the model. They do not
+change the tools configured for the CLI.
 
 #### The `set_active_project` bootstrap
 
@@ -419,6 +430,8 @@ Spindle reports that error as is, and you can raise `max_turns` on the agent.
 Grok's headless `-p` mode cannot resume an earlier assistant message, so
 Spindle embeds the partial output in the prompt with an instruction to continue
 where it left off. The same `--max-turns`, system prompt, and MCP wiring apply.
+A supervised JSON continuation supplies only the missing portion of the
+object so the host can join it to the saved prefix.
 
 #### Output envelope
 
