@@ -8,8 +8,8 @@
     },
     "full": {
       "tools": 180,
-      "input_bytes": 185552,
-      "full_bytes": 413932
+      "input_bytes": 185683,
+      "full_bytes": 418053
     },
     "new-book": {
       "tools": 15,
@@ -49,7 +49,7 @@
     "workflow-authoring": {
       "tools": 80,
       "input_bytes": 100957,
-      "full_bytes": 222945
+      "full_bytes": 224836
     },
     "workflow-import": {
       "tools": 21,

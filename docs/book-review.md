@@ -124,9 +124,11 @@ until the author chooses an experiment and authorizes the revision.
    `preview_item_id` to see the current chapter and the supporting quote.
    Use reactions marked `reader_observation_current: true`.
 2. **Record the author's intent.** When the author selects a reaction, call
-   `decide_editorial_item` with `status: "accepted"`, the item ID, its current
-   `expected_revision` and `reviewed_source_hash` from the queue. Put what to
-   preserve, what to change and how to check the change in the decision note.
+   `decide_editorial_item` with the project ID and `status: "accepted"`. From
+   the same reviewed row, copy `item.id` to `item_id`, `item.revision` to
+   `expected_revision` and `current_source_hash` to `reviewed_source_hash`.
+   If the row changed, read the new preview before deciding. In `note`, say
+   what to preserve, what to change and how to check the result.
    The selected reaction reaches the affected scene. An accepted chapter
    concern contributes the author's note within that chapter.
 3. **Prepare and check the edit.** Call `prepare_scene` with `intent: "revise"`

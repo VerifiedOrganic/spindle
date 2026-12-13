@@ -51,8 +51,9 @@ Structure feedback by severity (**Must fix** for canon/rule/factual errors, **Sh
 
 For book revisions, present the exact affected passage, what to preserve,
 the proposed change and a question for a reread. Wait for the author's
-selection. A simulated reaction with current evidence can be selected
-through `get_editorial_queue` and `decide_editorial_item`. Prepare the affected
+selection. For a simulated reaction, use the editorial queue in
+`authoring-supervisor` on the workflow-authoring or full profile. Check
+that the reaction still matches the passage. Prepare the affected
 scene with `intent: "revise"`. Compare the candidate against the incumbent and
 use the preparation dependencies and scene version when committing an
 authorized edit. After a change, reread the passage in context before

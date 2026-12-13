@@ -400,8 +400,53 @@ async fn book_review_editor_guidance_matches_discovery_and_can_be_loaded() {
                 "prepare_book_review",
                 "next_continuation",
                 "source_snapshot_hash",
+                "workflow-authoring",
+                "item.revision",
+                "expected_revision",
+                "current_source_hash",
+                "reviewed_source_hash",
             ] {
                 assert!(guidance.contains(field), "{profile} lacks {field}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn book_review_reader_actions_belong_to_the_authoring_profile() {
+    use serde_json::json;
+    let mut router = router().await;
+    for profile in ["workflow-authoring", "full", "release", "style"] {
+        router.tool_profile = Some(profile.into());
+        let guide = structured_json(
+            router
+                .call_tool(
+                    "get_skill",
+                    json!({"name": "authoring-supervisor"}).as_object(),
+                )
+                .await
+                .unwrap(),
+        );
+        let can_decide = matches!(profile, "workflow-authoring" | "full");
+        assert_eq!(guide["covered"], can_decide, "{profile}");
+        for tool in [
+            "read_episode",
+            "get_editorial_queue",
+            "decide_editorial_item",
+        ] {
+            assert_eq!(router.has_tool(tool), can_decide, "{profile} {tool}");
+        }
+        if can_decide {
+            let text = guide["markdown"].as_str().unwrap();
+            for field in [
+                "preview_item_id",
+                "reader_observation_current",
+                "item.revision",
+                "expected_revision",
+                "current_source_hash",
+                "reviewed_source_hash",
+            ] {
+                assert!(text.contains(field), "{profile} lacks {field}");
             }
         }
     }
