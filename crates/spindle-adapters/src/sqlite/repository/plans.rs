@@ -33,14 +33,29 @@ pub(super) fn write_scene_beat_annotation_in_conn(
     beats: &[AnnotatedBeat],
     intensity: Option<f64>,
 ) -> Result<SceneBeatAnnotation> {
-    // Inherit an omitted value and its receipt together, after the scene write
-    // in a composite commit has had a chance to supersede that receipt.
+    // Carry an omitted value forward with its receipt only if it still
+    // describes the physical scene after any write in the composite commit.
     let (intensity, intensity_source) = if let Some(value) = intensity {
         anyhow::ensure!(
             SceneBeatAnnotation::is_valid_intensity(value),
             "scene beat intensity must be between 0 and 1 inclusive"
         );
-        (Some(value), Some(SceneIntensitySource::for_scene(scene)))
+        let prose_revision = if scene.prose_revision.is_empty() {
+            // The first explicit measurement can certify the current prose
+            // of a migrated scene whose historical revision was unknown.
+            conn.query_row(
+                "UPDATE scene SET prose_revision = lower(hex(randomblob(16)))
+                 WHERE id = ?1 AND prose_revision = '' RETURNING prose_revision",
+                [&scene.id],
+                |row| row.get(0),
+            )?
+        } else {
+            scene.prose_revision.clone()
+        };
+        (
+            Some(value),
+            Some(SceneIntensitySource::for_scene(scene, prose_revision)),
+        )
     } else if let Some(previous) = read_scene_beat_annotation_in_conn(conn, branch_id, &scene.id)?
         && let Some(value) = previous.current_intensity(scene)
     {

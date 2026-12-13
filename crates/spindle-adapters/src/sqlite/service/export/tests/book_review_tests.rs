@@ -308,6 +308,11 @@ async fn book_review_intensity_ignores_motif_only_edit_after_rewrite() {
 
 #[tokio::test]
 async fn book_review_intensity_exact_restore_recovers_the_saved_evidence() {
+    assert_exact_restore_recovers_intensity(PUBLICATION_PROSE).await;
+    assert_exact_restore_recovers_intensity(PUBLICATION_SECOND_PROSE).await;
+}
+
+async fn assert_exact_restore_recovers_intensity(live_prose: &str) {
     use spindle_core::models::{CreateSavePointInput, RestoreSavePointInput};
 
     let (_tmp, svc, project, _scene_id) = intensity_review_fixture().await;
@@ -322,9 +327,8 @@ async fn book_review_intensity_exact_restore_recovers_the_saved_evidence() {
         .await
         .unwrap();
     publication_draft(&svc, &project.project_id, 1, 1, 1, PUBLICATION_SECOND_PROSE).await;
-    publication_draft(&svc, &project.project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+    publication_draft(&svc, &project.project_id, 1, 1, 1, live_prose).await;
     assert_review_without_intensity(&svc, &project).await;
-    publication_draft(&svc, &project.project_id, 1, 1, 1, PUBLICATION_SECOND_PROSE).await;
 
     let restored = svc
         .restore_save_point(RestoreSavePointInput {
@@ -342,15 +346,14 @@ async fn book_review_intensity_exact_restore_recovers_the_saved_evidence() {
     );
 }
 
-#[tokio::test]
-async fn book_review_intensity_upgrade_keeps_v77_rows_out_of_current_evidence() {
+async fn legacy_intensity_fixture(version: u32) -> (TempDir, SqliteSpindleService) {
     let (_warm_tmp, _warm) = fresh_service_local().await;
     let tmp = TempDir::new().unwrap();
-    let path = tmp.path().join("v77.db");
+    let path = tmp.path().join("legacy.db");
     {
         let mut conn = rusqlite::Connection::open(&path).unwrap();
         crate::sqlite::migrations::runner()
-            .set_target(refinery::Target::Version(77))
+            .set_target(refinery::Target::Version(version))
             .run(&mut conn)
             .unwrap();
         conn.execute_batch(r#"
@@ -381,6 +384,12 @@ async fn book_review_intensity_upgrade_keeps_v77_rows_out_of_current_evidence() 
         tmp.path().to_path_buf(),
         crate::ai::ModelRouter::local_only(),
     ));
+    (tmp, svc)
+}
+
+#[tokio::test]
+async fn book_review_intensity_upgrade_keeps_v77_rows_out_of_current_evidence() {
+    let (_tmp, svc) = legacy_intensity_fixture(77).await;
     let stored = svc
         .repository()
         .get_scene_beat_annotation("bible_branch:legacy", "scene:legacy")
@@ -408,6 +417,116 @@ async fn book_review_intensity_upgrade_keeps_v77_rows_out_of_current_evidence() 
         review.coverage.pacing_points, 0,
         "upgrade must not guess the prose source"
     );
+
+    let original = svc.repository().get_scene("scene:legacy").await.unwrap();
+    svc.annotate_scene_beats(AnnotateSceneBeatsInput {
+        project_id: "project:legacy".into(),
+        scene_id: original.id.clone(),
+        beats: vec![],
+        motif_ids: vec![],
+        theme_ids: vec![],
+        conflict_ids: vec![],
+        intensity: Some(0.0),
+    })
+    .await
+    .unwrap();
+    let current = svc
+        .prepare_book_review(PrepareBookReviewInput {
+            project_id: "project:legacy".into(),
+            book_number: 1,
+            branch_id: None,
+            page_size: None,
+            continuation: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(current.coverage.pacing_points, 1);
+    let measured = svc.repository().get_scene(&original.id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(measured).unwrap(),
+        serde_json::to_value(original).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn book_review_intensity_v75_snapshot_retry_requires_the_unchanged_scene() {
+    use spindle_core::models::CreateSavePointInput;
+
+    let (_tmp, svc) = legacy_intensity_fixture(75).await;
+    let request = CreateSavePointInput {
+        project_id: "project:legacy".into(),
+        name: "Interrupted v75 checkpoint".into(),
+        description: None,
+    };
+    let branch = Some("bible_branch:legacy");
+    let saved = svc.create_save_point(request.clone()).await.unwrap();
+    let repository = svc.repository();
+    let registered = repository
+        .get_save_point(&saved.save_point_id)
+        .await
+        .unwrap();
+    let path = repository
+        .data_dir()
+        .join(registered.snapshot_file_path.unwrap());
+    let mut payload: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    payload["dependency_manifest_version"] = 2.into();
+    for (table, column) in [
+        ("scene", "prose_revision"),
+        ("scene_beat_annotation", "intensity_source"),
+    ] {
+        payload["tables"][table][0]
+            .as_object_mut()
+            .unwrap()
+            .remove(column);
+    }
+    let original_file = serde_json::to_vec_pretty(&payload).unwrap();
+    std::fs::write(&path, &original_file).unwrap();
+    let pretend_file_only = || {
+        let id = saved.save_point_id.clone();
+        repository.pool().write(move |conn| {
+            conn.execute("DELETE FROM save_point WHERE id = ?1", [id])?;
+            Ok(())
+        })
+    };
+    pretend_file_only().await.unwrap();
+    for _ in 0..2 {
+        let retried = svc
+            .create_save_point_with_id(request.clone(), branch, &saved.save_point_id)
+            .await
+            .unwrap();
+        assert_eq!(retried.save_point_id, saved.save_point_id);
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), original_file);
+
+    pretend_file_only().await.unwrap();
+    repository
+        .pool()
+        .write(|conn| {
+            for text in [PUBLICATION_SECOND_PROSE, PUBLICATION_PROSE] {
+                conn.execute(
+                    "UPDATE scene SET full_text = ?1 WHERE id = 'scene:legacy'",
+                    [text],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let retry = svc
+        .create_save_point_with_id(request, branch, &saved.save_point_id)
+        .await;
+    assert!(
+        retry.is_err(),
+        "the interrupted file belongs to an earlier physical revision"
+    );
+    assert!(
+        repository
+            .find_save_point(&saved.save_point_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original_file);
 }
 
 #[tokio::test]
@@ -469,6 +588,113 @@ async fn book_review_intensity_old_snapshot_does_not_inherit_live_provenance() {
         "historical intensity survives restore"
     );
     assert_review_without_intensity(&svc, &project).await;
+}
+
+#[tokio::test]
+async fn book_review_intensity_v1_restore_cannot_borrow_a_live_prose_revision() {
+    assert_review_without_intensity_after_omitting_scene_revision(true).await;
+}
+
+#[tokio::test]
+async fn book_review_intensity_v2_restore_cannot_borrow_a_live_prose_revision() {
+    assert_review_without_intensity_after_omitting_scene_revision(false).await;
+}
+
+async fn assert_review_without_intensity_after_omitting_scene_revision(legacy: bool) {
+    use spindle_core::models::{CreateSavePointInput, RestoreSavePointInput};
+
+    let (_tmp, svc, project, scene_id) = intensity_review_fixture().await;
+    let out = svc
+        .create_save_point(CreateSavePointInput {
+            project_id: project.project_id.clone(),
+            name: "Checkpoint without a physical scene revision".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    let saved = svc
+        .repository()
+        .get_save_point(&out.save_point_id)
+        .await
+        .unwrap();
+    let path = svc
+        .repository()
+        .data_dir()
+        .join(saved.snapshot_file_path.unwrap());
+    let mut payload: Value = if legacy {
+        let mut export = svc
+            .build_project_export_payload(
+                &project.project_id,
+                "spindle-save-point-v1",
+                std::collections::BTreeMap::new(),
+            )
+            .await
+            .unwrap()
+            .payload;
+        export["save_point_id"] = saved.id.clone().into();
+        export
+    } else {
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+    };
+    payload["tables"]["scene"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("prose_revision");
+    let bytes = serde_json::to_vec_pretty(&payload).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    let digest = crate::sqlite::import::sha256_hex(&bytes);
+    let format = payload["format"].as_str().unwrap().to_owned();
+    let save_point_id = out.save_point_id.clone();
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE save_point SET snapshot_sha256 = ?1, snapshot_format = ?2 WHERE id = ?3",
+                (digest, format, save_point_id),
+            )
+        })
+        .await
+        .unwrap();
+    svc.restore_save_point(RestoreSavePointInput {
+        project_id: project.project_id.clone(),
+        save_point_id: out.save_point_id,
+    })
+    .await
+    .unwrap();
+    let restored = svc
+        .repository()
+        .get_scene_beat_annotation(&project.branch_id, &scene_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.intensity, Some(0.88));
+    assert_review_without_intensity(&svc, &project).await;
+}
+
+#[tokio::test]
+async fn book_review_intensity_continuation_fences_a_same_text_physical_rewrite() {
+    let (_tmp, svc, project, scene_id) = intensity_review_fixture().await;
+    let mut request = input(&project);
+    request.page_size = Some(1);
+    let before = svc.prepare_book_review(request.clone()).await.unwrap();
+    assert_eq!(before.coverage.pacing_points, 1);
+    request.continuation = Some(before.next_continuation.unwrap());
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            for text in [PUBLICATION_SECOND_PROSE, PUBLICATION_PROSE] {
+                conn.execute(
+                    "UPDATE scene SET full_text = ?1 WHERE id = ?2",
+                    (text, &scene_id),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_review_without_intensity(&svc, &project).await;
+    let error = svc.prepare_book_review(request).await.unwrap_err();
+    assert!(error.to_string().contains("continuation"));
 }
 
 #[tokio::test]

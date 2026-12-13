@@ -197,7 +197,7 @@ impl<'a> TryFrom<&Row<'a>> for Chapter {
 // =============================================================================
 
 pub const SCENE_COLUMNS: &str = "id, project_id, branch_id, book_id, chapter_id, book_number, chapter_number, \
-     scene_order, full_text, summary, content_rating, tone, draft_origin, created_at, updated_at, location_id";
+     scene_order, full_text, summary, content_rating, tone, draft_origin, created_at, updated_at, location_id, prose_revision";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scene {
@@ -223,6 +223,9 @@ pub struct Scene {
     pub updated_at: Timestamp,
     /// Location (record id) this scene is set in, when declared. See V0021.
     pub location_id: Option<String>,
+    /// Intensity receipt identity for this physical revision. Empty for unknown legacy prose.
+    #[serde(skip)]
+    pub(crate) prose_revision: String,
 }
 
 impl<'a> TryFrom<&Row<'a>> for Scene {
@@ -246,6 +249,7 @@ impl<'a> TryFrom<&Row<'a>> for Scene {
             created_at: row::time(r, 13)?,
             updated_at: row::time(r, 14)?,
             location_id: row::opt_text(r, 15)?,
+            prose_revision: row::text(r, 16)?,
         })
     }
 }
@@ -1591,15 +1595,16 @@ pub(crate) struct SceneIntensitySource {
     // A child can annotate prose physically owned by its ancestor.
     scene_branch_id: String,
     text_sha256: String,
-    superseded: bool,
+    #[serde(default)]
+    prose_revision: String,
 }
 
 impl SceneIntensitySource {
-    pub(crate) fn for_scene(scene: &Scene) -> Self {
+    pub(crate) fn for_scene(scene: &Scene, prose_revision: String) -> Self {
         Self {
             scene_branch_id: scene.branch_id.clone(),
             text_sha256: super::import::sha256_hex(scene.full_text.as_bytes()),
-            superseded: false,
+            prose_revision,
         }
     }
 }
@@ -1610,7 +1615,8 @@ impl SceneBeatAnnotation {
             .intensity
             .filter(|&value| Self::is_valid_intensity(value))?;
         let source = self.intensity_source.as_ref()?;
-        (!source.superseded
+        (!source.prose_revision.is_empty()
+            && source.prose_revision == scene.prose_revision
             && self.scene_id == scene.id
             && self.project_id == scene.project_id
             && source.scene_branch_id == scene.branch_id

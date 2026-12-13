@@ -527,7 +527,15 @@ fn snapshot_before_hydration_intent(svc: &SqliteSpindleService) -> TempDir {
          INSERT INTO main.bible_branch SELECT * FROM fixture.bible_branch;
          INSERT INTO main.book SELECT * FROM fixture.book;
          INSERT INTO main.chapter SELECT * FROM fixture.chapter;
-         INSERT INTO main.scene SELECT * FROM fixture.scene;
+         INSERT INTO main.scene (
+             id, project_id, branch_id, book_id, chapter_id, book_number, chapter_number,
+             scene_order, full_text, summary, content_rating, tone, draft_origin,
+             created_at, updated_at, location_id
+         ) SELECT
+             id, project_id, branch_id, book_id, chapter_id, book_number, chapter_number,
+             scene_order, full_text, summary, content_rating, tone, draft_origin,
+             created_at, updated_at, location_id
+         FROM fixture.scene;
          INSERT INTO main.scene_version SELECT * FROM fixture.scene_version;
          INSERT INTO main.import_session SELECT * FROM fixture.import_session;
          INSERT INTO main.import_source_document SELECT * FROM fixture.import_source_document;

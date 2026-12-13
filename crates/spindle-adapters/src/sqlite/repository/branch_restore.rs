@@ -576,8 +576,8 @@ fn cue_digest_rows<'a>(table: &str, rows: &'a [SnapshotRow]) -> Cow<'a, [Snapsho
     normalized
 }
 
-// Keep the digest of older checkpoints when newly tracked outline provenance
-// is unknown. Any recorded origin or source rating participates in the digest.
+// Keep the digest of older checkpoints when newly tracked provenance is
+// unknown. Recorded provenance participates in the digest.
 fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_, [SnapshotRow]>> {
     const OUTLINE_PROVENANCE: [&str; 2] = ["origin", "guidance_source_rating"];
     rows_by_table
@@ -585,6 +585,19 @@ fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_,
         .map(|(table, rows)| {
             if CUE_TABLES.contains(&table.as_str()) {
                 return (table.as_str(), cue_digest_rows(table, rows));
+            }
+            if table == "scene"
+                && rows
+                    .iter()
+                    .any(|row| row.get("prose_revision").and_then(Value::as_str) == Some(""))
+            {
+                let mut scenes = rows.clone();
+                for scene in &mut scenes {
+                    if scene.get("prose_revision").and_then(Value::as_str) == Some("") {
+                        scene.remove("prose_revision");
+                    }
+                }
+                return (table.as_str(), Cow::Owned(scenes));
             }
             if table == "scene_beat_annotation"
                 && rows
@@ -1187,6 +1200,14 @@ impl BranchRestoreTransaction<'_> {
                 // historical row from the legacy snapshot.
                 row.entry("origin").or_insert(Value::Null);
                 row.entry("guidance_source_rating").or_insert(Value::Null);
+            }
+            if table.name == "scene"
+                && snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+            {
+                // The legacy format never captured the physical prose
+                // revision, so replay the scene with an unknown revision.
+                row.insert("prose_revision".into(), Value::String(String::new()));
             }
             if table.name == "scene_beat_annotation"
                 && snapshot.version == SnapshotVersion::Legacy

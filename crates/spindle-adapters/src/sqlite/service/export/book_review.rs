@@ -168,7 +168,12 @@ impl SqliteSpindleService {
             let chapter_annotations = chapter
                 .scenes
                 .iter()
-                .filter_map(|scene| annotations.get(&scene.id))
+                .filter_map(|scene| {
+                    let annotation = annotations.get(&scene.id)?;
+                    // The replayable annotation row can stay the same after
+                    // a physical rewrite invalidates its current measurement.
+                    Some((annotation, annotation.current_intensity(scene)))
+                })
                 .collect::<Vec<_>>();
             let source_hash = source_hash(&(
                 &input.project_id,

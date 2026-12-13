@@ -845,6 +845,7 @@ impl SqliteSpindleService {
                     created_at: Utc::now(),
                     updated_at: Utc::now(),
                     location_id: input.location_id.clone(),
+                    prose_revision: String::new(),
                 }
             });
         checks_run.push("retcon_reachability".to_string());

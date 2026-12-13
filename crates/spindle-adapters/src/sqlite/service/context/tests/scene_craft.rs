@@ -4871,3 +4871,204 @@ async fn t21_29_review_clean_merge_preserves_historical_state_rating() {
         "the accepted state lost its original Explicit source"
     );
 }
+
+#[tokio::test]
+async fn scene_craft_child_restore_does_not_revive_inherited_intensity() {
+    assert_child_restore_skips_superseded_parent_intensity(false).await;
+}
+
+#[tokio::test]
+async fn scene_craft_child_restore_does_not_revive_a_replaced_intensity_receipt() {
+    assert_child_restore_skips_superseded_parent_intensity(true).await;
+}
+
+async fn assert_child_restore_skips_superseded_parent_intensity(replace_annotation: bool) {
+    use spindle_core::models::{
+        AnnotateSceneBeatsInput, CreateBranchInput, CreateSavePointInput, RestoreSavePointInput,
+        SwitchBranchInput,
+    };
+
+    let f = CraftFixture::new().await;
+    let svc = &f.svc;
+    let project = &f.project;
+    let scene_id = f.save_scene(3, ContentRating::General).await;
+    let original = svc.repository().get_scene(&scene_id).await.unwrap();
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.project_id.clone(),
+            parent_branch_id: Some(project.branch_id.clone()),
+            name: "Child checkpoint".into(),
+            branch_type: "alternative".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    let switch = |branch_id: &str| SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: branch_id.to_owned(),
+    };
+    svc.switch_branch(switch(&child.branch_id)).await.unwrap();
+    let annotation = |intensity| AnnotateSceneBeatsInput {
+        project_id: project.project_id.clone(),
+        scene_id: scene_id.clone(),
+        beats: vec![],
+        motif_ids: vec![],
+        theme_ids: vec![],
+        conflict_ids: vec![],
+        intensity: Some(intensity),
+    };
+    let child_annotation = svc
+        .annotate_scene_beats_on_branch(annotation(0.67), &child.branch_id)
+        .await
+        .unwrap();
+    let mut input = f.prepare_input(1);
+    input.chapter_number = Some(2);
+    input.character_ids = vec![f.inez.clone(), f.rowan.clone()];
+    let before = svc.prepare_scene(input.clone()).await.unwrap();
+    assert!(
+        before
+            .novel
+            .realized_intensity_trend
+            .as_deref()
+            .unwrap()
+            .contains("0.67")
+    );
+
+    let saved = svc
+        .create_save_point(CreateSavePointInput {
+            project_id: project.project_id.clone(),
+            name: "Before main rewrites".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(switch(&project.branch_id)).await.unwrap();
+    assert_eq!(
+        svc.save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 3,
+            full_text: "Tess watched foam fill the basin in the afternoon.".into(),
+            summary: "Tess watches the basin.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .scene_id,
+        scene_id
+    );
+    assert_eq!(f.save_scene(3, ContentRating::General).await, scene_id);
+    let parent_before = svc.repository().get_scene(&scene_id).await.unwrap();
+    assert_eq!(original.full_text, parent_before.full_text);
+    assert_ne!(original.updated_at, parent_before.updated_at);
+    svc.switch_branch(switch(&child.branch_id)).await.unwrap();
+    let superseded = svc.prepare_scene(input.clone()).await.unwrap();
+    assert!(superseded.novel.realized_intensity_trend.is_none());
+
+    if replace_annotation {
+        let replacement = svc
+            .annotate_scene_beats_on_branch(annotation(0.42), &child.branch_id)
+            .await
+            .unwrap();
+        assert_ne!(
+            child_annotation.scene_annotation_id,
+            replacement.scene_annotation_id
+        );
+        let changed = svc.prepare_scene(input.clone()).await.unwrap();
+        assert!(
+            changed
+                .novel
+                .realized_intensity_trend
+                .as_deref()
+                .unwrap()
+                .contains("0.42")
+        );
+    }
+
+    let restored = svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: project.project_id.clone(),
+            save_point_id: saved.save_point_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.status, "restored");
+    let parent_after = svc.repository().get_scene(&scene_id).await.unwrap();
+    assert_eq!(parent_before.updated_at, parent_after.updated_at);
+    let replayed = svc
+        .repository()
+        .get_scene_beat_annotation(&child.branch_id, &scene_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed.id, child_annotation.scene_annotation_id);
+    assert_eq!(replayed.intensity, Some(0.67));
+    let after = svc.prepare_scene(input).await.unwrap();
+    assert_eq!(
+        after.novel.realized_intensity_trend, None,
+        "child restore resurrected {} without rewinding inherited prose",
+        child_annotation.scene_annotation_id,
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_intensity_does_not_cross_identical_child_shadow_prose() {
+    use spindle_core::models::{AnnotateSceneBeatsInput, CreateBranchInput, SwitchBranchInput};
+
+    let f = CraftFixture::new().await;
+    let parent_scene = f.save_scene(3, ContentRating::General).await;
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            name: "Identical child draft".into(),
+            branch_type: "alternative".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.branch_id.clone(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .annotate_scene_beats_on_branch(
+            AnnotateSceneBeatsInput {
+                project_id: f.project.project_id.clone(),
+                scene_id: parent_scene.clone(),
+                beats: vec![],
+                motif_ids: vec![],
+                theme_ids: vec![],
+                conflict_ids: vec![],
+                intensity: Some(0.45),
+            },
+            &child.branch_id,
+        )
+        .await
+        .unwrap();
+
+    let mut input = f.prepare_input(1);
+    input.chapter_number = Some(2);
+    input.character_ids = vec![f.inez.clone(), f.rowan.clone()];
+    let before = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert!(
+        before
+            .novel
+            .realized_intensity_trend
+            .unwrap()
+            .contains("0.45")
+    );
+
+    let child_scene = f.save_scene(3, ContentRating::General).await;
+    assert_ne!(child_scene, parent_scene);
+    let scene = f.svc.repository().get_scene(&child_scene).await.unwrap();
+    let inherited = f.svc.repository().get_scene(&parent_scene).await.unwrap();
+    assert_eq!(scene.full_text, inherited.full_text);
+    let after = f.svc.prepare_scene(input).await.unwrap();
+    assert!(after.novel.realized_intensity_trend.is_none());
+}

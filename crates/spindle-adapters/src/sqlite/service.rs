@@ -774,6 +774,20 @@ fn decode_v2_branch_snapshot(
         }
     }
     snapshot.upgrade_drafting_cues()?;
+    if let Some(scenes) = snapshot.rows_by_table.get_mut("scene")
+        && let Some(first) = scenes.first()
+    {
+        let has_revision = first.contains_key("prose_revision");
+        for scene in scenes {
+            anyhow::ensure!(
+                scene.contains_key("prose_revision") == has_revision,
+                "scene snapshot rows use mixed prose revision column sets"
+            );
+            if !has_revision {
+                scene.insert("prose_revision".into(), Value::String(String::new()));
+            }
+        }
+    }
     if let Some(annotations) = snapshot.rows_by_table.get_mut("scene_beat_annotation")
         && let Some(first) = annotations.first()
     {
