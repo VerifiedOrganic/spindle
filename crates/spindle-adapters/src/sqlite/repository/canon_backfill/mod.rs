@@ -1221,7 +1221,7 @@ fn assertion_draft(
     }
 }
 
-fn promise_journal_position(entry: &PromiseStatusEvent) -> Option<CanonPositionV1> {
+pub(super) fn promise_journal_position(entry: &PromiseStatusEvent) -> Option<CanonPositionV1> {
     let at = entry.at.as_ref()?;
     CanonPositionV1::new(
         at.book_number,
@@ -1230,6 +1230,135 @@ fn promise_journal_position(entry: &PromiseStatusEvent) -> Option<CanonPositionV
             .unwrap_or(crate::format::SCENE_RADIX as i32 - 1),
     )
     .ok()
+}
+
+fn unpositioned_promise_mirror_journal_id(event: &CanonEventV1) -> Option<&str> {
+    if event.effective_position.is_some()
+        || event.scene_id.is_some()
+        || event.provenance != CanonProvenanceKind::ManualAuthor
+    {
+        return None;
+    }
+    let revision = event.source_revision_id.strip_prefix("legacy:")?;
+    Some(
+        revision
+            .split_once("#supersedes:")
+            .map_or(revision, |(id, _)| id),
+    )
+}
+
+/// Older live mirrors encoded chapter-only decisions as unplaced events. The
+/// companion compatibility snapshot still has the exact original placement.
+/// Correct the reducer's input without changing stored audit events or the IDs
+/// that policy decisions, corrections, and promotion masks refer to.
+pub(super) fn replay_mirrored_promise_positions(events: &mut [CanonEventV1]) {
+    let mut positions = BTreeMap::new();
+    for event in events.iter() {
+        let CanonEventPayloadV1::Assertion {
+            assertion:
+                ClaimAssertion::Attribute {
+                    key,
+                    value: ClaimScalar::Text { value },
+                    ..
+                },
+            ..
+        } = &event.payload
+        else {
+            continue;
+        };
+        if key != "legacy.narrative_promise" {
+            continue;
+        }
+        let (Some(journal_id), Some(promise_id)) = (
+            unpositioned_promise_mirror_journal_id(event),
+            event.resolved_subject_id(),
+        ) else {
+            continue;
+        };
+        let Ok(snapshot) = serde_json::from_str::<NarrativePromise>(value) else {
+            continue;
+        };
+        if snapshot.id != promise_id || snapshot.project_id != event.project_id {
+            continue;
+        }
+        if let Some(entry) = snapshot.status_history.iter().find(|entry| {
+            entry.id == journal_id
+                && entry.source_branch_id.as_deref() == Some(event.branch_id.as_str())
+                && entry.at.as_ref().is_some_and(|at| at.scene_order.is_none())
+        }) && let Some(position) = promise_journal_position(entry)
+        {
+            positions.insert(
+                (
+                    event.branch_id.clone(),
+                    promise_id.to_owned(),
+                    journal_id.to_owned(),
+                ),
+                position,
+            );
+        }
+    }
+    if positions.is_empty() {
+        return;
+    }
+    for event in events {
+        if (event.predicate == "promise"
+            || matches!(
+                &event.payload,
+                CanonEventPayloadV1::Assertion {
+                    assertion: ClaimAssertion::Attribute { key, .. },
+                    ..
+                } if key == "legacy.narrative_promise"
+            ))
+            && let (Some(journal_id), Some(promise_id)) = (
+                unpositioned_promise_mirror_journal_id(event),
+                event.resolved_subject_id(),
+            )
+        {
+            event.effective_position = positions
+                .get(&(
+                    event.branch_id.clone(),
+                    promise_id.to_owned(),
+                    journal_id.to_owned(),
+                ))
+                .copied();
+        }
+    }
+}
+
+fn promise_journal_scene(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    entry: &PromiseStatusEvent,
+) -> Result<Option<String>> {
+    let (Some(scene_id), Some(recorded_revision), Some(at)) = (
+        &entry.source_scene_id,
+        &entry.source_scene_revision,
+        &entry.at,
+    ) else {
+        return Ok(None);
+    };
+    // Book Review requires the source to belong to the recorded branch and
+    // occupy the recorded slot. Matching the ID alone can find replacement prose.
+    let matches_slot: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scene
+         WHERE id = ?1 AND project_id = ?2 AND branch_id = ?3
+           AND book_number = ?4 AND chapter_number = ?5 AND scene_order = ?6)",
+        rusqlite::params![
+            scene_id,
+            project_id,
+            branch_id,
+            at.book_number,
+            at.chapter_number,
+            at.scene_order
+        ],
+        |row| row.get(0),
+    )?;
+    if !matches_slot {
+        return Ok(None);
+    }
+    let (_, revision) = super::scenes::read_draft_source_in_conn(conn, scene_id)?;
+    Ok((revision == *recorded_revision).then(|| scene_id.clone()))
 }
 
 pub(super) fn mirrored_promise_status_event(
@@ -1271,7 +1400,6 @@ fn backfill_promise_journal(
     let project_id = &np.project_id;
     let branch_id = &journal.branch_id;
     let natural_key = format!("{}|{}", np.promise_type, np.description);
-    let lineage = resolve_branch_lineage_in_conn(tx, Some(project_id), branch_id)?;
     for (index, entry) in &journal.entries {
         if let Some(event_id) =
             mirrored_promise_status_event(tx, project_id, branch_id, &np.id, &entry.id)?
@@ -1309,20 +1437,7 @@ fn backfill_promise_journal(
             "abandoned" | "dropped" => PromiseOperation::Abandon,
             _ => PromiseOperation::Reinforce,
         };
-        let source_scene_id = if let Some(id) = &entry.source_scene_id {
-            let branch: Option<String> = tx
-                .query_row(
-                    "SELECT branch_id FROM scene WHERE id = ?1 AND project_id = ?2",
-                    [id, project_id],
-                    |row| row.get(0),
-                )
-                .optional_inner()?;
-            branch
-                .filter(|branch| lineage.contains(branch))
-                .map(|_| id.clone())
-        } else {
-            None
-        };
+        let source_scene_id = promise_journal_scene(tx, project_id, branch_id, entry)?;
         let position = promise_journal_position(entry)
             .or_else(|| story_placement_to_canon_position(&np.planted_at.clone().into_core()));
         let supersedes = entry.replaces_event_id.as_ref().and_then(|id| {

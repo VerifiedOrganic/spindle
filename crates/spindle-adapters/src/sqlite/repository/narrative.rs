@@ -174,12 +174,17 @@ pub(super) fn mirror_promise_status_in_tx(
         _ => PromiseOperation::Reinforce,
     };
     let revision_id = format!("legacy:{}", event.id);
-    let placement = event.at.clone().unwrap_or(StoryPlacement {
+    let mut placement = event.at.clone().unwrap_or(StoryPlacement {
         book_number: 1,
         chapter_number: 1,
         scene_order: None,
         note: None,
     });
+    // Only the canon placement uses the chapter-end slot. The snapshot still
+    // contains the author's original journal placement, including undated entries.
+    if let Some(position) = super::canon_backfill::promise_journal_position(event) {
+        placement.scene_order = Some(position.scene_order);
+    }
     let claim = legacy_claim(
         &promise.project_id,
         branch_id,

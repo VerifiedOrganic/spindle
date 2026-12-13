@@ -34,6 +34,16 @@ pub(crate) fn load_events_for_branches_in_conn(
     project_id: &str,
     branches: &[String],
 ) -> Result<Vec<CanonEventV1>> {
+    let mut events = load_raw_events_for_branches_in_conn(conn, project_id, branches)?;
+    super::canon_backfill::replay_mirrored_promise_positions(&mut events);
+    Ok(events)
+}
+
+fn load_raw_events_for_branches_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branches: &[String],
+) -> Result<Vec<CanonEventV1>> {
     if branches.is_empty() {
         return Ok(Vec::new());
     }
@@ -985,7 +995,7 @@ impl Repository {
                     check_branch_in_project(conn, &project_id, &branch_id)?;
                     let lineage =
                         resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
-                    load_events_for_branches_in_conn(conn, &project_id, &lineage)
+                    load_raw_events_for_branches_in_conn(conn, &project_id, &lineage)
                 })())
             })
             .await?

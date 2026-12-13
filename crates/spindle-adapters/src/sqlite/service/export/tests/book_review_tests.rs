@@ -3593,3 +3593,292 @@ async fn promise_promotion_mirrors_a_staged_closure_without_ratifying_it() {
         PromiseThreadStatus::Planted
     );
 }
+
+#[tokio::test]
+async fn promise_canon_chapter_only_decision_keeps_its_cursor_after_promotion() {
+    use spindle_core::canon::{
+        CanonCursorV1, CanonCutoverModeV1, CanonPositionV1, CanonTier, PromiseOperation,
+        PromiseThreadStatus,
+    };
+    use spindle_core::models::SelectAlternativeInput;
+
+    let mut observed = Vec::new();
+    for dual_write in [false, true] {
+        let (_tmp, svc) = fresh_service_local().await;
+        let fixture = PayoffReviewFixture::new(&svc).await;
+        let project = &fixture.project;
+        let child = promise_scope_branch(
+            &svc,
+            &project.project_id,
+            &project.branch_id,
+            "Chapter-level decision",
+        )
+        .await;
+        if dual_write {
+            svc.backfill_project_canon(&project.project_id)
+                .await
+                .unwrap();
+            svc.set_canon_cutover_mode(
+                &project.project_id,
+                CanonCutoverModeV1::DualWrite,
+                "test chapter position",
+            )
+            .await
+            .unwrap();
+        }
+        svc.switch_branch(SwitchBranchInput {
+            project_id: project.project_id.clone(),
+            branch_id: child.clone(),
+        })
+        .await
+        .unwrap();
+        svc.update_promise_status(UpdatePromiseStatusInput {
+            narrative_promise_id: fixture.promise_id.clone(),
+            status: "reinforced".into(),
+            at: Some(StoryPlacement {
+                book_number: 1,
+                chapter_number: 2,
+                scene_order: None,
+                note: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        svc.select_alternative(SelectAlternativeInput {
+            project_id: project.project_id.clone(),
+            branch_id: child.clone(),
+        })
+        .await
+        .unwrap();
+        let legacy = svc
+            .repository()
+            .list_narrative_promises_by_project_and_branch(&project.project_id, &project.branch_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == fixture.promise_id)
+            .unwrap();
+        assert_eq!(legacy.status, "reinforced");
+        assert_eq!(
+            legacy.status_history[0].at.as_ref().unwrap().scene_order,
+            None
+        );
+
+        for backfill in if dual_write {
+            vec![false, true]
+        } else {
+            vec![true]
+        } {
+            if backfill {
+                svc.backfill_project_canon(&project.project_id)
+                    .await
+                    .unwrap();
+            }
+            for branch in [&project.branch_id, &child] {
+                let early = svc
+                    .canon_state_at(
+                        &project.project_id,
+                        branch,
+                        CanonCursorV1::at_scene(CanonPositionV1::new(1, 2, 1).unwrap()),
+                        CanonTier::Ratified,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let later = svc
+                    .canon_state_at(
+                        &project.project_id,
+                        branch,
+                        CanonCursorV1::at_scene(CanonPositionV1::new(1, 3, 1).unwrap()),
+                        CanonTier::Ratified,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let early = &early.open_threads[&fixture.promise_id];
+                let later = &later.open_threads[&fixture.promise_id];
+                let position = later
+                    .transitions
+                    .iter()
+                    .find(|step| step.operation == PromiseOperation::Reinforce)
+                    .and_then(|step| step.position);
+                let outcome = (
+                    early.status,
+                    early.transitions.len(),
+                    later.status,
+                    later.transitions.len(),
+                    position,
+                );
+                eprintln!(
+                    "dual_write={dual_write} backfill={backfill} target={} {outcome:?}",
+                    branch == &project.branch_id
+                );
+                observed.push(outcome);
+            }
+        }
+    }
+    assert_eq!(
+        observed,
+        vec![
+            (
+                PromiseThreadStatus::Planted,
+                1,
+                PromiseThreadStatus::Reinforced,
+                2,
+                Some(CanonPositionV1::new(1, 2, 999).unwrap()),
+            );
+            6
+        ]
+    );
+}
+
+#[tokio::test]
+async fn promise_canon_backfill_keeps_payoff_proof_on_the_recorded_prose() {
+    use spindle_core::canon::PromiseThreadStatus;
+
+    let mut observed = Vec::new();
+    for rewrite in [false, true] {
+        let (_tmp, svc) = fresh_service_local().await;
+        let fixture = PayoffReviewFixture::new(&svc).await;
+        fixture
+            .record(&svc, 1, Some(2), Some(fixture.scene_id.clone()))
+            .await;
+        if rewrite {
+            let rewritten = PayoffReviewFixture::save_ending(
+                &svc, &fixture.project,
+                "A tortoiseshell cat squeezed through the laundry window and perched on the folded towels. The floorboards warmed in the afternoon sun while she watched dust float slowly through the room.",
+                "A cat naps in the laundry room.",
+            ).await;
+            assert_eq!(rewritten, fixture.scene_id);
+        }
+        let (review, evidence) = fixture.review(&svc).await;
+        assert_eq!(
+            review["state"],
+            if rewrite { "unknown" } else { "resolved" }
+        );
+        assert_eq!(evidence["text_sha256"].is_string(), !rewrite);
+        svc.backfill_project_canon(&fixture.project.project_id)
+            .await
+            .unwrap();
+        let thread = ratified_promise(&svc, &fixture, &fixture.project.branch_id).await;
+        assert_eq!(thread.status, PromiseThreadStatus::PaidOff);
+        let events = svc
+            .list_canon_events_for_lineage(&fixture.project.project_id, &fixture.project.branch_id)
+            .await
+            .unwrap();
+        let closure = events
+            .iter()
+            .find(|e| &e.event_id == thread.source_event_ids.last().unwrap())
+            .unwrap();
+        eprintln!(
+            "rewrite={rewrite} review={} canonical_scene={:?}",
+            review["state"], closure.scene_id
+        );
+        observed.push(closure.scene_id.as_ref() == Some(&fixture.scene_id));
+    }
+    assert_eq!(observed, [true, false]);
+}
+
+#[tokio::test]
+async fn promise_canon_replays_a_stored_chapter_only_mirror_at_its_recorded_position() {
+    use spindle_core::canon::{CanonCursorV1, CanonPositionV1, CanonTier, PromiseThreadStatus};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let child = dual_write_promise_alternative(&svc, &fixture, "reinforced").await;
+    let journal = svc
+        .repository()
+        .get_narrative_promise(&fixture.promise_id)
+        .await
+        .unwrap();
+    let previous = &journal.status_history[0];
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: "abandoned".into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 2,
+            scene_order: None,
+            note: None,
+        }),
+        replaces_event_id: Some(previous.id.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let journal = svc
+        .repository()
+        .get_narrative_promise(&fixture.promise_id)
+        .await
+        .unwrap();
+    let revision = format!("legacy:{}", journal.status_history[1].id);
+    let read_events = || svc.list_canon_events_for_lineage(&project.project_id, &child);
+
+    // Recreate how older builds represented both the assertion and snapshot.
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE canon_event
+             SET book_number = NULL, chapter_number = NULL, scene_order = NULL,
+                 data = json_set(data, '$.effective_position', NULL)
+             WHERE source_revision_id = ?1 OR instr(source_revision_id, ?1 || '#supersedes:') = 1",
+                [&revision],
+            )
+        })
+        .await
+        .unwrap();
+
+    let stored_events = read_events().await.unwrap();
+    let staged = stored_events
+        .iter()
+        .find(|event| {
+            event.resolved_subject_id() == Some(fixture.promise_id.as_str())
+                && event.predicate == "promise"
+                && event.operation == "abandon"
+        })
+        .unwrap();
+    assert!(staged.effective_position.is_none());
+    assert_eq!(staged.tier, CanonTier::Provisional);
+    assert!(staged.supersedes_event_id.is_some());
+
+    svc.backfill_project_canon(&project.project_id)
+        .await
+        .unwrap();
+    let state = |slot, tier| {
+        svc.canon_state_at(
+            &project.project_id,
+            &child,
+            CanonCursorV1::at_scene(CanonPositionV1::new(1, 2, slot).unwrap()),
+            tier,
+            None,
+        )
+    };
+    let early = state(998, CanonTier::Provisional).await.unwrap();
+    assert_eq!(early.open_threads[&fixture.promise_id].transitions.len(), 1);
+    let on_time = state(999, CanonTier::Provisional).await.unwrap();
+    let thread = &on_time.open_threads[&fixture.promise_id];
+    assert_eq!(thread.status, PromiseThreadStatus::Abandoned);
+    assert_eq!(thread.source_event_ids.last(), Some(&staged.event_id));
+    assert_eq!(
+        state(999, CanonTier::Ratified).await.unwrap().open_threads[&fixture.promise_id].status,
+        PromiseThreadStatus::Reinforced
+    );
+    assert_eq!(
+        ratified_promise(&svc, &fixture, &project.branch_id)
+            .await
+            .status,
+        PromiseThreadStatus::Planted
+    );
+    assert_eq!(
+        read_events()
+            .await
+            .unwrap()
+            .iter()
+            .find(|event| event.event_id == staged.event_id),
+        Some(staged),
+        "replay must preserve the original event, decision, tier and correction link",
+    );
+}
