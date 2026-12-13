@@ -1520,3 +1520,81 @@ async fn scene_handoff_inherited_legacy_outline_overrides_local_mirror_and_stale
         )
     );
 }
+
+#[tokio::test]
+async fn scene_craft_final_authored_prose_outline_reaches_writer_as_chapter_intent() {
+    use spindle_core::models::SetChapterOutlineInput;
+    let f = CraftFixture::new().await;
+    let intent = "Close with solidarity as the older ferryman publicly offers Inez his hand.";
+    f.svc
+        .set_chapter_outline(SetChapterOutlineInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            entity_id: None,
+            entity_type: None,
+            format: None,
+            content: Some(intent.into()),
+            beats: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let input = f.prepare_input(8);
+    let prepared = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert!(
+        prepared
+            .drafting_packet_v1
+            .as_ref()
+            .unwrap()
+            .scene_card
+            .chapter
+            .is_closer
+    );
+    let purpose = serde_json::to_value(&prepared.scene_purpose).unwrap();
+    assert_eq!(purpose["chapter_guidance"]["content"], intent);
+    assert_eq!(
+        purpose["chapter_guidance"]["chapter_id"],
+        f.project.chapter_id
+    );
+    assert_eq!(
+        purpose["chapter_guidance"]["branch_id"],
+        f.project.branch_id
+    );
+    assert_eq!(
+        prepared.scene_purpose.expected_beats,
+        ["Read the disputed entry"]
+    );
+
+    let tight = f
+        .svc
+        .prepare_scene(PrepareSceneInput {
+            budget_tokens: Some(prepared.coverage.hard_constraint_tokens + 8),
+            ..input.clone()
+        })
+        .await
+        .unwrap();
+    assert!(tight.drafting_packet_v1.is_none());
+    assert!(tight.coverage.estimated_tokens <= tight.coverage.budget_tokens);
+    assert_eq!(
+        serde_json::to_value(&tight.scene_purpose).unwrap()["chapter_guidance"]["content"],
+        intent
+    );
+
+    // Even a later scene outside the mechanical plan affects whether
+    // chapter-wide prose is cleared for the General writer.
+    f.save_scene(9, ContentRating::Explicit).await;
+    let freshness = f
+        .svc
+        .check_prepare_scene_freshness(
+            &prepared.project_id,
+            &prepared.branch_id,
+            &prepared.placement,
+            prepared.scene_id.as_deref(),
+            &prepared.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert_eq!(freshness.stale_components, ["plan"]);
+    let mixed = f.svc.prepare_scene(input).await.unwrap();
+    assert!(!serde_json::to_string(&mixed).unwrap().contains(intent));
+}

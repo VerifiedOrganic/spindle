@@ -2576,6 +2576,16 @@ pub struct PrepareSceneCursor {
     pub notes: Option<String>,
 }
 
+/// Bounded free-form guidance from the effective authored chapter outline.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PrepareSceneChapterGuidance {
+    pub chapter_id: String,
+    pub branch_id: String,
+    pub format: String,
+    pub updated_at: String,
+    pub content: String,
+}
+
 /// Resolved scene purpose, cast, setting, beats, and active narrative threads.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PrepareScenePurpose {
@@ -2591,6 +2601,9 @@ pub struct PrepareScenePurpose {
     /// The purpose recorded in the branch's scene plan, including any intended reader effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_purpose: Option<String>,
+    /// Scope this guidance to the chapter. Individual scene beats remain separate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_guidance: Option<PrepareSceneChapterGuidance>,
     /// Point-of-view character identifier for the scene, if assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pov_character_id: Option<String>,

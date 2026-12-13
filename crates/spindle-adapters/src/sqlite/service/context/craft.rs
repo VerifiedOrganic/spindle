@@ -316,3 +316,69 @@ pub(super) fn emotional_profile(
         || profile.flex_range.is_some())
     .then_some(profile)
 }
+
+pub(super) fn has_free_form_chapter_guidance(
+    outline: &crate::sqlite::records::ChapterOutline,
+    origin: crate::sqlite::repository::ChapterOutlineOrigin,
+) -> bool {
+    origin != crate::sqlite::repository::ChapterOutlineOrigin::Derived
+        && outline.beats.is_empty()
+        && !outline.content.trim().is_empty()
+}
+
+pub(super) fn cleared_chapter_guidance(
+    outline: &crate::sqlite::records::ChapterOutline,
+    plan: Option<&crate::sqlite::records::ChapterPlan>,
+    scenes: &[Scene],
+    chapter: (i32, i32),
+    rating: &ContentRating,
+) -> Option<spindle_core::models::PrepareSceneChapterGuidance> {
+    if *rating != ContentRating::Explicit {
+        let saved_ratings: BTreeMap<_, _> = scenes
+            .iter()
+            .filter(|scene| (scene.book_number, scene.chapter_number) == chapter)
+            .map(|scene| {
+                (
+                    scene.scene_order,
+                    parse_content_rating_str(&scene.content_rating),
+                )
+            })
+            .collect();
+        let cleared = |candidate: Option<&ContentRating>| {
+            candidate.is_some_and(|source| rating_clears(source, Some(rating)))
+        };
+        let plan = plan.filter(|plan| !plan.scenes.is_empty())?;
+        if saved_ratings
+            .values()
+            .any(|rating| !cleared(rating.as_ref()))
+            || plan.scenes.iter().any(|scene| {
+                !cleared(scene.content_rating.as_ref().or_else(|| {
+                    saved_ratings
+                        .get(&scene.scene_order)
+                        .and_then(Option::as_ref)
+                }))
+            })
+        {
+            return None;
+        }
+    }
+    Some(spindle_core::models::PrepareSceneChapterGuidance {
+        chapter_id: outline.chapter_id.clone(),
+        branch_id: outline.branch_id.clone(),
+        updated_at: outline.updated_at.to_rfc3339(),
+        format: outline.format.clone(),
+        content: truncate_chars(outline.content.trim(), 640),
+    })
+}
+
+fn rating_clears(source: &ContentRating, target: Option<&ContentRating>) -> bool {
+    match source {
+        ContentRating::General => true,
+        ContentRating::Teen => target.is_some_and(|rating| *rating != ContentRating::General),
+        ContentRating::Mature => matches!(
+            target,
+            Some(ContentRating::Mature | ContentRating::Explicit)
+        ),
+        ContentRating::Explicit => target == Some(&ContentRating::Explicit),
+    }
+}

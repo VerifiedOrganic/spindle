@@ -3743,22 +3743,34 @@ impl SqliteSpindleService {
         let mut expected_beats = planned_scene
             .map(|ps| ps.beat_structure.clone())
             .unwrap_or_default();
+        let mut chapter_guidance = None;
         if let Some(chapter_id) = resolved_chapter_id.as_deref()
             && let Some((outline, origin)) = self
                 .repository
                 .get_effective_chapter_outline(chapter_id, &branch.id)
                 .await?
-            && (origin != crate::sqlite::repository::ChapterOutlineOrigin::Derived
-                || expected_beats.is_empty())
         {
-            let outline_beats: Vec<_> = outline
-                .beats
-                .into_iter()
-                .filter(|beat| beat.order == scene_order && !beat.summary.trim().is_empty())
-                .map(|beat| beat.summary)
-                .collect();
-            if !outline_beats.is_empty() {
-                expected_beats = outline_beats;
+            use crate::sqlite::repository::ChapterOutlineOrigin;
+
+            if origin != ChapterOutlineOrigin::Derived || expected_beats.is_empty() {
+                let outline_beats: Vec<_> = outline
+                    .beats
+                    .iter()
+                    .filter(|beat| beat.order == scene_order && !beat.summary.trim().is_empty())
+                    .map(|beat| beat.summary.clone())
+                    .collect();
+                if !outline_beats.is_empty() {
+                    expected_beats = outline_beats;
+                }
+            }
+            if craft::has_free_form_chapter_guidance(&outline, origin) {
+                chapter_guidance = craft::cleared_chapter_guidance(
+                    &outline,
+                    chapter_plan.as_ref(),
+                    &scenes,
+                    (book_number, chapter_number),
+                    &content_rating,
+                );
             }
         }
 
@@ -3806,6 +3818,7 @@ impl SqliteSpindleService {
                 .map(|scene| scene.purpose.trim())
                 .filter(|purpose| !purpose.is_empty())
                 .map(str::to_string),
+            chapter_guidance,
             pov_character_id,
             location_id: resolved_location_id.clone(),
             character_ids: resolved_character_ids.clone(),
@@ -4999,7 +5012,23 @@ impl SqliteSpindleService {
         let (planned_chapter_count, intensity_points) = self
             .book_intensity_plan(project_id, &branch_lineage, placement.book_number)
             .await?;
+        // A later scene can change the clearance for chapter-wide authored
+        // guidance even though it is outside this scene's prior prose.
+        let chapter_guidance_ratings = chapter_outline
+            .as_ref()
+            .filter(|(outline, origin)| craft::has_free_form_chapter_guidance(outline, *origin))
+            .map(|_| {
+                scenes
+                    .iter()
+                    .filter(|scene| {
+                        (scene.book_number, scene.chapter_number)
+                            == (placement.book_number, placement.chapter_number)
+                    })
+                    .map(|scene| (scene.scene_order, &scene.content_rating))
+                    .collect::<Vec<_>>()
+            });
         let plan_payload = serde_json::json!({
+            "chapter_guidance_ratings": chapter_guidance_ratings,
             "planned_chapter_count": planned_chapter_count,
             "intensity_points": intensity_points,
             "chapter": chapter_record.map(|ch| serde_json::json!({
@@ -5021,6 +5050,7 @@ impl SqliteSpindleService {
 
                 serde_json::json!({
                     "branch_id": outline.branch_id,
+                    "updated_at": outline.updated_at,
                     "origin": match origin {
                         ChapterOutlineOrigin::Authored => "authored",
                         ChapterOutlineOrigin::Derived => "derived",
@@ -5104,6 +5134,11 @@ fn purpose_and_cursor_tokens(
     }
     if let Some(s) = purpose.planned_purpose.as_deref() {
         text.push_str(s);
+        text.push('\n');
+    }
+    if let Some(guidance) = &purpose.chapter_guidance {
+        text.push_str("- Chapter guidance: ");
+        text.push_str(&guidance.content);
         text.push('\n');
     }
     for beat in &purpose.expected_beats {
