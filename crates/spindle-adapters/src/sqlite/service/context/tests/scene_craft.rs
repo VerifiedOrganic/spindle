@@ -3209,3 +3209,82 @@ async fn t32_known_guidance_provenance_changes_preparation_and_checkpoint_identi
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn scene_craft_previous_prose_respects_known_and_unknown_target_ratings() {
+    let f = CraftFixture::new().await;
+    let ratings = [
+        ContentRating::General,
+        ContentRating::Teen,
+        ContentRating::Mature,
+        ContentRating::Explicit,
+    ];
+    for (rank, rating) in ratings.iter().enumerate() {
+        let id = f.save_scene(3, rating.clone()).await;
+        // Slot four has neither prose nor a planned rating.
+        let context = f
+            .svc
+            .get_scene_context_envelope(f.context_input(4))
+            .await
+            .unwrap();
+        let tail = context.novel.previous_scene_tail.as_ref().unwrap();
+        assert_eq!(tail.scene_id, id);
+        assert_eq!(
+            tail.elided_reason.is_none(),
+            rank == 0,
+            "{rating:?} -> unknown"
+        );
+
+        for (target_rank, target) in ratings.iter().enumerate() {
+            f.save_scene(8, target.clone()).await;
+            let input = PrepareSceneInput {
+                intent: Some(PrepareSceneIntent::Revise),
+                ..f.prepare_input(8)
+            };
+            let prep = f.svc.prepare_scene(input).await.unwrap();
+            assert_eq!(&prep.scene_purpose.content_rating, target);
+            let tail = prep.novel.previous_scene_tail.as_ref().unwrap();
+            assert_eq!(tail.scene_id, id);
+            assert_eq!(
+                tail.elided_reason.is_none(),
+                rank <= target_rank,
+                "{rating:?} -> {target:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_previous_prose_elides_higher_rated_tails_and_recent_text_in_preparation() {
+    let f = CraftFixture::new().await;
+    let source_text = "The ferry pulled up to the landing.";
+    for rating in [
+        ContentRating::General,
+        ContentRating::Mature,
+        ContentRating::Teen,
+        ContentRating::Explicit,
+    ] {
+        let id = f.save_scene(3, rating.clone()).await;
+        let prep = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+        assert_eq!(prep.scene_purpose.content_rating, ContentRating::General);
+        let tail = prep.novel.previous_scene_tail.as_ref().unwrap();
+        assert_eq!(tail.scene_id, id);
+        let raw = serde_json::to_string(&prep).unwrap();
+        if rating == ContentRating::General {
+            assert!(raw.contains(source_text));
+            assert!(tail.elided_reason.is_none());
+        } else {
+            assert!(
+                !raw.contains(source_text),
+                "{rating:?} body reached General preparation"
+            );
+            assert_eq!(tail.excerpt, "The ferry landed.");
+            assert!(
+                tail.elided_reason
+                    .as_ref()
+                    .unwrap()
+                    .contains(rating.as_str())
+            );
+        }
+    }
+}

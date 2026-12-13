@@ -558,29 +558,20 @@ checkpoint policies.
 
 ### Context does not cross the rating boundary
 
-Drafting a general scene right after an explicit one builds context that
-includes the previous scene's closing prose, and sends it to the general
-route, an agent you never cleared for explicit content. Per-scene routing
-would mean little if that prose went along.
+A writer drafting a General scene can follow a more intense scene without
+receiving its closing prose. Both `get_scene_context` and `prepare_scene`
+compare the saved rating of each prior scene with the target rating.
+A higher-rated scene contributes only a labeled recap to the previous
+scene tail and recent prose window. For example, a Mature scene followed
+by a Teen scene gives the writer the stored summary in
+`previous_scene_tail.excerpt` and an explanation in `elided_reason`.
 
-So `get_scene_context` elides across the boundary. When the preceding scene is
-explicit and the scene being drafted is not, `previous_scene_tail.excerpt`
-carries the neighbour's stored summary instead of its prose, and
-`elided_reason` explains why. The Markdown rendering labels the substitution:
-
-```
-## PREVIOUS SCENE (closing)
-Ch 1.2 [prose withheld — previous scene is explicit; this scene is rated
-general and drafts on a route that may not be cleared for explicit content,
-so its closing prose is replaced by the scene summary]
-Summary: Mara and the smith finally give in.
-```
-
-Elision applies only at the boundary. An explicit scene that follows an
-explicit one still gets the real closing prose, because it routes to the
-cleared agent. When the target scene has no planned rating and no draft, so
-its clearance can't be established, the explicit neighbour is elided. Planning
-scene ratings restores the full hand-off.
+Keep summaries suitable for use as lower-rated recaps. Spindle passes them
+through as written. If there is no recap, it omits that higher-rated excerpt.
+A scene with unknown source rating contributes no excerpt. When the target
+rating is unknown, only General prose can pass through. An equal or higher
+target rating allows the original prose. The drafting packet uses only cleared
+prose for its memory of earlier writing.
 
 ## Explicit draft origin enforcement
 

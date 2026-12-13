@@ -5385,24 +5385,22 @@ fn cross_rating_prose_disposition(
     scene: &crate::sqlite::records::Scene,
     target_rating: Option<&str>,
 ) -> CrossRatingProse {
-    if !scene.content_rating.trim().eq_ignore_ascii_case("explicit") {
+    let Some(source) = parse_content_rating_str(&scene.content_rating) else {
+        return CrossRatingProse::Withheld;
+    };
+    let target = target_rating.and_then(parse_content_rating_str);
+    if craft::rating_clears(&source, target.as_ref()) {
         return CrossRatingProse::Allowed;
     }
-    let target_is_explicit =
-        target_rating.is_some_and(|rating| rating.trim().eq_ignore_ascii_case("explicit"));
-    if target_is_explicit {
-        return CrossRatingProse::Allowed;
-    }
-    let reason = match target_rating {
+    let source = source.as_str();
+    let reason = match target {
         Some(rating) => format!(
-            "previous scene is explicit; this scene is rated {rating} and \
-             drafts on a route that may not be cleared for explicit content, \
-             so its closing prose is replaced by the scene summary"
+            "previous scene is {source}. This scene is rated {}. Its context uses the previous scene summary in place of higher-rated prose",
+            rating.as_str()
         ),
-        None => "previous scene is explicit and this scene has no planned \
-                 content rating, so its closing prose is replaced by the \
-                 scene summary until the rating is known"
-            .to_string(),
+        None => format!(
+            "previous scene is {source} and this scene has no planned content rating, so its closing prose is replaced by the scene summary until the rating is known"
+        ),
     };
     let summary = scene.summary.trim();
     if summary.is_empty() {
