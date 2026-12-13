@@ -123,8 +123,11 @@ impl SqliteSpindleService {
             );
         }
         if !changes.is_empty() || (rename_report.is_none() && !reader_contract_updated) {
-            if entity_type == "character_arc" && changes.contains_key("milestones") {
-                let write = || self.update_arc_milestones_and_pacing(&entity_id, changes);
+            if entity_type == "character_arc" {
+                let write = || async {
+                    let arc = self.repository.get_character_arc(&entity_id).await?;
+                    self.update_arc_fields_on_active_branch(&arc, changes).await
+                };
                 let pool = self.repository.pool();
                 if pool.in_application_transaction() {
                     write().await?;
@@ -157,25 +160,37 @@ impl SqliteSpindleService {
         })
     }
 
-    async fn update_arc_milestones_and_pacing(
+    async fn update_arc_fields_on_active_branch(
         &self,
-        arc_id: &str,
+        arc: &crate::sqlite::records::CharacterArc,
         changes: std::collections::BTreeMap<String, serde_json::Value>,
     ) -> Result<()> {
-        let previous = self.repository.get_character_arc(arc_id).await?;
-        let previous_reached_book = previous
-            .milestones
-            .iter()
-            .filter_map(|milestone| milestone.reached_at.as_ref())
-            .map(|placement| placement.book_number)
-            .max();
-        self.repository
-            .update_entity_fields("character_arc", arc_id, changes)
+        let branch_id = self
+            .repository
+            .active_branch_id_public(&arc.project_id)
             .await?;
-        let updated = self.repository.get_character_arc(arc_id).await?;
+        anyhow::ensure!(
+            arc.branch_id == branch_id,
+            "character arc must belong to the active branch"
+        );
+        let milestones_changed = changes.contains_key("milestones");
         self.repository
-            .recompute_pacing_for_arc(updated, previous_reached_book)
-            .await
+            .update_entity_fields("character_arc", &arc.id, changes)
+            .await?;
+        if milestones_changed {
+            let previous_reached_book = arc
+                .milestones
+                .iter()
+                .filter_map(|milestone| milestone.reached_at.as_ref())
+                .map(|placement| placement.book_number)
+                .filter(|book| *book > 0)
+                .max();
+            let updated = self.repository.get_character_arc(&arc.id).await?;
+            self.repository
+                .recompute_pacing_for_arc(updated, &branch_id, previous_reached_book)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Partial-merge update of `project.reader_contract` — the only write path
@@ -494,8 +509,8 @@ impl SqliteSpindleService {
         }
         let updated = milestone.clone();
         let milestones_json = serde_json::to_value(&milestones)?;
-        self.update_arc_milestones_and_pacing(
-            &arc.id,
+        self.update_arc_fields_on_active_branch(
+            &arc,
             std::collections::BTreeMap::from([("milestones".into(), milestones_json)]),
         )
         .await?;

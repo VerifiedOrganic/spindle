@@ -467,6 +467,95 @@ impl SqliteSpindleService {
         Ok(out)
     }
 
+    async fn pacing_writer_position(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+    ) -> Result<Option<StoryPlacement>> {
+        let Some(position) = self
+            .repository
+            .get_writer_position(project_id, branch_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if let Some(id) = position.scene_id {
+            let scene = self.repository.get_scene(&id).await?;
+            if scene.project_id == project_id
+                && self
+                    .repository
+                    .resolve_effective_scene_branch(project_id, &scene.branch_id)
+                    .await?
+                    == branch_id
+            {
+                return Ok(Some(StoryPlacement {
+                    book_number: scene.book_number,
+                    chapter_number: scene.chapter_number,
+                    scene_order: Some(scene.scene_order),
+                    note: None,
+                }));
+            }
+        }
+        if let Some(id) = position.chapter_id {
+            let chapter = self.repository.get_chapter(&id).await?;
+            if chapter.project_id == project_id {
+                return Ok(Some(StoryPlacement {
+                    book_number: chapter.book_number,
+                    chapter_number: chapter.chapter_number,
+                    scene_order: None,
+                    note: None,
+                }));
+            }
+        }
+        if let Some(id) = position.book_id {
+            let book = self.repository.get_book(&id).await?;
+            if book.project_id == project_id {
+                return Ok(Some(StoryPlacement {
+                    book_number: book.book_number,
+                    chapter_number: i32::MAX,
+                    scene_order: None,
+                    note: None,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn pacing_overview_at(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        through: Option<StoryPlacement>,
+    ) -> Result<serde_json::Value> {
+        let records = self
+            .repository
+            .project_pacing_overview(project_id, branch_id, through)
+            .await?;
+        Ok(serde_json::Value::Array(
+            records
+                .into_iter()
+                .map(|tracker| {
+                    serde_json::json!({
+                        "id": tracker.id,
+                        "project_id": tracker.project_id,
+                        "character_arc_id": tracker.character_arc_id,
+                        "per_book_budget": tracker.per_book_budget,
+                        "max_progress_per_chapter": tracker.max_progress_per_chapter,
+                        "milestone_spacing": tracker.milestone_spacing,
+                        "sprint_allowance": tracker.sprint_allowance,
+                        "regression_budget": tracker.regression_budget,
+                        "current_progress": tracker.current_progress,
+                        "budget_remaining": tracker.budget_remaining,
+                        "velocity": tracker.velocity,
+                        "status": tracker.status,
+                        "next_milestone": tracker.next_milestone,
+                        "warnings": tracker.warnings,
+                    })
+                })
+                .collect(),
+        ))
+    }
+
     /// Read a project-scoped resource by path (e.g., `"books"`,
     /// `"chapters/1/2/scenes"`, `"research-log"`, `"conflicts/0/50"`). Drives
     /// the `bible://projects/{id}/...` MCP resource layer. Dispatches across:
@@ -1142,33 +1231,16 @@ impl SqliteSpindleService {
                 )
             }
             "pacing/overview" => {
-                let records = self
-                    .repository
-                    .list_pacing_trackers_by_project(&project_id)
-                    .await?;
-                Value::Array(
-                    records
-                        .into_iter()
-                        .map(|p| {
-                            json!({
-                                "id": p.id,
-                                "project_id": p.project_id,
-                                "character_arc_id": p.character_arc_id,
-                                "per_book_budget": p.per_book_budget,
-                                "max_progress_per_chapter": p.max_progress_per_chapter,
-                                "milestone_spacing": p.milestone_spacing,
-                                "sprint_allowance": p.sprint_allowance,
-                                "regression_budget": p.regression_budget,
-                                "current_progress": p.current_progress,
-                                "budget_remaining": p.budget_remaining,
-                                "velocity": p.velocity,
-                                "status": p.status,
-                                "next_milestone": p.next_milestone,
-                                "warnings": p.warnings,
-                            })
-                        })
-                        .collect(),
-                )
+                self.repository
+                    .pool()
+                    .read_snapshot(async {
+                        let branch_id =
+                            self.repository.active_branch_id_public(&project_id).await?;
+                        let through = self.pacing_writer_position(&project_id, &branch_id).await?;
+                        self.pacing_overview_at(&project_id, &branch_id, through)
+                            .await
+                    })
+                    .await?
             }
             "chapter-summaries" => {
                 let records = self

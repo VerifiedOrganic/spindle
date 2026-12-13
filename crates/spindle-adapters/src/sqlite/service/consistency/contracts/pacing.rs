@@ -507,3 +507,419 @@ async fn pacing_audit_rederives_each_book_budget_after_reopening() {
     assert_eq!(issues.len(), 1);
     assert!(issues[0].message.contains("book 1"), "{issues:?}");
 }
+
+#[tokio::test]
+async fn review_pacing_constraint_edit_targets_active_branch_tracker() {
+    let (_tmp, svc) = fresh_service().await;
+    let fixture = PacingFixture::create(&svc).await;
+    let arc = fixture
+        .arc(
+            &svc,
+            "growth",
+            Vec::new(),
+            BTreeMap::from([("1".into(), 0.25)]),
+        )
+        .await;
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: fixture.project_id.clone(),
+            name: "Alternate commitment".into(),
+            branch_type: "alternative".into(),
+            description: None,
+            parent_branch_id: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: fixture.project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    let child_tracker = svc
+        .repository()
+        .create_pacing_tracker_on_branch(
+            &child.branch_id,
+            &fixture.project_id,
+            &arc.character_arc_id,
+        )
+        .await
+        .unwrap();
+    let result = svc
+        .set_arc_pacing_constraints(SetArcPacingConstraintsInput {
+            project_id: fixture.project_id.clone(),
+            character_arc_id: arc.character_arc_id.clone(),
+            per_book_budget: BTreeMap::from([("1".into(), 0.4)]),
+            max_progress_per_chapter: Some(0.25),
+            milestone_spacing: None,
+            sprint_allowance: None,
+            regression_budget: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .summary(&svc, 1, 1, vec![arc.character_arc_id.clone()])
+        .await;
+    let directive = fixture.directive(&svc, &arc, 1, 2, 1).await;
+    let parent = svc
+        .repository()
+        .get_pacing_tracker(&arc.pacing_tracker_id)
+        .await
+        .unwrap();
+    assert_eq!(result.pacing_tracker_id, child_tracker.id);
+    assert_eq!(parent.per_book_budget["1"], 0.25);
+    assert_eq!(directive.current_progress, 0.25);
+}
+
+#[tokio::test]
+async fn review_pacing_overview_reconciles_new_constraints_with_existing_evidence() {
+    let (_tmp, svc) = fresh_service().await;
+    let fixture = PacingFixture::create(&svc).await;
+    let arc = fixture
+        .arc(
+            &svc,
+            "growth",
+            Vec::new(),
+            BTreeMap::from([("1".into(), 0.25)]),
+        )
+        .await;
+    fixture
+        .summary(&svc, 1, 1, vec![arc.character_arc_id.clone()])
+        .await;
+    let before = svc
+        .read_project_resource(&fixture.project_id, "pacing/overview")
+        .await
+        .unwrap();
+    assert_eq!(before[0]["current_progress"], 0.125);
+    svc.set_arc_pacing_constraints(SetArcPacingConstraintsInput {
+        project_id: fixture.project_id.clone(),
+        character_arc_id: arc.character_arc_id.clone(),
+        per_book_budget: BTreeMap::from([("1".into(), 0.2)]),
+        max_progress_per_chapter: Some(0.25),
+        milestone_spacing: None,
+        sprint_allowance: None,
+        regression_budget: None,
+    })
+    .await
+    .unwrap();
+    let directive = fixture.directive(&svc, &arc, 1, 2, 1).await;
+    assert_eq!(directive.current_progress, 0.25);
+    assert_eq!(directive.status, "ahead");
+    let after = svc
+        .read_project_resource(&fixture.project_id, "pacing/overview")
+        .await
+        .unwrap();
+    assert_eq!(after[0]["current_progress"], directive.current_progress);
+    assert_eq!(after[0]["status"], directive.status);
+}
+
+#[tokio::test]
+async fn review_pacing_child_milestone_write_preserves_parent_canon() {
+    let (_tmp, svc) = fresh_service().await;
+    let fixture = PacingFixture::create(&svc).await;
+    let milestone = CharacterArcMilestone {
+        label: "Admit the error".into(),
+        placement: None,
+        description: "Mara speaks up.".into(),
+        unlocks: Vec::new(),
+        reached_at: None,
+    };
+    let arc = fixture
+        .arc(
+            &svc,
+            "growth",
+            vec![milestone.clone()],
+            BTreeMap::from([("1".into(), 0.25)]),
+        )
+        .await;
+    let parent = svc
+        .repository()
+        .get_active_branch(&fixture.project_id)
+        .await
+        .unwrap();
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: fixture.project_id.clone(),
+            name: "Alternate commitment".into(),
+            branch_type: "alternative".into(),
+            description: None,
+            parent_branch_id: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: fixture.project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    let rejected = svc
+        .update_arc_milestone(UpdateArcMilestoneInput {
+            arc_id: arc.character_arc_id.clone(),
+            label: milestone.label.clone(),
+            placement: None,
+            reached_at: Some(placement(1, 1, Some(1))),
+        })
+        .await;
+    let generic = svc
+        .update_entity(UpdateEntityInput {
+            allow_rename: None,
+            entity_type: "character_arc".into(),
+            entity_id: arc.character_arc_id.clone(),
+            changes: serde_json::json!({"milestones": [{
+                "label": milestone.label.clone(),
+                "description": "Replaced by a child edit",
+                "reached_at": placement(1, 1, Some(1)),
+            }]}),
+        })
+        .await;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: fixture.project_id.clone(),
+        branch_id: parent.id,
+    })
+    .await
+    .unwrap();
+    let directive = fixture.directive(&svc, &arc, 1, 2, 1).await;
+    assert_eq!(directive.current_progress, 0.0);
+    assert_eq!(
+        directive.next_milestone.as_deref(),
+        Some(milestone.label.as_str())
+    );
+    assert!(
+        rejected.is_err(),
+        "the inherited milestone is read-only on this branch"
+    );
+    assert!(
+        generic.is_err(),
+        "generic edits have the same ownership rule"
+    );
+}
+
+#[tokio::test]
+async fn review_pacing_checkpoint_uses_only_its_book_through_its_end_chapter() {
+    use spindle_core::models::{CreateSavePointInput, StandaloneCheckpoint};
+
+    let (_tmp, svc) = fresh_service().await;
+    let fixture = PacingFixture::create(&svc).await;
+    let arc = fixture
+        .arc(
+            &svc,
+            "growth",
+            vec![CharacterArcMilestone {
+                label: "Make amends".into(),
+                placement: None,
+                description: "She comes back to repair the damage.".into(),
+                unlocks: Vec::new(),
+                reached_at: Some(placement(1, 2, Some(1))),
+            }],
+            BTreeMap::from([("1".into(), 0.5), ("2".into(), 0.75)]),
+        )
+        .await;
+    let scene = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: fixture.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: "Mara opened the shutters and looked out at the road.".into(),
+            summary: "Mara goes to the gatehouse.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    fixture
+        .summary(&svc, 1, 1, vec![arc.character_arc_id.clone()])
+        .await;
+    fixture
+        .summary(&svc, 2, 1, vec![arc.character_arc_id.clone()])
+        .await;
+    fixture
+        .summary(&svc, 2, 2, vec![arc.character_arc_id.clone()])
+        .await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&fixture.project_id)
+        .await
+        .unwrap();
+    let report = svc
+        .create_standalone_checkpoint(
+            CreateSavePointInput {
+                project_id: fixture.project_id.clone(),
+                name: "Book 1 chapter 1 checkpoint".into(),
+                description: None,
+            },
+            StandaloneCheckpoint {
+                run_id: "pacing-history".into(),
+                branch_id: branch.id,
+                book_number: 1,
+                start_chapter: 1,
+                end_chapter: 1,
+                sampled_scene_ids: Some(vec![scene.scene_id]),
+            },
+        )
+        .await
+        .unwrap()
+        .checkpoint_report
+        .unwrap();
+    assert_eq!(report.pacing_overview[0]["current_progress"], 0.125);
+    assert_eq!(report.pacing_overview[0]["budget_remaining"], 0.375);
+    assert_eq!(report.pacing_overview[0]["next_milestone"], "Make amends");
+}
+
+#[tokio::test]
+async fn review_pacing_overview_projects_the_writer_cursor_without_rewriting_legacy_rows() {
+    use spindle_core::models::{CreateChapterInput, UpdateWriterPositionInput};
+
+    let (_tmp, svc) = fresh_service().await;
+    let fixture = PacingFixture::create(&svc).await;
+    let arc = fixture
+        .arc(
+            &svc,
+            "growth",
+            vec![CharacterArcMilestone {
+                label: "Make amends".into(),
+                placement: None,
+                description: "She repairs the damage.".into(),
+                unlocks: Vec::new(),
+                reached_at: Some(placement(1, 2, Some(2))),
+            }],
+            BTreeMap::from([("1".into(), 0.5), ("2".into(), 0.75)]),
+        )
+        .await;
+    svc.create_chapter(CreateChapterInput {
+        project_id: fixture.project_id.clone(),
+        book_number: Some(1),
+        book_id: None,
+        chapter_number: Some(2),
+        title: None,
+    })
+    .await
+    .unwrap();
+    let scene = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: fixture.project_id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            scene_order: 1,
+            full_text: "Mara stood in the doorway.".into(),
+            summary: "Mara returns.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    fixture
+        .summary(&svc, 1, 1, vec![arc.character_arc_id.clone()])
+        .await;
+    fixture
+        .summary(&svc, 1, 2, vec![arc.character_arc_id.clone()])
+        .await;
+    fixture
+        .summary(&svc, 2, 1, vec![arc.character_arc_id.clone()])
+        .await;
+    fixture
+        .summary(&svc, 2, 2, vec![arc.character_arc_id.clone()])
+        .await;
+    let branch = svc
+        .repository()
+        .get_active_branch(&fixture.project_id)
+        .await
+        .unwrap();
+    svc.repository()
+        .update_pacing_tracker_progress(&arc.pacing_tracker_id, 0.875, -0.5, "ahead")
+        .await
+        .unwrap();
+
+    let latest = svc
+        .read_project_resource(&fixture.project_id, "pacing/overview")
+        .await
+        .unwrap();
+    assert_eq!(latest[0]["current_progress"], 0.25);
+    assert_eq!(latest[0]["budget_remaining"], 0.5);
+    svc.update_writer_position(UpdateWriterPositionInput {
+        project_id: fixture.project_id.clone(),
+        branch_id: branch.id,
+        book_id: None,
+        chapter_id: None,
+        scene_id: Some(scene.scene_id),
+        intent: "drafting".into(),
+        next_focus: None,
+    })
+    .await
+    .unwrap();
+    let writer = svc
+        .read_project_resource(&fixture.project_id, "pacing/overview")
+        .await
+        .unwrap();
+    assert_eq!(writer[0]["current_progress"], 0.125);
+    assert_eq!(writer[0]["budget_remaining"], 0.375);
+    assert_eq!(writer[0]["next_milestone"], "Make amends");
+    let stored = svc
+        .repository()
+        .get_pacing_tracker(&arc.pacing_tracker_id)
+        .await
+        .unwrap();
+    assert_eq!(stored.current_progress, 0.875);
+    assert_eq!(stored.budget_remaining, -0.5);
+}
+
+#[tokio::test]
+async fn review_pacing_constraints_create_a_local_override_when_only_the_parent_has_a_tracker() {
+    let (_tmp, svc) = fresh_service().await;
+    let fixture = PacingFixture::create(&svc).await;
+    let arc = fixture
+        .arc(
+            &svc,
+            "growth",
+            Vec::new(),
+            BTreeMap::from([("1".into(), 0.25)]),
+        )
+        .await;
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: fixture.project_id.clone(),
+            name: "Separate budget".into(),
+            branch_type: "alternative".into(),
+            description: None,
+            parent_branch_id: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: fixture.project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    let input = SetArcPacingConstraintsInput {
+        project_id: fixture.project_id.clone(),
+        character_arc_id: arc.character_arc_id.clone(),
+        per_book_budget: BTreeMap::from([("1".into(), 0.5)]),
+        max_progress_per_chapter: Some(0.25),
+        milestone_spacing: None,
+        sprint_allowance: None,
+        regression_budget: None,
+    };
+    let local = svc.set_arc_pacing_constraints(input.clone()).await.unwrap();
+    let retry = svc.set_arc_pacing_constraints(input).await.unwrap();
+    assert_eq!(local.pacing_tracker_id, retry.pacing_tracker_id);
+    let local = svc
+        .repository()
+        .get_pacing_tracker(&local.pacing_tracker_id)
+        .await
+        .unwrap();
+    assert_eq!(local.branch_id, child.branch_id);
+    fixture
+        .summary(&svc, 1, 1, vec![arc.character_arc_id.clone()])
+        .await;
+    let child_view = fixture.directive(&svc, &arc, 1, 2, 1).await;
+    assert_eq!(child_view.current_progress, 0.25);
+    assert_eq!(child_view.budget_remaining, 0.25);
+    let parent = svc
+        .repository()
+        .get_pacing_tracker(&arc.pacing_tracker_id)
+        .await
+        .unwrap();
+    assert_eq!(parent.per_book_budget["1"], 0.25);
+    assert_eq!(parent.current_progress, 0.0);
+}

@@ -103,19 +103,44 @@ impl SqliteSpindleService {
         &self,
         input: SetArcPacingConstraintsInput,
     ) -> Result<SetArcPacingConstraintsOutput> {
+        let pool = self.repository.pool();
+        let write = || self.set_arc_pacing_constraints_on_active_branch(input);
+        if pool.in_application_transaction() {
+            write().await
+        } else {
+            pool.application_transaction(true, write).await
+        }
+    }
+
+    async fn set_arc_pacing_constraints_on_active_branch(
+        &self,
+        input: SetArcPacingConstraintsInput,
+    ) -> Result<SetArcPacingConstraintsOutput> {
+        let branch_id = self
+            .repository
+            .active_branch_id_public(&input.project_id)
+            .await?;
         let arc = self
             .repository
-            .get_character_arc(&input.character_arc_id)
-            .await?;
-        if arc.project_id != input.project_id {
-            anyhow::bail!("character arc does not belong to the requested project");
-        }
+            .list_character_arcs_by_project_and_branch(&input.project_id, &branch_id)
+            .await?
+            .into_iter()
+            .find(|arc| arc.id == input.character_arc_id && arc.archived_at.is_none())
+            .context("character arc is unavailable on the requested project's active branch")?;
         let tracker = self
             .repository
-            .get_pacing_tracker_by_arc(&input.character_arc_id)
-            .await?;
-        let updated = self
-            .repository
+            .list_pacing_trackers_by_project_and_branch(&input.project_id, &branch_id)
+            .await?
+            .into_iter()
+            .find(|tracker| tracker.character_arc_id == arc.id && tracker.branch_id == branch_id);
+        let tracker = if let Some(tracker) = tracker {
+            tracker
+        } else {
+            self.repository
+                .create_pacing_tracker_on_branch(&branch_id, &input.project_id, &arc.id)
+                .await?
+        };
+        self.repository
             .set_arc_pacing_constraints(
                 &tracker.id,
                 input.per_book_budget,
@@ -125,8 +150,11 @@ impl SqliteSpindleService {
                 input.regression_budget,
             )
             .await?;
+        self.repository
+            .recompute_pacing_for_arc(arc, &branch_id, None)
+            .await?;
         Ok(SetArcPacingConstraintsOutput {
-            pacing_tracker_id: updated.id,
+            pacing_tracker_id: tracker.id,
         })
     }
 

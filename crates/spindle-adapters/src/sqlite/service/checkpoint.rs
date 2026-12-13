@@ -5,7 +5,7 @@ use crate::sqlite::source_bridge::{
 };
 use spindle_core::models::{
     CheckConsistencyInput, CheckpointReportArtifact, ConsistencyScopeInput,
-    CreateSavePointResponse, StandaloneCheckpoint,
+    CreateSavePointResponse, StandaloneCheckpoint, StoryPlacement,
 };
 
 struct InitialCheckpointReport {
@@ -182,6 +182,7 @@ impl SqliteSpindleService {
             book_number,
             start_chapter,
             end_chapter,
+            branch_id,
             sampled_scene_ids,
             ..
         } = scope;
@@ -234,7 +235,16 @@ impl SqliteSpindleService {
                 sampled_scene_ids.join(", ")
             ),
             pacing_overview: self
-                .read_project_resource(project_id, "pacing/overview")
+                .pacing_overview_at(
+                    project_id,
+                    branch_id,
+                    Some(StoryPlacement {
+                        book_number: *book_number,
+                        chapter_number: *end_chapter,
+                        scene_order: None,
+                        note: None,
+                    }),
+                )
                 .await?,
             chapter_summaries: self
                 .read_project_resource(project_id, "chapter-summaries")

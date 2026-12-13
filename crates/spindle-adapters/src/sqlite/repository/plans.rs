@@ -731,9 +731,10 @@ impl Repository {
     pub(crate) async fn recompute_pacing_for_arc(
         &self,
         arc: CharacterArc,
+        branch_id: &str,
         previous_reached_book: Option<i32>,
     ) -> Result<()> {
-        let id = arc.id.clone();
+        let branch_id = branch_id.to_owned();
         self.inner
             .pool
             .write(move |conn| {
@@ -743,7 +744,7 @@ impl Repository {
                             "SELECT {PACING_TRACKER_COLUMNS} FROM pacing_tracker
                              WHERE character_arc_id = ?1 AND project_id = ?2 AND branch_id = ?3"
                         ),
-                        rusqlite::params![id, &arc.project_id, &arc.branch_id],
+                        rusqlite::params![&arc.id, &arc.project_id, &branch_id],
                         |row| PacingTracker::try_from(row),
                     )
                     .optional_inner()?
@@ -751,7 +752,7 @@ impl Repository {
                     return Ok(());
                 };
                 let lineage =
-                    resolve_branch_lineage_in_conn(conn, Some(&arc.project_id), &arc.branch_id)?;
+                    resolve_branch_lineage_in_conn(conn, Some(&arc.project_id), &branch_id)?;
                 let advances =
                     chapter_arc_advances_in_conn(conn, &arc.project_id, &lineage, None, None)?;
                 let chapters = evidenced_arc_chapters(&arc, &advances, |_, _| true, |_| true);
@@ -798,6 +799,80 @@ impl Repository {
                 )
             })
             .await
+    }
+
+    /// Rebuild the public overview from the branch's effective inputs. An
+    /// explicit position limits the timeline. Without one, all rows describe
+    /// the latest book with arc evidence, defaulting to book one.
+    pub(crate) async fn project_pacing_overview(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        through: Option<StoryPlacement>,
+    ) -> Result<Vec<PacingTracker>> {
+        let arcs = self
+            .list_character_arcs_by_project_and_branch(project_id, branch_id)
+            .await?
+            .into_iter()
+            .filter(|arc| arc.archived_at.is_none())
+            .map(|arc| (arc.id.clone(), arc))
+            .collect::<BTreeMap<_, _>>();
+        let trackers = self
+            .list_pacing_trackers_by_project_and_branch(project_id, branch_id)
+            .await?;
+        let advances = self
+            .chapter_arc_advances(
+                project_id,
+                branch_id,
+                through.as_ref().map(|scope| scope.book_number),
+                through.as_ref().and_then(|scope| {
+                    if scope.scene_order.is_some() {
+                        Some(scope.chapter_number)
+                    } else {
+                        scope.chapter_number.checked_add(1)
+                    }
+                }),
+            )
+            .await?;
+        let book_number = through.as_ref().map_or_else(
+            || {
+                arcs.values()
+                    .filter_map(|arc| {
+                        evidenced_arc_chapters(arc, &advances, |_, _| true, |_| true)
+                            .last()
+                            .map(|&(book, _)| book)
+                    })
+                    .max()
+                    .unwrap_or(1)
+            },
+            |scope| scope.book_number,
+        );
+        let reached_in_scope = |placement: &StoredStoryPlacement| {
+            if placement.book_number != book_number {
+                return placement.book_number < book_number;
+            }
+            through.as_ref().is_none_or(|scope| {
+                (
+                    placement.chapter_number,
+                    placement.scene_order.unwrap_or(i32::MAX),
+                ) <= (scope.chapter_number, scope.scene_order.unwrap_or(i32::MAX))
+            })
+        };
+        Ok(trackers
+            .iter()
+            .filter_map(|tracker| {
+                let arc = arcs.get(&tracker.character_arc_id)?;
+                let chapters = evidenced_arc_chapters(
+                    arc,
+                    &advances,
+                    |book, _| book == book_number,
+                    |placement| placement.book_number == book_number && reached_in_scope(placement),
+                );
+                let mut projected = evidenced_pacing_tracker(tracker, book_number, chapters.len());
+                projected.next_milestone = next_pending_arc_milestone(arc, reached_in_scope);
+                Some(projected)
+            })
+            .collect())
     }
 
     pub async fn list_pacing_trackers_by_project_and_branch(
