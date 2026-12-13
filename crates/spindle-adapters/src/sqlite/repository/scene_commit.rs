@@ -562,14 +562,12 @@ impl CanonTransaction<'_> {
         arc_advances: &[String],
         promise_events: &[String],
     ) -> Result<String> {
-        use crate::format::{build_book_synopsis, build_open_threads, story_index};
         let key_events_json = serde_json::to_string(key_events)?;
         let character_changes_json = serde_json::to_string(character_changes)?;
         let relationship_shifts_json = serde_json::to_string(relationship_shifts)?;
         let arc_advances_json = serde_json::to_string(arc_advances)?;
         let promise_events_json = serde_json::to_string(promise_events)?;
         let id = mint_id("chapter_summary");
-        let digest_id = mint_id("book_digest");
         let now = timestamp_to_micros(chrono::Utc::now());
         let review_source = super::authoring_recovery::chapter_review_source(
             self.raw_tx(),
@@ -605,76 +603,12 @@ impl CanonTransaction<'_> {
             ],
         )?;
 
-        const BOOK_DIGEST_CHAR_CAP: usize = 6000;
-        let mut parts: Vec<(i32, String)> = Vec::new();
-        {
-            let mut stmt = self.raw_tx().prepare(
-                "SELECT chapter_number, summary FROM chapter_summary \
-                 WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 \
-                 ORDER BY chapter_number",
-            )?;
-            let mut rows = stmt.query(rusqlite::params![project_id, branch_id, book_number])?;
-            while let Some(row) = rows.next()? {
-                parts.push((row.get::<_, i64>(0)? as i32, row.get(1)?));
-            }
-        }
-        let last_chapter_covered = parts.iter().map(|(chapter, _)| *chapter).max().unwrap_or(0);
-        let (synopsis, truncated) = build_book_synopsis(&parts, BOOK_DIGEST_CHAR_CAP);
-        let token_estimate = (synopsis.len() / 4) as i64;
-        let promises = {
-            let mut stmt = self.raw_tx().prepare(&format!(
-                "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise \
-                 WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-            ))?;
-            stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
-                NarrativePromise::try_from(r)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let conflicts = {
-            let mut stmt = self.raw_tx().prepare(&format!(
-                "SELECT {CONFLICT_COLUMNS} FROM conflict \
-                 WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-            ))?;
-            stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
-                Conflict::try_from(r)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let plot_lines = {
-            let mut stmt = self.raw_tx().prepare(&format!(
-                "SELECT {PLOT_LINE_COLUMNS} FROM plot_line \
-                 WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-            ))?;
-            stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
-                PlotLine::try_from(r)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let current_index = story_index(book_number, last_chapter_covered, 0);
-        let open_threads = build_open_threads(&promises, &conflicts, &plot_lines, current_index);
-        let open_threads_json = serde_json::to_string(&open_threads)?;
-        self.raw_tx().execute(
-            "INSERT INTO book_digest (id, project_id, branch_id, book_number, synopsis, \
-             open_threads, last_chapter_covered, token_estimate, truncated, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
-             ON CONFLICT(project_id, branch_id, book_number) DO UPDATE SET \
-               synopsis = excluded.synopsis, open_threads = excluded.open_threads, \
-               last_chapter_covered = excluded.last_chapter_covered, \
-               token_estimate = excluded.token_estimate, truncated = excluded.truncated, \
-               updated_at = excluded.updated_at",
-            rusqlite::params![
-                &digest_id,
-                project_id,
-                branch_id,
-                book_number,
-                &synopsis,
-                &open_threads_json,
-                last_chapter_covered,
-                token_estimate,
-                truncated as i32,
-                now,
-            ],
+        super::plans::refresh_book_digest_in_conn(
+            self.raw_tx(),
+            project_id,
+            branch_id,
+            book_number,
+            now,
         )?;
         super::plans::recompute_pacing_for_book_in_conn(
             self.raw_tx(),

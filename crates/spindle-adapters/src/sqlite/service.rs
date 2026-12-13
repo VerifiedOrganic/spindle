@@ -807,14 +807,18 @@ fn decode_v2_branch_snapshot(
         && let Some(first) = summaries.first()
     {
         let has_source = first.contains_key("reviewed_prose_digest");
+        let has_shadow = first.contains_key("suppresses_inherited");
         for summary in summaries {
             anyhow::ensure!(
-                summary.contains_key("reviewed_prose_digest") == has_source,
-                "chapter summary snapshot rows use mixed source column sets"
+                summary.contains_key("reviewed_prose_digest") == has_source
+                    && summary.contains_key("suppresses_inherited") == has_shadow
+                    && (!has_shadow || has_source),
+                "chapter summary snapshot rows use incomplete or mixed review column sets"
             );
-            if !has_source {
-                summary.insert("reviewed_prose_digest".into(), Value::Null);
-            }
+            summary
+                .entry("reviewed_prose_digest")
+                .or_insert(Value::Null);
+            summary.entry("suppresses_inherited").or_insert(Value::Null);
         }
     }
     Ok(snapshot)

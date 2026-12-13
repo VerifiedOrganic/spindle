@@ -1446,7 +1446,7 @@ impl<'a> TryFrom<&Row<'a>> for ChapterPlan {
 }
 
 pub const CHAPTER_SUMMARY_COLUMNS: &str = "id, project_id, branch_id, book_number, chapter_number, summary, key_events, \
-     character_changes, relationship_shifts, arc_advances, promise_events, created_at, updated_at";
+     character_changes, relationship_shifts, arc_advances, promise_events, created_at, updated_at, suppresses_inherited";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChapterSummary {

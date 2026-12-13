@@ -1145,7 +1145,6 @@ impl Repository {
         let generated_for_branch = input.generated_for_branch.clone();
         let promise_events_json = serde_json::to_string(&input.promise_events)?;
         let id = mint_id("chapter_summary");
-        let digest_id = mint_id("book_digest");
         let now = timestamp_to_micros(chrono::Utc::now());
 
         self.inner
@@ -1208,94 +1207,7 @@ impl Repository {
                         ],
                     )?;
 
-                    // Atomically re-derive this book's "story so far" digest from
-                    // all of its chapter summaries (idempotent; deterministic —
-                    // a model compaction pass can replace the cap later).
-                    const BOOK_DIGEST_CHAR_CAP: usize = 6000;
-                    let mut parts: Vec<(i32, String)> = Vec::new();
-                    {
-                        let mut stmt = tx.prepare(
-                            "SELECT chapter_number, summary FROM chapter_summary \
-                             WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 \
-                             ORDER BY chapter_number",
-                        )?;
-                        let mut rows = stmt
-                            .query(rusqlite::params![&project_id, &branch_id, book_number])?;
-                        while let Some(row) = rows.next()? {
-                            let chapter: i64 = row.get(0)?;
-                            let chapter_summary: String = row.get(1)?;
-                            parts.push((chapter as i32, chapter_summary));
-                        }
-                    }
-                    let last_chapter_covered =
-                        parts.iter().map(|(chapter, _)| *chapter).max().unwrap_or(0);
-                    let (synopsis, truncated) =
-                        crate::format::build_book_synopsis(&parts, BOOK_DIGEST_CHAR_CAP);
-                    let token_estimate = (synopsis.len() / 4) as i64;
-
-                    // Derive the still-open narrative threads (promises, conflicts,
-                    // plot lines) so distant thread state survives into later-book
-                    // drafting via [STORY SO FAR]. Deterministic ordering lives in
-                    // `build_open_threads`.
-                    let promises = {
-                        let mut stmt = tx.prepare(&format!(
-                            "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise \
-                             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-                        ))?;
-                        stmt.query_map(rusqlite::params![&project_id, &branch_id], |r| {
-                            NarrativePromise::try_from(r)
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    let conflicts = {
-                        let mut stmt = tx.prepare(&format!(
-                            "SELECT {CONFLICT_COLUMNS} FROM conflict \
-                             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-                        ))?;
-                        stmt.query_map(rusqlite::params![&project_id, &branch_id], |r| {
-                            Conflict::try_from(r)
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    let plot_lines = {
-                        let mut stmt = tx.prepare(&format!(
-                            "SELECT {PLOT_LINE_COLUMNS} FROM plot_line \
-                             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-                        ))?;
-                        stmt.query_map(rusqlite::params![&project_id, &branch_id], |r| {
-                            PlotLine::try_from(r)
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    let current_index =
-                        crate::format::story_index(book_number, last_chapter_covered, 0);
-                    let open_threads = crate::format::build_open_threads(
-                        &promises,
-                        &conflicts,
-                        &plot_lines,
-                        current_index,
-                    );
-                    let open_threads_json = serde_json::to_string(&open_threads)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-
-                    tx.execute(
-                        "INSERT INTO book_digest (id, project_id, branch_id, book_number, synopsis, \
-                         open_threads, last_chapter_covered, token_estimate, truncated, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
-                         ON CONFLICT(project_id, branch_id, book_number) DO UPDATE SET \
-                           synopsis = excluded.synopsis, \
-                           open_threads = excluded.open_threads, \
-                           last_chapter_covered = excluded.last_chapter_covered, \
-                           token_estimate = excluded.token_estimate, \
-                           truncated = excluded.truncated, \
-                           updated_at = excluded.updated_at",
-                        rusqlite::params![
-                            &digest_id, &project_id, &branch_id, book_number, &synopsis,
-                            &open_threads_json, last_chapter_covered, token_estimate,
-                            truncated as i32, now,
-                        ],
-                    )?;
-
+                    refresh_book_digest_in_conn(&tx, &project_id, &branch_id, book_number, now)?;
                     recompute_pacing_for_book_in_conn(&tx, &project_id, &branch_id, book_number)?;
                     // Return the receipt for this write even if another summary
                     // immediately supersedes it on a different connection.
@@ -1600,17 +1512,31 @@ impl Repository {
         project_id: &str,
         branch_id: &str,
     ) -> Result<Vec<ChapterSummary>> {
-        let mut summaries = list_branch_scoped(
+        // Filter after resolving the nearest slot. A shadow is deliberately
+        // absent from the result but still blocks every older chapter.
+        let rows = list_branch_scoped(
             &self.inner.pool,
             CHAPTER_SUMMARY_COLUMNS,
             "chapter_summary",
             "book_number, chapter_number",
             project_id,
             branch_id,
-            |r| ChapterSummary::try_from(r),
-            |s| (s.book_number, s.chapter_number),
+            |r| {
+                Ok((
+                    (
+                        r.get::<_, i32>("book_number")?,
+                        r.get::<_, i32>("chapter_number")?,
+                    ),
+                    visible_summary(r)?,
+                ))
+            },
+            |(slot, _)| *slot,
         )
         .await?;
+        let mut summaries: Vec<_> = rows
+            .into_iter()
+            .filter_map(|(_, summary)| summary)
+            .collect();
         summaries.sort_by_key(|s| (s.book_number, s.chapter_number));
         Ok(summaries)
     }
@@ -2011,7 +1937,7 @@ impl Repository {
             .read(move |conn| {
                 let sql = format!(
                     "SELECT {CHAPTER_SUMMARY_COLUMNS} FROM chapter_summary \
-                     WHERE project_id = ?1 \
+                     WHERE project_id = ?1 AND suppresses_inherited IS NULL \
                      ORDER BY branch_id, book_number, chapter_number"
                 );
                 let mut stmt = conn.prepare_cached(&sql)?;
@@ -2022,6 +1948,114 @@ impl Repository {
             })
             .await
     }
+}
+
+pub(super) fn refresh_book_digest_in_conn(
+    tx: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    book_number: i32,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let digest_id = mint_id("book_digest");
+    // Atomically re-derive this book's "story so far" digest from
+    // all of its chapter summaries (idempotent; deterministic —
+    // a model compaction pass can replace the cap later).
+    const BOOK_DIGEST_CHAR_CAP: usize = 6000;
+    let mut parts: Vec<(i32, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT chapter_number, summary FROM chapter_summary \
+             WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND suppresses_inherited IS NULL \
+             ORDER BY chapter_number",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![project_id, branch_id, book_number])?;
+        while let Some(row) = rows.next()? {
+            let chapter: i64 = row.get(0)?;
+            let chapter_summary: String = row.get(1)?;
+            parts.push((chapter as i32, chapter_summary));
+        }
+    }
+    let last_chapter_covered = parts.iter().map(|(chapter, _)| *chapter).max().unwrap_or(0);
+    let (synopsis, truncated) = crate::format::build_book_synopsis(&parts, BOOK_DIGEST_CHAR_CAP);
+    let token_estimate = (synopsis.len() / 4) as i64;
+
+    // Derive the still-open narrative threads (promises, conflicts,
+    // plot lines) so distant thread state survives into later-book
+    // drafting via [STORY SO FAR]. Deterministic ordering lives in
+    // `build_open_threads`.
+    let promises = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise \
+             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
+        ))?;
+        stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
+            NarrativePromise::try_from(r)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let conflicts = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {CONFLICT_COLUMNS} FROM conflict \
+             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
+        ))?;
+        stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
+            Conflict::try_from(r)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let plot_lines = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {PLOT_LINE_COLUMNS} FROM plot_line \
+             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
+        ))?;
+        stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
+            PlotLine::try_from(r)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let current_index = crate::format::story_index(book_number, last_chapter_covered, 0);
+    let open_threads =
+        crate::format::build_open_threads(&promises, &conflicts, &plot_lines, current_index);
+    let open_threads_json = serde_json::to_string(&open_threads)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+
+    tx.execute(
+        "INSERT INTO book_digest (id, project_id, branch_id, book_number, synopsis, \
+         open_threads, last_chapter_covered, token_estimate, truncated, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
+         ON CONFLICT(project_id, branch_id, book_number) DO UPDATE SET \
+           synopsis = excluded.synopsis, \
+           open_threads = excluded.open_threads, \
+           last_chapter_covered = excluded.last_chapter_covered, \
+           token_estimate = excluded.token_estimate, \
+           truncated = excluded.truncated, \
+           updated_at = excluded.updated_at",
+        rusqlite::params![
+            &digest_id,
+            project_id,
+            branch_id,
+            book_number,
+            &synopsis,
+            &open_threads_json,
+            last_chapter_covered,
+            token_estimate,
+            truncated as i32,
+            now,
+        ],
+    )?;
+
+    Ok(())
+}
+
+fn visible_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<ChapterSummary>> {
+    if row
+        .get::<_, Option<bool>>("suppresses_inherited")?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    ChapterSummary::try_from(row).map(Some)
 }
 
 /// Resolve the effective row using the caller's transaction or read snapshot.
@@ -2043,11 +2077,11 @@ fn chapter_summary_in_conn(
         if let Some(summary) = stmt
             .query_row(
                 rusqlite::params![project_id, candidate_branch_id, book_number, chapter_number],
-                |r| ChapterSummary::try_from(r),
+                visible_summary,
             )
             .optional_inner()?
         {
-            return Ok(Some(summary));
+            return Ok(summary);
         }
     }
     Ok(None)

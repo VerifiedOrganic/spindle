@@ -601,18 +601,17 @@ fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_,
                 }
                 return (table.as_str(), Cow::Owned(annotations));
             }
-            if table == "chapter_summary"
-                && rows
-                    .iter()
-                    .any(|row| row.get("reviewed_prose_digest") == Some(&Value::Null))
-            {
-                let mut summaries = rows.clone();
-                for summary in &mut summaries {
-                    if summary.get("reviewed_prose_digest") == Some(&Value::Null) {
-                        summary.remove("reviewed_prose_digest");
+            if table == "chapter_summary" {
+                const REVIEW: [&str; 2] = ["reviewed_prose_digest", "suppresses_inherited"];
+                let mut normalized = Cow::Borrowed(rows.as_slice());
+                for (index, row) in rows.iter().enumerate() {
+                    for column in REVIEW {
+                        if row.get(column) == Some(&Value::Null) {
+                            normalized.to_mut()[index].remove(column);
+                        }
                     }
                 }
-                return (table.as_str(), Cow::Owned(summaries));
+                return (table.as_str(), normalized);
             }
             let digest_rows = if table == "chapter_outline"
                 && rows.iter().any(|row| {
@@ -1200,6 +1199,7 @@ impl BranchRestoreTransaction<'_> {
                 && snapshot.rows_by_table.contains_key(table.name)
             {
                 row.entry("reviewed_prose_digest").or_insert(Value::Null);
+                row.entry("suppresses_inherited").or_insert(Value::Null);
             }
             validate_snapshot_ownership(
                 self.conn,

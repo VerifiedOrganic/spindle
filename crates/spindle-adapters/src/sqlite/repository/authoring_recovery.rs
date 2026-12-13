@@ -409,6 +409,7 @@ impl AuthoringDraftWrite {
         let removed = tx.query_row(
             &format!("DELETE FROM chapter_summary
                 WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4
+                  AND suppresses_inherited IS NULL
                 RETURNING {CHAPTER_SUMMARY_COLUMNS}"),
             rusqlite::params![
                 self.target.project_id, self.target.branch_id, self.target.book_number, self.target.chapter_number,
@@ -418,6 +419,32 @@ impl AuthoringDraftWrite {
         let Some(summary) = removed else {
             return Ok(Vec::new());
         };
+        // Keep the local chapter's precedence after discarding its stale
+        // contents. A fresh ID prevents mistaking the shadow for a receipt.
+        let now = timestamp_to_micros(chrono::Utc::now());
+        tx.execute(
+            "INSERT INTO chapter_summary (
+                 id, project_id, branch_id, book_number, chapter_number, summary,
+                 key_events, character_changes, relationship_shifts, arc_advances,
+                 promise_events, created_at, updated_at, suppresses_inherited)
+             SELECT ?1, ?2, ?3, ?4, ?5, '', '[]', '[]', '[]', '[]', '[]', ?6, ?6, 1
+             FROM bible_branch WHERE id = ?3 AND parent_branch_id IS NOT NULL",
+            rusqlite::params![
+                mint_id("chapter_summary"),
+                self.target.project_id,
+                self.target.branch_id,
+                self.target.book_number,
+                self.target.chapter_number,
+                now,
+            ],
+        )?;
+        super::plans::refresh_book_digest_in_conn(
+            tx,
+            &self.target.project_id,
+            &self.target.branch_id,
+            self.target.book_number,
+            now,
+        )?;
         super::plans::recompute_pacing_for_book_in_conn(
             tx,
             &self.target.project_id,

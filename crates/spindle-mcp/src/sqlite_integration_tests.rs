@@ -22853,3 +22853,218 @@ async fn host_review_recovery_interrupted_ordinary_host_publication_keeps_the_la
     );
     verify_shutdown(fx).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_host_rewrite_masks_parent_after_a_deliberately_empty_local_review() {
+    use spindle_core::models::{CreateCharacterArcInput, SetArcPacingConstraintsInput};
+
+    let mut fx = mining_run_fixture("", Some("disabled")).await;
+    let character = fx.svc.create_character(serde_json::from_value(serde_json::json!({
+        "project_id": fx.project_id, "name":"Dena", "role":"supporting", "summary":"A sentry."
+    })).unwrap()).await.unwrap();
+    let arc = fx
+        .svc
+        .create_character_arc(CreateCharacterArcInput {
+            project_id: fx.project_id.clone(),
+            character_id: character.character_id,
+            arc_type: "growth".into(),
+            starting_state: "Afraid".into(),
+            ending_state: "Steady".into(),
+            milestones: Vec::new(),
+            thematic_purpose: "Change".into(),
+            connected_theme_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let id = arc.character_arc_id.as_str();
+    let parent = fx
+        .svc
+        .repository()
+        .get_active_branch(&fx.project_id)
+        .await
+        .unwrap();
+    let (_, _, plan_scenes, _) = fx
+        .svc
+        .repository()
+        .get_authoring_run(&fx.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let character_id = fx
+        .svc
+        .repository()
+        .list_characters_by_project(&fx.project_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|character| character.name == "Dena")
+        .unwrap()
+        .id;
+    let parent_review = host_review_recovery_summary(&fx, "Dena accepted the watch.", &[id]).await;
+    let child = fx
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: fx.project_id.clone(),
+            name: "Other crossing".into(),
+            branch_type: "feature".into(),
+            description: None,
+            parent_branch_id: Some(parent.id.clone()),
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    fx.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: fx.project_id.clone(),
+            branch_id: child.clone(),
+        })
+        .await
+        .unwrap();
+    fx.svc
+        .plan_chapter(PlanChapterInput {
+            project_id: fx.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            pov_character_id: Some(character_id.clone()),
+            synopsis: "Dena stays home.".into(),
+            target_theme_ids: Vec::new(),
+            target_conflict_ids: Vec::new(),
+            target_plot_line_ids: Vec::new(),
+            scenes: vec![PlanChapterSceneInput {
+                scene_order: 1,
+                summary: "Dena stays home.".into(),
+                beat_structure: Vec::new(),
+                character_ids: vec![character_id],
+                location_id: Some(plan_scenes[0].location_id.clone()),
+                content_rating: Some(ContentRating::General),
+                purpose: "establishing".into(),
+                research_required: Some(false),
+                ..Default::default()
+            }],
+        })
+        .await
+        .unwrap();
+    let tracker_id = fx
+        .svc
+        .set_arc_pacing_constraints(SetArcPacingConstraintsInput {
+            project_id: fx.project_id.clone(),
+            character_arc_id: id.to_owned(),
+            per_book_budget: BTreeMap::from([("1".into(), 0.25)]),
+            max_progress_per_chapter: Some(0.125),
+            milestone_spacing: None,
+            sprint_allowance: None,
+            regression_budget: None,
+        })
+        .await
+        .unwrap()
+        .pacing_tracker_id;
+    let seed = serde_json::json!({"project_id": fx.project_id, "book_number": 1,
+        "start_chapter": 1, "end_chapter": 1, "checkpoint_interval": 1});
+    let started = fx
+        .router
+        .call_tool("authoring_start_run", seed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(started.is_error, Some(false), "{started:?}");
+    fx.run_id = started.structured_content.unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let handoff = execute_next(&fx).await;
+    assert!(
+        handoff["message"]
+            .as_str()
+            .unwrap()
+            .contains("Host draft required"),
+        "{handoff}"
+    );
+    host_review_recovery_summary(&fx, "Dena stayed home.", &[]).await;
+    let repo = fx.svc.repository();
+    assert_eq!(
+        repo.get_pacing_tracker(&tracker_id)
+            .await
+            .unwrap()
+            .current_progress,
+        0.0
+    );
+    let mut input = host_run_target_save(&fx);
+    input.full_text = "Dena never approached the gate.".into();
+    let saved = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seam(input, || async {})
+        .await
+        .unwrap();
+    let repo = fx.svc.repository();
+    let parent_after = repo
+        .get_chapter_summary(&fx.project_id, &parent.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let after = repo
+        .get_chapter_summary(&fx.project_id, &child, 1, 1)
+        .await
+        .unwrap();
+    let listed = repo
+        .list_chapter_summaries_by_project_and_branch(&fx.project_id, &child)
+        .await
+        .unwrap();
+    let digests = repo
+        .list_book_digests_by_project_and_branch(&fx.project_id, &child)
+        .await
+        .unwrap();
+    let all = repo
+        .list_all_chapter_summaries(&fx.project_id)
+        .await
+        .unwrap();
+    let progress = repo
+        .get_pacing_tracker(&tracker_id)
+        .await
+        .unwrap()
+        .current_progress;
+    for expected in ["commit scene changes", "annotate beats", "save summary"] {
+        let outcome = execute_next(&fx).await;
+        assert!(
+            outcome["executed_action"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{outcome:?}"
+        );
+    }
+    let generated = repo
+        .get_chapter_summary(&fx.project_id, &child, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(generated.branch_id, child);
+    let regenerated_progress = repo
+        .get_pacing_tracker(&tracker_id)
+        .await
+        .unwrap()
+        .current_progress;
+    let warnings = saved.save_output.pacing_warnings;
+    shutdown(fx).await;
+    // The fixture contributes an advisory note. Only an actual arc
+    // identifier would claim confirmed progress.
+    assert_eq!(generated.arc_advances, ["Scene 1: No new facts."]);
+    assert_eq!(regenerated_progress, 0.0);
+    assert!(
+        digests
+            .iter()
+            .all(|d| d.last_chapter_covered == 0 && d.synopsis.is_empty()),
+        "stale digest {digests:?}"
+    );
+    assert_eq!(parent_after.id, parent_review);
+    assert_eq!(
+        progress, 0.0,
+        "child saw {after:?}; generated {generated:?}; warnings {warnings:?}"
+    );
+    assert!(after.is_none(), "stale review {after:?}");
+    assert!(listed.is_empty(), "stale list {listed:?}");
+    assert_eq!(
+        all.iter().map(|s| &s.id).collect::<Vec<_>>(),
+        [&parent_review]
+    );
+    assert_ne!(generated.summary, "Dena accepted the watch.");
+    assert!(!warnings.iter().any(|s| s.contains(id)));
+}
