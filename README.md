@@ -486,14 +486,18 @@ HTTP mode refuses non-loopback binds unless you opt in, and checks browser
 
 ## Build and verify
 
-From a checkout with a stable Rust toolchain, Python 3, and Node.js:
+From the repository root on Linux or macOS, use Bash, Git, stable Rust with
+`rustfmt` and `clippy`, and Python 3.10 or later. Bundled SQLite needs a native
+C compiler and linker, available through GCC and binutils on Linux and through
+the Xcode Command Line Tools on macOS. The profile probe uses the release
+server built here.
 
 ```bash
-cargo build --release -p spindle-mcp -p spindle-harness
+cargo build --locked --release -p spindle-mcp -p spindle-harness
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace -- --skip authoring_supervisor_integration_flow
-python3 tools/profile_snapshot_probe.py
+RUST_MIN_STACK=4194304 cargo test --locked --workspace
+python3 tools/profile_snapshot_probe.py --binary target/release/spindle-mcp
+cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 Spindle is a five-crate Rust workspace (`spindle-core`, `spindle-adapters`,
