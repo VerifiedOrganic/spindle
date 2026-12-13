@@ -257,6 +257,13 @@ with a compatible chat completions endpoint works too. If there is no
 `reader_sim` route, Spindle tries `review` under the same rules. A selected
 but ineligible reader route skips the read.
 
+Treat `reader_contract.promise` as public-facing copy. The reader receives
+that pitch, selected reading questions, the available chapter text and
+reading context such as prior notes and gaps. Its questions can reflect
+genre and project type. Keep spoilers out of the pitch and any custom
+reader prompt. Spindle keeps the author's `style_notes` and `boundaries`
+out of the reader request.
+
 The reader receives text in a single request. Built-in placeholder agents,
 CLI and Grok CLI sessions cannot provide this reading. Leave `extra_body`
 empty or restrict it to supported sampling and response format settings

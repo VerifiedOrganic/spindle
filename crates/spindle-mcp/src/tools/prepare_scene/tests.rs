@@ -291,6 +291,17 @@ async fn prepare_scene_single_call_assembles_ordinary_scene_without_mutating_cur
     assert!(prepared.novel.style_directive.is_none());
     assert!(prepared.novel.world_rules.is_empty());
 
+    // The stock writer sees this deduplicated preparation too.
+    let guidance = spindle_adapters::get_skill("scene-writer")
+        .unwrap()
+        .markdown;
+    for field in ["style_directive", "hard_constraints"] {
+        assert!(guidance.contains(&format!("`{field}`")), "missing {field}");
+    }
+    for stale in ["novel.style_directive", "novel.world_rules"] {
+        assert!(!guidance.contains(stale), "stale instruction for {stale}");
+    }
+
     // Draft intent omits existing_prose so fresh drafting is not primed with old prose.
     let draft_val = invoke_json(
         &router,

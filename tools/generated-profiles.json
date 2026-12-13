@@ -285,7 +285,7 @@
     ]
   },
   {
-    "description": "Editorial review, export, and bible lookup.",
+    "description": "Whole-book review, scene editing, export, and bible lookup.",
     "name": "release",
     "tools": [
       "check_consistency",

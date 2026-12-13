@@ -101,14 +101,28 @@ with the plan.
 
 On the workflow-authoring or full profile, `read_episode` follows the same
 branch selection as the map and editorial queue. Pass the returned branch
-explicitly when switching profiles or starting another session.
+explicitly when switching profiles or starting another session. Write
+`reader_contract.promise` as a spoiler-free pitch. The reader can see it.
+Put private craft directions and boundaries in their own fields. Spindle
+selects reading questions using the pitch, genre and project type.
 
 Configure a [text-only HTTP reader](spindle-agent-config.md#reader-simulation)
 with clearance for the material. An ineligible route can leave a reading
 skipped. Check the reported status, unread chapters and gaps before using a
-reaction. Older feedback stays available as history. Reread in order to
-establish current coverage. A `model_read` records model feedback for the
-reviewed text. It tells you nothing about a human reader's preference.
+reaction. A `model_read` records model feedback for the reviewed text.
+It tells you nothing about a human reader's preference.
+
+Check the stated choice alongside engagement. A reader can stay attentive
+and still decide to stop. When available, Series shows the choice and
+reason. In a supervised run, the checkpoint report records `decision` and
+`decision_reason` in each affected chapter under `reader_sim.chapters`.
+The compact `authoring_status` summary keeps the choice and omits the
+reason. These reactions are advisory. A stop does not pause the run.
+
+Keep the original feedback you want to compare. A fresh reading replaces
+the cached result and can invalidate later chapters. Saved checkpoint
+reports and editorial decisions keep their history. Reread in order from
+the first changed or missing chapter.
 
 ## Choose an edit
 
@@ -130,6 +144,17 @@ reread. An example from an imagined ferry story might read like this.
 
 An editor can recommend keeping a passage intact. A recommendation stays open
 until the author chooses an experiment and authorizes the revision.
+
+**For a human reading**, keep the exact quote, scene, version and reaction
+with the author's requested change and what must survive the edit. Check
+the quote against the current scene. With the author's approval, you can
+log the handoff using `record_note` with `project_id`, `branch_id` and
+`note`. Carry the brief into the revision yourself. The note records
+session activity. Proceed to step 3 for a standalone edit, then give the
+revised passage to a fresh reader. No simulated reading or queue item is
+required.
+
+**For a simulated reading**, start with step 1.
 
 1. **Select the passage.** On the workflow-authoring or full profile, use
    `read_episode` in chapter order for a simulated reread. Inspect

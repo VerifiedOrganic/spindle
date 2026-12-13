@@ -24,15 +24,15 @@ require, without opening a project database. Unset, Spindle starts
 | `workflow-write` | Scene-writer core + craft/packet/research refs + setup (incl. voice anchors) | 48 | 65,990 | 16,498 | 140,893 | 35,224 |
 | `workflow-authoring` | Scene-writer (all refs) + authoring-supervisor + setup | 80 | 100,145 | 25,037 | 226,776 | 56,694 |
 | `workflow-import` | Manuscript importer and source sync | 21 | 14,817 | 3,705 | 33,748 | 8,437 |
-| `revision` | Branch/revision/history workflow | 35 | 25,164 | 6,291 | 79,616 | 19,904 |
+| `revision` | Branch/revision/history workflow | 35 | 25,164 | 6,291 | 80,265 | 20,067 |
 | `worldbuilding` | Worldbuilder + character creator | 52 | 53,862 | 13,466 | 99,884 | 24,971 |
 | `planning` | Plot architect | 40 | 34,691 | 8,673 | 78,739 | 19,685 |
 | `new-book` | New-book entry: planning sessions, human gates and handoff | 15 | 21,798 | 5,450 | 28,618 | 7,155 |
 | `research` | Researcher | 16 | 7,514 | 1,879 | 20,471 | 5,118 |
 | `style` | Editor core + style reference (incl. voice anchors) | 44 | 37,883 | 9,471 | 109,663 | 27,416 |
-| `release` | Editorial review, export, and bible lookup | 65 | 50,361 | 12,591 | 120,673 | 30,169 |
+| `release` | Whole-book review, scene editing, export, and bible lookup | 65 | 50,361 | 12,591 | 120,673 | 30,169 |
 | `setup` | New-book setup reference | 10 | 4,092 | 1,023 | 9,476 | 2,369 |
-| `full` | Every model-facing skill and reference unit | 180 | 186,902 | 46,726 | 419,990 | 104,998 |
+| `full` | Every model-facing skill and reference unit | 180 | 186,902 | 46,726 | 420,639 | 105,160 |
 
 Input bytes measure each tool's name, description, and input schema as
 compact JSON; full bytes measure the whole tool entry, output schema

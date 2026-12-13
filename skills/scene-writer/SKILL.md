@@ -16,9 +16,9 @@ With a scene manifest, follow the host’s output instructions and the craft gui
 
 Read `novel.recent_chapter_prose`, `voice_samples` and character profiles. Match cadence and distance without copying. Project style and the author’s direction outrank generic advice.
 
-- **Project Style Requirements (`novel.style_directive`)**: Obey `reader_contract.promise`, `style_notes`, `boundaries`, `[STYLE DIRECTIVE]` world rules, and `narrator_voice` (`emotional_register`, `pacing_feel`, `comedy_density`, `interiority_ratio`, `chapter_ending_style`).
+- **Project Style Requirements (`style_directive`)**: Obey `reader_contract.promise`, `style_notes`, `boundaries`, `[STYLE DIRECTIVE]` world rules, and `narrator_voice` (`emotional_register`, `pacing_feel`, `comedy_density`, `interiority_ratio`, `chapter_ending_style`).
 - **Pacing and agency**. Check `novel.pacing_directives`. Revisit `behind` or `stalled` arcs and give `ahead` or `in_cooldown` arcs room. Use `scene.agency_check` to consider choices, refusals or delays. Respect deliberate stillness.
-- **World Rules & Promises (`novel.world_rules`, `novel.narrative_promises_due`, `novel.semantic_references`)**: Never violate world rules or invent unseeded capabilities; pay off due promises when earned.
+- **World Rules & Promises (`hard_constraints`, `novel.narrative_promises_due`, `novel.semantic_references`)**: Never violate world rules or invent unseeded capabilities; pay off due promises when earned.
 - **Knowledge & `[SECRETS IN PLAY]` (`novel.knowledge_briefing`)**: Characters act only on what they know at this cursor. Under `[SECRETS IN PLAY]`, characters in `Present and NOT in the know` must never reference, imply, or react to the secret; under a POV-only secret, narration may hold private awareness while dialogue and outward behavior stay sealed.
 
 Follow `scene_purpose.expected_beats` and `planned_purpose`. Honor the approved close in the last planned scene, including quiet or open endings.

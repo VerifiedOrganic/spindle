@@ -9,7 +9,7 @@
     "full": {
       "tools": 180,
       "input_bytes": 186902,
-      "full_bytes": 419990
+      "full_bytes": 420639
     },
     "new-book": {
       "tools": 15,
@@ -34,7 +34,7 @@
     "revision": {
       "tools": 35,
       "input_bytes": 27332,
-      "full_bytes": 79616
+      "full_bytes": 80265
     },
     "setup": {
       "tools": 10,

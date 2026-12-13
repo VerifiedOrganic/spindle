@@ -84,7 +84,7 @@ verify that every launcher uses the exact executable path in that folder.
 
 ## What to check after upgrading from 0.4.5
 
-The new server applies migrations V0076 through V0082 at startup. Keep the
+The new server applies migrations V0076 through V0083 at startup. Keep the
 pre-upgrade copy and use the new server and harness together. To go back,
 follow [Rollback](#rollback) with the original copy and binaries.
 
@@ -96,11 +96,19 @@ follow [Rollback](#rollback) with the original copy and binaries.
 - Check saved summaries, beats and review history against the actual
   prose. Older measurements without a matching revision stay historical.
   To record a current intensity, read the scene and include a value from
-  0 through 1 in `annotate_scene_beats`. Reread any changed chapters in
-  order before relying on a simulated reader's response.
+  0 through 1 in `annotate_scene_beats`.
+- Check the public reader promise for spoilers. Cached readings from the
+  previous prompt format require a fresh read. Start at the earliest gap
+  and continue in order. Rereading replaces cached results. Saved
+  checkpoint reports and previous editorial decisions keep their history.
 - Try a pre-upgrade save point on the disposable copy. Verify the restored
-  text, branch and scene versions. A rewind cannot reconstruct evidence
-  the old release never recorded.
+  text, branch and scene versions. For multiple character edits with
+  equal timestamps, check the selected goals and status. New save points
+  record the order within each branch. Older ones lack that information.
+- If you rewind past the creation of a narrative promise, decisions made on
+  descendant branches can return with the same promise. This history lives
+  in the upgraded database. Keep it with the save points. Spindle cannot
+  recover history already lost before the upgrade.
 - A writer retry may require fresh context. Keep the existing draft until
   the replacement saves. See the [authoring recovery steps](authoring-supervisor.md#recover-a-blocked-run)
   and [guarded writer requests](spindle-agent-config.md#when-a-routed-writer-fetches-its-own-context).

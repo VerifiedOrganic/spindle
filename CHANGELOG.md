@@ -5,7 +5,7 @@
 ### Before upgrading
 
 Stop writers and back up the workspace, database and matching files together.
-Startup applies migrations through V0082. Keep the old binaries and backup
+Startup applies migrations through V0083. Keep the old binaries and backup
 for rollback. [Rehearse the upgrade](docs/upgrade-and-recovery.md) on a copy
 and use the matching server and harness.
 
@@ -34,7 +34,8 @@ and use the matching server and harness.
   and the evidence for a payoff. This read-only scan makes no model calls.
 - Trace simulated reader reactions to passages, keep future planning out
   of the reading and distinguish old feedback from a current read.
-  Choose what merits revision in the editorial queue.
+  Review the reader's decision and reason in Series and supervised
+  checkpoints. Choose what merits revision in the editorial queue.
 - Compare complete short works with [blinded reading packets](evals/README.md#complete-story-comparison).
   The scorer reports disagreements and incomplete readings separately.
 
@@ -43,6 +44,10 @@ and use the matching server and harness.
 - Preserve older save points and unknown prose revisions on rewind.
   Keep branch-specific summary decisions during a rewrite. Historical
   readings and measurements can require fresh evidence.
+- Preserve descendant decisions when a promise disappears during a
+  rewind and returns in a later restore. Keep the original decision
+  identities and withdrawals. New save points also preserve the order
+  of same-time character updates within a branch.
 - Improve continuity checks for payments, reported speech and the
   distinction between a speaker and a listener.
 
