@@ -255,11 +255,66 @@ class BookExperimentTest(unittest.TestCase):
             with self.subTest(heading=heading), self.assertRaisesRegex(ValueError, "heading"):
                 experiment.validate_response(state, {**first, "text": first["text"] + "\n\n" + heading})
 
+    def test_plain_reader_banners_and_list_headings_stop_before_commit(self):
+        for heading in (
+            "Chapter 2",
+            "Audience",
+            "Book 0123456789ab",
+            "- ## Chapter 2",
+            "> 1. - ### Scene 4.2",
+        ):
+            with self.subTest(heading=heading):
+                request = experiment.advance(self.run)
+                first = self.response(request)
+                saved = self.server.saved.copy()
+                reply = {**first, "text": heading + "\n\n" + first["text"]}
+                with self.assertRaisesRegex(ValueError, "heading"):
+                    experiment.advance(self.run, experiment.decode_reply(json.dumps(reply).encode()))
+                self.assertEqual(self.server.saved, saved)
+                self.assertEqual(experiment.advance(self.run), request)
+
+    def test_literal_markup_and_fenced_code_reach_the_export_unchanged(self):
+        first = self.response(self.request)
+        literal = (
+            "On the screen she could read the code `<h2>`.\n"
+            "She copied ``the `<h3>` field`` and compared it with \\<h4>.\n\n"
+            "````markdown\n"
+            "## Chapter 88\n"
+            "<h5>Interlude</h5>\n"
+            "```\n"
+            "### Scene 4.2\n"
+            "````\n\n"
+            "> ~~~html\n"
+            "> <h6>Appendix</h6>\n"
+            "> ~~~\n\n"
+        )
+        expected = literal + first["text"]
+        reply = {**first, "text": expected}
+        try:
+            request = experiment.advance(self.run, experiment.decode_reply(json.dumps(reply).encode()))
+        except ValueError as error:
+            self.fail(f"literal code in complete reply was rejected: {error}")
+        while not request.get("complete"):
+            request = experiment.advance(self.run, self.response(request))
+        self.assertEqual(experiment.book(self.run)["chapters"][0]["text"], expected)
+
+    def test_real_headings_after_literal_code_still_stop_before_commit(self):
+        first = self.response(self.request)
+        for heading in (
+            "`literal markup` <h2>Interlude</h2>",
+            "`unclosed markup <h2>Interlude</h2>",
+            "```html\n<h2>literal</h2>\n```\n\n<h3>Interlude</h3>",
+        ):
+            with self.subTest(heading=heading), self.assertRaisesRegex(ValueError, "heading"):
+                experiment.advance(self.run, {**first, "text": heading + "\n\n" + first["text"]})
+        self.assertFalse(self.server.saved)
+
     def test_ordinary_quotes_punctuation_and_scene_breaks_remain_exact_prose(self):
         first = self.response(self.request)
         text = (
             "“Chapter 88,” she read. The crate was marked #2.\n\n"
             "> The note read: two keys < three locks.\n"
+            "> Chapter 2\n"
             "> And the figure &lt;h2&gt; was etched beneath it.\n"
             ">\n"
             "> ---\n\n"

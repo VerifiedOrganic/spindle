@@ -172,24 +172,61 @@ def decode_reply(data):
     return reply
 
 
-def has_manuscript_heading(text):
-    # Setext underlines belong to the preceding line only within the same
-    # quote level. Blank lines leave room for ordinary prose breaks.
-    previous_depth, previous_content = 0, ""
-    for line in text.splitlines():
-        prefix = re.match(r"(?:[ \t]*>)*", line)[0]
-        depth = prefix.count(">")
-        content = line[len(prefix):].lstrip(" \t")
-        if re.match(r"#{1,6}(?:\s|$)", content) or (
-            depth == previous_depth
-            and previous_content.strip()
-            and re.fullmatch(r"=+|-+", content.strip())
-        ):
-            return True
-        previous_depth, previous_content = depth, content
+CONTAINER_PREFIX = re.compile(r"(?:[ \t]*>[ \t]?|[ \t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*")
+QUOTE_INDENT = re.compile(r"(?:[ \t]*>[ \t]?)*[ \t]*")
+CODE_FENCE = re.compile(r"(`{3,})[^`]*$|(~{3,}).*$")
+PLAIN_BANNER = re.compile(r"Audience|Book [0-9a-f]{12}|Chapter [0-9]+")
+INLINE_MARKUP = re.compile(
+    r"""\\[\\<`]|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)"""
+    r"""|(?P<heading><h[1-6](?:\s(?:[^<>"']|"[^"]*"|'[^']*')*)?/?>)""",
+    re.IGNORECASE | re.DOTALL,
+)
 
-    return re.search(r"""<h[1-6](?:\s(?:[^<>"']|"[^"]*"|'[^']*')*)?/?>""",
-                     text, re.IGNORECASE) is not None
+
+def has_manuscript_heading(text):
+    previous_depth, previous_list_indent, previous_content = 0, 0, ""
+    markup = []
+    fence = None
+    for line in text.splitlines():
+        prefix = CONTAINER_PREFIX.match(line)[0]
+        depth = prefix.count(">")
+        quote_indent = QUOTE_INDENT.match(line)[0]
+        indent = len(quote_indent.expandtabs(4))
+        list_indent = len(prefix.expandtabs(4)) if len(prefix) > len(quote_indent) else 0
+        content = line[len(prefix):].strip(" \t")
+
+        if fence:
+            marker, fence_depth, fence_indent = fence
+            if depth >= fence_depth and (not content or indent >= fence_indent):
+                closing = line[len(quote_indent):].rstrip(" \t")
+                if (depth == fence_depth and len(closing) >= len(marker)
+                        and not closing.strip(marker[0])):
+                    fence = None
+                continue
+            fence = None
+        opening = CODE_FENCE.fullmatch(content)
+        if opening:
+            fence = (opening[1] or opening[2], depth, list_indent)
+            previous_content = ""
+            markup.append("")
+            continue
+
+        if PLAIN_BANNER.fullmatch(line.strip(" \t")) or re.match(r"#{1,6}(?:\s|$)", content):
+            return True
+        # A Setext underline must follow prose in the same quote or list item.
+        # A blank line leaves room for a scene break.
+        if (depth == previous_depth and not list_indent and indent >= previous_list_indent
+                and previous_content and re.fullmatch(r"=+|-+", content)):
+            return True
+        previous_depth, previous_list_indent, previous_content = depth, list_indent, content
+        markup.append(content)
+
+    # Recognize escapes and matching backtick spans before testing HTML tags.
+    # Code spans can cross lines within a paragraph.
+    return any(
+        match["heading"] for paragraph in "\n".join(markup).split("\n\n")
+        for match in INLINE_MARKUP.finditer(paragraph)
+    )
 
 
 def validate_response(state, response):
