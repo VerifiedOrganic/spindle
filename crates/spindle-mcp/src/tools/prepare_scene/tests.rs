@@ -1191,6 +1191,19 @@ async fn prepare_scene_dependency_tokens_detect_scene_canon_style_and_plan_stale
     assert_eq!(after_style.stale_components, vec!["style".to_string()]);
 
     // 4. Re-prepare, then mutate chapter plan -> only "plan" is stale.
+    // The added plan matches the saved rating. Neither the character's
+    // existing profile nor this narrator sample changes eligibility.
+    invoke_json(
+        &router,
+        "save_voice_anchor",
+        json!({
+            "project_id": project_id,
+            "kind": "narrator_voice",
+            "content_rating": "general",
+            "excerpt": "The brass hands held their breath."
+        }),
+    )
+    .await;
     let prep4: PrepareSceneOutput = serde_json::from_value(
         invoke_json(
             &router,

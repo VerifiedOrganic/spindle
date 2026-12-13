@@ -4730,6 +4730,10 @@ impl SqliteSpindleService {
             .and_then(|scene| scene.content_rating.as_ref());
         let editorial_position = (placement.book_number, placement.chapter_number);
         let revision_rating = stored_rating.as_ref().or(planned_rating);
+        // Adding a plan at the saved rating cannot change the effective
+        // character, voice or editorial evidence. Record an alternate view
+        // only when a prospective draft could use a different rating.
+        let alternate_rating = planned_rating.filter(|rating| Some(*rating) != revision_rating);
         let editorial_threads = self
             .editorial_threads(
                 project_id,
@@ -4740,7 +4744,7 @@ impl SqliteSpindleService {
             )
             .await?;
         let mut plan_editorial_threads = Vec::new();
-        if let Some(rating) = planned_rating.filter(|rating| Some(*rating) != revision_rating) {
+        if let Some(rating) = alternate_rating {
             plan_editorial_threads = self
                 .editorial_threads(
                     project_id,
@@ -4774,22 +4778,16 @@ impl SqliteSpindleService {
             scenes: &scenes,
             cue_history: &cue_history,
             position: (placement.book_number, placement.chapter_number, scene_order),
-            rating: stored_rating.as_ref().or(planned_rating),
+            rating: revision_rating,
         };
         let entry_states = evidence_scope.entry_states(&states, &branch_lineage);
-        let planned_entry_states = planned_rating
-            .filter(|rating| {
-                stored_rating
-                    .as_ref()
-                    .is_some_and(|stored| stored != *rating)
-            })
-            .map(|rating| {
-                craft::DraftingEvidenceScope {
-                    rating: Some(rating),
-                    ..evidence_scope
-                }
-                .entry_states(&states, &branch_lineage)
-            });
+        let alternate_scope = alternate_rating.map(|rating| craft::DraftingEvidenceScope {
+            rating: Some(rating),
+            ..evidence_scope
+        });
+        let planned_entry_states = alternate_scope
+            .as_ref()
+            .map(|scope| scope.entry_states(&states, &branch_lineage));
         let mut character_states = Vec::new();
         for character in &characters {
             let emotional_profile = self
@@ -4832,9 +4830,8 @@ impl SqliteSpindleService {
                     "drafting_source_cleared": evidence_scope.allows_cue(
                         profile.established_in_scene_id.as_deref(), profile.drafting_source.as_ref()
                     ),
-                    "planned_drafting_source_cleared": planned_rating.map(|rating| {
-                        craft::DraftingEvidenceScope { rating: Some(rating), ..evidence_scope }
-                            .allows_cue(profile.established_in_scene_id.as_deref(), profile.drafting_source.as_ref())
+                    "planned_drafting_source_cleared": alternate_scope.as_ref().map(|scope| {
+                        scope.allows_cue(profile.established_in_scene_id.as_deref(), profile.drafting_source.as_ref())
                     }),
                 })),
                 "voice_source": voice_source,
@@ -5156,13 +5153,9 @@ impl SqliteSpindleService {
                     anchor,
                     source,
                     evidence_scope.allows_cue(anchor.scene_id.as_deref(), source),
-                    planned_rating.map(|rating| {
-                        craft::DraftingEvidenceScope {
-                            rating: Some(rating),
-                            ..evidence_scope
-                        }
-                        .allows_cue(anchor.scene_id.as_deref(), source)
-                    }),
+                    alternate_scope
+                        .as_ref()
+                        .map(|scope| scope.allows_cue(anchor.scene_id.as_deref(), source)),
                 )
             })
             .collect();
