@@ -92,34 +92,32 @@ fn mirror_promoted_promise(
                 CANON_BACKFILL_MIGRATION_VERSION_V1,
             )?
             .is_some())
-    {
-        if let Some(ancestor) = published
+        && let Some(ancestor) = published
             .decisions
             .iter()
             .flat_map(|decision| &decision.events)
             .find(|event| event.predicate == "promise")
-        {
-            super::canon_events::append_canon_decision_in_tx(
-                tx,
-                AppendCanonDecisionInputV1 {
-                    project_id: project_id.clone(),
-                    branch_id: source_branch.to_owned(),
-                    resolve_active_descendant_branch: false,
-                    tier: CanonTier::Ratified,
-                    action: CanonPolicyAction::Ratify,
-                    actor: "system:branch_merge".into(),
-                    policy_version: CANON_POLICY_VERSION_V1.into(),
-                    source_revision_id: promise_promotion_mask_revision(&event.id),
-                    target_scene_id: None,
-                    replace_prior_scene_revisions: false,
-                    previous_decision_id: None,
-                    confidence_inputs: Vec::new(),
-                    reason: "keep the branch's own promise decision and manuscript evidence".into(),
-                    events: vec![promise_ancestor_copy_mask(&promise.id, &ancestor.event_id)],
-                },
-                timestamp_to_micros(chrono::Utc::now()),
-            )?;
-        }
+    {
+        super::canon_events::append_canon_decision_in_tx(
+            tx,
+            AppendCanonDecisionInputV1 {
+                project_id: project_id.clone(),
+                branch_id: source_branch.to_owned(),
+                resolve_active_descendant_branch: false,
+                tier: CanonTier::Ratified,
+                action: CanonPolicyAction::Ratify,
+                actor: "system:branch_merge".into(),
+                policy_version: CANON_POLICY_VERSION_V1.into(),
+                source_revision_id: promise_promotion_mask_revision(&event.id),
+                target_scene_id: None,
+                replace_prior_scene_revisions: false,
+                previous_decision_id: None,
+                confidence_inputs: Vec::new(),
+                reason: "keep the branch's own promise decision and manuscript evidence".into(),
+                events: vec![promise_ancestor_copy_mask(&promise.id, &ancestor.event_id)],
+            },
+            timestamp_to_micros(chrono::Utc::now()),
+        )?;
     }
     Ok(())
 }
