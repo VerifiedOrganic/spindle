@@ -3890,8 +3890,9 @@ fn audit_native_unit_spend(
         let sentence = &text[start..end];
         let suffix = &text[amount_end..end];
         let (object, supplement) = suffix.split_once(',').unwrap_or((suffix, ""));
-        let supplement = supplement.trim().to_ascii_lowercase();
-        let fee = native_payment_fee_apposition(&supplement);
+        let supplement = supplement.trim();
+        let lower_supplement = supplement.to_ascii_lowercase();
+        let fee = native_payment_fee_apposition(&lower_supplement);
         if text[end..paragraph_end]
             .trim_start_matches(['.', '!'])
             .starts_with('?')
@@ -3907,7 +3908,7 @@ fn audit_native_unit_spend(
                 "but only unless ",
             ]
             .iter()
-            .any(|marker| supplement.starts_with(marker))
+            .any(|marker| lower_supplement.starts_with(marker))
         {
             continue;
         }
@@ -3951,7 +3952,7 @@ fn audit_native_unit_spend(
         if !native_payment_amount_stays_in_clause(
             &sentence[verb_end..mention_offset],
             object,
-            &supplement,
+            supplement,
             tender.is_some() || fee == Some(NativePaymentFee::Actual),
         ) {
             continue;
@@ -4214,11 +4215,9 @@ fn native_payment_amount_stays_in_clause(
         }
         // A marked recipient or a bare locative can attach to the transaction.
         if word == "to"
-            && !next.is_some_and(|word| {
-                payment_determiner(word)
-                    || matches!(word, "home" | "town" | "downtown" | "uptown")
-                    || original_next.is_some_and(|word| word.starts_with(char::is_uppercase))
-            })
+            && !next
+                .zip(original_next)
+                .is_some_and(|(word, original)| native_payment_nominal_after_to(word, original))
         {
             return false;
         }
@@ -4339,19 +4338,30 @@ fn native_payment_route_after_temporal_supplement(supplement: &str) -> bool {
         return false;
     };
     let mut time = adjunct.split_whitespace();
-    if !time.next().is_some_and(native_payment_time_link) || time.next().is_none() {
+    if !time
+        .next()
+        .is_some_and(|word| native_payment_time_link(&word.to_ascii_lowercase()))
+        || time.next().is_none()
+    {
         return false;
     }
     let mut route = route.split_whitespace();
-    match (route.next(), route.next()) {
+    match (
+        route.next().map(str::to_ascii_lowercase).as_deref(),
+        route.next(),
+    ) {
         (Some("into" | "onto"), Some(_)) => true,
-        // A determiner or a place adverb establishes a destination. A bare
-        // word after "to" can introduce the purpose of the payment.
         (Some("to"), Some(next)) => {
-            payment_determiner(next) || matches!(next, "home" | "town" | "uptown" | "downtown")
+            native_payment_nominal_after_to(&next.to_ascii_lowercase(), next)
         }
         _ => false,
     }
+}
+
+fn native_payment_nominal_after_to(word: &str, original: &str) -> bool {
+    payment_determiner(word)
+        || matches!(word, "home" | "town" | "downtown" | "uptown")
+        || original.starts_with(char::is_uppercase)
 }
 
 fn native_payment_time_link(word: &str) -> bool {
@@ -4428,10 +4438,15 @@ fn native_payment_funds_clause_head(description: &[&str]) -> Option<(usize, Nati
         (action, tail) if native_payment_stem_in(action, &["reserve"]) => tail,
         _ => return None,
     };
-    reservation
-        .first()
-        .is_none_or(|word| native_payment_location_link(word) || matches!(*word, "for" | "from"))
-        .then_some((predicate, NativePaymentFunds::Reserved))
+    let reserved = match reservation {
+        [] | ["for" | "from", ..] => true,
+        ["to", infinitive, _, ..] => {
+            super::validators::ACTION_STEMS.contains(infinitive)
+                || matches!(*infinitive, "cover" | "fund" | "settle")
+        }
+        [word, ..] => native_payment_location_link(word),
+    };
+    reserved.then_some((predicate, NativePaymentFunds::Reserved))
 }
 
 fn native_payment_source_auxiliary(object: &str) -> Option<std::ops::Range<usize>> {
@@ -5020,6 +5035,7 @@ fn payment_setting_preposition(word: &str) -> bool {
 
 fn native_payment_temporal_clause(opener: &str, setting: &str) -> bool {
     let setting = setting.trim_start();
+    let original_words: Vec<_> = setting.split_whitespace().collect();
     let lower = setting.to_ascii_lowercase();
     let words: Vec<_> = lower.split_whitespace().collect();
     let has_explicit_subject_form = setting.starts_with(char::is_uppercase)
@@ -5056,17 +5072,25 @@ fn native_payment_temporal_clause(opener: &str, setting: &str) -> bool {
                     matches!(next, "am" | "are" | "is" | "was" | "were")
                         || super::validators::is_finite_action_verb(next)
                 });
-            // “Lay” can be the finite past of “lie” in a physical setting.
+            let stationary = word == "lay"
+                || matches!(word, "had" | "has" | "have")
+                    && complement
+                        .iter()
+                        .find(|word| !native_payment_clause_adverb(word) && **word != "long")
+                        .is_some_and(|word| *word == "lain");
             if copular
-                || word == "lay"
+                || stationary
                 || (is_action || reporting) && !word.ends_with("ing") && !nominal_before_predicate
             {
-                if !native_payment_temporal_setting_is_actual(&words[..index], None)
-                    || !native_payment_temporal_setting_is_actual(
-                        complement,
-                        (!copular).then_some(word),
-                    )
-                {
+                if !native_payment_temporal_setting_is_actual(
+                    &words[..index],
+                    &original_words[..index],
+                    None,
+                ) || !native_payment_temporal_setting_is_actual(
+                    complement,
+                    &original_words[index + 1..],
+                    (!copular).then_some(word),
+                ) {
                     return false;
                 }
                 if copular {
@@ -5086,7 +5110,11 @@ fn native_payment_temporal_clause(opener: &str, setting: &str) -> bool {
     false
 }
 
-fn native_payment_temporal_setting_is_actual(words: &[&str], predicate: Option<&str>) -> bool {
+fn native_payment_temporal_setting_is_actual(
+    words: &[&str],
+    original_words: &[&str],
+    predicate: Option<&str>,
+) -> bool {
     words.iter().enumerate().all(|(index, &word)| {
         if !matches!(word, "in" | "inside") {
             return true;
@@ -5095,7 +5123,8 @@ fn native_payment_temporal_setting_is_actual(words: &[&str], predicate: Option<&
             .split(|word| payment_setting_preposition(word))
             .next()
             .unwrap_or_default();
-        let nominal = native_payment_document_nominal(phrase);
+        let original_phrase = &original_words[index + 1..index + 1 + phrase.len()];
+        let nominal = native_payment_document_nominal(phrase, original_phrase);
         if let Some(predicate) = predicate
             && let Some((head, modifiers)) = nominal.split_last()
         {
@@ -5127,7 +5156,7 @@ fn native_payment_temporal_setting_is_actual(words: &[&str], predicate: Option<&
     })
 }
 
-fn native_payment_document_nominal<'a>(phrase: &'a [&'a str]) -> &'a [&'a str] {
+fn native_payment_document_nominal<'a>(phrase: &'a [&'a str], original: &[&str]) -> &'a [&'a str] {
     let nominal = native_payment_setting_nominal(phrase);
     // A relative with its own subject and predicate modifies the document.
     // It does not replace the nominal head that the edit acts on.
@@ -5140,7 +5169,12 @@ fn native_payment_document_nominal<'a>(phrase: &'a [&'a str]) -> &'a [&'a str] {
             }
             let relative = match &nominal[index + 1..] {
                 ["that" | "which", rest @ ..] => rest,
-                ["he" | "i" | "it" | "she" | "they" | "we" | "you", ..] => &nominal[index + 1..],
+                [subject, ..]
+                    if native_payment_fronted_subject_start(subject)
+                        || original[index + 1].starts_with(char::is_uppercase) =>
+                {
+                    &nominal[index + 1..]
+                }
                 _ => return None,
             };
             native_payment_explicit_clause_head(relative).map(|_| &nominal[..index + 1])

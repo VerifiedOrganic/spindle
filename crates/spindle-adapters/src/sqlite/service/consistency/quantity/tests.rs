@@ -3012,6 +3012,7 @@ async fn native_unit_overspend_final_distinguishes_other_locations_from_qualifie
 async fn native_unit_overspend_quantity_separates_ellipsis_closed_speech_from_narration() {
     assert_no_native_payment(&[
         "“I could finish the embroidery… Mira paid the porter five chits.”",
+        "“I could finish the embroidery… At the café, Mira paid the porter five chits.”",
         "“I could finish the embroidery…\n\n“Mira paid the porter five chits.”",
         "\"I could finish the embroidery…\n\n\"Mira paid the porter five chits.\"",
     ])
@@ -3038,12 +3039,24 @@ async fn native_unit_overspend_quantity_distinguishes_a_stationary_ledger_from_a
     assert_no_native_payment(&[
         "As the ledger recorded under the receipt number, Mira paid the porter five chits.",
         "While the ledger lay open in a dream, Mira paid the porter five chits.",
+        "While the ledger had lain open in a dream, Mira paid the porter five chits.",
+        "While the ledger had recorded the charge in the fictional manuscript, Mira paid the porter five chits.",
     ])
     .await;
-    assert_native_payment_spans(&[(
-        "While the ledger lay open on the treasurer’s desk, Mira paid the porter five chits.",
-        "Mira paid the porter five chits.",
-    )])
+    assert_native_payment_spans(&[
+        (
+            "While the ledger lay open on the treasurer’s desk, Mira paid the porter five chits.",
+            "Mira paid the porter five chits.",
+        ),
+        (
+            "While the ledger had lain open at the café, Mira paid the porter five chits.",
+            "Mira paid the porter five chits.",
+        ),
+        (
+            "While the ledger had long lain open on the treasurer’s desk, Mira paid the porter five chits.",
+            "Mira paid the porter five chits.",
+        ),
+    ])
     .await;
 }
 
@@ -3052,6 +3065,9 @@ async fn native_unit_overspend_quantity_distinguishes_editing_fiction_from_depic
     assert_no_native_payment(&[
         "As the queen polished a ring in the fictional story, Mira paid the porter five chits.",
         "As the proofreader corrected a typo in the imagined manuscript, Mira paid the porter five chits.",
+        "While the ledger lay open in the fictional manuscript Sol wrote, Mira paid the porter five chits.",
+        "While the ledger lay open in the fictional manuscript he wrote, Mira paid the porter five chits.",
+        "While the editor corrected a typo in the imagined manuscript Sol wrote, Mira paid the porter five chits.",
     ])
     .await;
     assert_native_payment_spans(&[
@@ -3061,6 +3077,14 @@ async fn native_unit_overspend_quantity_distinguishes_editing_fiction_from_depic
         ),
         (
             "While the editor corrected a typo in the fictional manuscript she had drafted, Mira paid the porter five chits.",
+            "Mira paid the porter five chits.",
+        ),
+        (
+            "While the editor corrected a typo in the fictional manuscript Sol wrote, Mira paid the porter five chits.",
+            "Mira paid the porter five chits.",
+        ),
+        (
+            "While the typesetter corrected a typo in the fictional novel Éva Lyon had drafted, Mira paid the porter five chits.",
             "Mira paid the porter five chits.",
         ),
     ])
@@ -3079,6 +3103,10 @@ async fn native_unit_overspend_quantity_distinguishes_an_imaginary_fee_label_fro
             "Mira paid the porter five chits,",
         ),
         (
+            "At the café, Mira paid the porter five chits, as the fee for the imaginary voyage.",
+            "Mira paid the porter five chits,",
+        ),
+        (
             "Mira paid the porter five chits, as the alleged fee for the rehearsal.",
             "Mira paid the porter five chits,",
         ),
@@ -3087,6 +3115,7 @@ async fn native_unit_overspend_quantity_distinguishes_an_imaginary_fee_label_fro
     assert_no_native_payment(&[
         "Mira paid the porter five chits, as an imaginary fee for the rehearsal.",
         "Mira paid for mooring a flat five chits, as a pretend payment.",
+        "At the café, Mira paid the porter five chits, as a pretend fee for the voyage.",
     ])
     .await;
 }
@@ -3103,6 +3132,14 @@ async fn native_unit_overspend_quantity_distinguishes_reserved_fees_from_balance
     let prose = "Mira paid the porter for wrapping the parcels for five chits that she had reserved from her earnings.";
     assert_native_payment_spans(&[
         (prose, "Mira paid the porter for wrapping the parcels for five chits"),
+        (
+            "Mira paid the porter for wrapping the parcels for five chits that she had reserved to pay his fee.",
+            "Mira paid the porter for wrapping the parcels for five chits",
+        ),
+        (
+            "Mira paid the porter for wrapping the parcels for five chits that she had set aside to cover his charge.",
+            "Mira paid the porter for wrapping the parcels for five chits",
+        ),
         (
             "Mira paid the porter for wrapping the parcels for five chits that she had set aside beneath the shelf for the porter’s fee.",
             "Mira paid the porter for wrapping the parcels for five chits",
@@ -3131,14 +3168,27 @@ async fn native_unit_overspend_quantity_distinguishes_reserved_fees_from_balance
 #[tokio::test]
 async fn native_unit_overspend_quantity_distinguishes_the_cargo_destination_from_a_separate_mover()
 {
-    assert_native_payment_spans(&[(
-        "Mira paid for shipping a flat five chits from her earnings before Sol carried the mail to the depot.",
-        "Mira paid for shipping a flat five chits",
-    )])
+    assert_native_payment_spans(&[
+        (
+            "Mira paid for shipping a flat five chits from her earnings before Sol carried the mail to the depot.",
+            "Mira paid for shipping a flat five chits",
+        ),
+        (
+            "Mira paid for shipping a flat five chits from her earnings, after Sol sent the parcels to Gannet Port.",
+            "Mira paid for shipping a flat five chits",
+        ),
+        (
+            "Mira paid for shipping a flat five chits from her earnings, after the show finished, and Sol went to Gannet Port.",
+            "Mira paid for shipping a flat five chits",
+        ),
+    ])
     .await;
     assert_no_native_payment(&[
         "Mira paid for shipping a flat five chits from her earnings after the recital ended to the depot.",
         "Mira paid for shipping a flat five chits from her earnings, after the rehearsal wrapped, into the loading bay.",
+        "Mira paid for shipping a flat five chits from her earnings, after the show finished, into the mail depot.",
+        "Mira paid for shipping a flat five chits from her earnings, after the show finished, to Gannet Port.",
+        "Mira paid for shipping a flat five chits from her earnings, after the show finished, to Éperon.",
     ])
     .await;
 }
@@ -3147,25 +3197,40 @@ async fn native_unit_overspend_quantity_distinguishes_the_cargo_destination_from
 async fn native_unit_overspend_quantity_keeps_a_purpose_after_a_temporal_supplement() {
     assert_no_native_payment(&[
         "Mira paid for shipping a flat five chits from her earnings, after the rehearsal wrapped, to the loading bay.",
+        "Mira paid for shipping a flat five chits from her earnings, after the show finished, to the mail depot.",
     ])
     .await;
-    assert_native_payment_spans(&[(
-        "Mira paid for shipping a flat five chits from her earnings, after the rehearsal wrapped, to cover delivery.",
-        "Mira paid for shipping a flat five chits",
-    )])
+    assert_native_payment_spans(&[
+        (
+            "Mira paid for shipping a flat five chits from her earnings, after the rehearsal wrapped, to cover delivery.",
+            "Mira paid for shipping a flat five chits",
+        ),
+        (
+            "Mira paid for shipping a flat five chits from her earnings, after the show finished, to keep the queue moving.",
+            "Mira paid for shipping a flat five chits",
+        ),
+    ])
     .await;
 }
 
 #[tokio::test]
 async fn native_unit_overspend_quantity_distinguishes_reserved_search_targets_from_the_inspection_fee()
  {
-    assert_native_payment_spans(&[(
-        "Mira paid the porter for examining the cupboard for five chits that she had reserved beneath the shelf, as the inspection fee.",
-        "Mira paid the porter for examining the cupboard for five chits",
-    )])
+    assert_native_payment_spans(&[
+        (
+            "Mira paid the porter for examining the cupboard for five chits that she had reserved beneath the shelf, as the inspection fee.",
+            "Mira paid the porter for examining the cupboard for five chits",
+        ),
+        (
+            "Mira paid the porter for examining the cupboard for five chits that she had set aside beneath the shelf, as the inspection fee.",
+            "Mira paid the porter for examining the cupboard for five chits",
+        ),
+    ])
     .await;
     assert_no_native_payment(&[
         "Mira paid the porter for examining the cupboard for five chits that she had reserved beneath the shelf for her toll.",
+        "Mira paid the porter for examining the cupboard for five chits that she had set aside beneath the shelf for her toll.",
+        "Mira paid the porter for examining the cupboard for five chits that she had reserved to pay her toll.",
     ])
     .await;
 }
