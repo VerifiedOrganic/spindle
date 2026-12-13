@@ -639,3 +639,84 @@ async fn successive_rewinds_order_multiple_new_same_placement_decisions() {
         during_second.open_threads[&promise]
     );
 }
+
+#[tokio::test]
+async fn promise_rewind_rolls_back_if_an_order_reservation_is_skipped() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) = unbackfilled_legacy_promise(&svc, "Atomic order reservations").await;
+    backfill(&svc, &project).await;
+    let earlier = rewind_promise_save_point(&svc, &project, "Before parent decisions").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 4, None).await;
+    record_rewind_promise_status(&svc, &promise, "abandoned", 4, None).await;
+    let later = rewind_promise_save_point(&svc, &project, "After parent decisions").await;
+    let journal = svc
+        .repository()
+        .get_narrative_promise(&promise)
+        .await
+        .unwrap();
+    let events = svc
+        .list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+        .await
+        .unwrap();
+
+    let ignore_second = || {
+        svc.repository().pool().write(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER skip_order_reservation BEFORE INSERT ON promise_journal_order
+                 WHEN NEW.ordinal = 2
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+        })
+    };
+    let ordinals = || {
+        svc.repository().pool().read(|conn| {
+            conn.prepare("SELECT ordinal FROM promise_journal_order ORDER BY ordinal")?
+                .query_map([], |row| row.get::<_, u32>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+    };
+    ignore_second().await.unwrap();
+    let failure = svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: project.project_id.clone(),
+            save_point_id: earlier.clone(),
+        })
+        .await
+        .expect_err("rewind succeeded despite skipping an order reservation");
+    assert!(format!("{failure:#}").contains("could not reserve promise journal order"));
+    assert!(
+        ordinals().await.unwrap().is_empty(),
+        "first write rolled back"
+    );
+    let current = svc
+        .repository()
+        .get_narrative_promise(&promise)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(current).unwrap(),
+        serde_json::to_value(journal).unwrap()
+    );
+    assert_eq!(
+        svc.list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+            .await
+            .unwrap(),
+        events
+    );
+
+    svc.repository()
+        .pool()
+        .write(|conn| conn.execute_batch("DROP TRIGGER skip_order_reservation"))
+        .await
+        .unwrap();
+    restore_promise_save_point(&svc, &project, &earlier).await;
+    assert_eq!(ordinals().await.unwrap(), [1, 2]);
+    restore_promise_save_point(&svc, &project, &later).await;
+    ignore_second().await.unwrap();
+    restore_promise_save_point(&svc, &project, &earlier).await;
+    assert_eq!(
+        ordinals().await.unwrap(),
+        [1, 2],
+        "existing reservations were reusable"
+    );
+}

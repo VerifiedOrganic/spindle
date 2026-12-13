@@ -336,6 +336,7 @@ fn promise_seed_snapshot(promise: &NarrativePromise) -> Result<String> {
 
 type PromiseJournalSourceMaps = BTreeMap<String, (String, String)>;
 type PromiseJournalLineages = BTreeMap<String, Vec<String>>;
+type PromiseJournalReservations = BTreeMap<(String, String), (String, u32)>;
 
 fn load_promise_journal_source_maps(
     conn: &rusqlite::Connection,
@@ -371,18 +372,11 @@ fn load_promise_journal_lineages<'a>(
         .collect()
 }
 
-fn order_promise_journal(
+fn load_promise_journal_reservations(
     conn: &rusqlite::Connection,
     promise: &NarrativePromise,
-    source_maps: &PromiseJournalSourceMaps,
-    lineages: &PromiseJournalLineages,
-) -> Result<BTreeMap<String, Vec<PromiseJournalEntry>>> {
-    let visible_author = |branch: &str| {
-        lineages
-            .get(branch)
-            .is_some_and(|lineage| lineage.contains(&promise.branch_id))
-    };
-    let reserved = conn
+) -> Result<PromiseJournalReservations> {
+    Ok(conn
         .prepare_cached(
             "SELECT author_branch_id, event_id, recorded_at, ordinal FROM promise_journal_order
              WHERE project_id = ?1 AND owner_branch_id = ?2 AND promise_id = ?3",
@@ -396,7 +390,21 @@ fn order_promise_journal(
                 ))
             },
         )?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn order_promise_journal(
+    conn: &rusqlite::Connection,
+    promise: &NarrativePromise,
+    source_maps: &PromiseJournalSourceMaps,
+    lineages: &PromiseJournalLineages,
+    reserved: &PromiseJournalReservations,
+) -> Result<BTreeMap<String, Vec<PromiseJournalEntry>>> {
+    let visible_author = |branch: &str| {
+        lineages
+            .get(branch)
+            .is_some_and(|lineage| lineage.contains(&promise.branch_id))
+    };
     let prefix = promise_journal_event_key(&promise.id, "");
     let live_ids: BTreeSet<&str> = promise
         .status_history
@@ -500,13 +508,25 @@ pub(super) fn reserve_promise_journal_orders(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (project_id, owner_branch_id, promise_id, author_branch_id, event_id) DO NOTHING",
     )?;
+    let mut verify = conn.prepare_cached(
+        "SELECT EXISTS (
+            SELECT 1 FROM promise_journal_order
+            WHERE project_id = ?1 AND owner_branch_id = ?2 AND promise_id = ?3
+              AND author_branch_id = ?4 AND event_id = ?5 AND recorded_at = ?6 AND ordinal = ?7
+         )",
+    )?;
     for &id in promises {
         let promise = read.query_row([project_id, owner_branch, id], |row| {
             NarrativePromise::try_from(row)
         })?;
-        for (author, entries) in order_promise_journal(conn, &promise, &source_maps, &lineages)? {
+        let reserved = load_promise_journal_reservations(conn, &promise)?;
+        let grouped = order_promise_journal(conn, &promise, &source_maps, &lineages, &reserved)?;
+        for (author, entries) in grouped {
             for entry in entries {
-                reserve.execute(rusqlite::params![
+                if reserved.contains_key(&(author.clone(), entry.event.id.clone())) {
+                    continue;
+                }
+                let params = rusqlite::params![
                     project_id,
                     owner_branch,
                     id,
@@ -514,7 +534,14 @@ pub(super) fn reserve_promise_journal_orders(
                     entry.event.id,
                     entry.event.recorded_at,
                     entry.order,
-                ])?;
+                ];
+                reserve.execute(params)?;
+                let stored: bool = verify.query_row(params, |row| row.get(0))?;
+                anyhow::ensure!(
+                    stored,
+                    "could not reserve promise journal order for {} on {id}",
+                    entry.event.id
+                );
             }
         }
     }
@@ -537,7 +564,8 @@ fn load_promise_journals(
             if promise.archived_at.is_some() {
                 continue;
             }
-            let grouped = order_promise_journal(conn, promise, &source_maps, &lineages)?;
+            let reserved = load_promise_journal_reservations(conn, promise)?;
+            let grouped = order_promise_journal(conn, promise, &source_maps, &lineages, &reserved)?;
             for (branch, entries) in &grouped {
                 let lineage = &lineages[branch];
                 let local_origins: BTreeSet<&str> = entries
