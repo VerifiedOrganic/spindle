@@ -154,11 +154,11 @@ impl CraftFixture {
             rowan,
             tess,
         };
-        fixture.plan().await;
+        fixture.plan(3).await;
         fixture
     }
 
-    async fn plan(&self) {
+    async fn plan(&self, opening_order: i32) {
         self.svc
             .plan_chapter(PlanChapterInput {
                 project_id: self.project.project_id.clone(),
@@ -175,7 +175,7 @@ impl CraftFixture {
                         "Inez pockets the original.",
                         "Leave the reader fearing an audit.",
                     ),
-                    self.planned_scene(3, SUMMARY, PURPOSE),
+                    self.planned_scene(opening_order, SUMMARY, PURPOSE),
                 ],
             })
             .await
@@ -421,15 +421,23 @@ async fn scene_craft_preserves_named_pov_even_when_cast_omits_them() {
 #[tokio::test]
 async fn scene_craft_uses_sparse_manifest_to_identify_closer() {
     let f = CraftFixture::new().await;
-    let first = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    f.plan(2).await;
+    let first = f.svc.prepare_scene(f.prepare_input(2)).await.unwrap();
     let last = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
-    let first_chapter = first.drafting_packet_v1.unwrap().scene_card.chapter;
-    let last_chapter = last.drafting_packet_v1.unwrap().scene_card.chapter;
-    assert_eq!(first_chapter.planned_scene_count, Some(2));
-    assert_eq!(first_chapter.scene_index, 3);
-    assert!(!first_chapter.is_closer);
-    assert_eq!(last_chapter.scene_index, 8);
-    assert!(last_chapter.is_closer);
+    let first_card = first.drafting_packet_v1.unwrap().scene_card;
+    let last_card = last.drafting_packet_v1.unwrap().scene_card;
+    assert_eq!(first_card.chapter.planned_scene_count, Some(2));
+    assert_eq!(first_card.chapter.scene_index, 2);
+    assert!(!first_card.chapter.is_closer);
+    assert_eq!(last_card.chapter.scene_index, 8);
+    assert!(last_card.chapter.is_closer);
+
+    let first_prompt = crate::drafting::render_scene_card_markdown(&first_card);
+    let last_prompt = crate::drafting::render_scene_card_markdown(&last_card);
+    assert!(first_prompt.contains("Chapter 1, Scene 2\n"));
+    assert!(first_prompt.contains("Planned scenes in chapter: 2"));
+    assert!(last_prompt.contains("Chapter 1, Scene 8 (chapter closer)\n"));
+    assert!(last_prompt.contains("Planned scenes in chapter: 2"));
 }
 
 #[tokio::test]

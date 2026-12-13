@@ -175,13 +175,13 @@ pub(crate) fn render_scene_card_markdown(card: &SceneCardV1) -> String {
         "- Placement: Book {}, Chapter {}, Scene {}",
         ch.book_number, ch.number, ch.scene_index
     );
-    if let Some(total) = ch.planned_scene_count {
-        let _ = write!(out, " of {total}");
-    }
     if ch.is_closer {
         out.push_str(" (chapter closer)");
     }
     out.push('\n');
+    if let Some(total) = ch.planned_scene_count {
+        let _ = writeln!(out, "- Planned scenes in chapter: {total}");
+    }
 
     let _ = writeln!(
         out,
