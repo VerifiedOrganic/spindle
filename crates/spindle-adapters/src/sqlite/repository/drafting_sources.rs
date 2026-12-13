@@ -15,6 +15,7 @@ pub(super) fn normalized_voice_text<'a>(
 }
 
 const SENTENCE_ENDS: &[char] = &['.', '!', '?', '。', '！', '？', '…'];
+const QUOTE_CONTINUATIONS: &[char] = &[',', ':', ';', '-', '–', '—'];
 const SENTENCE_WRAPPERS: &[(char, char)] = &[
     ('"', '"'),
     ('\'', '\''),
@@ -36,6 +37,7 @@ fn voice_word_char(ch: char) -> bool {
 
 fn complete_voice_sentences(text: &str) -> impl Iterator<Item = &str> {
     let mut start = 0;
+    let mut quote_end = 0;
     text.char_indices()
         .filter_map(move |(at, ch)| {
             if !SENTENCE_ENDS.contains(&ch) {
@@ -45,38 +47,57 @@ fn complete_voice_sentences(text: &str) -> impl Iterator<Item = &str> {
             let suffix = &text[end..];
             let rest = suffix
                 .trim_start_matches(|ch| SENTENCE_WRAPPERS.iter().any(|&(_, closer)| closer == ch));
+            let sentence_boundary = rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || matches!(ch, '。' | '！' | '？' | '…');
             if rest.starts_with(SENTENCE_ENDS)
-                || (!rest.is_empty()
-                    && !rest.starts_with(char::is_whitespace)
-                    && !matches!(ch, '。' | '！' | '？' | '…'))
+                || (!sentence_boundary && !rest.starts_with(QUOTE_CONTINUATIONS))
             {
                 return None;
             }
 
-            let sentence = &text[start..end];
-            start = text.len() - rest.len();
-            let unwrapped = sentence.trim_start_matches(|ch: char| {
-                ch.is_whitespace() || SENTENCE_WRAPPERS.iter().any(|&(opener, _)| opener == ch)
-            });
-
             // A terminal inside paired quotes can complete a sentence even
-            // when the quote follows an attribution in the surrounding text.
+            // when punctuation continues the surrounding sentence. Advance
+            // past each closer so later quotes search only new text.
             let quoted = suffix.chars().next().and_then(|closing_char| {
                 let &(opener, _) = SENTENCE_WRAPPERS
                     .iter()
                     .find(|&&(_, closer)| closer == closing_char)?;
-                let (at, _) = sentence
+                let candidate = &text[start.max(quote_end)..end];
+                quote_end = text.len() - rest.len();
+                let (at, _) = candidate
                     .rmatch_indices(opener)
-                    .find(|&(at, _)| !sentence[..at].ends_with(voice_word_char))?;
-                Some(sentence[at + opener.len_utf8()..].trim_start())
+                    .find(|&(at, _)| !candidate[..at].ends_with(voice_word_char))?;
+                Some(candidate[at + opener.len_utf8()..].trim_start())
             });
-            Some(std::iter::once(unwrapped).chain(quoted))
+            let unwrapped = sentence_boundary.then(|| {
+                let sentence = &text[start..end];
+                start = text.len() - rest.len();
+                sentence.trim_start_matches(|ch: char| {
+                    ch.is_whitespace() || SENTENCE_WRAPPERS.iter().any(|&(opener, _)| opener == ch)
+                })
+            });
+            Some(unwrapped.into_iter().chain(quoted))
         })
         .flatten()
         .filter(|sentence| sentence.chars().any(voice_word_char))
 }
 
 fn substantial_voice_phrases(text: &str) -> impl Iterator<Item = &str> {
+    // A short, comma-delimited time expression can introduce unrelated
+    // prose. Look for substantial phrases after it. Exact cue and sentence
+    // evidence still use the full text.
+    static TIME_LEAD_IN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)^(?:after|at|before|by|during|for|in|on|since|until) ",
+            r"(?:(?:a|an|brief|each|every|few|first|last|next|one|same|second|that|the|this|very) ){0,3}",
+            r"(?:dawn|days?|dusk|evenings?|hours?|meantime|midnight|minutes?|moments?|mornings?|nights?|noon|times?|weeks?|years?),",
+        ))
+        .expect("static time lead-in pattern")
+    });
+    let text = TIME_LEAD_IN
+        .find(text)
+        .map_or(text, |lead_in| &text[lead_in.end()..]);
     let mut words = Vec::new();
     let mut start = None;
     let mut end = 0;

@@ -165,3 +165,84 @@ async fn scene_craft_voice_retention_profile_keeps_short_quoted_dialogue_through
     f.set_voice(&f.inez, profile(fresh)).await;
     assert!(draft_packet(&f, None).await.contains(fresh));
 }
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_allows_a_shared_ordinary_lead_in() {
+    let f = CraftFixture::new().await;
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+
+    for (original, replacement, expected) in [
+        (
+            "For the first time, Mara admitted who paid for the false alibi.",
+            "For the first time, sunlight reached the kitchen rafters.",
+            ContentRating::General,
+        ),
+        (
+            "At the same moment, she buried a note below the hearth.",
+            "At the same moment, she heard branches brush the window.",
+            ContentRating::General,
+        ),
+        (
+            "At the sealed window, Mara buried a note below the hearth.",
+            "At the sealed window, a hinge gave way.",
+            ContentRating::Explicit,
+        ),
+        (
+            "For the next hour, deep red dye seeped beneath the bolted door.",
+            "For the next hour, deep red dye seeped into the carpet.",
+            ContentRating::Explicit,
+        ),
+    ] {
+        let id = narrator_anchor(&f, original).await;
+        assert!(draft_packet(&f, Some(&explicit)).await.contains(original));
+        assert!(!draft_packet(&f, None).await.contains(original));
+
+        let rating = edit_anchor(&f, &id, replacement).await;
+        assert!(
+            draft_packet(&f, Some(&explicit))
+                .await
+                .contains(replacement)
+        );
+        let public = expected == ContentRating::General;
+        assert_eq!(
+            (rating, draft_packet(&f, None).await.contains(replacement)),
+            (expected, public),
+            "unexpected clearance for {replacement:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_short_dialogue_before_adjacent_punctuation() {
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+    let profile = |line: &str| CharacterVoiceProfileData {
+        established_in_scene_id: Some(source.clone()),
+        example_lines: vec![line.into()],
+        ..Default::default()
+    };
+    let dialogue = "“Oxblood ledger!”";
+    f.set_voice(
+        &f.inez,
+        profile("The stranger called, “Oxblood ledger!” A gull rose."),
+    )
+    .await;
+    assert!(draft_packet(&f, Some(&explicit)).await.contains(dialogue));
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+    assert!(!draft_packet(&f, None).await.contains(dialogue));
+
+    for edited in [
+        "Inez mouthed “Oxblood ledger!”—then hurried past the stairs.",
+        "On cue she repeated “Oxblood ledger!”, as a sail fell.",
+        "Oxblood ledger!",
+    ] {
+        f.set_voice(&f.inez, profile(edited)).await;
+        assert!(draft_packet(&f, Some(&explicit)).await.contains(edited));
+        assert!(!draft_packet(&f, None).await.contains("Oxblood ledger!"));
+    }
+
+    let fresh = "Oxblood ledgers piled up in the workshop.";
+    f.set_voice(&f.inez, profile(fresh)).await;
+    assert!(draft_packet(&f, None).await.contains(fresh));
+}
