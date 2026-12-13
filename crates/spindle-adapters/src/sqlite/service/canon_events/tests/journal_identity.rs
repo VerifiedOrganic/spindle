@@ -720,3 +720,132 @@ async fn promise_rewind_rolls_back_if_an_order_reservation_is_skipped() {
         "existing reservations were reusable"
     );
 }
+
+async fn dual_to_legacy_restore(child_chapter: i32, expected: PromiseThreadStatus) {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) = promise_rewind_fixture(&svc, "Return to Legacy during a rewind").await;
+    let earlier = rewind_promise_save_point(&svc, &project, "Before parent decision").await;
+    let child = branch(&svc, &project, "Child").await;
+    let sibling = branch(&svc, &project, "Sibling").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    let parent_before = ratified(&svc, &project, &project.branch_id, None).await;
+    let parent_thread = &parent_before.open_threads[&promise];
+    assert_eq!(parent_thread.status, PromiseThreadStatus::Reinforced);
+    let later = rewind_promise_save_point(&svc, &project, "After parent decision").await;
+
+    restore_promise_save_point(&svc, &project, &earlier).await;
+    backfill(&svc, &project).await;
+    svc.set_canon_cutover_mode(
+        &project.project_id,
+        CanonCutoverModeV1::Legacy,
+        "Return to Legacy while the parent is rewound",
+    )
+    .await
+    .unwrap();
+    switch(&svc, &project, &child).await;
+    record_rewind_promise_status(&svc, &promise, "abandoned", child_chapter, None).await;
+    backfill(&svc, &project).await;
+    let during = ratified(&svc, &project, &child, None).await;
+    let during_thread = &during.open_threads[&promise];
+    assert_eq!(during_thread.status, PromiseThreadStatus::Abandoned);
+    assert_eq!(during_thread.transitions.len(), 2);
+    let child_decision = during_thread.transitions.last().unwrap();
+
+    switch(&svc, &project, &project.branch_id).await;
+    restore_promise_save_point(&svc, &project, &later).await;
+    backfill(&svc, &project).await;
+    let restored = ratified(&svc, &project, &child, None).await;
+    let thread = &restored.open_threads[&promise];
+    assert_eq!(thread.status, expected);
+    assert_eq!(thread.transitions.len(), 3, "plant and both decisions");
+    assert_eq!(
+        thread.transitions[if child_chapter < 2 { 1 } else { 2 }],
+        *child_decision
+    );
+    assert_eq!(
+        thread.transitions[if child_chapter < 2 { 2 } else { 1 }],
+        parent_thread.transitions[1]
+    );
+    let mut scoped = project.clone();
+    scoped.branch_id.clone_from(&child);
+    let expected_status = match expected {
+        PromiseThreadStatus::Abandoned => "abandoned",
+        PromiseThreadStatus::Reinforced => "reinforced",
+        _ => unreachable!("test always includes two status transitions"),
+    };
+    assert_eq!(
+        rewind_promise_projection_status(&svc, &scoped, &promise).await,
+        expected_status
+    );
+    for branch_id in [&project.branch_id, &sibling] {
+        let view = ratified(&svc, &project, branch_id, None).await;
+        assert_eq!(&view.open_threads[&promise], parent_thread);
+    }
+    let historical = ratified(&svc, &project, &child, Some(during.decision_watermark)).await;
+    assert_eq!(&historical.open_threads[&promise], during_thread);
+    backfill(&svc, &project).await;
+    let repeated = ratified(&svc, &project, &child, None).await;
+    assert_eq!(&repeated.open_threads[&promise], thread);
+    assert_eq!(repeated.decision_watermark, restored.decision_watermark);
+}
+
+#[tokio::test]
+async fn dual_to_legacy_restore_keeps_the_later_same_placement_decision() {
+    dual_to_legacy_restore(2, PromiseThreadStatus::Abandoned).await;
+}
+
+#[tokio::test]
+async fn dual_to_legacy_restore_preserves_story_placement_precedence() {
+    dual_to_legacy_restore(1, PromiseThreadStatus::Reinforced).await;
+    dual_to_legacy_restore(3, PromiseThreadStatus::Abandoned).await;
+}
+
+#[tokio::test]
+async fn legacy_to_dual_restore_keeps_the_later_same_placement_decision() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) =
+        unbackfilled_legacy_promise(&svc, "Begin mirroring during a rewind").await;
+    let earlier = rewind_promise_save_point(&svc, &project, "Before parent decisions").await;
+    let child = branch(&svc, &project, "Child").await;
+    let sibling = branch(&svc, &project, "Sibling").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    record_rewind_promise_status(&svc, &promise, "abandoned", 2, None).await;
+    let later = rewind_promise_save_point(&svc, &project, "After parent decisions").await;
+
+    restore_promise_save_point(&svc, &project, &earlier).await;
+    backfill(&svc, &project).await;
+    svc.set_canon_cutover_mode(
+        &project.project_id,
+        CanonCutoverModeV1::DualWrite,
+        "Begin mirroring while the parent is rewound",
+    )
+    .await
+    .unwrap();
+    switch(&svc, &project, &child).await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    let during = ratified(&svc, &project, &child, None).await;
+    let during_thread = &during.open_threads[&promise];
+    assert_eq!(during_thread.status, PromiseThreadStatus::Reinforced);
+    assert_eq!(during_thread.transitions.len(), 2);
+
+    switch(&svc, &project, &project.branch_id).await;
+    restore_promise_save_point(&svc, &project, &later).await;
+    backfill(&svc, &project).await;
+    let restored = ratified(&svc, &project, &child, None).await;
+    let thread = &restored.open_threads[&promise];
+    assert_eq!(thread.status, PromiseThreadStatus::Reinforced);
+    assert_eq!(thread.transitions.len(), 4, "plant and all three decisions");
+    assert_eq!(thread.transitions.last(), during_thread.transitions.last());
+    for branch_id in [&project.branch_id, &sibling] {
+        let view = ratified(&svc, &project, branch_id, None).await;
+        let owner_thread = &view.open_threads[&promise];
+        assert_eq!(owner_thread.status, PromiseThreadStatus::Abandoned);
+        assert_eq!(owner_thread.transitions, thread.transitions[..3]);
+    }
+    let historical = ratified(&svc, &project, &child, Some(during.decision_watermark)).await;
+    assert_eq!(&historical.open_threads[&promise], during_thread);
+    backfill(&svc, &project).await;
+    let repeated = ratified(&svc, &project, &child, None).await;
+    assert_eq!(&repeated.open_threads[&promise], thread);
+    assert_eq!(repeated.decision_watermark, restored.decision_watermark);
+}
