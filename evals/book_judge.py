@@ -245,20 +245,24 @@ def readable_manuscripts(packet):
     return ("\n\n".join(blocks) + "\n").encode("utf-8")
 
 
-def write_packet(readers, brief_id, matched, order, issued):
-    packet_id = opaque_token(issued, 12)
-    labels = {opaque_token(issued, 6): arm for arm in order}
-    packet_dir = readers / packet_id
-    packet_dir.mkdir(mode=0o700)
-    packet = {
+def anonymous_packet(packet_id, matched, labels):
+    return {
         "schema_version": SCHEMA_VERSION,
         "packet_id": packet_id,
-        "audience": matched[order[0]]["audience"],
+        "audience": matched[next(iter(labels.values()))]["audience"],
         "books": [
             {"label": label, "chapters": matched[arm]["chapters"]}
             for label, arm in labels.items()
         ],
     }
+
+
+def write_packet(readers, brief_id, matched, order, issued):
+    packet_id = opaque_token(issued, 12)
+    labels = {opaque_token(issued, 6): arm for arm in order}
+    packet_dir = readers / packet_id
+    packet_dir.mkdir(mode=0o700)
+    packet = anonymous_packet(packet_id, matched, labels)
     packet_bytes = json_bytes(packet)
     template = response_template(packet_id, sha256(packet_bytes), labels)
     files = {
@@ -319,7 +323,7 @@ def pack(manifest_path, output, seed):
     }
 
 
-def verified_assignments(key_path):
+def verified_assignments(key_path, *, manifest_path=None):
     key = versioned_object(parse_json(key_path.read_bytes()), "private key")
     readers = key_path.parent.parent / "readers"
     arms = validate_arms(key.get("arms"))
@@ -331,6 +335,16 @@ def verified_assignments(key_path):
         or len(set(brief_ids)) != len(brief_ids)
     ):
         raise ValueError("private key needs unique nonblank brief IDs")
+    manifest_briefs = None
+    if manifest_path is not None:
+        manifest_bytes = manifest_path.read_bytes()
+        if sha256(manifest_bytes) != validated_digest(key.get("manifest_sha256"), "manifest_sha256"):
+            raise ValueError("manifest_sha256 does not match the private key")
+        manifest_arms, manifest_briefs = load_manifest(manifest_bytes)
+        if arms != manifest_arms:
+            raise ValueError("private key arms must match the manifest arms")
+        if brief_ids != sorted(manifest_briefs):
+            raise ValueError("private key brief IDs must match the manifest brief IDs")
     packets = key.get("packets")
     if not isinstance(packets, dict):
         raise ValueError("private key needs packet assignments")
@@ -374,6 +388,15 @@ def verified_assignments(key_path):
         group = groups.get((brief_id, pair))
         if group is None:
             raise ValueError(f"unknown matchup in packet {packet_id}")
+        if manifest_briefs is not None:
+            # Resolve each opaque label in reader order to the exact private manifest
+            # row, whose model and binary are covered by the original manifest digest.
+            display_labels = {book["label"]: labels[book["label"]] for book in books}
+            expected = anonymous_packet(packet_id, manifest_briefs[brief_id], display_labels)
+            if sha256(json_bytes(expected)) != files["packet.json"]:
+                raise ValueError(f"packet {packet_id} differs from its manifest packet payload")
+            if sha256(readable_manuscripts(expected)) != files["manuscripts.txt"]:
+                raise ValueError(f"packet {packet_id} differs from its manifest readable manuscripts")
         chapters = {
             book["label"]: public_chapters(book.get("chapters"), f"packet {packet_id}")
             for book in books
@@ -651,8 +674,8 @@ def brief_outcome(orders, identical):
     return ("tie", None) if first is None else ("winner", first)
 
 
-def score(key_path, responses_directory):
-    arms, brief_ids, groups, assignments = verified_assignments(key_path)
+def score(key_path, responses_directory, *, manifest_path=None):
+    arms, brief_ids, groups, assignments = verified_assignments(key_path, manifest_path=manifest_path)
     responses = load_responses(responses_directory, assignments)
     by_reader_kind = {}
     for kind in READER_KINDS:
@@ -703,12 +726,15 @@ def main():
     score_parser = commands.add_parser("score", help="validate responses and count by brief")
     score_parser.add_argument("private_key", type=Path)
     score_parser.add_argument("responses_directory", type=Path)
+    score_parser.add_argument(
+        "--manifest", type=Path, help="verify against the original private manifest",
+    )
     args = parser.parse_args()
     try:
         if args.command == "pack":
             result = pack(args.manifest, args.new_directory, args.seed)
         else:
-            result = score(args.private_key, args.responses_directory)
+            result = score(args.private_key, args.responses_directory, manifest_path=args.manifest)
     except (ValueError, OSError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 1

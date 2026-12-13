@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 
+import book_judge
+
 
 SCRIPT = Path(__file__).with_name("book_judge.py")
 ARMS = ["stock-one", "stock-two", "new-build"]
@@ -226,8 +228,9 @@ class BookJudgeTest(unittest.TestCase):
     def replace_retained_orders(self, books, replace_order):
         self.pack()
         second_output = self.root / "second-comparison"
-        write_json(self.manifest_path, {"schema_version": 1, "arms": ARMS, "books": books})
-        result = self.command("pack", self.manifest_path, second_output, "--seed", "second-order")
+        second_manifest = self.root / "second-manifest.json"
+        write_json(second_manifest, {"schema_version": 1, "arms": ARMS, "books": books})
+        result = self.command("pack", second_manifest, second_output, "--seed", "second-order")
         self.assertEqual(result.returncode, 0, result.stderr)
         second = read_json(second_output / "private" / "key.json")
 
@@ -385,8 +388,8 @@ class BookJudgeTest(unittest.TestCase):
         name = filename or f"{response['reader_id']}.json"
         write_json(self.responses / name, response)
 
-    def score_result(self):
-        return self.command("score", self.key, self.responses)
+    def score_result(self, *args):
+        return self.command("score", self.key, self.responses, *args)
 
     def scored_pair(self, kind="pilot", arms=("stock-one", "stock-two")):
         result = self.score_result()
@@ -403,6 +406,131 @@ class BookJudgeTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(diagnostic, result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def rejects_manifest_score(self, diagnostic):
+        result = self.score_result("--manifest", self.manifest_path)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(diagnostic, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_book_judge_manifest_score_preserves_partial_votes_and_cohorts(self):
+        self.pack()
+        first, second = self.pair_folders()
+        self.save_review(self.review(first, "pilot-first", choice="stock-two"))
+        self.save_review(self.review(second, "human-second", kind="human"))
+        partial = self.review(self.pair_folders(brief="brief-two")[0], "partial")
+        for review in partial["reviews"].values():
+            review.update(
+                read_chapters=[1], character_consequence=None, setup_payoff=None, ending=None
+            )
+        self.save_review(partial)
+
+        result = self.score_result("--manifest", self.manifest_path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report, book_judge.score(self.key, self.responses))
+        self.assertEqual(report, book_judge.score(
+            self.key, self.responses, manifest_path=self.manifest_path,
+        ))
+        for kind in ("pilot", "human"):
+            pair = report["by_reader_kind"][kind]["matchups"][0]
+            self.assertEqual(pair["wins"], {"stock-one": 0, "stock-two": 0})
+            self.assertEqual(pair["briefs"][0]["status"], "missing")
+            self.assertEqual(
+                {order["status"] for order in pair["briefs"][0]["orders"]},
+                {"valid", "missing_response"},
+            )
+        self.assertEqual(
+            report["by_reader_kind"]["pilot"]["matchups"][0]["briefs"][1]["status"],
+            "incomplete",
+        )
+
+    def test_book_judge_manifest_score_requires_original_manifest_bytes(self):
+        self.pack()
+        original = self.manifest_path.read_bytes()
+        self.manifest_path.write_bytes(original + b"\n")
+        self.rejects_manifest_score("manifest_sha256")
+        for field, value in (("model", "other-model"), ("binary_sha256", "e" * 64)):
+            with self.subTest(field=field):
+                changed = manifest()
+                for book in changed["books"]:
+                    if field == "model" or book["arm"] == "new-build":
+                        book[field] = value
+                write_json(self.manifest_path, changed)
+                self.rejects_manifest_score("manifest_sha256")
+
+    def test_book_judge_manifest_score_checks_exact_key_arms_and_brief_ids(self):
+        self.pack()
+        key = read_json(self.key)
+        # Rewrite every reference consistently so legacy scoring has no reason to reject it.
+        key["arms"][-1] = "new-build-alias"
+        for assignment in key["packets"].values():
+            assignment["labels"] = {
+                label: "new-build-alias" if arm == "new-build" else arm
+                for label, arm in assignment["labels"].items()
+            }
+        write_json(self.key, key)
+        self.assertEqual(self.score_result().returncode, 0)
+        self.rejects_manifest_score("manifest arms")
+
+        key["arms"] = list(ARMS)
+        key["brief_ids"][-1] = "brief-two-alias"
+        for assignment in key["packets"].values():
+            assignment["labels"] = {
+                label: "new-build" if arm == "new-build-alias" else arm
+                for label, arm in assignment["labels"].items()
+            }
+            if assignment["brief_id"] == "brief-two":
+                assignment["brief_id"] = "brief-two-alias"
+        write_json(self.key, key)
+        self.assertEqual(self.score_result().returncode, 0)
+        self.rejects_manifest_score("manifest brief IDs")
+
+    def test_book_judge_manifest_score_rejects_mapped_arm_swap(self):
+        self.pack()
+        key = read_json(self.key)
+        swap = {"stock-one": "stock-two", "stock-two": "stock-one"}
+        for assignment in key["packets"].values():
+            assignment["labels"] = {
+                label: swap.get(arm, arm) for label, arm in assignment["labels"].items()
+            }
+        write_json(self.key, key)
+        self.assertEqual(self.score_result().returncode, 0)
+        self.rejects_manifest_score("manifest packet payload")
+
+    def test_book_judge_manifest_score_rejects_spliced_reader_folders(self):
+        books = manifest()["books"][:3]
+        for book in books:
+            book["model"] = "other-model"
+        books[2]["binary_sha256"] = "e" * 64
+        books[2]["chapters"][1]["text"] = "Cora cut the cord. The bell rang."
+        self.replace_retained_orders(books, lambda order: "new-build" in order)
+        arms = ("stock-one", "new-build")
+        for number, folder in enumerate(self.pair_folders(arms=arms)):
+            self.save_review(self.review(folder, f"mixed-{number}", choice="new-build"))
+        self.assertEqual(self.scored_pair(arms=arms)["briefs"][0]["winner"], "new-build")
+        self.rejects_manifest_score("manifest packet payload")
+
+    def test_book_judge_manifest_score_rejects_a_reissued_brief_with_changed_audience(self):
+        books = manifest()["books"][:3]
+        for book in books:
+            book["audience"] = "Children reading their first mysteries."
+        self.replace_retained_orders(books, lambda _order: True)
+        self.assertEqual(self.score_result().returncode, 0)
+        self.rejects_manifest_score("manifest packet payload")
+
+    def test_book_judge_manifest_score_rejects_rehashed_reader_text(self):
+        self.pack()
+        folder = self.pair_folders()[0]
+        manuscripts = folder / "manuscripts.txt"
+        manuscripts.write_bytes(manuscripts.read_bytes() + b"\nAn added ending.\n")
+        key = read_json(self.key)
+        key["packets"][folder.name]["files"]["manuscripts.txt"] = hashlib.sha256(
+            manuscripts.read_bytes()
+        ).hexdigest()
+        write_json(self.key, key)
+        self.assertEqual(self.score_result().returncode, 0)
+        self.rejects_manifest_score("manifest readable manuscripts")
 
     def test_book_judge_scores_consensus_once_per_brief_for_each_reader_kind(self):
         self.pack()
