@@ -142,8 +142,9 @@ fn fingerprint_voice_text(text: &str) -> TextFingerprint {
 }
 
 fn replay_filter_slots(fingerprint: &TextFingerprint) -> impl Iterator<Item = (usize, u64)> + '_ {
-    fingerprint.chunks_exact(2).take(4).map(|bytes| {
-        let bit = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+    let (pairs, _) = fingerprint.as_chunks::<2>();
+    pairs.iter().take(4).map(|&bytes| {
+        let bit = usize::from(u16::from_be_bytes(bytes));
         (bit / 64 % REPLAY_FILTER_WORDS, 1 << (bit % 64))
     })
 }
