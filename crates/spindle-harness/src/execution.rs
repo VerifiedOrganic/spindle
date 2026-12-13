@@ -8,9 +8,10 @@ use spindle_core::models::{
     ActiveThreadSummary, AnnotateSceneBeatsInput, AuthoringDraftMode, CheckConsistencyInput,
     CommitSceneChangesInput, ConsistencyScopeInput, ContentRating, ContextFormat,
     ContinueGenerationInput, CreateSavePointInput, DraftDispatchSnapshot, DraftSaveReceipt,
-    GetChapterBriefingInput, GetSceneContextInput, NarrativePromiseDueSummary, PrepareSceneInput,
-    ResearchPackForSceneInput, SaveSceneDraftInput, SaveSceneDraftOperation, SaveSceneDraftOutput,
-    SaveSummaryInput, ScenePreparationApproval, TestAgentInput,
+    GetChapterBriefingInput, GetSceneContextInput, NarrativePromiseDueSummary, PlannedScene,
+    PrepareSceneInput, ResearchPackForSceneInput, ResearchPackForSceneOutput, SaveSceneDraftInput,
+    SaveSceneDraftOperation, SaveSceneDraftOutput, SaveSummaryInput, ScenePreparationApproval,
+    TestAgentInput, planned_scene_location_and_rating,
 };
 
 use crate::artifacts::{
@@ -2126,39 +2127,28 @@ async fn build_scene_artifact(
         })
         .await?;
 
-    let scene_summary = briefing.chapter_plan.as_ref().and_then(|plan| {
-        plan.scenes
-            .iter()
-            .find(|s| s.scene_order == scene.scene_order)
-            .map(|s| s.summary.clone())
-    });
-
-    let research_input = ResearchPackForSceneInput {
-        project_id: state.project_id.clone(),
-        branch_id: Some(state.active_branch_id.clone()),
-        scene_summary,
-        scene_location: Some(scene.location_id.clone()),
-        character_ids: scene.character_ids.clone(),
-        tags: scene.research_tags.clone(),
-        explicit_query: scene.explicit_query.clone(),
-        limit: Some(10),
-    };
-
-    let pack = client
-        .research_pack_for_scene(&research_input)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to retrieve research pack for chapter {} scene {}",
-                chapter.chapter_number, scene.scene_order
-            )
-        })?;
-
-    let mut stable_sources = pack.sources.clone();
+    let built = build_scene_prompt(
+        client,
+        state,
+        ScenePromptInput {
+            chapter,
+            scene,
+            briefing: &briefing,
+            draft_route,
+            intent: if revision.is_some() {
+                spindle_core::models::PrepareSceneIntent::Revise
+            } else {
+                spindle_core::models::PrepareSceneIntent::Draft
+            },
+        },
+    )
+    .await?;
+    let pack = built.research_pack;
+    let mut stable_sources = pack.sources;
     stable_sources.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut stable_notes = pack.notes.clone();
+    let mut stable_notes = pack.notes;
     stable_notes.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut stable_claims = pack.claims.clone();
+    let mut stable_claims = pack.claims;
     stable_claims.sort_by(|a, b| a.id.cmp(&b.id));
 
     let stable_pack = serde_json::json!({
@@ -2184,25 +2174,8 @@ async fn build_scene_artifact(
         .iter()
         .map(|c| c.id.clone())
         .collect::<Vec<_>>();
-    let query_pack_input_str = serde_json::to_string(&research_input).ok();
+    let query_pack_input_str = serde_json::to_string(&built.research_input).ok();
 
-    let built = build_scene_prompt(
-        client,
-        state,
-        ScenePromptInput {
-            chapter,
-            scene,
-            briefing: &briefing,
-            pack: &pack,
-            draft_route,
-            intent: if revision.is_some() {
-                spindle_core::models::PrepareSceneIntent::Revise
-            } else {
-                spindle_core::models::PrepareSceneIntent::Draft
-            },
-        },
-    )
-    .await?;
     let mut prompt = built.prompt;
     if let Some(revision) = &revision {
         prompt.push_str("\n\n");
@@ -3140,6 +3113,8 @@ async fn ensure_summary_package_ready(
 
 struct BuiltScenePrompt {
     prompt: String,
+    research_input: ResearchPackForSceneInput,
+    research_pack: ResearchPackForSceneOutput,
     preparation_dependencies: Option<spindle_core::models::ScenePreparationDependencies>,
     extraction_cast_roster: Vec<String>,
     extraction_location_label: Option<String>,
@@ -3221,7 +3196,6 @@ struct ScenePromptInput<'a> {
     chapter: &'a ChapterState,
     scene: &'a SceneState,
     briefing: &'a spindle_core::models::GetChapterBriefingOutput,
-    pack: &'a spindle_core::models::ResearchPackForSceneOutput,
     draft_route: &'a DraftRouteBinding,
     intent: spindle_core::models::PrepareSceneIntent,
 }
@@ -3239,8 +3213,18 @@ struct ScenePromptPlanning<'a> {
     chapter_plan: Option<&'a spindle_core::models::ChapterPlanBriefing>,
     prepared_purpose: Option<&'a spindle_core::models::PrepareScenePurpose>,
     prepared_chapter_placement: Option<(u32, bool)>,
+    legacy_source_rating: Option<&'a ContentRating>,
     unavailable_chapter_guidance: Option<&'a str>,
     approved_pull: Option<&'a serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+struct ScenePromptTurn<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scene_summary: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planned_purpose: Option<&'a str>,
+    expected_beats: &'a [String],
 }
 
 struct ScenePromptChapterPlacement {
@@ -3285,6 +3269,55 @@ impl ScenePromptPlanning<'_> {
             )
     }
 
+    fn turn(&self, scene_order: i32) -> Option<ScenePromptTurn<'_>> {
+        if let Some(purpose) = self.prepared_purpose {
+            return Some(ScenePromptTurn {
+                scene_summary: purpose
+                    .scene_summary
+                    .as_deref()
+                    .and_then(nonblank_prompt_text),
+                planned_purpose: purpose
+                    .planned_purpose
+                    .as_deref()
+                    .and_then(nonblank_prompt_text),
+                expected_beats: &purpose.expected_beats,
+            });
+        }
+
+        let rating = self.legacy_source_rating?;
+        let planned = self
+            .chapter_plan?
+            .scenes
+            .iter()
+            .find(|scene| scene.scene_order == scene_order)?;
+        legacy_plan_rating_clears(planned, rating).then(|| ScenePromptTurn {
+            scene_summary: nonblank_prompt_text(&planned.summary),
+            planned_purpose: nonblank_prompt_text(&planned.purpose),
+            expected_beats: &planned.beat_structure,
+        })
+    }
+
+    fn chapter_synopsis(&self) -> Option<&str> {
+        if let Some(purpose) = self.prepared_purpose {
+            return purpose
+                .chapter_synopsis
+                .as_deref()
+                .and_then(nonblank_prompt_text);
+        }
+        let plan = self.chapter_plan?;
+        let rating = self.legacy_source_rating?;
+        // A chapter synopsis can describe every planned scene.
+        if plan.scenes.is_empty()
+            || !plan
+                .scenes
+                .iter()
+                .all(|scene| legacy_plan_rating_clears(scene, rating))
+        {
+            return None;
+        }
+        nonblank_prompt_text(&plan.synopsis)
+    }
+
     fn render_chapter_guidance(&self) -> String {
         let content = self
             .prepared_purpose
@@ -3296,6 +3329,21 @@ impl ScenePromptPlanning<'_> {
         let content = truncate_on_char_boundary(content, 640);
         format!("## Chapter guidance\n{content}\n\n")
     }
+}
+
+fn nonblank_prompt_text(text: &str) -> Option<&str> {
+    let text = text.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+fn legacy_plan_rating_clears(scene: &PlannedScene, rating: &ContentRating) -> bool {
+    let (_, planned_rating) = planned_scene_location_and_rating(
+        scene.location_id.as_deref(),
+        scene.content_rating.as_ref(),
+        &scene.summary,
+        &scene.purpose,
+    );
+    planned_rating.is_some_and(|source| content_rating_rank(&source) <= content_rating_rank(rating))
 }
 
 fn chapter_closing_guidance(is_closer: bool) -> &'static str {
@@ -3321,7 +3369,6 @@ async fn build_scene_prompt(
         chapter,
         scene,
         briefing,
-        pack,
         draft_route,
         intent,
     } = input;
@@ -3345,7 +3392,7 @@ async fn build_scene_prompt(
     let prepared = client
         .call_tool::<_, PrepareSceneOutput>("prepare_scene", &prepare_scene_request)
         .await;
-    let (scene_context, preparation) = match prepared {
+    let (scene_context, preparation, legacy_source_rating) = match prepared {
         Ok(mut prepared) => {
             anyhow::ensure!(
                 prepared.project_id == state.project_id
@@ -3360,10 +3407,13 @@ async fn build_scene_prompt(
                     <= content_rating_rank(&scene.content_rating),
                 "prepared scene rating exceeds the run scene rating"
             );
+            anyhow::ensure!(
+                prepared.intent == intent,
+                "prepared scene does not match the requested intent"
+            );
             if draft_route.caller_should_send_brief {
                 anyhow::ensure!(
-                    prepared.intent == intent
-                        && !prepared.preparation_id.trim().is_empty()
+                    !prepared.preparation_id.trim().is_empty()
                         && !prepared.context_revision_token.trim().is_empty(),
                     "prepared scene does not supply approval for the requested intent"
                 );
@@ -3430,6 +3480,7 @@ async fn build_scene_prompt(
                         .then_some(prepare_scene_request),
                     dependencies: prepared.dependency_tokens,
                 }),
+                None,
             )
         }
         Err(error) if draft_route.caller_should_send_brief => {
@@ -3464,11 +3515,13 @@ async fn build_scene_prompt(
                 source == verify_legacy_scene_source(client, state, chapter, scene).await?,
                 "legacy scene source changed while loading context"
             );
-            (context, None)
+            (context, None, Some(source.2))
         }
     };
+    let scene_context = scene_context?;
     let planning = ScenePromptPlanning {
         chapter_plan: briefing.chapter_plan.as_ref(),
+        legacy_source_rating: legacy_source_rating.as_ref(),
         prepared_purpose: preparation.as_ref().map(|prepared| &prepared.purpose),
         prepared_chapter_placement: preparation
             .as_ref()
@@ -3480,21 +3533,45 @@ async fn build_scene_prompt(
             .as_ref()
             .and_then(|prepared| prepared.approved_pull.as_ref()),
     };
+    let research_input = ResearchPackForSceneInput {
+        project_id: state.project_id.clone(),
+        branch_id: Some(state.active_branch_id.clone()),
+        scene_summary: planning
+            .turn(scene.scene_order)
+            .and_then(|turn| turn.scene_summary.map(str::to_owned)),
+        scene_location: Some(scene.location_id.clone()),
+        character_ids: scene.character_ids.clone(),
+        tags: scene.research_tags.clone(),
+        explicit_query: scene.explicit_query.clone(),
+        limit: Some(10),
+    };
+    let pack = client
+        .research_pack_for_scene(&research_input)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to retrieve research pack for chapter {} scene {}",
+                chapter.chapter_number, scene.scene_order
+            )
+        })?;
+
     if draft_route.caller_should_send_brief {
         // The writer pulls its full canon. Give it the prepared thread cues
         // without embedding manuscript context into the brief.
-        let (active_threads, promises_due) = pull_path_threads_from_result(scene_context);
+        let (active_threads, promises_due) = pull_path_threads_from_result(Ok(scene_context));
         let prompt = build_scene_mcp_pull_prompt(
             state,
             chapter,
             scene,
-            Some(pack),
+            Some(&pack),
             &active_threads,
             &promises_due,
             planning,
         )?;
         return Ok(BuiltScenePrompt {
             prompt,
+            research_input,
+            research_pack: pack,
             preparation_dependencies: preparation.map(|prepared| prepared.dependencies),
             extraction_cast_roster: Vec::new(),
             extraction_location_label: None,
@@ -3502,7 +3579,6 @@ async fn build_scene_prompt(
         });
     }
 
-    let scene_context = scene_context?;
     let mut research_section = String::new();
     if !pack.sources.is_empty() || !pack.notes.is_empty() || !pack.claims.is_empty() {
         research_section.push_str("Research materials (use these facts as reference, avoiding fabrication or unsupported claims):\n");
@@ -3569,6 +3645,8 @@ async fn build_scene_prompt(
         )?;
         return Ok(BuiltScenePrompt {
             prompt,
+            research_input,
+            research_pack: pack,
             preparation_dependencies: preparation.map(|prepared| prepared.dependencies),
             extraction_cast_roster,
             extraction_location_label,
@@ -3592,6 +3670,8 @@ async fn build_scene_prompt(
     )?;
     Ok(BuiltScenePrompt {
         prompt,
+        research_input,
+        research_pack: pack,
         preparation_dependencies: preparation.map(|prepared| prepared.dependencies),
         extraction_cast_roster,
         extraction_location_label,
@@ -3705,11 +3785,6 @@ fn assemble_decoupled_prose_prompt(
     );
 
     let prepared_purpose = planning.prepared_purpose;
-    let planned_scene = planning.chapter_plan.and_then(|plan| {
-        plan.scenes
-            .iter()
-            .find(|s| s.scene_order == scene.scene_order)
-    });
     let placement = planning.chapter_placement(chapter, scene.scene_order);
     let total_scenes = placement.planned_scene_count;
     let is_closer = placement.is_closer;
@@ -3792,28 +3867,17 @@ fn assemble_decoupled_prose_prompt(
             scene_context.scene.world_state.sensory_details.join("; ")
         );
     }
-    let objective = prepared_purpose
-        .and_then(|purpose| purpose.scene_summary.as_deref())
-        .or_else(|| planned_scene.map(|planned| planned.summary.as_str()))
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-    if let Some(objective) = objective {
-        let _ = writeln!(out, "- Scene objective: {objective}");
-    } else if !chapter.synopsis.trim().is_empty() {
-        let _ = writeln!(out, "- Chapter synopsis: {}", chapter.synopsis.trim());
+    if let Some(synopsis) = planning.chapter_synopsis() {
+        let _ = writeln!(out, "- Chapter synopsis: {synopsis}");
     }
-    if let Some(purpose) = prepared_purpose
-        .and_then(|purpose| purpose.planned_purpose.as_deref())
-        .or_else(|| planned_scene.map(|planned| planned.purpose.as_str()))
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
+    let turn = planning.turn(scene.scene_order);
+    if let Some(objective) = turn.as_ref().and_then(|turn| turn.scene_summary) {
+        let _ = writeln!(out, "- Scene objective: {objective}");
+    }
+    if let Some(purpose) = turn.as_ref().and_then(|turn| turn.planned_purpose) {
         let _ = writeln!(out, "- Intended reader effect: {purpose}");
     }
-    let expected_beats = prepared_purpose
-        .map(|purpose| purpose.expected_beats.as_slice())
-        .or_else(|| planned_scene.map(|planned| planned.beat_structure.as_slice()))
-        .unwrap_or_default();
+    let expected_beats = turn.map_or(&[][..], |turn| turn.expected_beats);
     if !expected_beats.is_empty() {
         let label = if is_closer {
             "Planned beats for the closing scene"
@@ -4367,21 +4431,12 @@ fn assemble_host_scene_prompt(
     let is_closer = planning.chapter_placement(chapter, scene.scene_order).is_closer;
     let closing_direction = chapter_closing_guidance(is_closer);
     let chapter_guidance = planning.render_chapter_guidance();
-    let prepared_turn = prepared_purpose.map(|purpose| {
-        serde_json::json!({
-            "scene_summary": purpose.scene_summary,
-            "planned_purpose": purpose.planned_purpose,
-            "expected_beats": purpose.expected_beats,
-        })
-    });
-    let manifest_json = serde_json::to_string_pretty(&serde_json::json!({
+    let mut manifest = serde_json::json!({
         "book_number": state.book_number,
         "chapter_number": chapter.chapter_number,
-        "chapter_synopsis": chapter.synopsis,
         "pov_character_id": chapter.pov_character_id.as_ref().or_else(|| {
             prepared_purpose.and_then(|purpose| purpose.pov_character_id.as_ref())
         }),
-        "prepared_turn": prepared_turn,
         "is_chapter_closer": is_closer,
         "scene_order": scene.scene_order,
         "character_ids": scene.character_ids,
@@ -4389,7 +4444,19 @@ fn assemble_host_scene_prompt(
         "content_rating": scene.content_rating,
         "target_tone": scene.tone,
         "source_path": scene.source_path,
-    }))?;
+    });
+    if let Some(synopsis) = planning.chapter_synopsis() {
+        manifest["chapter_synopsis"] = serde_json::json!(synopsis);
+    }
+    if let Some(turn) = planning.turn(scene.scene_order) {
+        let field = if prepared_purpose.is_some() {
+            "prepared_turn"
+        } else {
+            "legacy_turn"
+        };
+        manifest[field] = serde_json::to_value(turn)?;
+    }
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
     let mut envelope_for_prompt = scene_context.clone();
     // The preceding directive block already carries these complete instructions.
     envelope_for_prompt
@@ -4441,7 +4508,7 @@ fn assemble_host_scene_prompt(
             "Rules:\n",
             "- Return valid JSON only. No markdown fences. No prose outside the JSON object.\n",
             "- Use only the provided character ids and location id.\n",
-            "- Preserve continuity from the scene context. Use the prepared turn in the scene manifest.\n",
+            "- Preserve continuity from the scene context. Use the scene turn supplied in the manifest.\n",
             "- {craft_guidance}\n",
             "- Keep the scene aligned to the requested content rating and tone target.\n",
             "- Use empty arrays instead of null when you have no structured updates.\n",
@@ -4537,12 +4604,11 @@ fn build_scene_mcp_pull_prompt(
     let is_closer = placement.is_closer;
     let closing_direction = chapter_closing_guidance(is_closer);
     let chapter_guidance = planning.render_chapter_guidance();
-    let manifest_json = serde_json::to_string_pretty(&serde_json::json!({
+    let mut manifest = serde_json::json!({
         "project_id": state.project_id,
         "branch_id": state.active_branch_id,
         "book_number": state.book_number,
         "chapter_number": chapter.chapter_number,
-        "chapter_synopsis": chapter.synopsis.clone(),
         "chapter_scene_orders": placement.legacy_scene_orders,
         "is_chapter_closer": is_closer,
         "context_revision_token": planning.approved_pull
@@ -4558,7 +4624,11 @@ fn build_scene_mcp_pull_prompt(
         "research_required": scene.research_required,
         "research_tags": scene.research_tags.clone(),
         "explicit_query": scene.explicit_query.clone(),
-    }))?;
+    });
+    if let Some(synopsis) = planning.chapter_synopsis() {
+        manifest["chapter_synopsis"] = serde_json::json!(synopsis);
+    }
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
 
     Ok(format!(
         concat!(
@@ -4569,13 +4639,13 @@ fn build_scene_mcp_pull_prompt(
             "- Call set_active_project with the manifest's project_id and branch_id if your MCP session is scoped elsewhere.\n",
             "- Verify that the prepare_scene input schema advertises approved_context, then call prepare_scene with prepare_scene_request exactly as provided in the scene manifest, including the approved_context object.\n",
             "- Stop and report that the approved context is unavailable if the request is absent, the guard is unsupported, the call is refused, or the result disagrees with the manifest or its guard. Return {{\"error\": \"{approval_unavailable}\"}}. Do not retry without the guard or use another scene or manuscript retrieval tool.\n",
-            "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. Use is_chapter_closer for chapter placement.\n",
+            "- Use scene_purpose.expected_beats and planned_purpose from the guarded result for the turn and its reader effect. Leave absent planning fields unset, including chapter synopsis, scene summary, purpose, and expected beats. Use is_chapter_closer for chapter placement.\n",
             "- Use the prepared emotional_state, emotional_profile, goals, voice_profile, and relationships for the scene cast. Preserve the manifest's POV even if that character's details are unavailable. Check the preparation matches the manifest and only use it if its content_rating is at or below the manifest's rating.\n",
             "- Read the reader_contract and style_directive. {craft_guidance}\n",
             "- Use compact_shelf_digest, voice_samples, and scene_negatives from those packets. Full catalog: bible://references/anti-slop.\n",
             "- Soft shelves are advisory on save. Hard shelves fail-closed only when verify/revise is on. Rewrite-from-beats at most 1-2 times; do not paraphrase-humanize.\n",
             "- Read bible://skills/scene-writer for craft and output guidance if your local skill profile has not already loaded it. Its standalone context workflow steps are superseded by the guarded request above.\n",
-            "- If research_required is true or research_tags are present, call research_pack_for_scene for this exact scene and use only supported research claims.\n\n",
+            "- If research_required is true or research_tags are present, call research_pack_for_scene for this exact scene and use only supported research claims. Use the guarded scene_purpose.scene_summary when supplied.\n\n",
             "Output schema:\n",
             "{{\n",
             "  \"full_text\": \"string\",\n",
@@ -6421,6 +6491,7 @@ mod tests {
             &envelope,
             ScenePromptPlanning {
                 chapter_plan: Some(&plan),
+                legacy_source_rating: Some(&ContentRating::Mature),
                 ..Default::default()
             },
             "",

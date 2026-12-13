@@ -366,9 +366,19 @@ async fn revision_recovers_accepted_save_before_checking_current_findings() {
 
 #[tokio::test]
 async fn revision_retries_with_changed_inputs_preserve_previous_package() {
-    for changed in ["source", "prompt", "findings", "plan", "persisted plan"] {
+    for changed in [
+        "source",
+        "prompt",
+        "findings",
+        "run manifest",
+        "cleared plan",
+        "persisted plan",
+    ] {
         let run = Run::new(true, false);
         let mut server = fixture(changed == "persisted plan");
+        if changed == "cleared plan" {
+            server.briefing_plan = Some(scoped_briefing_plan("mature", "mature"));
+        }
         server.refuse_save = true;
         let error = run
             .execute(true, &server.connect().await)
@@ -386,7 +396,11 @@ async fn revision_retries_with_changed_inputs_preserve_previous_package() {
             "prompt" => server.writer_skill = "End on a line of dialogue.",
             "findings" => server.finding = "Clarify the speaker.",
             "persisted plan" => server.persisted_plan = Some("No prior plan for the harbor"),
-            "plan" => {
+            "cleared plan" => {
+                server.briefing_plan.as_mut().unwrap()["synopsis"] =
+                    serde_json::json!("Include the night watchman.");
+            }
+            "run manifest" => {
                 let mut state = run.state();
                 state.chapters[0]
                     .synopsis
@@ -408,8 +422,13 @@ async fn revision_retries_with_changed_inputs_preserve_previous_package() {
                 server.accepted_saves()[0]["save_operation"]["source_revision"],
                 "manually-edited-source"
             );
-        } else if changed == "persisted plan" {
+        } else if matches!(changed, "persisted plan" | "run manifest") {
             assert_eq!(calls[0]["test_prompt"], calls[1]["test_prompt"]);
+        } else if changed == "cleared plan" {
+            let original = scene_handoff_manifest(calls[0]["test_prompt"].as_str().unwrap());
+            let updated = scene_handoff_manifest(calls[1]["test_prompt"].as_str().unwrap());
+            assert_eq!(original["chapter_synopsis"], SCOPED_SYNOPSIS);
+            assert_eq!(updated["chapter_synopsis"], "Include the night watchman.");
         } else {
             assert_ne!(
                 calls[0]["test_prompt"], calls[1]["test_prompt"],
@@ -1975,5 +1994,172 @@ async fn prepared_closing_placement_keeps_legacy_fallback_when_unavailable() {
                 assert_eq!(scene_handoff_manifest(&prompt)["chapter_scene_orders"], serde_json::json!([2, 8]));
             }
         }
+    }
+}
+
+const SCOPED_SYNOPSIS: &str = "The masked ball hinges on a debt.";
+const SCOPED_SUMMARY: &str = "Inez recognizes who signed the receipt.";
+const SCOPED_PURPOSE: &str = "Let the clue cost her a friendship.";
+const SCOPED_BEAT: &str = "Inez trades the receipt for silence.";
+
+fn scoped_briefing_plan(target_rating: &str, other_rating: &str) -> serde_json::Value {
+    serde_json::json!({
+        "synopsis": SCOPED_SYNOPSIS,
+        "scenes": [{
+            "scene_order": 1, "content_rating": target_rating, "summary": SCOPED_SUMMARY,
+            "purpose": SCOPED_PURPOSE, "beat_structure": [SCOPED_BEAT]
+        }, {
+            "scene_order": 5, "content_rating": other_rating, "summary": "Next scene",
+            "purpose": "Pay off the clue"
+        }]
+    })
+}
+
+#[tokio::test]
+async fn prepared_turn_scope_does_not_restore_omitted_explicit_plan_in_general_revision() {
+    use serde_json::json;
+    for (pull, decoupled) in [(false, false), (false, true), (true, false)] {
+        let run = Run::new(true, decoupled);
+        let mut state = run.state();
+        state.chapters[0].synopsis = SCOPED_SYNOPSIS.into();
+        state.chapters[0].scenes[0].content_rating = ContentRating::General;
+        state.save(&run.state_path).unwrap();
+
+        let mut server = scene_handoff_fixture(pull, 1);
+        server.source_rating = "General";
+        server.source_text = Some(INCUMBENT);
+        server.echo_prepare_request = true;
+        server.briefing_plan = Some(scoped_briefing_plan("explicit", "general"));
+        let purpose = &mut server.prepared_context.as_mut().unwrap()["scene_purpose"];
+        purpose["content_rating"] = json!("general");
+        purpose.as_object_mut().unwrap().remove("scene_summary");
+        purpose.as_object_mut().unwrap().remove("planned_purpose");
+        purpose["expected_beats"] = json!([]);
+
+        run.execute(true, &server.connect().await).await.unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        assert!(prompt.contains(INCUMBENT));
+        for withheld in [SCOPED_SYNOPSIS, SCOPED_SUMMARY, SCOPED_PURPOSE, SCOPED_BEAT] {
+            assert!(
+                !prompt.contains(withheld),
+                "pull={pull}, decoupled={decoupled}: {withheld}"
+            );
+        }
+        assert_eq!(server.calls("prepare_scene")[0]["intent"], "revise");
+        assert!(server.calls("research_pack_for_scene")[0]["scene_summary"].is_null());
+        if pull {
+            let manifest = scene_handoff_manifest(&prompt);
+            let request = &manifest["prepare_scene_request"];
+            assert_eq!(request["intent"], "revise");
+            assert_eq!(request["approved_context"]["max_content_rating"], "general");
+            assert!(prompt.contains("Leave absent planning fields unset"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepared_turn_scope_delivers_explicit_draft_plan_without_earlier_briefing() {
+    use serde_json::json;
+    for (pull, decoupled) in [(false, false), (false, true), (true, false)] {
+        let run = Run::new(false, decoupled);
+        let mut state = run.state();
+        state.chapters[0].synopsis = "STALE MANIFEST SYNOPSIS".into();
+        state.chapters[0].scenes[0].content_rating = ContentRating::Explicit;
+        state.save(&run.state_path).unwrap();
+
+        let mut server = scene_handoff_fixture(pull, 1);
+        server.briefing_plan = Some(json!({
+            "synopsis":"STALE BRIEFING SYNOPSIS",
+            "scenes":[{"scene_order":1, "summary":"STALE BRIEFING SUMMARY",
+                "purpose":"STALE BRIEFING PURPOSE", "beat_structure":["STALE BRIEFING BEAT"]}]
+        }));
+        let purpose = &mut server.prepared_context.as_mut().unwrap()["scene_purpose"];
+        purpose["chapter_synopsis"] = json!(SCOPED_SYNOPSIS);
+        purpose["scene_summary"] = json!(SCOPED_SUMMARY);
+        purpose["planned_purpose"] = json!(SCOPED_PURPOSE);
+        purpose["expected_beats"] = json!([SCOPED_BEAT]);
+        purpose["content_rating"] = json!("explicit");
+
+        run.execute(false, &server.connect().await).await.unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        assert!(!prompt.contains("STALE"));
+        assert!(prompt.contains(SCOPED_SYNOPSIS));
+        assert_eq!(
+            server.calls("research_pack_for_scene")[0]["scene_summary"],
+            SCOPED_SUMMARY
+        );
+        if pull {
+            let manifest = scene_handoff_manifest(&prompt);
+            let request = &manifest["prepare_scene_request"];
+            assert_eq!(request["intent"], "draft");
+            assert_eq!(
+                request["approved_context"]["max_content_rating"],
+                "explicit"
+            );
+            assert!(prompt.contains("scene_purpose.expected_beats and planned_purpose"));
+        } else {
+            for delivered in [SCOPED_SUMMARY, SCOPED_PURPOSE, SCOPED_BEAT] {
+                assert!(
+                    prompt.contains(delivered),
+                    "decoupled={decoupled}: {delivered}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepared_turn_scope_legacy_routes_keep_only_cleared_planning_text() {
+    for decoupled in [false, true] {
+        for (target, other) in [
+            ("explicit", "general"),
+            ("general", "explicit"),
+            ("general", "general"),
+        ] {
+            let run = Run::new(false, decoupled);
+            let mut state = run.state();
+            state.chapters[0].synopsis = SCOPED_SYNOPSIS.into();
+            state.chapters[0].scenes[0].content_rating = ContentRating::General;
+            state.save(&run.state_path).unwrap();
+
+            let mut server = legacy_fixture(false);
+            server.source_rating = "General";
+            server.briefing_plan = Some(scoped_briefing_plan(target, other));
+            run.execute(false, &server.connect().await).await.unwrap();
+            let prompt = scene_handoff_prompt(&server);
+            for marker in [SCOPED_SUMMARY, SCOPED_PURPOSE, SCOPED_BEAT] {
+                assert_eq!(
+                    prompt.contains(marker),
+                    target == "general",
+                    "decoupled={decoupled}, target={target}: {marker}"
+                );
+            }
+            assert_eq!(
+                prompt.contains(SCOPED_SYNOPSIS),
+                target == "general" && other == "general"
+            );
+            assert_eq!(server.calls("get_scene_context").len(), 1);
+            let query = &server.calls("research_pack_for_scene")[0]["scene_summary"];
+            if target == "general" {
+                assert_eq!(query, SCOPED_SUMMARY);
+            } else {
+                assert!(query.is_null());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepared_turn_scope_host_routes_reject_wrong_intent() {
+    for decoupled in [false, true] {
+        let run = Run::new(true, decoupled);
+        let server = scene_handoff_fixture(false, 1);
+        let error = run
+            .execute(true, &server.connect().await)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("requested intent"), "{error:#}");
+        assert!(server.calls("test_agent").is_empty());
+        assert!(server.calls("save_scene_draft").is_empty());
     }
 }
