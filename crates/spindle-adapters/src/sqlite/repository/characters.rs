@@ -824,6 +824,27 @@ impl Repository {
         project_id: &str,
         branch_id: &str,
     ) -> Result<Vec<CharacterState>> {
+        self.character_states_on_branch(project_id, branch_id, true)
+            .await
+    }
+
+    /// Include superseded observations so drafting can recognize values copied
+    /// into another snapshot before a source was revised.
+    pub(crate) async fn list_character_state_history_for_branch(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+    ) -> Result<Vec<CharacterState>> {
+        self.character_states_on_branch(project_id, branch_id, false)
+            .await
+    }
+
+    async fn character_states_on_branch(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        effective_only: bool,
+    ) -> Result<Vec<CharacterState>> {
         let project_id = project_id.to_string();
         let branch_id = branch_id.to_string();
         self.inner
@@ -851,7 +872,7 @@ impl Repository {
                             row.chapter_number,
                             row.scene_order,
                         );
-                        if seen.insert(key) {
+                        if !effective_only || seen.insert(key) {
                             out.push(row);
                         }
                     }

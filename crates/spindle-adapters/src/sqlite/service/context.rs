@@ -1014,12 +1014,16 @@ impl SqliteSpindleService {
                     };
                     let states = self
                         .repository
-                        .list_character_states_by_project_and_branch(
+                        .list_character_state_history_for_branch(
                             &input.project_id,
                             &active_branch.id,
                         )
                         .await?;
-                    let entry_states = scope.entry_states(&states);
+                    let lineage = self
+                        .repository
+                        .resolve_branch_lineage(&input.project_id, &active_branch.id)
+                        .await?;
+                    let entry_states = scope.entry_states(&states, &lineage);
                     for snapshot in &mut snapshots {
                         let state = snapshot.subject().id().and_then(|id| entry_states.get(id));
                         snapshot.replace_character_state(state.map(craft::snapshot_entry_state));
@@ -1721,12 +1725,12 @@ impl SqliteSpindleService {
 
         let states = if (need_resolved_characters && !ids.is_empty()) || want_subjects {
             self.repository
-                .list_character_states_by_project_and_branch(&input.project_id, &active_branch.id)
+                .list_character_state_history_for_branch(&input.project_id, &active_branch.id)
                 .await?
         } else {
             Vec::new()
         };
-        let entry_states = evidence_scope.entry_states(&states);
+        let entry_states = evidence_scope.entry_states(&states, &branch_lineage);
         let mut resolved_characters: Vec<CharacterStateSummary> = Vec::new();
         if need_resolved_characters {
             for character in &included_characters {
@@ -4487,14 +4491,18 @@ impl SqliteSpindleService {
             .and_then(|scene| scene.content_rating.as_ref());
         let states = self
             .repository
-            .list_character_states_by_project_and_branch(project_id, branch_id)
+            .list_character_state_history_for_branch(project_id, branch_id)
+            .await?;
+        let branch_lineage = self
+            .repository
+            .resolve_branch_lineage(project_id, branch_id)
             .await?;
         let evidence_scope = craft::DraftingEvidenceScope {
             scenes: &scenes,
             position: (placement.book_number, placement.chapter_number, scene_order),
             rating: stored_rating.as_ref().or(planned_rating),
         };
-        let entry_states = evidence_scope.entry_states(&states);
+        let entry_states = evidence_scope.entry_states(&states, &branch_lineage);
         let planned_entry_states = planned_rating
             .filter(|rating| {
                 stored_rating
@@ -4506,7 +4514,7 @@ impl SqliteSpindleService {
                     rating: Some(rating),
                     ..evidence_scope
                 }
-                .entry_states(&states)
+                .entry_states(&states, &branch_lineage)
             });
         let mut character_states = Vec::new();
         for character in &characters {
@@ -4878,10 +4886,6 @@ impl SqliteSpindleService {
         } else {
             None
         };
-        let branch_lineage = self
-            .repository
-            .resolve_branch_lineage(project_id, branch_id)
-            .await?;
         let (planned_chapter_count, intensity_points) = self
             .book_intensity_plan(project_id, &branch_lineage, placement.book_number)
             .await?;

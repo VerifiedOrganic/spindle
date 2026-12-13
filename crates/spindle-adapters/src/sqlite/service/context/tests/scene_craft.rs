@@ -1209,3 +1209,45 @@ async fn scene_craft_review_briefing_excludes_higher_rated_state_and_keeps_prior
     assert!(!serde_json::to_string(&briefing).unwrap().contains(marker));
     assert!(briefing.briefing_markdown.contains("find the original log"));
 }
+
+#[tokio::test]
+async fn scene_craft_review_out_of_order_patch_excludes_inherited_future_state() {
+    use spindle_core::models::CommitCharacterStateInput;
+
+    let f = CraftFixture::new().await;
+    let earlier = f.save_scene(5, ContentRating::General).await;
+    let later = f.save_scene(6, ContentRating::Explicit).await;
+    let marker = "Private consequence recorded first";
+    review_commit_marker(&f, later.clone(), marker).await;
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(earlier),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: None,
+                status: Some(vec!["leaves the deck dry".into()]),
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    // The earlier patch still carries the first Explicit value after that
+    // source changes. Eligibility must inspect the observed history.
+    review_commit_marker(&f, later, "Private consequence revised afterwards").await;
+
+    let prepared = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let speaker = prepared
+        .scene
+        .characters
+        .iter()
+        .find(|c| c.character_id == f.inez)
+        .unwrap();
+    assert_eq!(speaker.status, ["leaves the deck dry"]);
+    assert_eq!(speaker.goals, ["find the original log"]);
+    assert_eq!(speaker.emotional_state["hope"], "guarded");
+    assert!(!serde_json::to_string(&prepared).unwrap().contains(marker));
+}

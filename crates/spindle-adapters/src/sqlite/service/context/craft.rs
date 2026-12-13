@@ -7,7 +7,7 @@ use spindle_core::models::{
 };
 use spindle_core::provenance::{Provenance, RecordId};
 use spindle_core::subject_snapshot::{CharacterStateSummary, VoiceProfileSummary};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CUES: usize = 4;
 const MAX_CUE_CHARS: usize = 100;
@@ -63,46 +63,82 @@ impl DraftingEvidenceScope<'_> {
     pub fn entry_states<'a>(
         &self,
         states: &'a [CharacterState],
+        branch_lineage: &[String],
     ) -> BTreeMap<&'a str, CharacterState> {
-        let mut recorded = BTreeMap::new();
-        let mut visible = BTreeMap::new();
+        let mut revisions_by_position = BTreeMap::<_, Vec<_>>::new();
         for state in states {
-            let id = state.character_id.as_str();
-            let previous = recorded.insert(id, state);
-            if self.allows_state(state) {
-                let mut entry = state.clone();
-                if let Some(previous) = previous {
-                    // The row is a full snapshot. An unchanged field can have
-                    // been copied from a source the drafter cannot see.
-                    let prior: Option<&CharacterState> = visible.get(id);
-                    retain_eligible_field(
-                        &mut entry.emotional_state,
-                        &previous.emotional_state,
-                        prior.map(|s| &s.emotional_state),
-                    );
-                    retain_eligible_field(
-                        &mut entry.goals,
-                        &previous.goals,
-                        prior.map(|s| &s.goals),
-                    );
-                    retain_eligible_field(
-                        &mut entry.status,
-                        &previous.status,
-                        prior.map(|s| &s.status),
-                    );
-                    retain_eligible_field(
-                        &mut entry.notes,
-                        &previous.notes,
-                        prior.map(|s| &s.notes),
-                    );
-                    retain_eligible_field(
-                        &mut entry.source_summary,
-                        &previous.source_summary,
-                        prior.map(|s| &s.source_summary),
-                    );
-                }
-                visible.insert(id, entry);
+            revisions_by_position
+                .entry((
+                    state.character_id.as_str(),
+                    state.book_number,
+                    state.chapter_number,
+                    state.scene_order,
+                ))
+                .or_default()
+                .push(state);
+        }
+        let branch_depth: BTreeMap<_, _> = branch_lineage
+            .iter()
+            .enumerate()
+            .map(|(depth, branch)| (branch.as_str(), depth))
+            .collect();
+        let eligible: BTreeSet<_> = states
+            .iter()
+            .filter(|state| self.allows_state(state))
+            .map(|state| state.id.as_str())
+            .collect();
+        let mut visible = BTreeMap::new();
+        for ((id, _, _, _), revisions) in &revisions_by_position {
+            // The repository supplies nearest-branch precedence and then the
+            // newest revision at each narrative position.
+            let state = revisions[0];
+            if !eligible.contains(state.id.as_str()) {
+                continue;
             }
+
+            // Full snapshots can carry fields from records that existed when
+            // they were written. Continuity writes merge through scene_order + 1,
+            // including when a following scene was written first.
+            let mut history = Vec::new();
+            let mut source = state;
+            let start = (*id, i32::MIN, i32::MIN, i32::MIN);
+            while let Some(source_depth) = branch_depth.get(source.branch_id.as_str()) {
+                let max_order = if source.scene_order == 0 {
+                    0
+                } else {
+                    source.scene_order.saturating_add(1)
+                };
+                let end = (*id, source.book_number, source.chapter_number, max_order);
+                let Some(next) =
+                    revisions_by_position
+                        .range(start..=end)
+                        .rev()
+                        .find_map(|(_, revisions)| {
+                            revisions.iter().copied().find(|next| {
+                                next.rowid < source.rowid
+                                    && branch_depth
+                                        .get(next.branch_id.as_str())
+                                        .is_some_and(|next_depth| next_depth >= source_depth)
+                            })
+                        })
+                else {
+                    break;
+                };
+                history.push((next, eligible.contains(next.id.as_str())));
+                source = next;
+            }
+            let mut entry = state.clone();
+            let prior = visible.get(id);
+            retain_eligible_field(&mut entry.emotional_state, prior, &history, |s| {
+                &s.emotional_state
+            });
+            retain_eligible_field(&mut entry.goals, prior, &history, |s| &s.goals);
+            retain_eligible_field(&mut entry.status, prior, &history, |s| &s.status);
+            retain_eligible_field(&mut entry.notes, prior, &history, |s| &s.notes);
+            retain_eligible_field(&mut entry.source_summary, prior, &history, |s| {
+                &s.source_summary
+            });
+            visible.insert(*id, entry);
         }
         visible
     }
@@ -164,11 +200,16 @@ impl DraftingEvidenceScope<'_> {
 
 fn retain_eligible_field<T: PartialEq + Clone + Default>(
     field: &mut T,
-    previous: &T,
-    eligible: Option<&T>,
+    eligible: Option<&CharacterState>,
+    history: &[(&CharacterState, bool)],
+    value: impl Fn(&CharacterState) -> &T,
 ) {
-    if field == previous {
-        *field = eligible.cloned().unwrap_or_default();
+    let copied_from_withheld_state = history
+        .iter()
+        .take_while(|(state, _)| value(state) == field)
+        .any(|(_, allowed)| !allowed);
+    if copied_from_withheld_state {
+        *field = eligible.map(value).cloned().unwrap_or_default();
     }
 }
 
