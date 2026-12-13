@@ -2175,15 +2175,17 @@ async fn build_scene_artifact(
     let built = build_scene_prompt(
         client,
         state,
-        chapter,
-        scene,
-        &briefing,
-        Some(&pack),
-        draft_route,
-        if revision.is_some() {
-            spindle_core::models::PrepareSceneIntent::Revise
-        } else {
-            spindle_core::models::PrepareSceneIntent::Draft
+        ScenePromptInput {
+            chapter,
+            scene,
+            briefing: &briefing,
+            pack: &pack,
+            draft_route,
+            intent: if revision.is_some() {
+                spindle_core::models::PrepareSceneIntent::Revise
+            } else {
+                spindle_core::models::PrepareSceneIntent::Draft
+            },
         },
     )
     .await?;
@@ -3154,18 +3156,30 @@ fn format_extraction_location_label(
     }
 }
 
+struct ScenePromptInput<'a> {
+    chapter: &'a ChapterState,
+    scene: &'a SceneState,
+    briefing: &'a spindle_core::models::GetChapterBriefingOutput,
+    pack: &'a spindle_core::models::ResearchPackForSceneOutput,
+    draft_route: &'a DraftRouteBinding,
+    intent: spindle_core::models::PrepareSceneIntent,
+}
+
 async fn build_scene_prompt(
     client: &McpHarnessClient,
     state: &HarnessState,
-    chapter: &crate::state::ChapterState,
-    scene: &crate::state::SceneState,
-    briefing: &spindle_core::models::GetChapterBriefingOutput,
-    research_pack: Option<&spindle_core::models::ResearchPackForSceneOutput>,
-    draft_route: &DraftRouteBinding,
-    intent: spindle_core::models::PrepareSceneIntent,
+    input: ScenePromptInput<'_>,
 ) -> Result<BuiltScenePrompt> {
     use spindle_core::models::{PrepareSceneInput, PrepareSceneOutput, SceneContextBudgetMeta};
 
+    let ScenePromptInput {
+        chapter,
+        scene,
+        briefing,
+        pack,
+        draft_route,
+        intent,
+    } = input;
     let prepared = client
         .call_tool::<_, PrepareSceneOutput>(
             "prepare_scene",
@@ -3263,7 +3277,7 @@ async fn build_scene_prompt(
             state,
             chapter,
             scene,
-            research_pack,
+            Some(pack),
             &active_threads,
             &promises_due,
         )?;
@@ -3277,9 +3291,7 @@ async fn build_scene_prompt(
 
     let scene_context = scene_context?;
     let mut research_section = String::new();
-    if let Some(pack) = research_pack
-        .filter(|p| !p.sources.is_empty() || !p.notes.is_empty() || !p.claims.is_empty())
-    {
+    if !pack.sources.is_empty() || !pack.notes.is_empty() || !pack.claims.is_empty() {
         research_section.push_str("Research materials (use these facts as reference, avoiding fabrication or unsupported claims):\n");
         if !pack.sources.is_empty() {
             research_section.push_str("### Sources:\n");
