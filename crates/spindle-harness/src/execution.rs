@@ -2223,7 +2223,7 @@ async fn build_scene_artifact(
     artifact.research_claims = stable_claims;
 
     let plan_digest = if revision.is_some() {
-        content_digest(&serde_json::to_vec(&(
+        let briefing_and_manifest = content_digest(&serde_json::to_vec(&(
             client.authoring_plan_revision(),
             // A budgeted briefing can omit the plan entirely. Bind the
             // untrimmed supervisor identity as well as the rendered inputs.
@@ -2234,7 +2234,12 @@ async fn build_scene_artifact(
             &chapter.pov_character_id,
             &scene.character_ids,
             &scene.location_id,
-        ))?)
+        ))?);
+        if let Some(dependencies) = built.preparation_dependencies {
+            content_digest(&serde_json::to_vec(&(briefing_and_manifest, dependencies))?)
+        } else {
+            briefing_and_manifest
+        }
     } else {
         String::new()
     };
@@ -3080,6 +3085,7 @@ async fn ensure_summary_package_ready(
 
 struct BuiltScenePrompt {
     prompt: String,
+    preparation_dependencies: Option<spindle_core::models::ScenePreparationDependencies>,
     extraction_cast_roster: Vec<String>,
     extraction_location_label: Option<String>,
     extraction_evolving_fact_keys: Vec<String>,
@@ -3165,11 +3171,19 @@ struct ScenePromptInput<'a> {
     intent: spindle_core::models::PrepareSceneIntent,
 }
 
+struct PreparedScenePromptContext {
+    purpose: spindle_core::models::PrepareScenePurpose,
+    unavailable_chapter_guidance: Option<String>,
+    context_revision_token: String,
+    dependencies: spindle_core::models::ScenePreparationDependencies,
+}
+
 #[derive(Clone, Copy, Default)]
 struct ScenePromptPlanning<'a> {
     chapter_plan: Option<&'a spindle_core::models::ChapterPlanBriefing>,
     prepared_purpose: Option<&'a spindle_core::models::PrepareScenePurpose>,
     unavailable_chapter_guidance: Option<&'a str>,
+    context_revision_token: Option<&'a str>,
 }
 
 impl ScenePromptPlanning<'_> {
@@ -3252,7 +3266,7 @@ async fn build_scene_prompt(
             },
         )
         .await;
-    let (scene_context, prepared_purpose, unavailable_chapter_guidance) = match prepared {
+    let (scene_context, preparation) = match prepared {
         Ok(mut prepared) => {
             anyhow::ensure!(
                 prepared.project_id == state.project_id
@@ -3308,8 +3322,12 @@ async fn build_scene_prompt(
                     voice_samples: prepared.voice_samples,
                     scene_negatives: prepared.scene_negatives,
                 }),
-                Some(prepared.scene_purpose),
-                unavailable_chapter_guidance,
+                Some(PreparedScenePromptContext {
+                    purpose: prepared.scene_purpose,
+                    unavailable_chapter_guidance,
+                    context_revision_token: prepared.context_revision_token,
+                    dependencies: prepared.dependency_tokens,
+                }),
             )
         }
         Err(error) => {
@@ -3343,13 +3361,18 @@ async fn build_scene_prompt(
                 source == verify_legacy_scene_source(client, state, chapter, scene).await?,
                 "legacy scene source changed while loading context"
             );
-            (context, None, None)
+            (context, None)
         }
     };
     let planning = ScenePromptPlanning {
         chapter_plan: briefing.chapter_plan.as_ref(),
-        prepared_purpose: prepared_purpose.as_ref(),
-        unavailable_chapter_guidance: unavailable_chapter_guidance.as_deref(),
+        prepared_purpose: preparation.as_ref().map(|prepared| &prepared.purpose),
+        unavailable_chapter_guidance: preparation
+            .as_ref()
+            .and_then(|prepared| prepared.unavailable_chapter_guidance.as_deref()),
+        context_revision_token: preparation
+            .as_ref()
+            .map(|prepared| prepared.context_revision_token.as_str()),
     };
     if draft_route.caller_should_send_brief {
         // The writer pulls its full canon. Give it the prepared thread cues
@@ -3366,6 +3389,7 @@ async fn build_scene_prompt(
         )?;
         return Ok(BuiltScenePrompt {
             prompt,
+            preparation_dependencies: preparation.map(|prepared| prepared.dependencies),
             extraction_cast_roster: Vec::new(),
             extraction_location_label: None,
             extraction_evolving_fact_keys: Vec::new(),
@@ -3439,6 +3463,7 @@ async fn build_scene_prompt(
         )?;
         return Ok(BuiltScenePrompt {
             prompt,
+            preparation_dependencies: preparation.map(|prepared| prepared.dependencies),
             extraction_cast_roster,
             extraction_location_label,
             extraction_evolving_fact_keys,
@@ -3461,6 +3486,7 @@ async fn build_scene_prompt(
     )?;
     Ok(BuiltScenePrompt {
         prompt,
+        preparation_dependencies: preparation.map(|prepared| prepared.dependencies),
         extraction_cast_roster,
         extraction_location_label,
         extraction_evolving_fact_keys,
@@ -4415,6 +4441,7 @@ fn build_scene_mcp_pull_prompt(
         "chapter_synopsis": chapter.synopsis.clone(),
         "chapter_scene_orders": scene_orders,
         "is_chapter_closer": is_closer,
+        "context_revision_token": planning.context_revision_token,
         "pov_character_id": chapter.pov_character_id.clone(),
         "scene_order": scene.scene_order,
         "character_ids": scene.character_ids.clone(),
@@ -4434,8 +4461,9 @@ fn build_scene_mcp_pull_prompt(
             "Use the Spindle MCP server/resources to pull the context you need instead of relying on this prompt to embed canon.\n",
             "Required context pulls before drafting:\n",
             "- Call set_active_project with the manifest's project_id and branch_id if your MCP session is scoped elsewhere.\n",
-            "- Call prepare_scene for this project, branch, book, chapter, scene_order, cast, and location with budget_tokens {budget}. Use intent revise when a saved manuscript is attached.\n",
-            "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. The chapter closes at the highest chapter_scene_orders value. If preparation is unavailable, use get_scene_context only after list_chapter_scenes and its matching saved scene confirm the manifest project, branch, placement, and rating. Report missing context if that scope or rating cannot be established.\n",
+            "- When the manifest has a context_revision_token, call prepare_scene for its project, branch, book, chapter, scene_order, cast, and location with budget_tokens {budget}. Use intent revise when a saved manuscript is attached. Require its context_revision_token to match the manifest before drafting. Report missing or changed context if this preparation cannot be loaded.\n",
+            "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. The chapter closes at the highest chapter_scene_orders value.\n",
+            "- When the manifest has no context_revision_token, use get_scene_context only after list_chapter_scenes and its matching saved scene confirm the manifest project, branch, placement, and rating. Report missing context if that scope or rating cannot be established.\n",
             "- Use the prepared emotional_state, emotional_profile, goals, voice_profile, and relationships for the scene cast. Preserve the manifest's POV even if that character's details are unavailable. Check the preparation matches the manifest and only use it if its content_rating is at or below the manifest's rating.\n",
             "- Read the reader_contract and style_directive. {craft_guidance}\n",
             "- Use compact_shelf_digest, voice_samples, and scene_negatives from those packets. Full catalog: bible://references/anti-slop.\n",

@@ -1416,3 +1416,61 @@ async fn scene_handoff_pull_fallback_skips_unscoped_linked_beats() {
     assert!(prompt.contains("get_scene_context"));
     assert_eq!(server.calls("get_scene_context").len(), 1);
 }
+#[tokio::test]
+async fn scene_handoff_pull_does_not_reuse_revision_after_preparation_changes() {
+    let run = Run::new(true, false);
+    let mut original = scene_handoff_fixture(true, 1);
+    original.refuse_save = true;
+    original.prepared_context.as_mut().unwrap()["intent"] = serde_json::json!("revise");
+    let first = run
+        .execute(true, &original.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{first:#}").contains("fixture refused the save"));
+    assert_eq!(original.calls("test_agent").len(), 1);
+    assert!(run.artifact().package.is_some());
+    let initial_plan_digest = run.artifact().revision_identity.unwrap().plan_digest;
+    let mut unchanged = scene_handoff_fixture(true, 1);
+    unchanged.refuse_save = true;
+    let unchanged_response = unchanged.prepared_context.as_mut().unwrap();
+    unchanged_response["intent"] = serde_json::json!("revise");
+    unchanged_response["preparation_id"] = serde_json::json!("prep:rerun");
+    let same = run
+        .execute(true, &unchanged.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{same:#}").contains("fixture refused the save"));
+    assert!(unchanged.calls("test_agent").is_empty());
+    assert_eq!(
+        original.calls("save_scene_draft"),
+        unchanged.calls("save_scene_draft")
+    );
+
+    let mut updated = scene_handoff_fixture(true, 1);
+    updated.prepared_context.as_mut().unwrap()["intent"] = serde_json::json!("revise");
+    let reply = updated.prepared_context.as_mut().unwrap();
+    // An effective inherited outline can change while the direct briefing on the
+    // active branch stays empty. The native preparation carries that change.
+    reply["scene_purpose"]["expected_beats"] = serde_json::json!(["NEWLY APPROVED TURN"]);
+    reply["dependency_tokens"]["plan_revision_hash"] = serde_json::json!("plan:2");
+    reply["context_revision_token"] = serde_json::json!("revision:2");
+    reply["preparation_id"] = serde_json::json!("prep:updated");
+    run.execute(true, &updated.connect().await).await.unwrap();
+    assert_eq!(updated.calls("prepare_scene").len(), 1);
+    assert_eq!(
+        updated.calls("test_agent").len(),
+        1,
+        "the unchanged pull brief masked a changed preparation, so stale output was saved without redispatch"
+    );
+    let prompt = scene_handoff_prompt(&updated);
+    assert_eq!(
+        scene_handoff_manifest(&prompt)["context_revision_token"],
+        "revision:2"
+    );
+    assert!(prompt.contains("Require its context_revision_token to match the manifest"));
+    assert!(!prompt.contains("prep:updated"));
+    assert_ne!(
+        run.artifact().revision_identity.unwrap().plan_digest,
+        initial_plan_digest
+    );
+}
