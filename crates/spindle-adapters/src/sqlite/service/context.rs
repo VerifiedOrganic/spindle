@@ -3996,12 +3996,12 @@ impl SqliteSpindleService {
 
         // Optional research recall pass with bounded summaries.
         let mut research = Vec::new();
-        if let Some(query) = input
+        let research_query = input
             .research_query
             .as_deref()
             .map(str::trim)
-            .filter(|q| !q.is_empty())
-        {
+            .filter(|q| !q.is_empty());
+        if let Some(query) = research_query {
             match self
                 .research_search(ResearchSearchInput {
                     project_id: project.id.clone(),
@@ -4056,29 +4056,31 @@ impl SqliteSpindleService {
             )
             .await?;
         let context_revision_token = composite_context_revision_token(&dependency_tokens);
-        let preparation_id = format!(
-            "prep:{}",
-            &generation_sha256_hex(
-                format!(
-                    "{}:{}:{}:{}:{}:{}:{}",
-                    project.id,
-                    branch.id,
-                    book_number,
-                    chapter_number,
-                    scene_order,
-                    intent.as_str(),
-                    context_revision_token
-                )
-                .as_bytes()
-            )[..16]
-        );
+        // The revision describes the manuscript. Two valid requests at that
+        // revision can still give writers different people, places, research
+        // or excerpts. Bind the approval to the resolved view as well.
+        let scope = serde_json::to_vec(&(
+            &project.id,
+            &branch.id,
+            &placement,
+            resolved_chapter_id.as_deref(),
+            target_scene.as_ref().map(|scene| scene.id.as_str()),
+            intent.as_str(),
+            &context_revision_token,
+            &resolved_character_ids,
+            &resolved_location_id,
+            effective_budget,
+            research_query,
+            &research,
+        ))?;
+        let preparation_id = format!("prep:{}", &generation_sha256_hex(&scope)[..16]);
 
         if let Some(approval) = &input.approved_context {
             // The approval, dependency tokens, and packet share the enclosing read snapshot.
             anyhow::ensure!(
                 preparation_id == approval.expected_preparation_id
                     && context_revision_token == approval.expected_context_revision_token,
-                "prepared scene does not match the approved placement, intent, and revision"
+                "prepared scene does not match the approved request and revision"
             );
         }
 

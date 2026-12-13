@@ -1827,3 +1827,71 @@ async fn prepare_scene_guarded_pull_binds_preflight_intent() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_scene_guarded_pull_binds_the_approved_packet_scope() {
+    let (router, save, request) = guarded_pull_fixture().await;
+    let extra = invoke_json(
+        &router,
+        "create_location",
+        json!({"project_id":request["project_id"], "name":"Tin-roofed waiting room",
+            "kind":"interior", "summary":"Another passenger's view of the pier."}),
+    )
+    .await;
+    let witness = invoke_json(
+        &router,
+        "create_character",
+        json!({"project_id":request["project_id"], "name":"The station porter",
+            "role":"supporting", "summary":"He watches the travellers."}),
+    )
+    .await;
+    invoke_json(&router, "save_scene_draft", save).await;
+    let preflight = invoke_json(&router, "prepare_scene", request.clone()).await;
+    let approved = approve_pull(request.clone(), &preflight, "mature");
+    let stable = invoke_json(&router, "prepare_scene", approved.clone()).await;
+    assert_eq!(stable["preparation_id"], preflight["preparation_id"]);
+    assert_eq!(stable["existing_prose"], GUARDED_PULL_SOURCE);
+    let mut changed = Vec::new();
+    for (field, value) in [
+        ("location_id", extra["location_id"].clone()),
+        ("character_ids", json!([witness["character_id"]])),
+        ("research_query", json!("unfiled tide records")),
+        ("budget_tokens", json!(7500)),
+    ] {
+        let mut alternative = request.clone();
+        alternative[field] = value;
+        let other = invoke_json(&router, "prepare_scene", alternative.clone()).await;
+        assert_eq!(
+            other["context_revision_token"],
+            preflight["context_revision_token"]
+        );
+        if field == "location_id" {
+            assert_eq!(other["scene_purpose"]["location_id"], extra["location_id"]);
+        }
+        // A caller may prepare and approve a different view of the same
+        // underlying manuscript. It needs that view's own preparation ID.
+        let own = approve_pull(alternative.clone(), &other, "mature");
+        let own_result = invoke_json(&router, "prepare_scene", own).await;
+        assert_eq!(own_result["preparation_id"], other["preparation_id"]);
+        alternative["approved_context"] = approved["approved_context"].clone();
+        let result = router
+            .call_tool("prepare_scene", alternative.as_object())
+            .await
+            .unwrap();
+        if result.is_error != Some(true) || other["preparation_id"] == preflight["preparation_id"] {
+            changed.push(field);
+            continue;
+        }
+        assert_guarded_pull_refused(
+            &router,
+            &alternative,
+            GUARDED_PULL_SOURCE,
+            &preflight["context_revision_token"],
+        )
+        .await;
+    }
+    assert!(
+        changed.is_empty(),
+        "original approval admitted changes to {changed:?}"
+    );
+}
