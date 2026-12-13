@@ -77,7 +77,10 @@ current preparation dependencies and expected scene version when committing.
 In a supervised run, follow the supervisor's revision handoff and save path.
 
 After a change, return to release or full to rescan. Reread the passage and
-its consequences. Start
-the simulated reread at the earliest changed or unread chapter, then reread
-through the target. Use the current reading to check the edit before marking
-the earlier item resolved. A new reaction requires a new author decision.
+its consequences. For a human reading, compare the fresh reader's feedback
+with the original brief.
+
+Switch to workflow-authoring or full for a simulated reread. Start at the
+earliest changed or unread chapter and read through the target. Check the
+edit against the current reading before resolving the earlier item. A new
+reaction requires a new author decision.

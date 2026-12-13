@@ -1013,3 +1013,26 @@ fn book_review_profile_guidance_does_not_offer_unavailable_edits() {
         .1;
     assert!(handoff.contains("human") && handoff.contains("workflow-authoring"));
 }
+
+#[test]
+fn book_review_embedded_reread_returns_to_a_reader_profile_after_rescanning() {
+    let guidance = spindle_adapters::get_reference("editor/book-review")
+        .unwrap()
+        .markdown;
+    let rescan = guidance.rsplit_once("to rescan.").unwrap().1;
+    let (selection, _) = rescan.split_once("simulated reread").unwrap();
+    for name in ["workflow-authoring", "full"] {
+        let profile = generated_profile(name);
+        for tool in [
+            "read_episode",
+            "get_editorial_queue",
+            "decide_editorial_item",
+        ] {
+            assert!(profile.tools.contains(&tool));
+        }
+        assert!(
+            selection.contains(name),
+            "after the release scan, switch to {name} before a simulated reread"
+        );
+    }
+}
