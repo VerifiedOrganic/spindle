@@ -199,7 +199,13 @@ impl ServerHandler for DraftFixture {
             "bible://config/agents" => {
                 json!({"health_checks_enabled":false,"agents":[agent("fixture")]})
             }
-            "bible://skills/scene-writer" => json!(self.writer_skill),
+            "bible://skills/scene-writer" => {
+                // This resource returns Markdown, unlike the JSON records below.
+                return Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(self.writer_skill, request.uri)
+                        .with_mime_type("text/markdown"),
+                ]));
+            }
             "bible://scene:shop" => {
                 let accepted = self.accepted.lock().unwrap();
                 let last = accepted.last();

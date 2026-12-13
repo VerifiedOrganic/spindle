@@ -2302,3 +2302,70 @@ async fn chapter_placement_after_a_retry_supersedes_the_old_briefing_without_a_p
         "fresh General revision approved after the plan gained a later scene inherited stale closer in {stale_routes:?}"
     );
 }
+
+#[tokio::test]
+async fn host_json_keeps_craft_and_leaves_the_standalone_workflow_out() {
+    let installed = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../skills/scene-writer/SKILL.md"
+    ));
+    let historical = "## Step 1: Prepare Context\n\nCall `get_scene_context`.\n\n\
+        ## Step 2: Enforce Canon, Voice, and Constraints\n\nRespect every speaker’s voice.\n\n\
+        ## Step 3: Plan Beats and Draft Prose\n\nOutline beats with `plan_chapter`.\n\n\
+        ## Step 4: Content Rating and Provenance\n\nCall `commit_scene` once.";
+    for (skill, evidence) in [
+        (installed, "quiet or open endings"),
+        (historical, "Respect every speaker’s voice."),
+    ] {
+        let mut server = scene_handoff_fixture(false, 8);
+        server.writer_skill = skill;
+        scene_handoff_dispatch(&server, false, 8, "character:dave")
+            .await
+            .unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        assert!(prompt.contains("Return valid JSON only"));
+        assert!(prompt.contains(OFFER_TO_HELP));
+        let (_, guidance) = prompt.split_once("Scene-writer skill guidance:\n").unwrap();
+        assert!(guidance.contains(evidence), "{guidance}");
+        for tool in [
+            "commit_scene",
+            "save_voice_anchor",
+            "plan_chapter",
+            "annotate_scene_beats",
+            "get_scene_context",
+            "record_knowledge",
+            "check_consistency",
+            "prepare_scene",
+        ] {
+            assert!(!guidance.contains(tool), "host received standalone {tool}");
+        }
+        assert!(prompt.contains("Leave all saves to the host"));
+    }
+}
+
+#[tokio::test]
+async fn guarded_writer_returns_the_requested_draft_and_skips_standalone_tool_calls() {
+    let server = scene_handoff_fixture(true, 8);
+    scene_handoff_dispatch(&server, false, 8, "character:dave")
+        .await
+        .unwrap();
+    let prompt = scene_handoff_prompt(&server);
+    assert!(prompt.contains("Leave all saves to the host"));
+    assert!(prompt.contains("Use only the craft guidance"));
+    assert!(prompt.contains("prepare_scene_request exactly"));
+    assert!(prompt.contains("research_pack_for_scene"));
+}
+
+#[test]
+fn standalone_workflow_stays_out_of_windows_markdown_resources() {
+    let skill = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../skills/scene-writer/SKILL.md"
+    ));
+    let lf = skill.replace("\r\n", "\n");
+    let windows = lf.replace('\n', "\r\n");
+    let guidance = hosted_scene_writer_guidance(&windows);
+    assert!(guidance.contains("quiet or open endings"));
+    assert!(!guidance.contains("commit_scene"));
+    assert_eq!(guidance, hosted_scene_writer_guidance(&lf));
+}

@@ -8,41 +8,43 @@ description: >
 
 # Scene Writer
 
-Follow the project’s **Project Style Requirements** (`promise`, `style_notes`, `boundaries`, `style` rules and `narrator_voice`). These outrank generic craft advice.
+## Scene manifests
 
-## Voice and Delivery
+With a scene manifest, follow the host’s output instructions and the craft guidance below. Skip the standalone workflow. Use the supplied context. For a guarded pull, send `prepare_scene_request` to `prepare_scene` exactly, including `approved_context`. On refusal or mismatch return `{"error":"approved scene context is unavailable"}`. Never retry unguarded. Leave all saves to the host.
 
-Follow the author’s direction. Flag canon or boundary conflicts. In standalone work, draft, save and fix routine issues directly.
+## Craft guidance
 
-Read `novel.recent_chapter_prose`, `voice_samples` and character profiles. Use `save_voice_anchor` and `list_voice_anchors` for models and counterexamples. Match cadence and distance without copying.
-
-Save only manuscript prose. Include headings only when the book calls for them. Check prose and state updates in tool results.
-
-## Step 1: Prepare Context
-
-A scene manifest replaces the four setup steps below. Use the supplied context. If the manifest includes `prepare_scene_request`, call only `prepare_scene` with that exact request including `approved_context`. On refusal or mismatch return `{"error":"approved scene context is unavailable"}`. Never retry unguarded. Return the requested draft to the host and leave all saves to it.
-
-1. Set the project and branch with `set_active_project` once per session.
-2. Call `prepare_scene` with `intent` (`draft`, `revise`, `continue`), scene or placement, cast and `budget_tokens`. Check `scene_purpose`, `hard_constraints`, `existing_prose`, `drafting_packet_v1` and `coverage`.
-3. For details, use `get_writer_state`, `get_chapter_briefing`, `get_scene_context`, `get_character_snapshot`, `find_scenes_referencing`, `list_chapter_scenes`, or `list_book_chapters`.
-4. Before offloading to a server-side route, check `bible://config/routing` (`caller_should_send_brief`, `adapter_kind`) and load `get_reference(name="scene-writer/offloaded-generation")`.
-
-## Step 2: Enforce Canon, Voice, and Constraints
+Read `novel.recent_chapter_prose`, `voice_samples` and character profiles. Match cadence and distance without copying. Project style and the author’s direction outrank generic advice.
 
 - **Project Style Requirements (`novel.style_directive`)**: Obey `reader_contract.promise`, `style_notes`, `boundaries`, `[STYLE DIRECTIVE]` world rules, and `narrator_voice` (`emotional_register`, `pacing_feel`, `comedy_density`, `interiority_ratio`, `chapter_ending_style`).
-- **Pacing and agency**. Use `novel.pacing_directives` to revisit `behind` or `stalled` arcs and give `ahead` or `in_cooldown` arcs room. Let `scene.agency_check` prompt a look at choices, refusals or delays. Respect deliberate stillness.
+- **Pacing and agency**. Check `novel.pacing_directives`. Revisit `behind` or `stalled` arcs and give `ahead` or `in_cooldown` arcs room. Use `scene.agency_check` to consider choices, refusals or delays. Respect deliberate stillness.
 - **World Rules & Promises (`novel.world_rules`, `novel.narrative_promises_due`, `novel.semantic_references`)**: Never violate world rules or invent unseeded capabilities; pay off due promises when earned.
-- **Knowledge & `[SECRETS IN PLAY]` (`novel.knowledge_briefing`)**: Characters act only on what they know at this cursor. Under `[SECRETS IN PLAY]`, characters in `Present and NOT in the know` must never reference, imply, or react to the secret; under a POV-only secret, narration may hold private awareness while dialogue and outward behavior stay sealed. For an on-page reveal, set `secret_of_fact_id` on `record_knowledge` with `learned_at` so the circle expands forward without leaking backward.
-
-## Step 3: Plan Beats and Draft Prose
-
-Set the POV goal and what changes. Outline beats (`goal`, `conflict`, `disaster`, `reaction`, `dilemma`, `decision`, `revelation`, `reversal`, `escalation`, `calm`, `transition`) with `plan_chapter` or `annotate_scene_beats`.
+- **Knowledge & `[SECRETS IN PLAY]` (`novel.knowledge_briefing`)**: Characters act only on what they know at this cursor. Under `[SECRETS IN PLAY]`, characters in `Present and NOT in the know` must never reference, imply, or react to the secret; under a POV-only secret, narration may hold private awareness while dialogue and outward behavior stay sealed.
 
 Follow `scene_purpose.expected_beats` and `planned_purpose`. Honor the approved close in the last planned scene, including quiet or open endings.
 
 Let each speaker’s goals, entry state, emotions, voice and relationships shape what they say, withhold or risk under pressure. Use examples for cadence. Keep a named POV even if details are missing.
 
 Write with clear stimulus-response causality, concrete character-specific details, distinct dialogue voices, and strict POV filtering. Ground every in-scene time jump in place, body, and mundane action (`[IN-WORLD TIME]`).
+
+## Standalone workflow
+
+Without a scene manifest, draft, save and fix routine issues directly. Save only manuscript prose. Flag conflicts with canon and boundaries.
+
+## Step 1: Prepare Context
+
+1. Set the project and branch with `set_active_project` once per session.
+2. Call `prepare_scene` with `intent` (`draft`, `revise`, `continue`), scene or placement, cast and `budget_tokens`. Check `scene_purpose`, `hard_constraints`, `existing_prose`, `drafting_packet_v1` and `coverage`.
+3. For details, use `get_writer_state`, `get_chapter_briefing`, `get_scene_context`, `get_character_snapshot`, `find_scenes_referencing`, `list_chapter_scenes`, or `list_book_chapters`.
+4. Before offloading, check `bible://config/routing` (`caller_should_send_brief`, `adapter_kind`) and load `get_reference(name="scene-writer/offloaded-generation")`.
+
+## Step 2: Check continuity
+
+Apply the craft guidance above. Use `save_voice_anchor` and `list_voice_anchors` for examples and counterexamples. For a reveal, set `secret_of_fact_id` and `learned_at` on `record_knowledge` so only later scenes reflect it.
+
+## Step 3: Plan Beats and Draft Prose
+
+Set the POV goal and what changes. Outline beats (`goal`, `conflict`, `disaster`, `reaction`, `dilemma`, `decision`, `revelation`, `reversal`, `escalation`, `calm`, `transition`) with `plan_chapter` or `annotate_scene_beats`.
 
 ## Step 4: Content Rating and Provenance
 

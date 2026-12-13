@@ -4425,6 +4425,41 @@ fn write_character_drafting_cues(
     }
 }
 
+/// Keep a host writer focused on prose. Its caller owns the standalone
+/// preparation, preflight, state changes and commit.
+fn hosted_scene_writer_guidance(skill: &str) -> String {
+    let mut lines = skill.lines();
+    if lines.any(|line| line.trim() == "## Craft guidance") {
+        return lines
+            .take_while(|line| !line.starts_with("## "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned();
+    }
+
+    // The previous bundled resource kept its craft advice between steps 2
+    // and 4, alongside two tool instructions. Short craft-only resources
+    // supplied by an older server have no workflow headings.
+    let craft = skill
+        .split_once("## Step 2: Enforce Canon, Voice, and Constraints")
+        .map_or(skill, |(_, rest)| {
+            rest.split("## Step 4:").next().unwrap_or_default()
+        });
+    craft
+        .lines()
+        .filter(|line| !line.contains("`plan_chapter`") && !line.contains("`annotate_scene_beats`"))
+        .map(|line| line.split(" For an on-page reveal,").next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(
+            " When `scenes_since_active_choice >= 3`, the protagonist must make an active, costly choice that drives events.",
+            "",
+        )
+        .trim()
+        .to_owned()
+}
+
 /// Assemble the host-embedded mega-prompt from data already in hand. Pure and
 /// synchronous so it is unit-testable without a live MCP client. The
 /// threads-to-advance directive block is derived from the scene context's
@@ -4490,14 +4525,10 @@ fn assemble_host_scene_prompt(
         .active_threads
         .retain(|thread| !matches!(thread.kind.as_str(), "editorial" | EDITORIAL_COVERAGE_KIND));
     envelope_for_prompt.scene.agency_check.warning = format_agency_advisory(&scene_context.scene);
-    if !scene_writer_skill.trim().is_empty() {
+    let scene_writer_skill = hosted_scene_writer_guidance(scene_writer_skill);
+    if !scene_writer_skill.is_empty() {
         envelope_for_prompt.standards.clear();
     }
-    // A fallback MCP server can also send the previous stock scene-writer skill.
-    let scene_writer_skill = scene_writer_skill.replace(
-        " When `scenes_since_active_choice >= 3`, the protagonist must make an active, costly choice that drives events.",
-        "",
-    );
     let scene_context_json = serde_json::to_string_pretty(&envelope_for_prompt)?;
     let hard_constraints_section = format_hard_constraints_section(&scene_context.hard_constraints);
     let packet_section = {
@@ -4538,6 +4569,7 @@ fn assemble_host_scene_prompt(
             "  \"continuity_notes\": [\"optional notes\"]\n",
             "}}\n\n",
             "Rules:\n",
+            "- Draft from the supplied context without calling tools. Leave all saves to the host.\n",
             "- Return valid JSON only. No markdown fences. No prose outside the JSON object.\n",
             "- Use only the provided character ids and location id.\n",
             "- Preserve continuity from the scene context. Use the scene turn supplied in the manifest.\n",
@@ -4676,7 +4708,7 @@ fn build_scene_mcp_pull_prompt(
             "- Read the reader_contract and style_directive. {craft_guidance}\n",
             "- Use compact_shelf_digest, voice_samples, and scene_negatives from those packets. Full catalog: bible://references/anti-slop.\n",
             "- Soft shelves are advisory on save. Hard shelves fail-closed only when verify/revise is on. Rewrite-from-beats at most 1-2 times; do not paraphrase-humanize.\n",
-            "- Read bible://skills/scene-writer for craft and output guidance if your local skill profile has not already loaded it. Its standalone context workflow steps are superseded by the guarded request above.\n",
+            "- Use only the craft guidance in bible://skills/scene-writer. Its standalone workflow steps are superseded by the guarded request above. Follow the output schema below. Leave all saves to the host. Do not edit plans, preflight, or commit.\n",
             "- If research_required is true or research_tags are present, call research_pack_for_scene for this exact scene and use only supported research claims. Use the guarded scene_purpose.scene_summary when supplied.\n\n",
             "Output schema:\n",
             "{{\n",
