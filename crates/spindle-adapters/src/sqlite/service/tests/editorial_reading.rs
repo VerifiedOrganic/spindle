@@ -970,7 +970,7 @@ async fn editorial_revision_budget_fits_whole_notes_at_the_threshold() {
             .iter()
             .any(|s| s == "active_threads")
     );
-    assert!(below.coverage.estimated_tokens <= both_threshold - 1);
+    assert!(below.coverage.estimated_tokens < both_threshold);
 
     let exact = prepare(both_threshold).await.unwrap();
     assert_eq!(exact.existing_prose, before.existing_prose);

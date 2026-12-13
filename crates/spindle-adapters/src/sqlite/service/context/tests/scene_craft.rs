@@ -1898,12 +1898,18 @@ fn scene_craft_revision_migration_keeps_legacy_links_unrated_after_source_deleti
         .collect()
     };
     let legacy = Some(serde_json::json!({"scene_id": "scene:legacy"}));
-    assert_eq!(bindings("character_state"), [legacy.clone()]);
-    assert_eq!(bindings("character_voice_profile"), [legacy.clone()]);
+    assert_eq!(bindings("character_state"), std::slice::from_ref(&legacy));
+    assert_eq!(
+        bindings("character_voice_profile"),
+        std::slice::from_ref(&legacy)
+    );
     assert_eq!(bindings("voice_anchor"), [legacy.clone(), None]);
 
     conn.execute("DELETE FROM scene", []).unwrap();
-    assert_eq!(bindings("character_voice_profile"), [legacy.clone()]);
+    assert_eq!(
+        bindings("character_voice_profile"),
+        std::slice::from_ref(&legacy)
+    );
     assert_eq!(bindings("voice_anchor"), [legacy, None]);
 }
 
