@@ -13,6 +13,7 @@ import re
 import secrets
 import shutil
 import sys
+import unicodedata
 
 
 SCHEMA_VERSION = 1
@@ -53,7 +54,9 @@ a one-chapter book, cite an earlier passage and a non-overlapping later
 passage. If a consequence or payoff is weak or absent, cite the prose you
 checked and describe what is missing. If you stopped reading, list only
 the chapters you read and leave fields you cannot answer as null. Preserve
-spelling, punctuation, and line breaks in quotes. Return the completed JSON
+spelling, punctuation, and line breaks in quotes. Cite a complete phrase or
+a standalone line. If the passage repeats, add an "occurrence" number starting
+at 1 among the complete matches in that chapter. Return the completed JSON
 to the coordinator separately from the packet.
 """
 
@@ -136,6 +139,7 @@ def load_manifest(data):
         raise ValueError("manifest needs a nonempty list of books")
 
     briefs = {}
+    receipts = set()
     for book in books:
         if not isinstance(book, dict):
             raise ValueError("each book must be an object")
@@ -153,10 +157,15 @@ def load_manifest(data):
         }
         for field in DIGEST_FIELDS:
             identity[field] = validated_digest(book.get(field), f"{description} {field}")
+        receipt = identity["receipt_sha256"]
+        if receipt in receipts:
+            raise ValueError(f"duplicate receipt_sha256 for {description}")
+        receipts.add(receipt)
         matched[arm] = {**identity, "chapters": public_chapters(book.get("chapters"), description)}
 
     seen_brief_digests = set()
     arm_binaries = {}
+    comparisons = {}
     for brief_id, matched in briefs.items():
         missing = [arm for arm in arms if arm not in matched]
         if missing:
@@ -176,6 +185,16 @@ def load_manifest(data):
                     raise ValueError(f"brief {brief_id!r} has mismatched {field} in arm {arm!r}")
             if len(matched[arm]["chapters"]) != len(reference["chapters"]):
                 raise ValueError(f"brief {brief_id!r} has mismatched chapter count in arm {arm!r}")
+
+        manuscripts = {arm: sha256(json_bytes(matched[arm]["chapters"])) for arm in arms}
+        for pair in combinations(arms, 2):
+            visible_books = tuple(sorted(manuscripts[arm] for arm in pair))
+            comparison = (pair, reference["audience"], visible_books)
+            previous = comparisons.setdefault(comparison, brief_id)
+            if previous != brief_id:
+                raise ValueError(
+                    f"duplicate visible comparison for {pair} in briefs {previous!r} and {brief_id!r}"
+                )
     return arms, briefs
 
 
@@ -364,67 +383,152 @@ def verified_assignments(key_path):
     return arms, brief_ids, groups, assignments
 
 
+def blank(value):
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def text_answer(value, field):
+    if blank(value):
+        return None
+    return nonblank(value, field)
+
+
+def word_character(character):
+    return character.isalnum() or unicodedata.category(character).startswith("M")
+
+
+def splits_word(text, index):
+    if not 0 < index < len(text):
+        return False
+    left = text[index - 1]
+    right = text[index]
+    joiners = "'’‐‑-"
+    if left in joiners and index >= 2:
+        left = text[index - 2]
+    if right in joiners and index + 1 < len(text):
+        right = text[index + 1]
+    return word_character(left) and word_character(right)
+
+
+def passage_positions(text, quote):
+    """Find exact complete passages in chapter order for occurrence selection."""
+    content = quote.strip()
+    leading_space = len(quote) - len(quote.lstrip())
+    has_words = any(character.isalnum() for character in content)
+    positions = []
+    offset = text.find(quote)
+    while offset >= 0:
+        start = offset + leading_space
+        end = start + len(content)
+        line_start = text.rfind("\n", 0, start) + 1
+        line_end = text.find("\n", end)
+        whole_line = text[line_start : line_end if line_end >= 0 else len(text)].strip() == content
+        bounded_phrase = (
+            len(content) > 1
+            and has_words
+            and not splits_word(text, start)
+            and not splits_word(text, end)
+        )
+        if whole_line or bounded_phrase:
+            positions.append((start, end))
+        offset = text.find(quote, offset + 1)
+    return positions
+
+
 def validate_anchor(anchor, chapters, read, field):
+    if blank(anchor):
+        return None
     if not isinstance(anchor, dict):
         raise ValueError(f"{field} needs an object with a chapter and quote")
     number = anchor.get("chapter")
-    quote = nonblank(anchor.get("quote"), f"{field} quote")
-    if type(number) is not int or number not in chapters:
-        raise ValueError(f"{field} has an invalid chapter number")
-    if number not in read:
-        raise ValueError(f"{field} chapter was not read")
-    if quote not in chapters[number]:
+    quote = text_answer(anchor.get("quote"), f"{field} quote")
+    if number is not None:
+        if type(number) is not int or number not in chapters:
+            raise ValueError(f"{field} has an invalid chapter number")
+        if number not in read:
+            raise ValueError(f"{field} chapter was not read")
+
+    occurrence = anchor.get("occurrence")
+    if occurrence is not None and (type(occurrence) is not int or occurrence < 1):
+        raise ValueError(f"{field} has an invalid occurrence")
+    if quote is None:
+        return None
+    if number is None:
+        raise ValueError(f"{field} needs a chapter for its quote")
+    text = chapters[number]
+    if quote not in text:
         raise ValueError(f"{field} quote does not match the labeled book and chapter")
-    return number, quote
+    positions = passage_positions(text, quote)
+    if not positions:
+        raise ValueError(f"{field} quote must identify a complete passage")
+    if occurrence is None and len(positions) > 1:
+        raise ValueError(f"{field} has an ambiguous quote; add context or specify its occurrence")
+    if occurrence is not None and occurrence > len(positions):
+        raise ValueError(f"{field} has an invalid occurrence")
+    start, end = positions[(occurrence or 1) - 1]
+    return number, start, end
+
+
+def validate_noted_anchor(value, chapters, read, field):
+    anchor = validate_anchor(value, chapters, read, field)
+    note = text_answer(value.get("note"), f"{field} note") if isinstance(value, dict) else None
+    return anchor, note
 
 
 def validate_book_review(review, manuscript):
+    if blank(review):
+        review = {}
     if not isinstance(review, dict):
         raise ValueError("book review must be an object")
     chapters = {item["number"]: item["text"] for item in manuscript}
     read = review.get("read_chapters")
+    if read is None:
+        read = []
     if (
         not isinstance(read, list)
         or any(type(number) is not int or number not in chapters for number in read)
         or read != sorted(set(read))
     ):
         raise ValueError("read_chapters must list distinct chapter numbers in order")
-    complete = len(read) == len(chapters)
+    unanswered = []
 
     attention = review.get("first_attention_loss")
     if attention is not None:
-        validate_anchor(attention, chapters, read, "first_attention_loss")
-        nonblank(attention.get("note"), "first_attention_loss note")
-    elif complete and "first_attention_loss" not in review:
-        raise ValueError("first_attention_loss must contain an anchor or be null")
+        anchor, note = validate_noted_anchor(attention, chapters, read, "first_attention_loss")
+        if anchor is None or note is None:
+            unanswered.append("first_attention_loss")
+    elif "first_attention_loss" not in review:
+        unanswered.append("first_attention_loss")
 
     for field in ("character_consequence", "setup_payoff"):
         evidence = review.get(field)
-        if evidence is None and not complete:
+        if blank(evidence):
+            unanswered.append(field)
             continue
         if not isinstance(evidence, dict):
             raise ValueError(f"{field} requires early and late anchors and a note")
-        early, early_quote = validate_anchor(evidence.get("early"), chapters, read, f"{field}.early")
-        late, late_quote = validate_anchor(evidence.get("late"), chapters, read, f"{field}.late")
-        ordered_in_one_chapter = (
-            len(chapters) == 1
-            and chapters[1].find(late_quote, chapters[1].find(early_quote) + len(early_quote)) >= 0
-        )
-        if early >= late and not ordered_in_one_chapter:
-            raise ValueError(f"{field} early and late anchors must be in reading order")
-        nonblank(evidence.get("note"), f"{field} note")
+        early = validate_anchor(evidence.get("early"), chapters, read, f"{field}.early")
+        late = validate_anchor(evidence.get("late"), chapters, read, f"{field}.late")
+        note = text_answer(evidence.get("note"), f"{field} note")
+        if early is not None and late is not None:
+            early_chapter, _, early_end = early
+            late_chapter, late_start, _ = late
+            ordered = early_chapter < late_chapter or (len(chapters) == 1 and early_end <= late_start)
+            if not ordered:
+                raise ValueError(f"{field} early and late anchors must be in reading order")
+        if early is None or late is None or note is None:
+            unanswered.append(field)
 
     for field in ("voice", "momentum", "revision_priority"):
-        if complete or review.get(field) is not None:
-            nonblank(review.get(field), field)
+        if text_answer(review.get(field), field) is None:
+            unanswered.append(field)
 
-    ending = review.get("ending")
-    if complete or ending is not None:
-        number, _ = validate_anchor(ending, chapters, read, "ending")
-        if number != len(chapters):
-            raise ValueError("ending must quote the final chapter")
-        nonblank(ending.get("note"), "ending note")
-    return complete
+    ending, note = validate_noted_anchor(review.get("ending"), chapters, read, "ending")
+    if ending is not None and ending[0] != len(chapters):
+        raise ValueError("ending must quote the final chapter")
+    if ending is None or note is None:
+        unanswered.append("ending")
+    return read, len(read) == len(chapters), unanswered
 
 
 def validate_response(response, assignments):
@@ -442,25 +546,36 @@ def validate_response(response, assignments):
 
     labels = assignment["labels"]
     choice = response.get("choice")
+    if blank(choice):
+        choice = None
     allowed = ("no_choice",) if assignment["identical"] else (*labels, "tie")
     if choice is not None and choice not in allowed:
         if assignment["identical"]:
             raise ValueError("identical manuscripts require a no_choice or null response")
         raise ValueError(f"invalid choice for packet {packet_id}: {choice!r}")
-    if choice is not None or response.get("choice_reason") is not None:
-        nonblank(response.get("choice_reason"), "choice_reason")
+    reason = text_answer(response.get("choice_reason"), "choice_reason")
 
     reviews = response.get("reviews")
-    if not isinstance(reviews, dict) or set(reviews) != set(labels):
+    if blank(reviews):
+        reviews = {}
+    if not isinstance(reviews, dict) or set(reviews) - labels.keys():
         raise ValueError(f"reviews must use the two labels for packet {packet_id}")
+    read_chapters = {}
     coverage = []
+    unanswered = []
     for label, chapters in assignment["chapters"].items():
         try:
-            coverage.append(validate_book_review(reviews[label], chapters))
+            read, complete, missing = validate_book_review(reviews.get(label), chapters)
         except ValueError as error:
             raise ValueError(f"review of {label}: {error}") from error
+        read_chapters[label] = read
+        coverage.append(complete)
+        unanswered.extend(f"reviews.{label}.{field}" for field in missing)
+    if choice is not None and reason is None:
+        unanswered.append("choice_reason")
 
-    if not all(coverage):
+    chapter_coverage_complete = all(coverage)
+    if not chapter_coverage_complete or unanswered:
         status = "incomplete"
     elif choice is None:
         status = "missing_choice"
@@ -472,7 +587,10 @@ def validate_response(response, assignments):
         "status": status,
         "choice": choice,
         "arm": labels.get(choice),
-        "read_chapters": {label: reviews[label]["read_chapters"] for label in labels},
+        "read_chapters": read_chapters,
+        "chapter_coverage_complete": chapter_coverage_complete,
+        "questionnaire_complete": not unanswered,
+        "unanswered": unanswered,
     }
 
 
@@ -550,7 +668,12 @@ def score(key_path, responses_directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    pack_parser = commands.add_parser("pack", help="create balanced packets and a private key")
+    pack_parser = commands.add_parser(
+        "pack",
+        help="create balanced packets and a private key",
+        epilog="Share only a copy of the assigned reader folder. Keep the original comparison "
+               "directory with the coordinator.",
+    )
     pack_parser.add_argument("manifest", type=Path)
     pack_parser.add_argument("new_directory", type=Path)
     pack_parser.add_argument("--seed", required=True, help="seed for assignment order")

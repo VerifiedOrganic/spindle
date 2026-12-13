@@ -18,9 +18,11 @@ AUDIENCE = "Adults who enjoy short mysteries."
 
 def manifest():
     books = []
-    for brief_id in ("brief-one", "brief-two"):
-        for arm_index, arm in enumerate(ARMS):
-            name = ("Ada", "Bea", "Cora")[arm_index]
+    for brief_id, names in [
+        ("brief-one", ("Ada", "Bea", "Cora")),
+        ("brief-two", ("Dara", "Emi", "Fay")),
+    ]:
+        for arm_index, (arm, name) in enumerate(zip(ARMS, names)):
             books.append({
                 "arm": arm,
                 "brief_id": brief_id,
@@ -179,6 +181,34 @@ class BookJudgeTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(diagnostic, result.stderr)
                 self.assertFalse(self.output.exists())
+
+    def test_book_judge_rejects_a_duplicate_visible_pair_with_swapped_arms(self):
+        data = manifest()
+        books = data["books"]
+        books[3]["chapters"] = books[1]["chapters"]
+        books[4]["chapters"] = books[0]["chapters"]
+        result = self.pack_result(data)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("duplicate visible comparison", result.stderr)
+        self.assertIn("stock-one", result.stderr)
+        self.assertIn("stock-two", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_book_judge_counts_same_manuscripts_with_a_different_audience_as_distinct(self):
+        data = manifest()
+        for book, source in zip(data["books"][3:], data["books"][:3]):
+            book["audience"] = "Readers aged ten to twelve."
+            book["chapters"] = source["chapters"]
+        self.assertEqual(self.pack(data)["packet_count"], 12)
+
+    def test_book_judge_rejects_a_reused_receipt_even_with_different_hash_case(self):
+        data = manifest()
+        data["books"][0]["receipt_sha256"] = "e" * 64
+        data["books"][4]["receipt_sha256"] = "E" * 64
+        result = self.pack_result(data)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("duplicate receipt_sha256", result.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_book_judge_rejects_a_lost_ending_and_noncontiguous_chapters(self):
         missing = manifest()
@@ -408,14 +438,96 @@ class BookJudgeTest(unittest.TestCase):
             self.save_review(self.review(folder, f"reader-{number}"))
         self.assertEqual(self.scored_pair()["briefs"][0]["winner"], "stock-one")
 
-    def test_book_judge_requires_complete_questionnaires_for_a_vote(self):
+    def test_book_judge_retains_valid_briefs_when_full_reads_leave_blank_answers(self):
+        self.pack()
+        for number, folder in enumerate(self.pair_folders()):
+            self.save_review(self.review(folder, f"valid-{number}"))
+        for number, folder in enumerate(self.pair_folders(brief="brief-two")):
+            response = self.review(folder, f"blank-{number}")
+            review = next(iter(response["reviews"].values()))
+            review["character_consequence"] = None
+            review["setup_payoff"]["note"] = " "
+            if number == 0:
+                response["choice"] = " "
+            else:
+                del response["choice_reason"]
+                del review["voice"]
+            self.save_review(response)
+        pair = self.scored_pair()
+        self.assertEqual(pair["wins"], {"stock-one": 1, "stock-two": 0})
+        self.assertEqual([row["status"] for row in pair["briefs"]], ["winner", "incomplete"])
+        withheld, provisional = pair["briefs"][1]["orders"]
+        self.assertIsNone(withheld["choice"])
+        self.assertEqual(provisional["arm"], "stock-one")
+        for order in (withheld, provisional):
+            self.assertTrue(order["chapter_coverage_complete"])
+            self.assertFalse(order["questionnaire_complete"])
+            self.assertTrue(
+                any(field.endswith(".character_consequence") for field in order["unanswered"])
+            )
+        self.assertIn("choice_reason", provisional["unanswered"])
+
+    def test_book_judge_rejects_malformed_and_fabricated_partial_answers(self):
+        self.pack()
+        folder = self.pair_folders()[0]
+        for value, diagnostic in [
+            (["not an evidence object"], "character_consequence"),
+            ({"early": {"chapter": 1, "quote": "Made up."}, "late": None}, "quote does not match"),
+        ]:
+            with self.subTest(value=value):
+                response = self.review(folder, "reader", choice=None)
+                review = next(iter(response["reviews"].values()))
+                review["character_consequence"] = value
+                self.save_review(response)
+                self.rejects_score(diagnostic)
+
+    def test_book_judge_rejects_evidence_sliced_out_of_a_word(self):
         self.pack()
         folder = self.pair_folders()[0]
         response = self.review(folder, "reader")
         review = next(iter(response["reviews"].values()))
-        review["character_consequence"] = None
+        review["character_consequence"]["early"]["quote"] = "h"
         self.save_review(response)
-        self.rejects_score("character_consequence")
+        self.rejects_score("quote must identify a complete passage")
+
+    def test_book_judge_locates_a_repeated_unicode_refrain_by_its_occurrence(self):
+        data = manifest()
+        refrain = "«Ça va ?»"
+        for book in data["books"]:
+            book["chapters"][0]["text"] += f"\n{refrain}\n{refrain}"
+        self.pack(data)
+        folders = self.pair_folders()
+        for number, folder in enumerate(folders):
+            response = self.review(folder, f"reader-{number}")
+            for review in response["reviews"].values():
+                review["first_attention_loss"] = {
+                    "chapter": 1, "quote": refrain, "note": "The repeated question slowed the scene."
+                }
+            self.save_review(response)
+        self.rejects_score("ambiguous quote")
+        for number, folder in enumerate(folders):
+            response = read_json(self.responses / f"reader-{number}.json")
+            for review in response["reviews"].values():
+                review["first_attention_loss"]["occurrence"] = 2
+            self.save_review(response)
+        self.assertEqual(self.scored_pair()["briefs"][0]["winner"], "stock-one")
+        response["reviews"][next(iter(response["reviews"]))]["first_attention_loss"]["occurrence"] = 3
+        self.save_review(response)
+        self.rejects_score("invalid occurrence")
+
+    def test_book_judge_accepts_a_unique_single_character_line_as_a_quote(self):
+        data = manifest()
+        for book in data["books"]:
+            book["chapters"][0]["text"] += "\n—"
+        self.pack(data)
+        for number, folder in enumerate(self.pair_folders()):
+            response = self.review(folder, f"reader-{number}")
+            for review in response["reviews"].values():
+                review["first_attention_loss"] = {
+                    "chapter": 1, "quote": "—", "note": "The line finishes on a break."
+                }
+            self.save_review(response)
+        self.assertEqual(self.scored_pair()["briefs"][0]["winner"], "stock-one")
 
     def test_book_judge_rejects_anchors_in_chapters_the_reader_did_not_read(self):
         self.pack()
