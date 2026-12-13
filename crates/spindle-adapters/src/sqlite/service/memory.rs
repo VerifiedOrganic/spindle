@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::sqlite::records::promise_status_is_closed;
+use crate::sqlite::repository::ScopedNarrativePromise;
 use crate::sqlite::row::timestamp_to_micros;
 use sha2::{Digest, Sha256};
 use spindle_core::memory::*;
@@ -68,16 +69,17 @@ fn open_thread_ids_at(
     project_id: &str,
     branch_id: &str,
     index: i64,
-    promises: &[crate::sqlite::records::NarrativePromise],
+    promises: &[ScopedNarrativePromise],
     conflicts: &[crate::sqlite::records::Conflict],
     plots: &[crate::sqlite::records::PlotLine],
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for promise in promises {
+    for scoped in promises {
+        let promise = &scoped.promise;
         if promise.project_id != project_id || promise.archived_at.is_some() {
             continue;
         }
-        let Some(status) = promise.status_at(index) else {
+        let Some(status) = scoped.status_at(index) else {
             continue;
         };
         if !promise_status_is_closed(status) {
@@ -140,7 +142,7 @@ impl SqliteSpindleService {
             .await?;
         let promises = self
             .repository
-            .list_narrative_promises_by_project_and_branch(&project_id, &branch_id)
+            .list_narrative_promise_history_by_branch(&project_id, &branch_id)
             .await?;
         let conflicts = self
             .repository
@@ -675,7 +677,7 @@ impl SqliteSpindleService {
         );
         let promises = self
             .repository
-            .list_narrative_promises_by_project_and_branch(project_id, branch_id)
+            .list_narrative_promise_history_by_branch(project_id, branch_id)
             .await?;
         let conflicts = self
             .repository
@@ -686,14 +688,15 @@ impl SqliteSpindleService {
             .list_plot_lines_by_project_and_branch(project_id, branch_id)
             .await?;
         let mut threads = Vec::new();
-        for mut promise in promises
+        for scoped in promises
             .into_iter()
-            .filter(|promise| promise.archived_at.is_none())
+            .filter(|scoped| scoped.promise.archived_at.is_none())
         {
-            let Some(status) = promise.status_at(cursor_index) else {
+            let Some(status) = scoped.status_at(cursor_index).map(str::to_owned) else {
                 continue;
             };
-            promise.status = status.to_owned();
+            let mut promise = scoped.promise;
+            promise.status = status;
             let verdict = crate::format::promise_timing_verdict(&promise, cursor_index);
             let urgency = match verdict.urgency {
                 crate::format::PromiseUrgency::Overdue => ThreadUrgencyV1::Overdue,

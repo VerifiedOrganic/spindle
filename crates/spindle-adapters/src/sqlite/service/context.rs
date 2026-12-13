@@ -421,16 +421,17 @@ impl SqliteSpindleService {
         let open_promises_due_now = if let Some(scene) = cursor_scene.as_ref() {
             let cursor = format::story_index_from_scene(scene);
             self.repository
-                .list_narrative_promises_by_project_and_branch(&project.id, &branch_id)
+                .list_narrative_promise_history_by_branch(&project.id, &branch_id)
                 .await?
                 .into_iter()
-                .filter(|promise| promise.archived_at.is_none())
-                .filter_map(|promise| {
-                    let status = promise.status_at(cursor)?;
+                .filter(|scoped| scoped.promise.archived_at.is_none())
+                .filter_map(|scoped| {
+                    let status = scoped.status_at(cursor)?;
                     if promise_status_is_closed(status) {
                         return None;
                     }
                     let status = status.to_owned();
+                    let promise = scoped.promise;
                     Some(WriterStateNarrativePromiseSummary {
                         narrative_promise_id: promise.id,
                         promise_type: promise.promise_type,
@@ -1944,21 +1945,24 @@ impl SqliteSpindleService {
 
         let narrative_promises_due = if want_narrative_promises_due {
             self.repository
-                .list_narrative_promises_by_project_and_branch(&input.project_id, &active_branch.id)
+                .list_narrative_promise_history_by_branch(&input.project_id, &active_branch.id)
                 .await?
                 .into_iter()
-                .filter(|promise| promise.archived_at.is_none())
-                .filter_map(|mut promise| {
-                    let status = if story_index_from_placement(&promise.planted_at) > cursor {
+                .filter(|scoped| scoped.promise.archived_at.is_none())
+                .filter_map(|scoped| {
+                    let status = if story_index_from_placement(&scoped.promise.planted_at) > cursor
+                    {
                         // Upcoming plants are planning context for the writer.
-                        promise.initial_status()
+                        scoped.promise.initial_status()
                     } else {
-                        promise.status_at(cursor)?
+                        scoped.status_at(cursor)?
                     };
                     if promise_status_is_closed(status) {
                         return None;
                     }
-                    promise.status = status.to_owned();
+                    let status = status.to_owned();
+                    let mut promise = scoped.promise;
+                    promise.status = status;
                     Some(narrative_promise_due_summary(
                         &promise,
                         input.book_number,

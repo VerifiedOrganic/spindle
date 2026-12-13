@@ -1947,6 +1947,18 @@ impl SqliteSpindleService {
                 .map(|curve| curve.book_number)
                 .collect();
             if !books_with_curves.is_empty() {
+                let effective_scenes = self
+                    .repository
+                    .list_scenes_resolved_for_branch(&project_id, &active_branch.id)
+                    .await?;
+                let pacing_scenes = self
+                    .narrow_scenes_by_subjects(
+                        &project_id,
+                        &active_branch.id,
+                        scoped_scenes(effective_scenes, &scope),
+                        &input.subjects,
+                    )
+                    .await?;
                 let annotations = self
                     .repository
                     .list_scene_beat_annotations_by_project_and_branch(
@@ -1956,7 +1968,8 @@ impl SqliteSpindleService {
                     .await?;
                 // Shared per-chapter mean-intensity computation, also driving the
                 // realized-intensity feed-forward in `get_scene_context`.
-                let chapter_means = crate::format::chapter_mean_intensities(&scenes, &annotations);
+                let chapter_means =
+                    crate::format::chapter_mean_intensities(&pacing_scenes, &annotations);
                 let mut per_book: BTreeMap<i32, Vec<(i32, f64)>> = BTreeMap::new();
                 for ((book, chapter), mean) in &chapter_means {
                     if !books_with_curves.contains(book) {

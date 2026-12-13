@@ -1606,7 +1606,9 @@ impl SceneIntensitySource {
 
 impl SceneBeatAnnotation {
     pub(crate) fn current_intensity(&self, scene: &Scene) -> Option<f64> {
-        let value = self.intensity?;
+        let value = self
+            .intensity
+            .filter(|&value| Self::is_valid_intensity(value))?;
         let source = self.intensity_source.as_ref()?;
         (!source.superseded
             && self.scene_id == scene.id
@@ -1614,6 +1616,10 @@ impl SceneBeatAnnotation {
             && source.scene_branch_id == scene.branch_id
             && source.text_sha256 == super::import::sha256_hex(scene.full_text.as_bytes()))
         .then_some(value)
+    }
+
+    pub(crate) fn is_valid_intensity(value: f64) -> bool {
+        (0.0..=1.0).contains(&value)
     }
 }
 

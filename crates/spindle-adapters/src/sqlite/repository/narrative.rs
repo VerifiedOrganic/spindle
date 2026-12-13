@@ -38,6 +38,24 @@ pub(crate) struct ScopedNarrativePromise {
     pub(crate) unknown_legacy_scope_from: Option<i64>,
 }
 
+impl ScopedNarrativePromise {
+    /// A missing legacy source is insufficient to reestablish the initial status.
+    /// A visible dated decision can still establish status at the cursor.
+    pub(crate) fn status_at(&self, cursor: i64) -> Option<&str> {
+        let (status, event) = self.promise.recorded_status_at(cursor);
+        match event {
+            Some(event) if event.at.is_none() => None,
+            None if self
+                .unknown_legacy_scope_from
+                .is_some_and(|from| from <= cursor) =>
+            {
+                None
+            }
+            _ => status,
+        }
+    }
+}
+
 /// Return the branch view of an audit journal shared by an inherited promise.
 fn scope_promise_history(
     conn: &rusqlite::Connection,

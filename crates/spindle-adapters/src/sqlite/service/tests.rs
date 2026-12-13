@@ -4174,3 +4174,328 @@ async fn list_chapter_scenes_and_list_book_chapters_populate_has_canonical_facts
     assert!(!ch_scenes[1].has_canonical_facts);
     assert!(!ch_scenes[2].has_canonical_facts);
 }
+
+async fn t42_replan_fixture(name: &str) -> (TempDir, SqliteSpindleService, CreateProjectOutput) {
+    let (tmp, svc) = fresh_service_local().await;
+    let project =
+        project_with_target_plan(&svc, name, 5, "MOCK_REPLAN_SYNOPSIS[5] The next watch.").await;
+    save_source_summary(&svc, &project.project_id, 1).await;
+    (tmp, svc, project)
+}
+
+async fn t42_draft(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    chapter: i32,
+    scene_order: i32,
+    prose: &str,
+) -> String {
+    svc.save_scene_draft(SaveSceneDraftInput {
+        project_id: project_id.to_string(),
+        book_number: 1,
+        chapter_number: chapter,
+        scene_order,
+        full_text: prose.into(),
+        summary: "The watch waits.".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .scene_id
+}
+
+fn t42_measurement(project_id: &str, scene_id: &str, intensity: f64) -> AnnotateSceneBeatsInput {
+    AnnotateSceneBeatsInput {
+        project_id: project_id.to_string(),
+        scene_id: scene_id.to_string(),
+        beats: vec![],
+        motif_ids: vec![],
+        theme_ids: vec![],
+        conflict_ids: vec![],
+        intensity: Some(intensity),
+    }
+}
+
+async fn t42_replan_prompt(svc: &SqliteSpindleService, project_id: &str) -> String {
+    let log = svc
+        .repository()
+        .model_router()
+        .install_dispatch_recorder()
+        .unwrap();
+    let replan = svc
+        .replan_chapter(spindle_core::models::ReplanChapterInput {
+            project_id: project_id.to_string(),
+            book_number: 1,
+            source_chapter: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(replan.status, "staged");
+    log.lock()
+        .unwrap()
+        .iter()
+        .find_map(|attempt| match attempt {
+            crate::ai::DispatchRecord::Dispatch {
+                route,
+                agent,
+                prompt,
+                ..
+            } if route == "review" => {
+                assert!(agent.starts_with("builtin:"), "{agent}");
+                Some(prompt.clone())
+            }
+            _ => None,
+        })
+        .expect("replan dispatches to the in-process review route")
+}
+
+async fn t42_switch_to_child(svc: &SqliteSpindleService, project: &CreateProjectOutput) -> String {
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.project_id.clone(),
+            parent_branch_id: Some(project.branch_id.clone()),
+            name: "The alternate watch".into(),
+            branch_type: "alternative".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    child.branch_id
+}
+
+#[tokio::test]
+async fn t42_replan_uses_effective_source_annotations_and_shadows_parent_slots() {
+    let (_tmp, svc, project) = t42_replan_fixture("Inherited annotation route").await;
+    let project_id = &project.project_id;
+    let inherited = t42_draft(&svc, project_id, 1, 1, "Tess counted the first bell.").await;
+    let shadowed = t42_draft(
+        &svc,
+        project_id,
+        1,
+        2,
+        "The next bell fell into the courtyard.",
+    )
+    .await;
+    svc.annotate_scene_beats(t42_measurement(project_id, &inherited, 0.88))
+        .await
+        .unwrap();
+    svc.annotate_scene_beats(t42_measurement(project_id, &shadowed, 0.31))
+        .await
+        .unwrap();
+
+    let child = t42_switch_to_child(&svc, &project).await;
+    let prompt = t42_replan_prompt(&svc, project_id).await;
+    assert!(prompt.contains("scene 1; intensity: 0.88"), "{prompt}");
+    assert!(prompt.contains("scene 2; intensity: 0.31"), "{prompt}");
+
+    svc.annotate_scene_beats_on_branch(t42_measurement(project_id, &inherited, 0.42), &child)
+        .await
+        .unwrap();
+    let replacement = t42_draft(&svc, project_id, 1, 2, "Tess remembers who rang the bell.").await;
+    assert_ne!(replacement, shadowed);
+    let prompt = t42_replan_prompt(&svc, project_id).await;
+    assert!(prompt.contains("scene 1; intensity: 0.42"), "{prompt}");
+    assert!(!prompt.contains("intensity: 0.88"), "{prompt}");
+    assert!(!prompt.contains("intensity: 0.31"), "{prompt}");
+}
+
+#[tokio::test]
+async fn t42_replan_promise_states_stop_at_the_end_of_the_source_chapter() {
+    let (_tmp, svc, project) = t42_replan_fixture("Source chapter journal").await;
+    let at = |chapter_number, scene_order| StoryPlacement {
+        book_number: 1,
+        chapter_number,
+        scene_order,
+        note: None,
+    };
+    let promise = svc
+        .create_narrative_promise(CreateNarrativePromiseInput {
+            project_id: project.project_id.clone(),
+            promise_type: "mystery".into(),
+            description: "Find out who rings the midnight bell.".into(),
+            planted_at: at(1, Some(1)),
+            planned_payoff: Some(at(3, Some(1))),
+            notes: vec![],
+        })
+        .await
+        .unwrap()
+        .narrative_promise_id;
+
+    for (status, placement) in [("reinforced", at(1, None)), ("abandoned", at(2, Some(1)))] {
+        svc.update_promise_status(UpdatePromiseStatusInput {
+            narrative_promise_id: promise.clone(),
+            status: status.into(),
+            at: Some(placement),
+            note: Some("The author recorded this decision.".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    let prompt = t42_replan_prompt(&svc, &project.project_id).await;
+    assert!(
+        prompt.contains(&format!("{promise} (reinforced, soon)")),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains(&format!("{promise} (abandoned")),
+        "{prompt}"
+    );
+}
+
+#[tokio::test]
+async fn t42_replan_excludes_a_historical_out_of_range_intensity() {
+    let (_tmp, svc, project) = t42_replan_fixture("Legacy intensity route").await;
+    let project_id = &project.project_id;
+    let scene_id = t42_draft(&svc, project_id, 1, 1, "Tess counted the first bell.").await;
+    svc.annotate_scene_beats(t42_measurement(project_id, &scene_id, 0.7))
+        .await
+        .unwrap();
+    let stored_scene_id = scene_id.clone();
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE scene_beat_annotation SET intensity = -2.0 WHERE scene_id = ?1",
+                [stored_scene_id],
+            )
+        })
+        .await
+        .unwrap();
+
+    let historical = svc
+        .repository()
+        .get_scene_beat_annotation(&project.branch_id, &scene_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(historical.intensity, Some(-2.0));
+    assert!(historical.intensity_source.is_some());
+    let prompt = t42_replan_prompt(&svc, project_id).await;
+    assert!(!prompt.contains("intensity: -2.00"), "{prompt}");
+}
+
+#[tokio::test]
+async fn t42_annotation_rejects_intensity_outside_the_inclusive_scale() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "Measurement entry").await;
+    for value in [0.0, 1.0] {
+        svc.annotate_scene_beats(t42_measurement(&project.project_id, &scene_id, value))
+            .await
+            .unwrap();
+    }
+    for value in [-0.01, 1.01, f64::INFINITY, f64::NAN] {
+        let result = svc
+            .annotate_scene_beats(t42_measurement(&project.project_id, &scene_id, value))
+            .await;
+        assert!(result.is_err(), "accepted intensity {value}");
+    }
+    let stored = svc
+        .repository()
+        .get_scene_beat_annotation(&project.branch_id, &scene_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.intensity, Some(1.0));
+}
+
+#[tokio::test]
+async fn t42_consistency_pacing_uses_the_scoped_effective_manuscript() {
+    use spindle_core::models::{
+        CheckConsistencyInput, ConsistencyScopeInput, CreatePacingCurveInput,
+    };
+
+    let (_tmp, svc, project) = t42_replan_fixture("Inherited pacing curve").await;
+    let project_id = &project.project_id;
+    svc.create_pacing_curve(CreatePacingCurveInput {
+        project_id: project_id.clone(),
+        book_number: 1,
+        act_breakpoints: Default::default(),
+        scene_type_density: Default::default(),
+        intensity_points: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let mut scenes = Vec::new();
+    for (chapter, intensity) in [(1, 0.8), (2, 0.6), (3, 0.4), (4, 0.2)] {
+        if chapter != 1 {
+            svc.create_chapter(CreateChapterInput {
+                project_id: project_id.clone(),
+                book_number: Some(1),
+                book_id: None,
+                chapter_number: Some(chapter),
+                title: None,
+            })
+            .await
+            .unwrap();
+        }
+        let scene = t42_draft(
+            &svc,
+            project_id,
+            chapter,
+            1,
+            "Tess waited for the midnight bell.",
+        )
+        .await;
+        svc.annotate_scene_beats(t42_measurement(project_id, &scene, intensity))
+            .await
+            .unwrap();
+        scenes.push(scene);
+    }
+    let audit = CheckConsistencyInput {
+        project_id: project_id.clone(),
+        scope: ConsistencyScopeInput::full(),
+        checks: vec!["pacing_drift".into()],
+        deep_check: Some(false),
+        deep_scan_offset: None,
+        severity_filter: Vec::new(),
+        semantic_mode: None,
+        semantic_host_reports: Vec::new(),
+        subjects: Vec::new(),
+        format: None,
+        budget_tokens: None,
+    };
+    let has_drift = |output: spindle_core::models::CheckConsistencyOutput| {
+        output
+            .issues
+            .iter()
+            .any(|issue| issue.check_type == "pacing_drift")
+    };
+    assert!(has_drift(
+        svc.check_consistency(audit.clone()).await.unwrap()
+    ));
+
+    let child = t42_switch_to_child(&svc, &project).await;
+    assert!(has_drift(
+        svc.check_consistency(audit.clone()).await.unwrap()
+    ));
+
+    let mut chapter_limited = audit.clone();
+    chapter_limited.scope = ConsistencyScopeInput::chapter_range(1, 2, 1, 4);
+    assert!(!has_drift(
+        svc.check_consistency(chapter_limited).await.unwrap()
+    ));
+    svc.annotate_scene_beats_on_branch(t42_measurement(project_id, &scenes[2], 0.95), &child)
+        .await
+        .unwrap();
+    assert!(!has_drift(
+        svc.check_consistency(audit.clone()).await.unwrap()
+    ));
+
+    svc.annotate_scene_beats_on_branch(t42_measurement(project_id, &scenes[2], 0.4), &child)
+        .await
+        .unwrap();
+    assert!(has_drift(
+        svc.check_consistency(audit.clone()).await.unwrap()
+    ));
+    let replacement = t42_draft(&svc, project_id, 2, 1, "A new bell sounds at noon.").await;
+    assert_ne!(replacement, scenes[1]);
+    assert!(!has_drift(svc.check_consistency(audit).await.unwrap()));
+}

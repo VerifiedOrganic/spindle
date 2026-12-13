@@ -2486,10 +2486,12 @@ pub(crate) fn realized_intensity_trend_directive(
     let n = prior.len();
 
     let mut directive = if n == 1 {
-        format!("Realized intensity last {n} chapter: {sequence}")
+        format!("Realized intensity over the latest measured chapter: {sequence}")
     } else {
         let direction = realized_intensity_direction(&prior);
-        format!("Realized intensity last {n} chapters: {sequence} ({direction})")
+        format!(
+            "Realized intensity over the latest {n} measured chapters: {sequence} ({direction})"
+        )
     };
 
     // Expectation clause: only when a curve with ≥2 points and a derivable
@@ -5828,7 +5830,7 @@ mod intensity_trend_expectation_tests {
             !with_none.contains("curve expects"),
             "no points must not emit an expectation clause: {with_none}"
         );
-        assert!(with_none.starts_with("Realized intensity last"));
+        assert!(with_none.starts_with("Realized intensity over the latest 2 measured chapters"));
     }
 
     /// Denominator underivable (no max chapter) → no expectation clause even

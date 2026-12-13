@@ -36,6 +36,10 @@ pub(super) fn write_scene_beat_annotation_in_conn(
     // Inherit an omitted value and its receipt together, after the scene write
     // in a composite commit has had a chance to supersede that receipt.
     let (intensity, intensity_source) = if let Some(value) = intensity {
+        anyhow::ensure!(
+            SceneBeatAnnotation::is_valid_intensity(value),
+            "scene beat intensity must be between 0 and 1 inclusive"
+        );
         (Some(value), Some(SceneIntensitySource::for_scene(scene)))
     } else if let Some(previous) = read_scene_beat_annotation_in_conn(conn, branch_id, &scene.id)?
         && let Some(value) = previous.current_intensity(scene)

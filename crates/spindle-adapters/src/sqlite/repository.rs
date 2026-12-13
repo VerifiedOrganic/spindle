@@ -718,6 +718,7 @@ pub(crate) use imports::{
     visible_receipt,
 };
 mod narrative;
+pub(crate) use narrative::ScopedNarrativePromise;
 mod planning;
 pub(crate) use planning::apply::resolve_operation as resolve_planning_operation;
 pub(crate) use planning::output_refs as planning_output_refs;

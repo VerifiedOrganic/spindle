@@ -2182,3 +2182,145 @@ async fn book_review_foreign_correction_preserves_local_deferral() {
         "Main keeps the chamber closed until the sequel."
     );
 }
+
+#[tokio::test]
+async fn t42_writer_and_memory_keep_only_established_legacy_promise_status() {
+    use spindle_core::memory::{ThreadRetrievalPolicyV1, ThreadUrgencyV1};
+    use spindle_core::models::{CreateLocationInput, GetSceneContextInput, GetWriterStateInput};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let location = svc
+        .create_location(CreateLocationInput {
+            project_id: project.project_id.clone(),
+            name: "The old quay".into(),
+            kind: "harbor".into(),
+            realm: None,
+            summary: "A landing for ferries.".into(),
+            initial_state: Default::default(),
+        })
+        .await
+        .unwrap();
+    let orphan = serde_json::json!({
+        "id": "promise_event:legacy_missing_source",
+        "previous_status": "planted",
+        "status": "paid_off",
+        "at": {"book_number": 1, "chapter_number": 1, "scene_order": 2},
+        "source_scene_id": "scene:missing",
+        "recorded_at": "2025-12-31T00:00:00Z"
+    });
+    let prior = serde_json::json!({
+        "id": "promise_event:legacy_known_reinforcement",
+        "previous_status": "planted",
+        "status": "reinforced",
+        "at": {"book_number": 1, "chapter_number": 1, "scene_order": 1},
+        "recorded_at": "2025-12-30T00:00:00Z"
+    });
+    let mut actual = Vec::new();
+    for history in [
+        serde_json::json!([prior, orphan]),
+        serde_json::json!([orphan]),
+    ] {
+        let promise_id = fixture.promise_id.clone();
+        svc.repository().pool().write(move |conn| {
+            conn.execute(
+                "UPDATE narrative_promise SET status = 'paid_off', status_history = ?1 WHERE id = ?2",
+                rusqlite::params![history.to_string(), promise_id],
+            )
+        }).await.unwrap();
+
+        let writer = svc
+            .get_writer_state(GetWriterStateInput {
+                project_id: project.project_id.clone(),
+                branch_id: Some(project.branch_id.clone()),
+                at_scene_id: Some(fixture.scene_id.clone()),
+                format: None,
+                budget_tokens: None,
+                include_subjects: Some(false),
+                include_recent_activity: Some(false),
+                recent_activity_limit: None,
+            })
+            .await
+            .unwrap();
+        let writer_status = writer
+            .open_promises_due_now
+            .iter()
+            .find(|row| row.narrative_promise_id == fixture.promise_id)
+            .map(|row| row.status.clone());
+
+        let context = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: project.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                chapter_id: None,
+                scene_order: 2,
+                character_ids: Vec::new(),
+                max_character_count: None,
+                location_id: location.location_id.clone(),
+                format: None,
+                budget_tokens: None,
+                token_budget: None,
+                sections: Some(vec!["narrative_promises_due".into()]),
+            })
+            .await
+            .unwrap();
+        let drafting_cue = context
+            .novel
+            .narrative_promises_due
+            .iter()
+            .find(|row| row.narrative_promise_id == fixture.promise_id)
+            .map(|row| row.status.clone());
+
+        let memory = svc
+            .retrieve_open_threads_layered(
+                &project.project_id,
+                &project.branch_id,
+                &StoryPlacement {
+                    book_number: 1,
+                    chapter_number: 1,
+                    scene_order: Some(2),
+                    note: None,
+                },
+                &Default::default(),
+                &ThreadRetrievalPolicyV1 {
+                    max_total: 5,
+                    page_offset: 0,
+                    class_quotas: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let urgency = memory
+            .selected
+            .iter()
+            .find(|row| row.thread_id == fixture.promise_id)
+            .map(|row| row.urgency);
+        svc.rebuild_layered_memory(&project.project_id, &project.branch_id)
+            .await
+            .unwrap();
+        let scene_memory = svc
+            .repository()
+            .list_layered_memory(&project.project_id, &project.branch_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.scope_key == format!("scene:{}", fixture.scene_id))
+            .unwrap();
+        let open_memory_thread = scene_memory.thread_ids.contains(&fixture.promise_id);
+        actual.push((writer_status, drafting_cue, urgency, open_memory_thread));
+    }
+    assert_eq!(
+        actual,
+        [
+            (
+                Some("reinforced".to_owned()),
+                Some("reinforced".to_owned()),
+                Some(ThreadUrgencyV1::DueSoon),
+                true
+            ),
+            (None, None, None, false),
+        ]
+    );
+}

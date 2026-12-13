@@ -2390,3 +2390,51 @@ async fn race_prepared_save(composite: bool, individual: bool) {
     assert!(replay.idempotent_replay);
     assert_eq!(accepted.operation_id, replay.operation_id);
 }
+
+#[tokio::test]
+async fn t42_commit_scene_does_not_carry_forward_invalid_historical_intensity() {
+    use spindle_core::models::AnnotateSceneBeatsInput;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "Historical intensity receipt").await;
+    let mut commit = base_commit(&project.project_id, "Mara locks the door.");
+    let scene_id = svc.commit_scene(commit.clone()).await.unwrap().scene_id;
+    svc.annotate_scene_beats(AnnotateSceneBeatsInput {
+        project_id: project.project_id.clone(),
+        scene_id: scene_id.clone(),
+        beats: vec![],
+        motif_ids: vec![],
+        theme_ids: vec![],
+        conflict_ids: vec![],
+        intensity: Some(0.7),
+    })
+    .await
+    .unwrap();
+
+    let stored_scene_id = scene_id.clone();
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE scene_beat_annotation SET intensity = 2.0 WHERE scene_id = ?1",
+                [stored_scene_id],
+            )
+        })
+        .await
+        .unwrap();
+
+    commit.scene_id = Some(scene_id.clone());
+    commit.beat_annotations = vec![SceneBeatAnnotationInput {
+        beat_type: "decision".into(),
+        summary: "Mara chooses to bar the door.".into(),
+    }];
+    svc.commit_scene(commit).await.unwrap();
+    let annotation = svc
+        .repository()
+        .get_scene_beat_annotation(&project.branch_id, &scene_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(annotation.beats.len(), 1);
+    assert_eq!(annotation.intensity, None);
+}

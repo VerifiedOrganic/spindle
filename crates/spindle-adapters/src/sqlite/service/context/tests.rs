@@ -2418,6 +2418,7 @@ async fn scene_context_intensity_drops_rewritten_source_from_pacing() {
     let trend = ctx.novel.realized_intensity_trend.unwrap();
     assert!(trend.contains("0.60 → 0.30"), "{trend}");
     assert!(!trend.contains("0.45"), "{trend}");
+    assert!(trend.contains("latest 2 measured chapters"), "{trend}");
 }
 
 /// T-109 test 2: no prior annotations → no trend directive at all.
