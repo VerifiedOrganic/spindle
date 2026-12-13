@@ -975,6 +975,8 @@ impl Repository {
                      scene_id = ?4
                  WHERE slot.authoring_run_id = ?1 AND slot.chapter_number = ?2 AND slot.scene_order = ?3
                    AND slot.replacement_for_revision IS NULL
+                   AND slot.verify_status IS NOT 'findings'
+                   AND json_extract(slot.draft_diagnostics, '$.host_revision_handoff') IS NOT 'publishing'
                    AND (slot.scene_id IS NULL OR slot.scene_id = ?4)
                    AND (slot.phase != 'beats_annotated' OR slot.scene_id IS NULL)
                    AND EXISTS (

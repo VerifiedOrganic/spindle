@@ -2021,3 +2021,195 @@ async fn interrupted_host_recovery_rejects_a_changed_manuscript() {
     assert_eq!(rows[0].revise_attempts, 0);
     verify_shutdown(fx).await;
 }
+
+fn run_composite_commit_payload(fx: &VerifyRunFixture, key: &str) -> serde_json::Value {
+    serde_json::json!({
+        "project_id": fx.project_id, "run_id": format!(" {} ", fx.run_id),
+        "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": "Mara put down the lantern and left the gate before dawn.",
+        "summary": "Mara leaves.", "content_rating": "general",
+        "tone": "solemn", "authorship": "assistant", "idempotency_key": key
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_composite_commit_rejects_findings_before_host_offer() {
+    assert_composite_commit_preserves_pending_revision(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_composite_commit_rejects_findings_with_host_offer() {
+    assert_composite_commit_preserves_pending_revision(true).await;
+}
+
+async fn assert_composite_commit_preserves_pending_revision(issue_offer: bool) {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let position = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+    if issue_offer {
+        let offer = fx
+            .router
+            .call_tool("authoring_execute_next", position.as_object())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert!(offer["handoff_id"].is_string(), "{offer:?}");
+    }
+    let repo = fx.svc.repository();
+    let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    let before = &rows[0];
+    assert_eq!(before.phase, "draft_saved");
+    assert_eq!(before.verify_status.as_deref(), Some("findings"));
+    assert_eq!(before.replacement_for_revision, None);
+    let scene_id = before.scene_id.as_deref().unwrap();
+    let edit = "Mara refilled the lantern. She stayed to watch the old gate.";
+    assert_eq!(
+        fx.svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: fx.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+                full_text: edit.into(),
+                summary: "Mara stays.".into(),
+                content_rating: ContentRating::Mature,
+                tone: Some("solemn".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .scene_id,
+        scene_id
+    );
+    let source = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    let versions_before = repo.list_scene_versions(scene_id).await.unwrap().len();
+    // Exercise the durable writer independently of the MCP preflight.
+    let direct = run_composite_commit_payload(&fx, "pending-revision-direct");
+    let writer = fx
+        .svc
+        .commit_scene(serde_json::from_value(direct).unwrap())
+        .await;
+    let after_writer = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    let routed = run_composite_commit_payload(&fx, "pending-revision-mcp");
+    let result = fx
+        .router
+        .call_tool("commit_scene", routed.as_object())
+        .await
+        .unwrap();
+    let mut preview = routed.clone();
+    preview["dry_run"] = true.into();
+    let preview = fx
+        .router
+        .call_tool("commit_scene", preview.as_object())
+        .await
+        .unwrap();
+    assert_eq!(preview.is_error, Some(false), "{preview:?}");
+    assert_eq!(preview.structured_content.unwrap()["dry_run"], true);
+    let saved = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    let (_, _, after, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(
+        after_writer["full_text"], edit,
+        "the writer overwrote the author's edit: {writer:?}"
+    );
+    assert_eq!(
+        saved, source,
+        "the composite commit changed the manuscript: {result:?}"
+    );
+    let error = writer.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("pending revision"),
+        "{error:#}"
+    );
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    assert!(
+        format!("{result:?}").contains("authoring_save_scene_draft"),
+        "{result:?}"
+    );
+    assert_eq!(after[0].phase, before.phase);
+    assert_eq!(after[0].verify_status, before.verify_status);
+    assert_eq!(after[0].revise_attempts, before.revise_attempts);
+    assert_eq!(after[0].draft_diagnostics, before.draft_diagnostics);
+    assert_eq!(
+        repo.list_scene_versions(scene_id).await.unwrap().len(),
+        versions_before
+    );
+    for key in ["pending-revision-direct", "pending-revision-mcp"] {
+        assert!(repo.find_scene_commit_receipt(key).await.unwrap().is_none());
+    }
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_composite_commit_preserves_the_ordinary_first_draft_and_receipt() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    let repo = fx.svc.repository();
+    let (_, _, before, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(before[0].phase, "pending");
+    let mut args = run_composite_commit_payload(&fx, "ordinary-first-draft");
+    args["expected_phase"] = "pending".into();
+    let result = fx
+        .router
+        .call_tool("commit_scene", args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(rows[0].phase, "beats_annotated", "{result:?}");
+    let scene_id = rows[0].scene_id.as_deref().unwrap();
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        args["full_text"].as_str().unwrap()
+    );
+    let receipt = fx
+        .router
+        .call_tool("commit_scene", args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(receipt["idempotent_replay"], true);
+    assert_eq!(
+        receipt["operation_id"],
+        result.structured_content.unwrap()["operation_id"]
+    );
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_composite_commit_replays_an_accepted_receipt_without_consuming_current_findings() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    let repo = fx.svc.repository();
+    let mut args = run_composite_commit_payload(&fx, "receipt-before-findings");
+    args["expected_phase"] = "pending".into();
+    // A live service commit can succeed before MCP publishes the run phase.
+    let first = fx
+        .svc
+        .commit_scene(serde_json::from_value(args.clone()).unwrap())
+        .await
+        .unwrap();
+    let run_id = fx.run_id.clone();
+    let scene_id = first.scene_id.clone();
+    repo.pool().write(move |conn| {
+        conn.execute(
+            "UPDATE authoring_run_scene SET scene_id = ?1, phase = 'draft_saved', verify_status = 'findings'
+             WHERE authoring_run_id = ?2 AND chapter_number = 1 AND scene_order = 1",
+            [&scene_id, &run_id],
+        )
+    }).await.unwrap();
+    let replay = fx
+        .router
+        .call_tool("commit_scene", args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(replay["idempotent_replay"], true);
+    assert_eq!(replay["operation_id"], first.operation_id);
+    let (_, _, after, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(after[0].phase, "draft_saved");
+    assert_eq!(after[0].verify_status.as_deref(), Some("findings"));
+    assert_eq!(after[0].revise_attempts, 0);
+    verify_shutdown(fx).await;
+}

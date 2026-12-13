@@ -1030,18 +1030,24 @@ impl SqliteSpindleService {
                     return Ok(replay);
                 }
                 if let Some(run_id) = authoring_run_id.as_deref() {
-                    let replacement_pending = tx.raw_tx().query_row(
-                        "SELECT EXISTS(SELECT 1 FROM authoring_run_scene s
+                    let (replacement_pending, revision_pending) = tx.raw_tx().query_row(
+                        "SELECT COALESCE(MAX(s.replacement_for_revision IS NOT NULL), 0),
+                                COALESCE(MAX(s.verify_status = 'findings'
+                                    OR json_extract(s.draft_diagnostics, '$.host_revision_handoff') = 'publishing'), 0)
+                         FROM authoring_run_scene s
                          JOIN authoring_run r ON r.id = s.authoring_run_id
                          WHERE r.id = ?1 AND r.project_id = ?2 AND r.active_branch_id = ?3
-                           AND r.book_number = ?4 AND s.chapter_number = ?5 AND s.scene_order = ?6
-                           AND s.replacement_for_revision IS NOT NULL)",
+                           AND r.book_number = ?4 AND s.chapter_number = ?5 AND s.scene_order = ?6",
                         rusqlite::params![run_id.trim(), project_id, branch_id, book_number, chapter_number, scene_order],
-                        |row| row.get::<_, bool>(0),
+                        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
                     )?;
                     anyhow::ensure!(
                         !replacement_pending,
                         "authoring scene has a pending replacement; call authoring_execute_next before committing"
+                    );
+                    anyhow::ensure!(
+                        !revision_pending,
+                        "authoring scene has a pending revision. Call authoring_execute_next and use authoring_save_scene_draft if it issues a host revision handoff"
                     );
                 }
                 // Re-resolve the natural key INSIDE the writer transaction so
