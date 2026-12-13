@@ -3228,6 +3228,7 @@ struct ScenePromptInput<'a> {
 
 struct PreparedScenePromptContext {
     purpose: spindle_core::models::PrepareScenePurpose,
+    chapter_placement: Option<(u32, bool)>,
     unavailable_chapter_guidance: Option<String>,
     approved_pull: Option<serde_json::Value>,
     dependencies: spindle_core::models::ScenePreparationDependencies,
@@ -3237,11 +3238,38 @@ struct PreparedScenePromptContext {
 struct ScenePromptPlanning<'a> {
     chapter_plan: Option<&'a spindle_core::models::ChapterPlanBriefing>,
     prepared_purpose: Option<&'a spindle_core::models::PrepareScenePurpose>,
+    prepared_chapter_placement: Option<(u32, bool)>,
     unavailable_chapter_guidance: Option<&'a str>,
     approved_pull: Option<&'a serde_json::Value>,
 }
 
+struct ScenePromptChapterPlacement {
+    planned_scene_count: usize,
+    is_closer: bool,
+    legacy_scene_orders: Option<Vec<i32>>,
+}
+
 impl ScenePromptPlanning<'_> {
+    fn chapter_placement(
+        &self,
+        chapter: &ChapterState,
+        scene_order: i32,
+    ) -> ScenePromptChapterPlacement {
+        if let Some((count, is_closer)) = self.prepared_chapter_placement {
+            return ScenePromptChapterPlacement {
+                planned_scene_count: count as usize,
+                is_closer,
+                legacy_scene_orders: None,
+            };
+        }
+        let orders = self.scene_orders(chapter);
+        ScenePromptChapterPlacement {
+            planned_scene_count: orders.len(),
+            is_closer: orders.iter().max() == Some(&scene_order),
+            legacy_scene_orders: Some(orders),
+        }
+    }
+
     fn scene_orders(&self, chapter: &ChapterState) -> Vec<i32> {
         self.chapter_plan
             .filter(|plan| !plan.scenes.is_empty())
@@ -3365,6 +3393,12 @@ async fn build_scene_prompt(
                     next_expectation: None,
                 });
             }
+            // A native packet without a planned scene count has no effective
+            // plan placement. Its default false flag carries no classification.
+            let chapter_placement = prepared.drafting_packet_v1.as_ref().and_then(|packet| {
+                let chapter = &packet.scene_card.chapter;
+                chapter.planned_scene_count.map(|count| (count, chapter.is_closer))
+            });
             let unavailable_chapter_guidance = prepared
                 .coverage
                 .unavailable_passes
@@ -3389,6 +3423,7 @@ async fn build_scene_prompt(
                 }),
                 Some(PreparedScenePromptContext {
                     purpose: prepared.scene_purpose,
+                    chapter_placement,
                     unavailable_chapter_guidance,
                     approved_pull: draft_route
                         .caller_should_send_brief
@@ -3435,6 +3470,9 @@ async fn build_scene_prompt(
     let planning = ScenePromptPlanning {
         chapter_plan: briefing.chapter_plan.as_ref(),
         prepared_purpose: preparation.as_ref().map(|prepared| &prepared.purpose),
+        prepared_chapter_placement: preparation
+            .as_ref()
+            .and_then(|prepared| prepared.chapter_placement),
         unavailable_chapter_guidance: preparation
             .as_ref()
             .and_then(|prepared| prepared.unavailable_chapter_guidance.as_deref()),
@@ -3672,9 +3710,9 @@ fn assemble_decoupled_prose_prompt(
             .iter()
             .find(|s| s.scene_order == scene.scene_order)
     });
-    let orders = planning.scene_orders(chapter);
-    let total_scenes = orders.len();
-    let is_closer = orders.into_iter().max() == Some(scene.scene_order);
+    let placement = planning.chapter_placement(chapter, scene.scene_order);
+    let total_scenes = placement.planned_scene_count;
+    let is_closer = placement.is_closer;
     let closing_direction = chapter_closing_guidance(is_closer);
 
     let pov_id = chapter
@@ -4326,7 +4364,7 @@ fn assemble_host_scene_prompt(
     .map(|block| format!("{block}\n\n"))
     .unwrap_or_default();
     let prepared_purpose = planning.prepared_purpose;
-    let is_closer = planning.scene_orders(chapter).into_iter().max() == Some(scene.scene_order);
+    let is_closer = planning.chapter_placement(chapter, scene.scene_order).is_closer;
     let closing_direction = chapter_closing_guidance(is_closer);
     let chapter_guidance = planning.render_chapter_guidance();
     let prepared_turn = prepared_purpose.map(|purpose| {
@@ -4495,8 +4533,8 @@ fn build_scene_mcp_pull_prompt(
             )
         })
         .unwrap_or_else(|| "not requested".to_string());
-    let scene_orders = planning.scene_orders(chapter);
-    let is_closer = scene_orders.iter().max() == Some(&scene.scene_order);
+    let placement = planning.chapter_placement(chapter, scene.scene_order);
+    let is_closer = placement.is_closer;
     let closing_direction = chapter_closing_guidance(is_closer);
     let chapter_guidance = planning.render_chapter_guidance();
     let manifest_json = serde_json::to_string_pretty(&serde_json::json!({
@@ -4505,7 +4543,7 @@ fn build_scene_mcp_pull_prompt(
         "book_number": state.book_number,
         "chapter_number": chapter.chapter_number,
         "chapter_synopsis": chapter.synopsis.clone(),
-        "chapter_scene_orders": scene_orders,
+        "chapter_scene_orders": placement.legacy_scene_orders,
         "is_chapter_closer": is_closer,
         "context_revision_token": planning.approved_pull
             .map(|request| &request["approved_context"]["expected_context_revision_token"]),
@@ -4531,7 +4569,7 @@ fn build_scene_mcp_pull_prompt(
             "- Call set_active_project with the manifest's project_id and branch_id if your MCP session is scoped elsewhere.\n",
             "- Verify that the prepare_scene input schema advertises approved_context, then call prepare_scene with prepare_scene_request exactly as provided in the scene manifest, including the approved_context object.\n",
             "- Stop and report that the approved context is unavailable if the request is absent, the guard is unsupported, the call is refused, or the result disagrees with the manifest or its guard. Return {{\"error\": \"{approval_unavailable}\"}}. Do not retry without the guard or use another scene or manuscript retrieval tool.\n",
-            "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. The chapter closes at the highest chapter_scene_orders value.\n",
+            "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. Use is_chapter_closer for chapter placement.\n",
             "- Use the prepared emotional_state, emotional_profile, goals, voice_profile, and relationships for the scene cast. Preserve the manifest's POV even if that character's details are unavailable. Check the preparation matches the manifest and only use it if its content_rating is at or below the manifest's rating.\n",
             "- Read the reader_contract and style_directive. {craft_guidance}\n",
             "- Use compact_shelf_digest, voice_samples, and scene_negatives from those packets. Full catalog: bible://references/anti-slop.\n",

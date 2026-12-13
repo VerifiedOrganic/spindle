@@ -1876,3 +1876,104 @@ async fn guarded_writer_instruction_supersedes_standalone_workflow() {
     assert!(prompt.contains("bible://skills/scene-writer"));
     assert!(prompt.contains("workflow steps are superseded by the guarded request"), "{prompt}");
 }
+
+
+fn handoff_native_packet(
+    placement: Option<(u32, bool)>,
+) -> serde_json::Value {
+    use serde_json::json;
+    let source =
+        json!({"branch_id":"branch:main","source_id":"plan:1:1:8","revision_hash":"plan:2"});
+    json!({
+        "schema_version":"drafting_packet_v1","packet_id":"prep:fixture",
+        "project_id":"project:test","branch_id":"branch:main",
+        "canon_snapshot_hash":"canon:1","plan_revision":"plan:2","source_versions":[source],
+        "scene_card":{
+            "source":source,
+            "pov":{"character_id":"character:dave","display_name":"Dave","person":"third","tense":"past","source":source},
+            "goal":"Read the ledger.","opposition":"","turn":"","intended_outcome":"",
+            "value_shift":{"axis":"","before":"","after":""},"emotion":{"entry":"","exit":""},
+            "chapter":{"book_number":1,"number":1,"scene_index":8,
+                "planned_scene_count":placement.map(|(count, _)| count),
+                "is_closer":placement.is_some_and(|(_, closer)| closer)},
+            "target_words":{"min":800,"preferred":1500,"max":3000},
+            "location":{"id":"location:vegas-strip","name":"Pier"},"story_clock":"","rating":"mature",
+            "participants":[],"required_beats":[],"promises_due":[],"prohibited_outcomes":[]
+        },
+        "hard_constraints":[],
+        "continuity":spindle_core::drafting::PacketContinuity::default(),
+        "voice":spindle_core::drafting::PacketVoice::default(),
+        "editorial_memory":spindle_core::drafting::EditorialMemory::default(),
+        "craft_rubric":{"version":"1","text":""},
+        "research_evidence":[]
+    })
+}
+
+#[tokio::test]
+async fn prepared_closing_placement_controls_all_writer_routes() {
+    use serde_json::json;
+
+    for (pull, decoupled) in [(false, true), (false, false), (true, false)] {
+        for (closer, orders, count) in [(false, [2, 8], 3), (true, [8, 11], 1)] {
+            let mut server = scene_handoff_fixture(pull, 8);
+            server.briefing_plan = Some(json!({
+                "synopsis":"Earlier plan",
+                "scenes":orders.map(|order| json!({
+                    "scene_order":order,"summary":"Earlier summary","purpose":"Earlier purpose"
+                }))
+            }));
+            let prepared = server.prepared_context.as_mut().unwrap();
+            prepared["drafting_packet_v1"] = handoff_native_packet(Some((count, closer)));
+            prepared["dependency_tokens"]["plan_revision_hash"] = json!("plan:2");
+            prepared["context_revision_token"] = json!("revision:2");
+
+            scene_handoff_dispatch(&server, decoupled, 8, "character:dave")
+                .await
+                .unwrap();
+            let prompt = scene_handoff_prompt(&server);
+            assert_eq!(
+                prompt.contains("At the chapter close, follow ending directions"),
+                closer,
+                "pull={pull}, decoupled={decoupled}, prepared closer={closer}"
+            );
+            if decoupled {
+                assert_eq!(prompt.contains(" (chapter closer)"), closer);
+                assert!(prompt.contains(&format!("Planned scenes in chapter: {count}")));
+                let label = if closer {
+                    "Planned beats for the closing scene"
+                } else {
+                    "Beats to turn on"
+                };
+                assert!(prompt.contains(&format!("{label}: {OFFER_TO_HELP}")));
+            } else {
+                let manifest = scene_handoff_manifest(&prompt);
+                assert_eq!(manifest["is_chapter_closer"], closer);
+                if pull {
+                    assert!(manifest["chapter_scene_orders"].is_null());
+                    assert_eq!(manifest["context_revision_token"], "revision:2");
+                    assert!(prompt.contains("Use is_chapter_closer for chapter placement"));
+                } else {
+                    assert!(prompt.contains(OFFER_TO_HELP));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepared_closing_placement_keeps_legacy_fallback_when_unavailable() {
+    for (pull, decoupled) in [(false, true), (false, false), (true, false)] {
+        for packet in [serde_json::Value::Null, handoff_native_packet(None)] {
+            let mut server = scene_handoff_fixture(pull, 8);
+            server.prepared_context.as_mut().unwrap()["drafting_packet_v1"] = packet;
+            scene_handoff_dispatch(&server, decoupled, 8, "character:dave")
+                .await
+                .unwrap();
+            let prompt = scene_handoff_prompt(&server);
+            assert!(prompt.contains("At the chapter close, follow ending directions"));
+            if pull {
+                assert_eq!(scene_handoff_manifest(&prompt)["chapter_scene_orders"], serde_json::json!([2, 8]));
+            }
+        }
+    }
+}

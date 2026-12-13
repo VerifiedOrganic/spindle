@@ -31,6 +31,7 @@ pub(crate) struct DraftFixture {
     pub writer_skill: &'static str,
     pub briefing_markdown: &'static str,
     pub briefing_outline: Option<Value>,
+    pub briefing_plan: Option<Value>,
     pub briefing_facts: Vec<Value>,
     pub prepared_context: Option<Value>,
     pub advertise_guarded_prepare: bool,
@@ -64,6 +65,7 @@ impl DraftFixture {
             writer_skill: "Finish with a concrete action.",
             briefing_markdown: "Close the shop.",
             briefing_outline: None,
+            briefing_plan: None,
             briefing_facts: Vec::new(),
             prepared_context: None,
             advertise_guarded_prepare: true,
@@ -266,7 +268,7 @@ impl ServerHandler for DraftFixture {
                 json!({"hard_constraints":[],"canonical_facts":self.briefing_facts,"continuity_sheets":[],
                 "briefing_markdown":self.briefing_markdown,"recent_chapter_summaries":[],"active_threads":[],
                 "chapter_outline":self.briefing_outline,
-                "chapter_plan":self.persisted_plan.map(|synopsis| json!({"synopsis":synopsis,"scenes":[]})),
+                "chapter_plan":self.briefing_plan.clone().or_else(|| self.persisted_plan.map(|synopsis| json!({"synopsis":synopsis,"scenes":[]}))),
                 "scene_seed":{"character_ids":[],"missing_fields":[],"scene_context_available":false}})
             }
             "research_pack_for_scene" => json!({"sources":[],"notes":[],"claims":[]}),
