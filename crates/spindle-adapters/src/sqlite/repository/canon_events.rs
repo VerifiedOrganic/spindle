@@ -313,7 +313,11 @@ pub(super) fn promise_mirror_journal_id(event: &CanonEventV1) -> Option<&str> {
 
 // The row is owned by one branch. A transition on that inherited promise
 // belongs to the branch that wrote it, including while its parent is absent.
-type JournalKeys = BTreeSet<(String, String)>;
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct JournalKeys {
+    entries: BTreeSet<(String, String)>,
+    seed_events: BTreeSet<String>,
+}
 type BranchJournals = BTreeMap<String, JournalKeys>;
 
 pub(super) fn promise_journal_ids_by_author(
@@ -326,12 +330,33 @@ pub(super) fn promise_journal_ids_by_author(
          WHERE project_id = ?1 AND branch_id = ?2"
     ))?;
     let mut ids = BranchJournals::new();
+    // The seed has its own source mapping, separate from the journal. A
+    // single imported decision can include the Plant, initial status, raw
+    // snapshot and inherited-record mask. Move their visibility together.
+    let seed_events = conn
+        .prepare_cached(
+            "SELECT DISTINCT event.value
+         FROM narrative_promise AS promise
+         JOIN canon_source_map AS mapping ON mapping.project_id = promise.project_id
+           AND mapping.branch_id = promise.branch_id
+           AND mapping.source_table = 'narrative_promise'
+           AND mapping.legacy_primary_key = promise.id
+           AND mapping.status = 'mapped'
+         JOIN json_each(mapping.event_ids) AS event
+         WHERE promise.project_id = ?1 AND promise.branch_id = ?2",
+        )?
+        .query_map([project_id, owner], |row| row.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    if !seed_events.is_empty() {
+        ids.entry(owner.to_owned()).or_default().seed_events = seed_events;
+    }
     for row in stmt.query_map([project_id, owner], |row| NarrativePromise::try_from(row))? {
         let promise = row?;
         for entry in &promise.status_history {
             if let Some(branch) = super::narrative::promise_event_branch(conn, &promise, entry)? {
                 ids.entry(branch)
                     .or_default()
+                    .entries
                     .insert((promise.id.clone(), entry.id.clone()));
             }
         }
@@ -346,7 +371,7 @@ pub(super) fn restore_promise_journal_mirrors_in_tx(
     before: &BranchJournals,
 ) -> Result<()> {
     let after = promise_journal_ids_by_author(tx, project_id, owner)?;
-    let empty = JournalKeys::new();
+    let empty = JournalKeys::default();
     let branches = before.keys().chain(after.keys()).collect::<BTreeSet<_>>();
     for branch in branches {
         let old = before.get(branch).unwrap_or(&empty);
@@ -368,18 +393,22 @@ fn restore_author_journal_mirrors_in_tx(
     let events = load_raw_events_for_branches_in_conn(tx, project_id, &[branch_id.to_owned()])?;
     let mut visibility_changes: BTreeMap<bool, Vec<String>> = BTreeMap::new();
     for event in &events {
-        if let (Some(promise_id), Some(journal_id)) = (
-            event.resolved_subject_id(),
-            promise_mirror_journal_id(event),
-        ) {
-            let key = (promise_id.to_owned(), journal_id.to_owned());
-            let visible = after.contains(&key);
-            if before.contains(&key) != visible {
-                visibility_changes
-                    .entry(visible)
-                    .or_default()
-                    .push(event.event_id.clone());
-            }
+        let journal_key = event
+            .resolved_subject_id()
+            .zip(promise_mirror_journal_id(event))
+            .map(|(promise, journal)| (promise.to_owned(), journal.to_owned()));
+        let present = |keys: &JournalKeys| {
+            keys.seed_events.contains(&event.event_id)
+                || journal_key
+                    .as_ref()
+                    .is_some_and(|key| keys.entries.contains(key))
+        };
+        let visible = present(after);
+        if present(before) != visible {
+            visibility_changes
+                .entry(visible)
+                .or_default()
+                .push(event.event_id.clone());
         }
     }
     if visibility_changes.is_empty() {
