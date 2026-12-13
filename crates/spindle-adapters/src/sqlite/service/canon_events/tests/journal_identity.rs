@@ -385,3 +385,257 @@ async fn restored_parent_decisions_precede_a_child_decision_made_during_the_rewi
         during.open_threads[&promise]
     );
 }
+
+async fn unbackfilled_legacy_promise(
+    svc: &SqliteSpindleService,
+    name: &str,
+) -> (CreateProjectOutput, String) {
+    let (project, _, _) = project_with_scene(svc, name).await;
+    svc.set_canon_cutover_mode(
+        &project.project_id,
+        CanonCutoverModeV1::Legacy,
+        "legacy journal",
+    )
+    .await
+    .unwrap();
+    let promise = svc
+        .create_narrative_promise(CreateNarrativePromiseInput {
+            project_id: project.project_id.clone(),
+            promise_type: "mystery".into(),
+            description: "Recover the station key".into(),
+            planted_at: StoryPlacement {
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: Some(1),
+                note: None,
+            },
+            planned_payoff: None,
+            notes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    (project, promise.narrative_promise_id)
+}
+
+async fn first_backfill_during_rewind(child_chapter: i32, expected: PromiseThreadStatus) {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) =
+        unbackfilled_legacy_promise(&svc, "First backfill during a rewind").await;
+    let earlier = rewind_promise_save_point(&svc, &project, "Before parent decisions").await;
+    let child = branch(&svc, &project, "Child").await;
+    let sibling = branch(&svc, &project, "Sibling").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 4, None).await;
+    record_rewind_promise_status(&svc, &promise, "abandoned", 4, None).await;
+    let later = rewind_promise_save_point(&svc, &project, "After parent decisions").await;
+
+    restore_promise_save_point(&svc, &project, &earlier).await;
+    switch(&svc, &project, &child).await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", child_chapter, None).await;
+    switch(&svc, &project, &project.branch_id).await;
+    assert!(
+        svc.list_canon_source_maps(&project.project_id, None, Some("narrative_promise"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    backfill(&svc, &project).await;
+    let during = ratified(&svc, &project, &child, None).await;
+    let during_thread = &during.open_threads[&promise];
+    assert_eq!(during_thread.status, PromiseThreadStatus::Reinforced);
+    assert_eq!(during_thread.transitions.len(), 2, "only plant and child");
+    let child_decision = during_thread.transitions.last().unwrap();
+    let audit = svc
+        .list_canon_events_for_lineage(&project.project_id, &child)
+        .await
+        .unwrap();
+    let child_event = audit
+        .into_iter()
+        .find(|event| event.event_id == child_decision.event_id)
+        .unwrap();
+    assert_eq!(child_event.branch_id, child);
+    assert_eq!(child_event.operation, "reinforce");
+
+    restore_promise_save_point(&svc, &project, &later).await;
+    backfill(&svc, &project).await;
+    let restored = ratified(&svc, &project, &child, None).await;
+    let thread = &restored.open_threads[&promise];
+    assert_eq!(thread.status, expected);
+    assert_eq!(thread.transitions.len(), 4);
+    assert_eq!(
+        thread.transitions[if child_chapter < 4 { 1 } else { 3 }],
+        *child_decision
+    );
+    for branch in [&project.branch_id, &sibling] {
+        let unaffected = ratified(&svc, &project, branch, None).await;
+        let owner_thread = &unaffected.open_threads[&promise];
+        assert_eq!(owner_thread.status, PromiseThreadStatus::Abandoned);
+        assert_eq!(owner_thread.transitions.len(), 3);
+        assert_eq!(
+            owner_thread.transitions[1].operation,
+            PromiseOperation::Reinforce
+        );
+        assert_eq!(
+            owner_thread.transitions[2].operation,
+            PromiseOperation::Abandon
+        );
+        assert!(
+            owner_thread
+                .transitions
+                .iter()
+                .all(|transition| transition.event_id != child_event.event_id)
+        );
+    }
+    backfill(&svc, &project).await;
+    let repeated = ratified(&svc, &project, &child, None).await;
+    assert_eq!(repeated.open_threads[&promise], *thread);
+    assert_eq!(repeated.decision_watermark, restored.decision_watermark);
+
+    let revoked = svc
+        .revoke_canon_decision_batch(RevokeCanonDecisionInputV1 {
+            project_id: project.project_id.clone(),
+            branch_id: child.clone(),
+            decision_id: child_event.decision_id.clone(),
+            actor: "author:human".into(),
+            reason: "Withdraw the child reinforcement".into(),
+        })
+        .await
+        .unwrap();
+    let owner_transitions: Vec<_> = thread
+        .transitions
+        .iter()
+        .filter(|transition| transition.event_id != child_event.event_id)
+        .cloned()
+        .collect();
+    // The batch also withdraws same-stream events committed after the child
+    // decision. Those controls apply on the child branch.
+    assert_eq!(revoked.invalidated_event_ids.len(), 3);
+    assert!(
+        revoked
+            .invalidated_event_ids
+            .contains(&child_event.event_id)
+    );
+    for transition in &owner_transitions[1..] {
+        assert!(revoked.invalidated_event_ids.contains(&transition.event_id));
+    }
+    restore_promise_save_point(&svc, &project, &earlier).await;
+    backfill(&svc, &project).await;
+    assert_eq!(
+        ratified(&svc, &project, &project.branch_id, None)
+            .await
+            .open_threads[&promise]
+            .status,
+        PromiseThreadStatus::Planted
+    );
+    restore_promise_save_point(&svc, &project, &later).await;
+    backfill(&svc, &project).await;
+    assert_eq!(
+        ratified(&svc, &project, &project.branch_id, None)
+            .await
+            .open_threads[&promise]
+            .transitions,
+        owner_transitions
+    );
+    assert_eq!(
+        ratified(&svc, &project, &child, None).await.open_threads[&promise].status,
+        PromiseThreadStatus::Planted
+    );
+    for view in [&during, &restored] {
+        let historical = ratified(&svc, &project, &child, Some(view.decision_watermark)).await;
+        assert_eq!(
+            historical.open_threads[&promise],
+            view.open_threads[&promise]
+        );
+    }
+    let audit = svc
+        .list_canon_events_for_lineage(&project.project_id, &child)
+        .await
+        .unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|event| event.branch_id == child
+                && event.operation == "reinforce"
+                && event.predicate == "promise"
+                && event.withdraws_event_id.is_none())
+            .collect::<Vec<_>>(),
+        [&child_event]
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|event| event.withdraws_event_id.as_deref() == Some(&child_event.event_id))
+    );
+}
+
+#[tokio::test]
+async fn first_backfill_during_rewind_keeps_the_later_same_placement_decision() {
+    first_backfill_during_rewind(4, PromiseThreadStatus::Reinforced).await;
+}
+
+#[tokio::test]
+async fn first_backfill_during_rewind_preserves_story_placement_precedence() {
+    first_backfill_during_rewind(3, PromiseThreadStatus::Abandoned).await;
+    first_backfill_during_rewind(5, PromiseThreadStatus::Reinforced).await;
+}
+
+#[tokio::test]
+async fn successive_rewinds_order_multiple_new_same_placement_decisions() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) =
+        unbackfilled_legacy_promise(&svc, "Successive first-import rewinds").await;
+    let earlier = rewind_promise_save_point(&svc, &project, "Before parent decisions").await;
+    let child = branch(&svc, &project, "Child").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 4, None).await;
+    record_rewind_promise_status(&svc, &promise, "abandoned", 4, None).await;
+    let first = rewind_promise_save_point(&svc, &project, "First parent decisions").await;
+
+    restore_promise_save_point(&svc, &project, &earlier).await;
+    switch(&svc, &project, &child).await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 4, None).await;
+    backfill(&svc, &project).await;
+    let during_first = ratified(&svc, &project, &child, None).await;
+    let first_child = during_first.open_threads[&promise]
+        .transitions
+        .last()
+        .unwrap();
+
+    switch(&svc, &project, &project.branch_id).await;
+    restore_promise_save_point(&svc, &project, &first).await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 4, None).await;
+    record_rewind_promise_status(&svc, &promise, "abandoned", 4, None).await;
+    let second = rewind_promise_save_point(&svc, &project, "New parent decisions").await;
+    restore_promise_save_point(&svc, &project, &earlier).await;
+    switch(&svc, &project, &child).await;
+    record_rewind_promise_status(&svc, &promise, "abandoned", 4, None).await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 4, None).await;
+    backfill(&svc, &project).await;
+    let during_second = ratified(&svc, &project, &child, None).await;
+    let during_transitions = &during_second.open_threads[&promise].transitions;
+    assert_eq!(during_transitions.len(), 4);
+    assert_eq!(during_transitions[1], *first_child);
+    assert_eq!(during_transitions[2].operation, PromiseOperation::Abandon);
+    assert_eq!(during_transitions[3].operation, PromiseOperation::Reinforce);
+
+    switch(&svc, &project, &project.branch_id).await;
+    restore_promise_save_point(&svc, &project, &second).await;
+    backfill(&svc, &project).await;
+    let restored = ratified(&svc, &project, &child, None).await;
+    let thread = &restored.open_threads[&promise];
+    assert_eq!(thread.status, PromiseThreadStatus::Reinforced);
+    assert_eq!(thread.transitions.len(), 8);
+    assert_eq!(thread.transitions[3], *first_child);
+    assert_eq!(thread.transitions[4].operation, PromiseOperation::Reinforce);
+    assert_eq!(thread.transitions[5].operation, PromiseOperation::Abandon);
+    assert_eq!(thread.transitions[6..], during_transitions[2..]);
+    let historical = ratified(
+        &svc,
+        &project,
+        &child,
+        Some(during_second.decision_watermark),
+    )
+    .await;
+    assert_eq!(
+        historical.open_threads[&promise],
+        during_second.open_threads[&promise]
+    );
+}

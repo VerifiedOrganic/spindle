@@ -2034,6 +2034,7 @@ impl RestorePlan {
             }
         }
         if let Some(promises) = self.table("narrative_promise") {
+            promise_history::reserve_journal_orders(tx, promises)?;
             promise_history::move_detached_entries(tx, promises)?;
         }
         // Rewire surviving rows before removing their previous parents.

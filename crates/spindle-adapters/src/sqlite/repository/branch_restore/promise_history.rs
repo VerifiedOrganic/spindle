@@ -84,6 +84,25 @@ fn detached_history(conn: &Connection, row: &SnapshotRow) -> Result<Option<Strin
         .optional()?)
 }
 
+pub(super) fn reserve_journal_orders(tx: &Transaction<'_>, promises: &TablePlan) -> Result<()> {
+    let mut changed = Vec::new();
+    for (key, row) in &promises.live {
+        let replacing_history = promises
+            .retained
+            .get(key)
+            .and_then(|saved| saved.get("status_history"))
+            .is_some_and(|new| Some(new) != row.get("status_history"));
+        if replacing_history || promises.deleted.contains(key) {
+            changed.push(promise_scope(row)?);
+        }
+    }
+    if let Some(&(project, owner, _)) = changed.first() {
+        let ids: Vec<_> = changed.into_iter().map(|(_, _, id)| id).collect();
+        super::super::canon_backfill::reserve_promise_journal_orders(tx, project, owner, &ids)?;
+    }
+    Ok(())
+}
+
 pub(super) fn move_detached_entries(tx: &Transaction<'_>, promises: &TablePlan) -> Result<()> {
     for key in &promises.deleted {
         detach_descendant_history(tx, &promises.live[key])?;

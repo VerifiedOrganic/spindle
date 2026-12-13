@@ -334,15 +334,15 @@ fn promise_seed_snapshot(promise: &NarrativePromise) -> Result<String> {
     ))?)
 }
 
-fn load_promise_journals(
+type PromiseJournalSourceMaps = BTreeMap<String, (String, String)>;
+type PromiseJournalLineages = BTreeMap<String, Vec<String>>;
+
+fn load_promise_journal_source_maps(
     conn: &rusqlite::Connection,
     project_id: &str,
-    legacy_by_branch: &BTreeMap<String, BranchLegacyRows>,
     migration_version: u32,
-) -> Result<BTreeMap<String, Vec<PromiseJournal>>> {
-    use super::narrative::{promise_event_branch, promise_event_origin, scope_promise_history};
-
-    let source_maps = conn
+) -> Result<PromiseJournalSourceMaps> {
+    Ok(conn
         .prepare(
             "SELECT legacy_primary_key, branch_id, raw_snapshot
              FROM canon_source_map
@@ -351,92 +351,193 @@ fn load_promise_journals(
                AND legacy_primary_key GLOB '*:journal-event:*'",
         )?
         .query_map(rusqlite::params![project_id, migration_version], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                (row.get::<_, String>(1)?, row.get::<_, String>(2)?),
-            ))
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
         })?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        .collect::<rusqlite::Result<_>>()?)
+}
 
-    let lineages = legacy_by_branch
-        .keys()
-        .map(|branch_id| {
+fn load_promise_journal_lineages<'a>(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branches: impl Iterator<Item = &'a String>,
+) -> Result<PromiseJournalLineages> {
+    branches
+        .map(|branch| {
             Ok((
-                branch_id,
-                resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?,
+                branch.clone(),
+                resolve_branch_lineage_in_conn(conn, Some(project_id), branch)?,
             ))
         })
-        .collect::<Result<BTreeMap<_, _>>>()?;
+        .collect()
+}
+
+fn order_promise_journal(
+    conn: &rusqlite::Connection,
+    promise: &NarrativePromise,
+    source_maps: &PromiseJournalSourceMaps,
+    lineages: &PromiseJournalLineages,
+) -> Result<BTreeMap<String, Vec<PromiseJournalEntry>>> {
+    let visible_author = |branch: &str| {
+        lineages
+            .get(branch)
+            .is_some_and(|lineage| lineage.contains(&promise.branch_id))
+    };
+    let reserved = conn
+        .prepare_cached(
+            "SELECT author_branch_id, event_id, recorded_at, ordinal FROM promise_journal_order
+             WHERE project_id = ?1 AND owner_branch_id = ?2 AND promise_id = ?3",
+        )?
+        .query_map(
+            [&promise.project_id, &promise.branch_id, &promise.id],
+            |row| {
+                Ok((
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                    (row.get::<_, String>(2)?, row.get::<_, u32>(3)?),
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let prefix = promise_journal_event_key(&promise.id, "");
+    let live_ids: BTreeSet<&str> = promise
+        .status_history
+        .iter()
+        .map(|event| event.id.as_str())
+        .collect();
+    let absent_orders: Vec<_> = source_maps
+        .range(prefix.clone()..)
+        .map_while(|(key, (branch, raw))| key.strip_prefix(&prefix).map(|id| (id, branch, raw)))
+        .filter(|(id, branch, _)| !live_ids.contains(id) && visible_author(branch))
+        .filter_map(|(id, _, raw)| {
+            let (order, event) = serde_json::from_str::<(u32, PromiseStatusEvent)>(raw).ok()?;
+            (event.id == id).then_some((event.recorded_at, order))
+        })
+        .chain(
+            reserved
+                .iter()
+                .filter(|((branch, id), _)| {
+                    !live_ids.contains(id.as_str()) && visible_author(branch)
+                })
+                .map(|(_, (time, order))| (time.clone(), *order)),
+        )
+        .collect();
+
+    let mut grouped: BTreeMap<String, Vec<PromiseJournalEntry>> = BTreeMap::new();
+    let mut last_order = 0u32;
+    for (index, event) in promise.status_history.iter().enumerate() {
+        let Some(branch) = super::narrative::promise_event_branch(conn, promise, event)? else {
+            continue;
+        };
+        if !visible_author(&branch) {
+            continue;
+        }
+        let key = promise_journal_event_key(&promise.id, &event.id);
+        // Keep published order and map bytes to preserve decision and control identities.
+        let (order, raw_snapshot) = if let Some((mapped_branch, raw)) = source_maps.get(&key)
+            && *mapped_branch == branch
+            && let Ok((order, mapped_event)) =
+                serde_json::from_str::<(u32, PromiseStatusEvent)>(raw)
+            && serde_json::to_string(&mapped_event)? == serde_json::to_string(event)?
+        {
+            (order, raw.clone())
+        } else {
+            let order = if let Some((_, order)) = reserved.get(&(branch.clone(), event.id.clone()))
+            {
+                *order
+            } else {
+                // A forward restore can bring back decisions that predate this one.
+                let prior_absent_order = absent_orders
+                    .iter()
+                    .filter(|(recorded_at, _)| recorded_at <= &event.recorded_at)
+                    .map(|(_, order)| *order)
+                    .max()
+                    .unwrap_or_default();
+                u32::try_from(index + 1)?.max(
+                    last_order
+                        .max(prior_absent_order)
+                        .checked_add(1)
+                        .context("promise journal order overflow")?,
+                )
+            };
+            (order, serde_json::to_string(&(order, event))?)
+        };
+        last_order = last_order.max(order);
+        grouped
+            .entry(branch)
+            .or_default()
+            .push(PromiseJournalEntry {
+                order,
+                event: event.clone(),
+                raw_snapshot,
+            });
+    }
+    Ok(grouped)
+}
+
+/// Remember order before restore removes decisions that may have never been backfilled.
+pub(super) fn reserve_promise_journal_orders(
+    conn: &rusqlite::Transaction<'_>,
+    project_id: &str,
+    owner_branch: &str,
+    promises: &[&str],
+) -> Result<()> {
+    if promises.is_empty() {
+        return Ok(());
+    }
+    let source_maps =
+        load_promise_journal_source_maps(conn, project_id, CANON_BACKFILL_MIGRATION_VERSION_V1)?;
+    let branches: Vec<String> = conn
+        .prepare_cached("SELECT id FROM bible_branch WHERE project_id = ?1")?
+        .query_map([project_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let lineages = load_promise_journal_lineages(conn, project_id, branches.iter())?;
+    let mut read = conn.prepare_cached(&format!(
+        "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise
+         WHERE project_id = ?1 AND branch_id = ?2 AND id = ?3"
+    ))?;
+    let mut reserve = conn.prepare_cached(
+        "INSERT INTO promise_journal_order
+            (project_id, owner_branch_id, promise_id, author_branch_id, event_id, recorded_at, ordinal)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (project_id, owner_branch_id, promise_id, author_branch_id, event_id) DO NOTHING",
+    )?;
+    for &id in promises {
+        let promise = read.query_row([project_id, owner_branch, id], |row| {
+            NarrativePromise::try_from(row)
+        })?;
+        for (author, entries) in order_promise_journal(conn, &promise, &source_maps, &lineages)? {
+            for entry in entries {
+                reserve.execute(rusqlite::params![
+                    project_id,
+                    owner_branch,
+                    id,
+                    author,
+                    entry.event.id,
+                    entry.event.recorded_at,
+                    entry.order,
+                ])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_promise_journals(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    legacy_by_branch: &BTreeMap<String, BranchLegacyRows>,
+    migration_version: u32,
+) -> Result<BTreeMap<String, Vec<PromiseJournal>>> {
+    use super::narrative::{promise_event_origin, scope_promise_history};
+
+    let source_maps = load_promise_journal_source_maps(conn, project_id, migration_version)?;
+    let lineages = load_promise_journal_lineages(conn, project_id, legacy_by_branch.keys())?;
     let mut journals: BTreeMap<String, Vec<PromiseJournal>> = BTreeMap::new();
     for owner in legacy_by_branch.values() {
         for promise in &owner.narrative_promises {
             if promise.archived_at.is_some() {
                 continue;
             }
-            let prefix = promise_journal_event_key(&promise.id, "");
-            let live_ids: BTreeSet<&str> = promise
-                .status_history
-                .iter()
-                .map(|event| event.id.as_str())
-                .collect();
-            let absent_orders: Vec<_> = source_maps
-                .range(prefix.clone()..)
-                .map_while(|(key, (_, raw))| key.strip_prefix(&prefix).map(|id| (id, raw)))
-                .filter(|(id, _)| !live_ids.contains(id))
-                .filter_map(|(id, raw)| {
-                    let (order, event) =
-                        serde_json::from_str::<(u32, PromiseStatusEvent)>(raw).ok()?;
-                    (event.id == id).then_some((event.recorded_at, order))
-                })
-                .collect();
-            let mut grouped: BTreeMap<String, Vec<PromiseJournalEntry>> = BTreeMap::new();
-            let mut last_order = 0u32;
-            for (index, event) in promise.status_history.iter().enumerate() {
-                if let Some(branch) = promise_event_branch(conn, promise, event)?
-                    && lineages
-                        .get(&branch)
-                        .is_some_and(|lineage| lineage.contains(&promise.branch_id))
-                {
-                    let key = promise_journal_event_key(&promise.id, &event.id);
-                    // A rewind can move an unchanged event in the shared array.
-                    // Keep the stored order and map bytes so existing canon
-                    // decisions and their controls retain their identities.
-                    let (order, raw_snapshot) = if let Some((mapped_branch, raw)) =
-                        source_maps.get(&key)
-                        && *mapped_branch == branch
-                        && let Ok((order, mapped_event)) =
-                            serde_json::from_str::<(u32, PromiseStatusEvent)>(raw)
-                        && serde_json::to_string(&mapped_event)? == serde_json::to_string(event)?
-                    {
-                        (order, raw.clone())
-                    } else {
-                        // A later restore can bring back earlier decisions.
-                        // Leave their slots, as well as live predecessors', ahead of this one.
-                        let prior_absent_order = absent_orders
-                            .iter()
-                            .filter(|(recorded_at, _)| recorded_at <= &event.recorded_at)
-                            .map(|(_, order)| *order)
-                            .max()
-                            .unwrap_or_default();
-                        let order = u32::try_from(index + 1)?.max(
-                            last_order
-                                .max(prior_absent_order)
-                                .checked_add(1)
-                                .context("promise journal order overflow")?,
-                        );
-                        (order, serde_json::to_string(&(order, event))?)
-                    };
-                    last_order = last_order.max(order);
-                    grouped
-                        .entry(branch)
-                        .or_default()
-                        .push(PromiseJournalEntry {
-                            order,
-                            event: event.clone(),
-                            raw_snapshot,
-                        });
-                }
-            }
+            let grouped = order_promise_journal(conn, promise, &source_maps, &lineages)?;
             for (branch, entries) in &grouped {
                 let lineage = &lineages[branch];
                 let local_origins: BTreeSet<&str> = entries
