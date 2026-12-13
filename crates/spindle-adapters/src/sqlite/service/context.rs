@@ -2,6 +2,11 @@ use super::*;
 
 mod craft;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static AFTER_SCENE_CONTEXT: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+}
+
 fn writer_state_envelope_from_payload(
     format: spindle_core::models::ContextFormat,
     payload: spindle_core::models::WriterState,
@@ -3396,6 +3401,21 @@ impl SqliteSpindleService {
         &self,
         input: spindle_core::models::PrepareSceneInput,
     ) -> Result<spindle_core::models::PrepareSceneOutput> {
+        // Guidance, excerpts and their revision tokens must describe one view.
+        // Keep an enclosing read or write transaction when a caller provides it.
+        let pool = self.repository.pool();
+        let prepare = self.prepare_scene_in_snapshot(input);
+        if pool.in_read_snapshot() || pool.in_application_transaction() {
+            prepare.await
+        } else {
+            pool.read_snapshot(prepare).await
+        }
+    }
+
+    async fn prepare_scene_in_snapshot(
+        &self,
+        input: spindle_core::models::PrepareSceneInput,
+    ) -> Result<spindle_core::models::PrepareSceneOutput> {
         use crate::format::{DEFAULT_SCENE_CONTEXT_BUDGET_TOKENS, fit_voice_samples};
         use spindle_core::models::{
             ContentRating, ContextFormat, GetSceneContextInput, PrepareSceneCoverage,
@@ -3814,6 +3834,12 @@ impl SqliteSpindleService {
                 Some(&scene_purpose.content_rating),
             )
             .await?;
+
+        #[cfg(test)]
+        if let Ok(gate) = AFTER_SCENE_CONTEXT.try_with(std::sync::Arc::clone) {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
 
         let hard_constraint_tokens = scene_context_with_cov
             .hard_constraint_tokens

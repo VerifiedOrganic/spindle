@@ -236,7 +236,9 @@ impl SqliteSpindleService {
                     // No inference and no hash walk for projects without an
                     // earlier reading. Validate the candidate and all fallback
                     // readings in the same snapshot as the prose they saw.
-                    let tx = conn.transaction()?;
+                    // A nested savepoint keeps the enclosing preparation snapshot.
+                    // On a standalone reader it starts the read transaction.
+                    let tx = conn.savepoint()?;
                     let last = tx
                         .query_row(
                             &format!(

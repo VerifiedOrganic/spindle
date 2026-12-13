@@ -1268,3 +1268,99 @@ async fn scene_craft_review_out_of_order_patch_excludes_inherited_future_state()
     assert_eq!(speaker.emotional_state["hope"], "guarded");
     assert!(!serde_json::to_string(&prepared).unwrap().contains(marker));
 }
+
+fn prepared_tone<'a>(
+    prepared: &'a spindle_core::models::PrepareSceneOutput,
+    character_id: &str,
+) -> Option<&'a str> {
+    prepared
+        .scene
+        .characters
+        .iter()
+        .find(|c| c.character_id == character_id)?
+        .voice_profile
+        .as_ref()?
+        .tone
+        .as_deref()
+}
+
+#[tokio::test]
+async fn scene_craft_snapshot_binds_voice_to_the_tokens_of_its_own_revision() {
+    use crate::sqlite::service::context::AFTER_SCENE_CONTEXT;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let f = CraftFixture::new().await;
+    let before = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    let gate = Arc::new((Notify::new(), Notify::new()));
+    // Only the preparation sees this task-local hook. The writer can commit
+    // after the old voice has been read and before dependencies are computed.
+    let read = AFTER_SCENE_CONTEXT.scope(gate.clone(), f.svc.prepare_scene(f.prepare_input(3)));
+    let writer = async {
+        gate.0.notified().await;
+        f.set_voice(&f.inez, voice("hesitant", "Does anyone have the old log?"))
+            .await;
+        gate.1.notify_one();
+    };
+    let (prepared, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(read, writer)
+    })
+    .await
+    .expect("author edit must not block on draft preparation");
+    let prepared = prepared.unwrap();
+    assert_eq!(prepared_tone(&prepared, &f.inez), Some("measured"));
+    assert_eq!(
+        prepared.context_revision_token, before.context_revision_token,
+        "old guidance must carry its own revision"
+    );
+    let check = f
+        .svc
+        .check_prepare_scene_freshness(
+            &prepared.project_id,
+            &prepared.branch_id,
+            &prepared.placement,
+            prepared.scene_id.as_deref(),
+            &prepared.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert!(!check.fresh);
+    assert_eq!(check.stale_components, ["canon"]);
+    let current = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    assert_eq!(prepared_tone(&current, &f.inez), Some("hesitant"));
+    assert_eq!(
+        check.current_context_revision_token,
+        current.context_revision_token
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_snapshot_honors_the_callers_earlier_read() {
+    use tokio::sync::Notify;
+    let f = CraftFixture::new().await;
+    let ready = Notify::new();
+    let changed = Notify::new();
+    let outer = f.svc.repository().pool().read_snapshot(async {
+        f.svc
+            .repository()
+            .get_project(&f.project.project_id)
+            .await?;
+        ready.notify_one();
+        changed.notified().await;
+        f.svc.prepare_scene(f.prepare_input(3)).await
+    });
+    let writer = async {
+        ready.notified().await;
+        f.set_voice(&f.inez, voice("hesitant", "Does anyone have the old log?"))
+            .await;
+        changed.notify_one();
+    };
+    let (prepared, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(outer, writer)
+    })
+    .await
+    .expect("nested preparation must finish");
+    assert_eq!(prepared_tone(&prepared.unwrap(), &f.inez), Some("measured"));
+    let current = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    assert_eq!(prepared_tone(&current, &f.inez), Some("hesitant"));
+}
