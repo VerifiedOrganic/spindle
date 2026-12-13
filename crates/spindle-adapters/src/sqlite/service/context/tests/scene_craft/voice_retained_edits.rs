@@ -312,6 +312,77 @@ async fn scene_craft_voice_retention_profile_keeps_short_multi_sentence_quote_wi
 }
 
 #[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_a_bare_example_quoted_in_an_edit() {
+    assert_short_quote_retention(
+        "Kneel! Rise!",
+        "At the door Inez repeated «Kneel! Rise!»—then took a bow.",
+        "Kneel! Rise!",
+        "The director wrote «Kneel! Rise sooner» on the back of the program.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_a_single_quote_after_s_before_attribution() {
+    for edited in [
+        "Through the grille, ‘Look! Glass’ came the call from upstairs.",
+        "Through the grille, ‘Look! Glass’ came the call. ‘Stand clear’, another voice added.",
+        "The recorder played 'Look! Glass' before 'Stand clear' cut it off.",
+    ] {
+        assert_short_quote_retention(
+            "Ros said, “Look! Glass”, before the latch moved.",
+            edited,
+            "Look! Glass",
+            "Inez answered, ‘Look for green glass’ over the radio.",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_nested_quote_punctuation() {
+    assert_short_quote_retention(
+        "Ros repeated ‘Look! “Glass”’, before the latch moved.",
+        "Through the grille, «Look! “Glass”» came the call from upstairs.",
+        "Look! “Glass”",
+        "The next signal was ‘Look for the glass’, in Ros's voice.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_allows_plural_possessives_inside_quotes() {
+    let f = CraftFixture::new().await;
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+    for (original, replacement) in [
+        (
+            "Alix recalled 'Stop! Bells' owners refused', with a sigh.",
+            "Mara remembered 'Stop! Bells' makers charged extra' after dark.",
+        ),
+        (
+            "Alix recalled ‘Stop! Bells’ owners refused’, with a sigh.",
+            "Mara remembered ‘Stop! Bells’ makers charged extra’ after dark.",
+        ),
+    ] {
+        let id = narrator_anchor(&f, original).await;
+        assert!(
+            draft_packet(&f, Some(&explicit))
+                .await
+                .contains(&serde_json::to_string(original).unwrap())
+        );
+        assert_eq!(
+            edit_anchor(&f, &id, replacement).await,
+            ContentRating::General
+        );
+        assert!(
+            draft_packet(&f, None)
+                .await
+                .contains(&serde_json::to_string(replacement).unwrap())
+        );
+    }
+}
+
+#[tokio::test]
 async fn scene_craft_voice_retention_anchor_allows_shared_words_without_a_quote_passage() {
     let f = CraftFixture::new().await;
     for (original, replacement) in [

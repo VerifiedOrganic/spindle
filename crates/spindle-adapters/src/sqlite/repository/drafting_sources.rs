@@ -83,42 +83,66 @@ fn complete_voice_sentences(text: &str) -> impl Iterator<Item = &str> {
         .filter(|sentence| sentence.chars().any(voice_word_char))
 }
 
+fn quoted_voice_passages(text: &str, opener: char, closer: char) -> impl Iterator<Item = &str> {
+    let single_quoted = matches!(closer, '\'' | '’');
+    let mut start = None;
+    let mut possible_end = None;
+    text.match_indices([opener, closer])
+        .map(Some)
+        .chain(std::iter::once(None))
+        .filter_map(move |mark| {
+            let Some((at, mark)) = mark else {
+                return start.take().zip(possible_end.take());
+            };
+            let end = at + mark.len();
+            let before = &text[..at];
+            let after = &text[end..];
+            let follows_word = before.ends_with(voice_word_char);
+            let precedes_word = after.starts_with(voice_word_char);
+            if single_quoted && mark.starts_with(closer) && follows_word && precedes_word {
+                return None;
+            }
+
+            let opens_quote = mark.starts_with(opener)
+                && (opener != closer
+                    || !follows_word
+                        && (start.is_none() || possible_end.is_some() && precedes_word));
+            if opens_quote {
+                return start.replace(end).zip(possible_end.take());
+            }
+
+            let opening = start?;
+            if single_quoted
+                && before.ends_with(['s', 'S'])
+                && after.trim_start().starts_with(voice_word_char)
+            {
+                // This mark can also be a plural possessive. A clear closer
+                // takes precedence. Otherwise use the first possible end at
+                // the next opener or the end of the cue.
+                possible_end.get_or_insert(at);
+                return None;
+            }
+            start = None;
+            possible_end = None;
+            Some((opening, at))
+        })
+        .map(|(start, end)| text[start..end].trim())
+}
+
 fn multi_sentence_voice_quotes(text: &str) -> impl Iterator<Item = &str> {
-    // An interior sentence break does not close a quotation. Track each
-    // delimiter pair independently so an inner quote can use another style.
-    let mut openings = [None; SENTENCE_WRAPPERS.len()];
-    text.char_indices().filter_map(move |(at, ch)| {
-        let (index, &(opener, closer)) =
-            SENTENCE_WRAPPERS
-                .iter()
-                .enumerate()
-                .find(|&(_, &(open, close))| {
-                    (ch == open || ch == close) && !matches!(open, '(' | '[')
-                })?;
-        let end = at + ch.len_utf8();
-        let before = &text[..at];
-        let after = &text[end..];
-        let follows_word = before.ends_with(voice_word_char);
-        // Keep contractions and plural possessives inside their quotation.
-        let within_word = after.starts_with(voice_word_char);
-        let plural_possessive =
-            before.ends_with(['s', 'S']) && after.trim_start().starts_with(voice_word_char);
-        if matches!(ch, '\'' | '’') && follows_word && (within_word || plural_possessive) {
-            return None;
-        }
-        if ch == closer
-            && let Some(start) = openings[index].take()
-        {
-            let passage = text[start..at].trim();
-            let first_sentence = complete_voice_sentences(passage).next()?;
-            let (_, rest) = passage.split_once(first_sentence)?;
-            return rest.chars().any(voice_word_char).then_some(passage);
-        }
-        if ch == opener && (!matches!(ch, '\'' | '"') || !follows_word) {
-            openings[index] = Some(end);
-        }
-        None
-    })
+    // Track each delimiter pair independently so an inner quote can use
+    // another style. Each pass yields disjoint slices of the cue.
+    SENTENCE_WRAPPERS
+        .iter()
+        .copied()
+        .filter(|(opener, _)| !matches!(opener, '(' | '['))
+        .flat_map(move |(opener, closer)| quoted_voice_passages(text, opener, closer))
+        .filter(|passage| {
+            complete_voice_sentences(passage)
+                .next()
+                .and_then(|first_sentence| passage.split_once(first_sentence))
+                .is_some_and(|(_, rest)| rest.chars().any(voice_word_char))
+        })
 }
 
 fn substantial_voice_phrases(text: &str) -> impl Iterator<Item = &str> {
@@ -166,7 +190,9 @@ fn substantial_voice_phrases(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn voice_fragments(text: &str) -> impl Iterator<Item = &str> {
-    complete_voice_sentences(text)
+    // An entire bare cue can reappear inside a quoted passage.
+    std::iter::once(text)
+        .chain(complete_voice_sentences(text))
         .chain(multi_sentence_voice_quotes(text))
         .chain(substantial_voice_phrases(text))
 }
