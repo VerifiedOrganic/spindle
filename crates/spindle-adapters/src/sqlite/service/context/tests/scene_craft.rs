@@ -2112,3 +2112,85 @@ async fn scene_handoff_linked_outline_beat_requires_the_visible_branch_scene() {
             .any(|part| part == "scene_text")
     );
 }
+
+#[tokio::test]
+async fn scene_handoff_inherited_prose_uses_its_saved_rating_over_the_branch_plan() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+
+    const SOURCE: &str = "A secret in the inherited manuscript stays inside the iron box.";
+    let f = CraftFixture::new().await;
+    let parent_scene = f
+        .svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 8,
+            full_text: SOURCE.into(),
+            summary: "Inez watches the mooring.".into(),
+            content_rating: ContentRating::Explicit,
+            location_id: Some(f.location.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .scene_id;
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "Lower-rated plan".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child,
+        })
+        .await
+        .unwrap();
+    f.plan(2).await;
+
+    let input = PrepareSceneInput {
+        scene_id: Some(parent_scene.clone()),
+        ..f.prepare_input(8)
+    };
+    let draft = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert_eq!(draft.scene_purpose.content_rating, ContentRating::General);
+    assert!(draft.existing_prose.is_none());
+    assert!(!serde_json::to_string(&draft).unwrap().contains(SOURCE));
+
+    for intent in [PrepareSceneIntent::Revise, PrepareSceneIntent::Continue] {
+        let prepared = f
+            .svc
+            .prepare_scene(PrepareSceneInput {
+                intent: Some(intent),
+                ..input.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(prepared.scene_id.as_deref(), Some(parent_scene.as_str()));
+        assert_eq!(prepared.existing_prose.as_deref(), Some(SOURCE));
+        assert!(
+            prepared
+                .coverage
+                .included_sections
+                .iter()
+                .any(|section| section == "existing_prose")
+        );
+        assert_eq!(
+            prepared.scene_purpose.content_rating,
+            ContentRating::Explicit,
+            "{intent:?} must clear the exact inherited source"
+        );
+        assert_eq!(
+            prepared.drafting_packet_v1.unwrap().scene_card.rating,
+            ContentRating::Explicit
+        );
+    }
+}

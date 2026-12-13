@@ -3461,10 +3461,10 @@ impl SqliteSpindleService {
     ) -> Result<spindle_core::models::PrepareSceneOutput> {
         use crate::format::{DEFAULT_SCENE_CONTEXT_BUDGET_TOKENS, fit_voice_samples};
         use spindle_core::models::{
-            ContentRating, ContextFormat, GetSceneContextInput, PrepareSceneCoverage,
-            PrepareSceneCursor, PrepareSceneEvidenceRef, PrepareSceneIntent, PrepareSceneOutput,
-            PrepareScenePurpose, PrepareSceneResearchItem, PrepareSceneUnavailablePass,
-            ResearchSearchInput, StoryPlacement,
+            ContextFormat, GetSceneContextInput, PrepareSceneCoverage, PrepareSceneCursor,
+            PrepareSceneEvidenceRef, PrepareSceneIntent, PrepareSceneOutput, PrepareScenePurpose,
+            PrepareSceneResearchItem, PrepareSceneUnavailablePass, ResearchSearchInput,
+            StoryPlacement,
         };
 
         let project = self.repository.get_project(&input.project_id).await?;
@@ -3757,29 +3757,21 @@ impl SqliteSpindleService {
             .and_then(|p| p.pov_character_id.clone())
             .or_else(|| resolved_character_ids.first().cloned());
 
-        let content_rating = if prefer_branch_plan {
-            planned_scene
-                .and_then(|ps| ps.content_rating.clone())
-                .or_else(|| {
-                    target_scene.as_ref().and_then(|s| {
-                        serde_json::from_value::<ContentRating>(serde_json::Value::String(
-                            s.content_rating.trim().to_ascii_lowercase(),
-                        ))
-                        .ok()
-                    })
-                })
-                .unwrap_or(ContentRating::General)
-        } else {
-            target_scene
-                .as_ref()
-                .and_then(|s| {
-                    serde_json::from_value::<ContentRating>(serde_json::Value::String(
-                        s.content_rating.trim().to_ascii_lowercase(),
-                    ))
-                    .ok()
-                })
-                .or_else(|| planned_scene.and_then(|ps| ps.content_rating.clone()))
-                .unwrap_or(ContentRating::General)
+        let planned_rating = planned_scene.and_then(|scene| scene.content_rating.clone());
+        let saved_rating = target_scene
+            .as_ref()
+            .and_then(|scene| parse_content_rating_str(&scene.content_rating));
+        // Revision and continuation carry saved prose, so their rating must
+        // describe that manuscript even when a child branch has its own plan.
+        let content_rating = match intent {
+            PrepareSceneIntent::Draft => planned_rating.or(saved_rating).unwrap_or_default(),
+            PrepareSceneIntent::Revise | PrepareSceneIntent::Continue if target_scene.is_some() => {
+                saved_rating
+                    .ok_or_else(|| anyhow::anyhow!("saved scene has no valid content rating"))?
+            }
+            PrepareSceneIntent::Revise | PrepareSceneIntent::Continue => {
+                planned_rating.unwrap_or_default()
+            }
         };
 
         let mut expected_beats = planned_scene
