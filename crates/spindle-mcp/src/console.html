@@ -751,17 +751,38 @@ async function showRelease(id, pid) {
   if (release.previous_release_id) $("previous-release").onclick = e => perform(e.currentTarget, view, () => showRelease(release.previous_release_id, pid));
   box.scrollIntoView({block:"start"});
 }
+function readerReactionsHTML(reactions) {
+  if (!reactions) return "";
+  const decision = reactions.decision;
+  const choice = ["continue", "pause", "stop"].includes(decision)
+    ? `<p>Simulated reader’s choice · <strong>${decision[0].toUpperCase() + decision.slice(1)}</strong></p>` : "";
+  const reason = reactions.reason ? `<p>${esc(reactions.reason)}</p>` : "";
+  const observations = (reactions.observations || []).map(o => {
+    const passage = o.evidence?.exact_quote
+      ? `<span class="muted">Scene ${number(o.scene_order)} · ${esc(o.evidence.scene_id)}</span>
+         <blockquote>${esc(o.evidence.exact_quote)}</blockquote>`
+      : `<span class="muted">No verified passage</span>`;
+    return `<li>${pill(o.kind)} ${esc(o.description)}<br>${passage}</li>`;
+  });
+  return choice + reason + (observations.length ? `<h3>Reader reactions</h3><ul>${observations.join("")}</ul>` : "");
+}
 async function reviewEpisode(pid, episode, force = false) {
   const view = beginView("series", pid, undefined, "episode-detail");
   const result = await loadEpisodeDetail(view, "The reader is reviewing this episode with your configured model…", "read_episode", {...episodeArgs(pid, episode), force});
   if (!isCurrent(view) || !result) return;
   const {outcome, memory} = result;
-  $("episode-detail").innerHTML = `<h2>Reader review · ${esc(episode.title)}</h2><p>${pill(outcome.engagement)} ${memory.cached ? 'Previously saved reading' : 'New reading'}</p>
+  const unavailable = outcome.status === "skipped" || outcome.status === "unparsed";
+  const reading = unavailable ? "No new reading" :
+    outcome.status === "partial" ? "The reader saw only part of this chapter." :
+    memory.cached ? "Previously saved reading" : "New reading";
+  $("episode-detail").innerHTML = `<h2>Reader review · ${esc(episode.title)}</h2><p>${pill(outcome.engagement)} ${reading}</p>
     ${outcome.skip_reason ? `<p class="note">${esc(outcome.skip_reason)}</p>` : ''}
     ${memory.persistence_note ? `<p class="note">${esc(memory.persistence_note)}</p>` : ''}
     ${memory.unread_prior_chapters.length ? `<p class="note">${memory.unread_prior_chapters.length} earlier chapters have not been reviewed. This reading has gaps.</p>` : ''}
     ${memory.stale_records_ignored ? `<p class="muted">${memory.stale_records_ignored} outdated readings were excluded.</p>` : ''}
-    <p>${esc(outcome.notes)}</p>
+    ${unavailable ? '' : readerReactionsHTML(outcome.reactions)}
+    ${unavailable && outcome.notes ? '<h3>Earlier notes</h3>' : ''}
+    ${outcome.notes ? `<p>${esc(outcome.notes)}</p>` : ''}
     ${(outcome.open_questions || []).length ? `<h3>Open reader questions</h3><ul>${outcome.open_questions.map(q => `<li>${esc(q)}</li>`).join("")}</ul>` : ''}
     <ul>${(outcome.concerns || []).map(c => `<li>${esc(c.description)}</li>`).join("")}</ul>
     <div class="actions"><button id="open-editorial">Open editorial queue</button><button id="reread-episode">Run a fresh review</button></div>`;
