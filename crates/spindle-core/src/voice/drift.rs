@@ -145,10 +145,7 @@ fn dialogue_ranges_for_tags(
     let spacing = format!(r"\s+(?:{manner}\s+)?");
     // These verbs introduce an object. The name after them is a recipient;
     // only the subject-before-verb form can identify a speaker.
-    let addressed = concat!(
-        r"(?P<addressed>advis(?:ed|es)|assur(?:ed|es)|inform(?:ed|s)|instruct(?:ed|s)|",
-        r"remind(?:ed|s)|tells|told|urg(?:ed|es)|warn(?:ed|s))\b",
-    );
+    let addressed = format!(r"(?P<addressed>{ADDRESSED_SPEECH_VERBS})\b");
     let Ok(pronoun_tag) = regex::Regex::new(&format!(
         r"(?i)^(?:(?:he|she|they){spacing}(?:{verbs})\b|(?:he|she){spacing}{addressed})"
     )) else {
@@ -241,7 +238,9 @@ fn dialogue_ranges_for_tags(
         if let Some(tag_start) = named_intro {
             let assert_named_intro = |frame: &str| {
                 let clause = frame.rsplit(['.', '!', '?', ';']).next().unwrap_or("");
-                !starts_reporting_condition(clause) && assert_intro(quote_start, Some(frame))
+                !starts_reporting_condition(clause)
+                    && !LEADING_HYPOTHETICAL_REPORT.is_match(clause)
+                    && assert_intro(quote_start, Some(frame))
             };
             // A break in the adjacent window is already outside earlier
             // quotes and starts the reporting paragraph.
@@ -316,12 +315,15 @@ struct ReportingQuotation {
 const TEMPORAL_PREPOSITION: &str =
     r"(?i:(?:(?:just|right|\p{L}+ly)\s+)*(?:on|upon|after|before|while)\s+)";
 const TEMPORAL_PARTICIPLE: &str = r"(?:\p{Ll}[\p{L}\p{M}]*ly\s+)*\p{Ll}[\p{L}\p{M}]*ing\b";
+const REPORTING_NAME_PART: &str =
+    r"\p{Lu}[\p{L}\p{M}]*(?:['’\x{2010}\x{2011}-]\p{L}[\p{L}\p{M}]*)*";
 
 fn opens_temporal_introduction(narration: &str) -> bool {
     CONDITIONAL_TAIL
         .find(narration)
         .filter(|condition| condition.start() == 0)
         .or_else(|| LEADING_REPORTING_HEDGE.find(narration))
+        .or_else(|| LEADING_HYPOTHETICAL_REPORT.find(narration))
         .is_some_and(|qualifier| opens_temporal_adjunct(&narration[qualifier.end()..]))
 }
 
@@ -580,11 +582,25 @@ fn independent_adversative_report(
 ) -> bool {
     static EARLIER_REPORT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         let verbs = direct_speech_verbs();
+        // Require a complete first tag. A recipient can be a name, a
+        // pronoun, or a simple noun phrase headed by a determiner.
+        let recipient = format!(
+            r"(?:
+                {REPORTING_NAME_PART}(?:\s+{REPORTING_NAME_PART}){{0,2}}
+                |(?i:me|you|him|her|us|them)
+                |(?i:the|a|an|my|your|his|her|our|their|this|that)\s+
+                    [\p{{L}}\p{{M}}'’-]+(?:\s+[\p{{L}}\p{{M}}'’-]+){{0,2}}
+            )"
+        );
         regex::Regex::new(&format!(
-            r"(?x)^\s*(?P<name>\p{{Lu}}[\p{{L}}\p{{M}}'’-]*(?:\s+\p{{Lu}}[\p{{L}}\p{{M}}'’-]*){{0,2}}?)\s+
-                (?:(?P<hedge>(?i:{REPORTING_HEDGES}))\s+)?(?i:{verbs})\s*[:,]?\s*$",
+            r"(?x)^\s*(?P<name>{REPORTING_NAME_PART}(?:\s+{REPORTING_NAME_PART}){{0,2}}?)\s+
+                (?:(?P<hedge>(?i:{REPORTING_HEDGES}))\s+)?
+                (?:
+                    (?i:{verbs})(?:\s+(?i:to)\s+{recipient})?
+                    |(?i:{ADDRESSED_SPEECH_VERBS})\s+{recipient}
+                )\s*[:,]?\s*$",
         ))
-        .expect("static independently hedged speech report")
+        .expect("static preposed speech report")
     });
     static SUBORDINATE_REASON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^[\s,]*(?:because|since|as|while|although|though)\s+")
@@ -596,6 +612,7 @@ fn independent_adversative_report(
     if !conjunction.trim().eq_ignore_ascii_case("but")
         || starts_reporting_condition(earlier)
         || LEADING_REPORTING_HEDGE.is_match(earlier)
+        || LEADING_HYPOTHETICAL_REPORT.is_match(earlier)
         || SUBORDINATE_REASON.is_match(earlier)
     {
         return false;
@@ -670,6 +687,14 @@ static LEADING_REPORTING_HEDGE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| {
         regex::Regex::new(&format!(r"(?i)^\s*(?:{REPORTING_HEDGES})\b"))
             .expect("static introductory reporting hedge")
+    });
+
+static LEADING_HYPOTHETICAL_REPORT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^\s*(?:(?:just|now),?\s+)?(?:imagine|suppose|assume|pretend)\b(?:\s+that\b)?",
+        )
+        .expect("static introductory hypothetical command")
     });
 
 // Match individual line endings first, so CRLF is one token. A paragraph
@@ -859,13 +884,13 @@ fn is_person_observer(nominal: &str) -> bool {
 
 fn finite_clause(text: &str) -> Option<(regex::Captures<'_>, &str)> {
     static SUBJECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
+        regex::Regex::new(&format!(
             r"(?x)^\s*(?P<subject>
                 (?i:i|you|he|she|it|we|they|someone|somebody)
-                |(?P<name>\p{Lu}\p{L}*(?:\s+\p{Lu}\p{L}*)*)
-                |(?i:a|an|the|this|that|his|her|their)\s+(?P<nominal>\p{L}+(?:\s+\p{L}+){0,3})
+                |(?P<name>{REPORTING_NAME_PART}(?:\s+{REPORTING_NAME_PART})*)
+                |(?i:a|an|the|this|that|his|her|their)\s+(?P<nominal>\p{{L}}+(?:\s+\p{{L}}+){{0,3}})
             )$",
-        )
+        ))
         .expect("static conditional subject pattern")
     });
     static PREDICATE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -1883,6 +1908,11 @@ fn direct_speech_verbs() -> String {
         .collect::<Vec<_>>()
         .join("|")
 }
+
+const ADDRESSED_SPEECH_VERBS: &str = concat!(
+    r"advis(?:ed|es)|assur(?:ed|es)|inform(?:ed|s)|instruct(?:ed|s)|",
+    r"remind(?:ed|s)|tells|told|urg(?:ed|es)|warn(?:ed|s)",
+);
 
 const SPEECH_VERBS: &[&str] = &[
     "said",

@@ -4934,7 +4934,52 @@ mod secret_leak_audit {
         let uncertainty =
             "Bran whispered “Get down” because he was unsure whether the gate would open";
         let independent = format!("{uncertainty}, but {report}");
+        let reason = "because she was unsure whether the lock would open";
+        let with_recipient = format!("Nora told the watchman “Stay back” {reason}, but {report}");
         let pre_reveal = [
+            (
+                format!("Unless after Anne-Marie called “Stop!” {report}, we will wait."),
+                false,
+            ),
+            (format!("After Anne-Marie called “Stop!” {report}"), true),
+            (
+                format!("Perhaps after D’Arcy shouted “Stop!” {report}"),
+                false,
+            ),
+            (format!("After D’Arcy shouted “Stop!” {report}"), true),
+            (
+                format!(
+                    "If after Anne-Marie called “Stop!” the guard heard it, shout “Move!” {report}"
+                ),
+                true,
+            ),
+            (with_recipient.clone(), true),
+            (
+                format!(
+                    "Nora D’Arcy whispered to the guard, “Stay back” {reason}, but Inés Vidal told Mara, “{quote}”"
+                ),
+                true,
+            ),
+            (format!("Unless {with_recipient}, we will wait."), false),
+            (format!("Perhaps {with_recipient}"), false),
+            (
+                format!("Suppose Nora whispered “Stay back” {reason}, but {report}"),
+                false,
+            ),
+            (
+                format!("Imagine Nora whispered “Stay back” {reason}, but {report}"),
+                false,
+            ),
+            (
+                format!(
+                    "Imagine Nora whispered “Stay back” because she heard the storm, but {report}"
+                ),
+                false,
+            ),
+            (
+                format!("Nora whispered “Stay back” {reason}, but {report}"),
+                true,
+            ),
             (format!("Unless {introduced}, keep the lantern lit."), false),
             (
                 format!("If after Bran called “Get down!” {report}, keep the lantern lit."),
