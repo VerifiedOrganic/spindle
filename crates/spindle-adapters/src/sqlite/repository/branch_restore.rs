@@ -504,9 +504,10 @@ impl BranchPreImage {
     }
 }
 
-// Retain the digest of a pre-origin checkpoint when its outline origins are
-// still unknown. Explicitly recorded origins participate in the digest.
+// Keep the digest of older checkpoints when newly tracked outline provenance
+// is unknown. Any recorded origin or source rating participates in the digest.
 fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_, [SnapshotRow]>> {
+    const OUTLINE_PROVENANCE: [&str; 2] = ["origin", "guidance_source_rating"];
     rows_by_table
         .iter()
         .map(|(table, rows)| {
@@ -526,14 +527,17 @@ fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_,
                 return (table.as_str(), Cow::Owned(annotations));
             }
             let digest_rows = if table == "chapter_outline"
-                && rows
-                    .iter()
-                    .any(|row| row.get("origin") == Some(&Value::Null))
-            {
+                && rows.iter().any(|row| {
+                    OUTLINE_PROVENANCE
+                        .iter()
+                        .any(|column| row.get(*column) == Some(&Value::Null))
+                }) {
                 let mut outlines = rows.clone();
                 for outline in &mut outlines {
-                    if outline.get("origin") == Some(&Value::Null) {
-                        outline.remove("origin");
+                    for column in OUTLINE_PROVENANCE {
+                        if outline.get(column) == Some(&Value::Null) {
+                            outline.remove(column);
+                        }
                     }
                 }
                 Cow::Owned(outlines)
@@ -1087,6 +1091,7 @@ impl BranchRestoreTransaction<'_> {
                 // Provenance from a later live outline cannot describe a
                 // historical row from the legacy snapshot.
                 row.entry("origin").or_insert(Value::Null);
+                row.entry("guidance_source_rating").or_insert(Value::Null);
             }
             if table.name == "scene_beat_annotation"
                 && snapshot.version == SnapshotVersion::Legacy

@@ -3775,9 +3775,12 @@ impl SqliteSpindleService {
         // Revision and continuation carry saved prose, so their rating must
         // describe that manuscript even when a child branch has its own plan.
         let content_rating = match intent {
-            PrepareSceneIntent::Draft => planned_rating.or(saved_rating).unwrap_or_default(),
+            PrepareSceneIntent::Draft => planned_rating
+                .or_else(|| saved_rating.clone())
+                .unwrap_or_default(),
             PrepareSceneIntent::Revise | PrepareSceneIntent::Continue if target_scene.is_some() => {
                 saved_rating
+                    .clone()
                     .ok_or_else(|| anyhow::anyhow!("saved scene has no valid content rating"))?
             }
             PrepareSceneIntent::Revise | PrepareSceneIntent::Continue => {
@@ -3789,6 +3792,7 @@ impl SqliteSpindleService {
             .map(|ps| ps.beat_structure.clone())
             .unwrap_or_default();
         let mut chapter_guidance = None;
+        let mut chapter_guidance_unavailable = false;
         if let Some(chapter_id) = resolved_chapter_id.as_deref()
             && let Some((outline, origin)) = self
                 .repository
@@ -3833,6 +3837,7 @@ impl SqliteSpindleService {
                     (book_number, chapter_number),
                     &content_rating,
                 );
+                chapter_guidance_unavailable = chapter_guidance.is_none();
             }
         }
 
@@ -3854,23 +3859,24 @@ impl SqliteSpindleService {
             None
         };
 
+        let planned_summary = planned_scene.map(|scene| scene.summary.as_str());
+        let saved_summary = target_scene
+            .as_ref()
+            .filter(|_| {
+                saved_rating
+                    .as_ref()
+                    .is_some_and(|source| craft::rating_clears(source, Some(&content_rating)))
+            })
+            .map(|scene| scene.summary.as_str());
+        let nonblank_saved_summary = saved_summary.filter(|summary| !summary.trim().is_empty());
         let scene_summary = if prefer_branch_plan {
-            planned_scene
-                .map(|ps| ps.summary.clone())
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    target_scene
-                        .as_ref()
-                        .map(|s| s.summary.clone())
-                        .filter(|s| !s.trim().is_empty())
-                })
+            planned_summary
+                .filter(|summary| !summary.trim().is_empty())
+                .or(nonblank_saved_summary)
         } else {
-            target_scene
-                .as_ref()
-                .map(|s| s.summary.clone())
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| planned_scene.map(|ps| ps.summary.clone()))
-        };
+            nonblank_saved_summary.or(planned_summary)
+        }
+        .map(str::to_owned);
 
         let mut scene_purpose = PrepareScenePurpose {
             chapter_synopsis,
@@ -3931,6 +3937,12 @@ impl SqliteSpindleService {
         }
 
         let mut unavailable_passes = scene_context_with_cov.unavailable_passes;
+        if chapter_guidance_unavailable {
+            unavailable_passes.push(PrepareSceneUnavailablePass {
+                pass: "chapter_guidance".into(),
+                reason: "Chapter guidance could not be cleared for this scene's rating.".into(),
+            });
+        }
         let selected_voice_anchors = scene_context_with_cov.selected_voice_anchors;
         let mut scene_context = scene_context_with_cov.output;
         let untruncated_section_tokens = scene_context_section_token_map(&scene_context);
@@ -4101,7 +4113,10 @@ impl SqliteSpindleService {
             evidence_references.push(PrepareSceneEvidenceRef {
                 id: scene.id.clone(),
                 kind: "scene".to_string(),
-                label: truncate_chars(&scene.summary, 80),
+                label: saved_summary.map_or_else(
+                    || format!("Scene {scene_order}"),
+                    |summary| truncate_chars(summary, 80),
+                ),
             });
         }
         if let Some(plan) = chapter_plan.as_ref() {
@@ -5161,15 +5176,16 @@ impl SqliteSpindleService {
         let chapter_guidance_ratings = chapter_outline
             .as_ref()
             .filter(|(outline, origin)| craft::has_free_form_chapter_guidance(outline, *origin))
-            .map(|_| {
-                scenes
+            .map(|(outline, _)| {
+                let saved_ratings = scenes
                     .iter()
                     .filter(|scene| {
                         (scene.book_number, scene.chapter_number)
                             == (placement.book_number, placement.chapter_number)
                     })
                     .map(|scene| (scene.scene_order, &scene.content_rating))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (outline.guidance_source_rating.clone(), saved_ratings)
             });
         let plan_payload = serde_json::json!({
             "chapter_guidance_ratings": chapter_guidance_ratings,

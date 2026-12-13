@@ -1534,7 +1534,7 @@ impl<'a> TryFrom<&Row<'a>> for BookOutline {
 }
 
 pub const CHAPTER_OUTLINE_COLUMNS: &str =
-    "id, chapter_id, branch_id, format, content, beats, updated_at";
+    "id, chapter_id, branch_id, format, content, beats, updated_at, guidance_source_rating";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChapterOutline {
@@ -1545,6 +1545,8 @@ pub struct ChapterOutline {
     pub content: String,
     pub beats: Vec<StoredChapterOutlineBeat>,
     pub updated_at: Timestamp,
+    #[serde(skip)]
+    pub(crate) guidance_source_rating: Option<String>,
 }
 
 impl<'a> TryFrom<&Row<'a>> for ChapterOutline {
@@ -1558,6 +1560,7 @@ impl<'a> TryFrom<&Row<'a>> for ChapterOutline {
             content: row::text(r, 4)?,
             beats: row::json(r, 5)?,
             updated_at: row::time(r, 6)?,
+            guidance_source_rating: row::opt_text(r, 7)?,
         })
     }
 }

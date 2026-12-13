@@ -2636,3 +2636,575 @@ async fn scene_craft_voice_source_lost_historical_witness_invalidates_preparatio
         .unwrap();
     assert_eq!(freshness.stale_components, ["canon"]);
 }
+
+fn chapter_guidance_input(
+    f: &CraftFixture,
+    content: &str,
+) -> spindle_core::models::SetChapterOutlineInput {
+    spindle_core::models::SetChapterOutlineInput {
+        project_id: f.project.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        entity_id: None,
+        entity_type: None,
+        format: None,
+        content: Some(content.into()),
+        beats: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn t32_chapter_guidance_retains_its_source_through_rerating_and_replays() {
+    const ORIGINAL: &str = "Keep the incriminating ledger page sealed under the flap.";
+    const REVISED: &str = "Close with the sound of the ferry bell.";
+    let f = CraftFixture::new().await;
+    let scene_id = f.save_scene(9, ContentRating::Explicit).await;
+    let outline = chapter_guidance_input(&f, ORIGINAL);
+    f.svc.set_chapter_outline(outline.clone()).await.unwrap();
+
+    let general = f.prepare_input(8);
+    let explicit = f
+        .svc
+        .prepare_scene(PrepareSceneInput {
+            intent: Some(PrepareSceneIntent::Revise),
+            ..f.prepare_input(9)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        explicit.scene_purpose.content_rating,
+        ContentRating::Explicit
+    );
+    assert_eq!(
+        explicit.scene_purpose.chapter_guidance.unwrap().content,
+        ORIGINAL
+    );
+    let before = f.svc.prepare_scene(general.clone()).await.unwrap();
+    assert!(before.scene_purpose.chapter_guidance.is_none());
+
+    assert_eq!(f.save_scene(9, ContentRating::General).await, scene_id);
+    let rerated = f.svc.prepare_scene(general.clone()).await.unwrap();
+    assert!(!serde_json::to_string(&rerated).unwrap().contains(ORIGINAL));
+
+    f.svc.set_chapter_outline(outline.clone()).await.unwrap();
+    f.svc
+        .set_chapter_outline(spindle_core::models::SetChapterOutlineInput {
+            format: Some("text".into()),
+            content: Some(format!("  {ORIGINAL}  ")),
+            ..outline
+        })
+        .await
+        .unwrap();
+    let replayed = f.svc.prepare_scene(general.clone()).await.unwrap();
+    assert!(!serde_json::to_string(&replayed).unwrap().contains(ORIGINAL));
+
+    f.svc
+        .set_chapter_outline(chapter_guidance_input(&f, REVISED))
+        .await
+        .unwrap();
+    let edited = f.svc.prepare_scene(general).await.unwrap();
+    assert_eq!(
+        edited.scene_purpose.chapter_guidance.unwrap().content,
+        REVISED
+    );
+    assert_ne!(
+        replayed.dependency_tokens.plan_revision_hash,
+        edited.dependency_tokens.plan_revision_hash
+    );
+}
+
+#[tokio::test]
+async fn t32_chapter_guidance_replay_in_a_child_keeps_the_inherited_source() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+
+    const INHERITED: &str = "The discarded ferry ticket should stay under the cushion.";
+    const CHILD: &str = "Let the silence settle before the child opens the door.";
+    let f = CraftFixture::new().await;
+    let parent_scene = f.save_scene(9, ContentRating::Explicit).await;
+    let outline = chapter_guidance_input(&f, INHERITED);
+    f.svc.set_chapter_outline(outline.clone()).await.unwrap();
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "General alternative".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.branch_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_ne!(f.save_scene(9, ContentRating::General).await, parent_scene);
+    let inherited = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&inherited)
+            .unwrap()
+            .contains(INHERITED)
+    );
+
+    f.svc.set_chapter_outline(outline).await.unwrap();
+    let replayed = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&replayed)
+            .unwrap()
+            .contains(INHERITED)
+    );
+
+    f.svc
+        .set_chapter_outline(chapter_guidance_input(&f, CHILD))
+        .await
+        .unwrap();
+    let edited = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let guidance = edited.scene_purpose.chapter_guidance.unwrap();
+    assert_eq!(guidance.content, CHILD);
+    assert_eq!(guidance.branch_id, child.branch_id);
+}
+
+#[tokio::test]
+async fn t32_chapter_guidance_clearance_omission_reaches_coverage() {
+    const GUIDANCE: &str = "The last boat goes on without a new question.";
+    let f = CraftFixture::new().await;
+    f.svc
+        .set_chapter_outline(chapter_guidance_input(&f, GUIDANCE))
+        .await
+        .unwrap();
+    let input = f.prepare_input(8);
+    let clear = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert_eq!(
+        clear.scene_purpose.chapter_guidance.unwrap().content,
+        GUIDANCE
+    );
+    assert!(
+        !clear
+            .coverage
+            .unavailable_passes
+            .iter()
+            .any(|pass| pass.pass == "chapter_guidance")
+    );
+
+    f.save_scene(9, ContentRating::Explicit).await;
+    let withheld = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert!(withheld.scene_purpose.chapter_guidance.is_none());
+    assert!(!serde_json::to_string(&withheld).unwrap().contains(GUIDANCE));
+    let mut omissions = withheld
+        .coverage
+        .unavailable_passes
+        .iter()
+        .filter(|pass| pass.pass == "chapter_guidance");
+    assert!(
+        !omissions
+            .next()
+            .expect("missing chapter guidance omission")
+            .reason
+            .trim()
+            .is_empty()
+    );
+    assert!(omissions.next().is_none());
+
+    // A later source outside the outline's original scope only restricts its
+    // current eligibility.
+    f.save_scene(9, ContentRating::General).await;
+    let clear_again = f.svc.prepare_scene(input).await.unwrap();
+    assert_eq!(
+        clear_again.scene_purpose.chapter_guidance.unwrap().content,
+        GUIDANCE
+    );
+}
+
+#[tokio::test]
+async fn t32_draft_summary_fallback_respects_the_saved_scene_rating() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+
+    const MANUSCRIPT: &str = "The parent manuscript sat under a lead weight.";
+    const SAVED_SUMMARY: &str = "The parent uncovers the harbor master's forged initials.";
+    const PLAN_SUMMARY: &str = "Inez takes a copy of the ferry timetable.";
+    let f = CraftFixture::new().await;
+    let candidate = SaveSceneDraftInput {
+        project_id: f.project.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: 8,
+        full_text: MANUSCRIPT.into(),
+        summary: SAVED_SUMMARY.into(),
+        location_id: Some(f.location.clone()),
+        content_rating: ContentRating::Explicit,
+        ..Default::default()
+    };
+    let parent = f.svc.save_scene_draft(candidate.clone()).await.unwrap();
+    let plan = PlanChapterInput {
+        project_id: f.project.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        pov_character_id: Some(f.inez.clone()),
+        synopsis: "Read the log.".into(),
+        target_theme_ids: Vec::new(),
+        target_conflict_ids: Vec::new(),
+        target_plot_line_ids: Vec::new(),
+        scenes: vec![
+            f.planned_scene(2, "Inez opens the log.", "A beginning."),
+            f.planned_scene(8, "", "A general-audience change in loyalty."),
+        ],
+    };
+    for inherited in [false, true] {
+        if inherited {
+            let child = f
+                .svc
+                .create_branch(CreateBranchInput {
+                    project_id: f.project.project_id.clone(),
+                    name: "Lower-rated alternative".into(),
+                    parent_branch_id: Some(f.project.branch_id.clone()),
+                    description: None,
+                    branch_type: "what_if".into(),
+                })
+                .await
+                .unwrap();
+            f.svc
+                .switch_branch(SwitchBranchInput {
+                    project_id: f.project.project_id.clone(),
+                    branch_id: child.branch_id,
+                })
+                .await
+                .unwrap();
+        }
+        f.svc.plan_chapter(plan.clone()).await.unwrap();
+
+        let input = f.prepare_input(8);
+        let draft = f.svc.prepare_scene(input.clone()).await.unwrap();
+        assert_eq!(draft.scene_id.as_deref(), Some(parent.scene_id.as_str()));
+        assert_eq!(draft.scene_purpose.content_rating, ContentRating::General);
+        assert!(draft.existing_prose.is_none());
+        assert!(
+            draft.scene_purpose.scene_summary.is_none(),
+            "inherited = {inherited}"
+        );
+        assert!(draft.drafting_packet_v1.is_some());
+        assert!(
+            !serde_json::to_string(&draft)
+                .unwrap()
+                .contains(SAVED_SUMMARY)
+        );
+
+        let revise = f
+            .svc
+            .prepare_scene(PrepareSceneInput {
+                intent: Some(PrepareSceneIntent::Revise),
+                ..input.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(revise.scene_purpose.content_rating, ContentRating::Explicit);
+        assert_eq!(revise.existing_prose.as_deref(), Some(MANUSCRIPT));
+        assert_eq!(
+            revise.scene_purpose.scene_summary.as_deref(),
+            Some(SAVED_SUMMARY)
+        );
+
+        let mut with_summary = plan.clone();
+        with_summary.scenes[1].summary = PLAN_SUMMARY.into();
+        f.svc.plan_chapter(with_summary).await.unwrap();
+        let draft = f.svc.prepare_scene(input).await.unwrap();
+        assert_eq!(
+            draft.scene_purpose.scene_summary.as_deref(),
+            Some(PLAN_SUMMARY)
+        );
+        assert_eq!(
+            draft.drafting_packet_v1.unwrap().scene_card.goal,
+            PLAN_SUMMARY
+        );
+    }
+
+    f.svc.plan_chapter(plan).await.unwrap();
+    f.svc
+        .save_scene_draft(SaveSceneDraftInput {
+            content_rating: ContentRating::General,
+            ..candidate
+        })
+        .await
+        .unwrap();
+    let clear = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert_eq!(
+        clear.scene_purpose.scene_summary.as_deref(),
+        Some(SAVED_SUMMARY)
+    );
+    assert_eq!(
+        clear.drafting_packet_v1.unwrap().scene_card.goal,
+        SAVED_SUMMARY
+    );
+}
+
+#[tokio::test]
+async fn t32_fresh_chapter_guidance_reaches_general_draft_before_planning() {
+    const GUIDANCE: &str = "Open with the harbor bell just before dawn.";
+    let f = CraftFixture::new().await;
+    let mut outline = chapter_guidance_input(&f, GUIDANCE);
+    outline.entity_id = Some(f.project.chapter_id.clone());
+    f.svc
+        .repository
+        .delete_chapter_plans_for_chapter(&f.project.project_id, &f.project.branch_id, 1, 1)
+        .await
+        .unwrap();
+    f.svc.set_chapter_outline(outline).await.unwrap();
+    let draft = f.svc.prepare_scene(f.prepare_input(1)).await.unwrap();
+    assert_eq!(draft.scene_purpose.content_rating, ContentRating::General);
+    assert_eq!(
+        draft.scene_purpose.chapter_guidance.unwrap().content,
+        GUIDANCE
+    );
+}
+
+#[tokio::test]
+async fn t32_chapter_guidance_keeps_its_source_when_an_explicit_plan_is_replaced() {
+    const GUIDANCE: &str = "Keep the unspoken quarrel central to the chapter.";
+    let f = CraftFixture::new().await;
+    let mut planned = f.planned_scene(8, "", "The quarrel reaches its conclusion.");
+    planned.content_rating = Some(ContentRating::Explicit);
+    f.svc
+        .plan_chapter(PlanChapterInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            pov_character_id: Some(f.inez.clone()),
+            synopsis: "Read the log.".into(),
+            target_theme_ids: Vec::new(),
+            target_conflict_ids: Vec::new(),
+            target_plot_line_ids: Vec::new(),
+            scenes: vec![
+                f.planned_scene(2, "Inez opens the log.", "A beginning."),
+                planned,
+            ],
+        })
+        .await
+        .unwrap();
+    f.svc
+        .set_chapter_outline(chapter_guidance_input(&f, GUIDANCE))
+        .await
+        .unwrap();
+    let explicit = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert_eq!(
+        explicit.scene_purpose.chapter_guidance.unwrap().content,
+        GUIDANCE
+    );
+    f.plan(2).await;
+    let rerated = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(!serde_json::to_string(&rerated).unwrap().contains(GUIDANCE));
+}
+
+#[tokio::test]
+async fn t32_pre_source_v2_checkpoint_retries_and_restores_unknown_guidance() {
+    use spindle_core::models::{CreateSavePointInput, RestoreSavePointInput};
+
+    const LEGACY: &str = "The harbor watch kept the severed mooring line.";
+    const FRESH: &str = "The bell marks the change of watch.";
+    let f = CraftFixture::new().await;
+    f.svc.repository.pool().write(|conn| {
+        conn.execute(
+            "UPDATE chapter_outline SET content = ?1, beats = '[]', format = 'markdown', origin = NULL",
+            [LEGACY],
+        )?;
+        Ok(())
+    }).await.unwrap();
+
+    let input = CreateSavePointInput {
+        project_id: f.project.project_id.clone(),
+        name: "Chapter outline before source tracking".into(),
+        description: None,
+    };
+    let save = f.svc.create_save_point(input.clone()).await.unwrap();
+    let saved = f
+        .svc
+        .repository
+        .get_save_point(&save.save_point_id)
+        .await
+        .unwrap();
+    let path = f
+        .svc
+        .repository
+        .data_dir()
+        .join(saved.snapshot_file_path.unwrap());
+    let mut payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    payload["tables"]["chapter_outline"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("guidance_source_rating");
+    std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+    let unpublished = save.save_point_id.clone();
+    f.svc
+        .repository
+        .pool()
+        .write(move |conn| {
+            conn.execute("DELETE FROM save_point WHERE id = ?1", [unpublished])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut mismatched = payload.clone();
+    mismatched["tables"]["chapter_outline"][0]["content"] = "Different stored guidance.".into();
+    std::fs::write(&path, serde_json::to_vec_pretty(&mismatched).unwrap()).unwrap();
+    let collision = f
+        .svc
+        .create_save_point_with_id(
+            input.clone(),
+            Some(&f.project.branch_id),
+            &save.save_point_id,
+        )
+        .await
+        .unwrap_err();
+    assert!(collision.to_string().contains("different pre-image"));
+    std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+    f.svc
+        .create_save_point_with_id(input, Some(&f.project.branch_id), &save.save_point_id)
+        .await
+        .unwrap();
+
+    f.svc
+        .set_chapter_outline(chapter_guidance_input(&f, FRESH))
+        .await
+        .unwrap();
+    let fresh = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert_eq!(fresh.scene_purpose.chapter_guidance.unwrap().content, FRESH);
+    let known = f
+        .svc
+        .create_save_point(CreateSavePointInput {
+            project_id: f.project.project_id.clone(),
+            name: "Chapter outline with source tracking".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    f.svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: f.project.project_id.clone(),
+            save_point_id: save.save_point_id,
+        })
+        .await
+        .unwrap();
+
+    // A same-body retry cannot replace missing historical source provenance.
+    f.svc
+        .set_chapter_outline(chapter_guidance_input(&f, LEGACY))
+        .await
+        .unwrap();
+    let legacy = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(!serde_json::to_string(&legacy).unwrap().contains(LEGACY));
+    assert!(
+        legacy
+            .coverage
+            .unavailable_passes
+            .iter()
+            .any(|pass| pass.pass == "chapter_guidance")
+    );
+    f.save_scene(9, ContentRating::Explicit).await;
+    let explicit = f
+        .svc
+        .prepare_scene(PrepareSceneInput {
+            intent: Some(PrepareSceneIntent::Revise),
+            ..f.prepare_input(9)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        explicit.scene_purpose.chapter_guidance.unwrap().content,
+        LEGACY
+    );
+
+    f.svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: f.project.project_id.clone(),
+            save_point_id: known.save_point_id,
+        })
+        .await
+        .unwrap();
+    let restored = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert_eq!(
+        restored.scene_purpose.chapter_guidance.unwrap().content,
+        FRESH
+    );
+}
+
+#[tokio::test]
+async fn t32_known_guidance_provenance_changes_preparation_and_checkpoint_identity() {
+    use spindle_core::models::StandaloneCheckpoint;
+
+    const GUIDANCE: &str = "Put the folded ferry schedule in Inez's pocket.";
+    let f = CraftFixture::new().await;
+    let scene_id = f.save_scene(8, ContentRating::General).await;
+    f.svc
+        .set_chapter_outline(chapter_guidance_input(&f, GUIDANCE))
+        .await
+        .unwrap();
+    let repository = &f.svc.repository;
+    let scope = StandaloneCheckpoint {
+        run_id: "chapter-guidance-source".into(),
+        branch_id: f.project.branch_id.clone(),
+        book_number: 1,
+        start_chapter: 1,
+        end_chapter: 1,
+        sampled_scene_ids: Some(vec![scene_id]),
+    };
+    let key = repository
+        .checkpoint_key(&f.project.project_id, &scope)
+        .await
+        .unwrap();
+    let clearance = repository.begin_checkpoint(&key).await.unwrap();
+    let prepared = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert_eq!(
+        prepared
+            .scene_purpose
+            .chapter_guidance
+            .as_ref()
+            .unwrap()
+            .content,
+        GUIDANCE
+    );
+
+    // Change only the stored provenance so the outline identity, timestamp,
+    // text, and every live source remain identical.
+    repository
+        .pool()
+        .write(|conn| {
+            let changed = conn.execute(
+                "UPDATE chapter_outline SET guidance_source_rating = 'Explicit'
+             WHERE guidance_source_rating = 'General'",
+                [],
+            )?;
+            assert_eq!(changed, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let changed_key = repository
+        .checkpoint_key(&f.project.project_id, &scope)
+        .await
+        .unwrap();
+    let withheld = repository.begin_checkpoint(&changed_key).await.unwrap();
+    assert_ne!(clearance.save_point_id, withheld.save_point_id);
+    let freshness = f
+        .svc
+        .check_prepare_scene_freshness(
+            &prepared.project_id,
+            &prepared.branch_id,
+            &prepared.placement,
+            prepared.scene_id.as_deref(),
+            &prepared.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert_eq!(freshness.stale_components, ["plan"]);
+    assert!(
+        f.svc
+            .prepare_scene(f.prepare_input(8))
+            .await
+            .unwrap()
+            .scene_purpose
+            .chapter_guidance
+            .is_none()
+    );
+}

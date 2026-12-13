@@ -13256,10 +13256,9 @@ async fn planning_intent_pre_origin_checkpoint_retries_and_restores_legacy_origi
         .data_dir()
         .join(saved.snapshot_file_path.unwrap());
     let mut payload: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    payload["tables"]["chapter_outline"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("origin");
+    let old_outline = payload["tables"]["chapter_outline"][0].as_object_mut().unwrap();
+    old_outline.remove("origin");
+    old_outline.remove("guidance_source_rating");
     std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
     let unpublished = save.clone();
     svc.repository

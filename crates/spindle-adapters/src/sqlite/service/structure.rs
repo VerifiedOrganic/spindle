@@ -563,13 +563,11 @@ impl SqliteSpindleService {
             .and_then(Value::as_str)
             .context("published snapshot lacks its capture time")?;
         let created_at = chrono::DateTime::parse_from_rfc3339(actual_timestamp)?.timestamp_micros();
-        if actual["dependency_manifest_version"].as_u64() != Some(DEPENDENCY_MANIFEST_VERSION) {
-            // Compare an interrupted old publication in the current schema.
-            // Registration still retains the hash of the original file bytes.
-            let snapshot = decode_v2_branch_snapshot(&actual)?;
-            actual["tables"] = serde_json::to_value(snapshot.rows_by_table)?;
-            actual["dependency_manifest_version"] = json!(DEPENDENCY_MANIFEST_VERSION);
-        }
+        // Compare an interrupted publication using the current column set.
+        // Registration retains the hash of the original file bytes.
+        let snapshot = decode_v2_branch_snapshot(&actual)?;
+        actual["tables"] = serde_json::to_value(snapshot.rows_by_table)?;
+        actual["dependency_manifest_version"] = json!(DEPENDENCY_MANIFEST_VERSION);
         actual["snapshot_created_at"] = expected["snapshot_created_at"].clone();
         anyhow::ensure!(
             actual == expected,

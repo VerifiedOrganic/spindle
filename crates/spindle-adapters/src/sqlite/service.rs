@@ -787,6 +787,21 @@ fn decode_v2_branch_snapshot(
             }
         }
     }
+    if let Some(outlines) = snapshot.rows_by_table.get_mut("chapter_outline")
+        && let Some(first) = outlines.first()
+    {
+        // V2 checkpoints written before source tracking omit this nullable column.
+        let has_source = first.contains_key("guidance_source_rating");
+        for outline in outlines {
+            anyhow::ensure!(
+                outline.contains_key("guidance_source_rating") == has_source,
+                "chapter outline snapshot rows use mixed source column sets"
+            );
+            if !has_source {
+                outline.insert("guidance_source_rating".into(), Value::Null);
+            }
+        }
+    }
     Ok(snapshot)
 }
 

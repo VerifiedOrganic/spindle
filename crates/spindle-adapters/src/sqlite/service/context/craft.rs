@@ -437,6 +437,16 @@ pub(super) fn cleared_chapter_guidance(
     rating: &ContentRating,
 ) -> Option<spindle_core::models::PrepareSceneChapterGuidance> {
     if *rating != ContentRating::Explicit {
+        let cleared = |candidate: Option<&ContentRating>| {
+            candidate.is_some_and(|source| rating_clears(source, Some(rating)))
+        };
+        let authored_rating = outline
+            .guidance_source_rating
+            .as_deref()
+            .and_then(parse_content_rating_str);
+        if !cleared(authored_rating.as_ref()) {
+            return None;
+        }
         let saved_ratings: BTreeMap<_, _> = scenes
             .iter()
             .filter(|scene| (scene.book_number, scene.chapter_number) == chapter)
@@ -447,19 +457,17 @@ pub(super) fn cleared_chapter_guidance(
                 )
             })
             .collect();
-        let cleared = |candidate: Option<&ContentRating>| {
-            candidate.is_some_and(|source| rating_clears(source, Some(rating)))
-        };
-        let plan = plan.filter(|plan| !plan.scenes.is_empty())?;
         if saved_ratings
             .values()
             .any(|rating| !cleared(rating.as_ref()))
-            || plan.scenes.iter().any(|scene| {
-                !cleared(scene.content_rating.as_ref().or_else(|| {
-                    saved_ratings
-                        .get(&scene.scene_order)
-                        .and_then(Option::as_ref)
-                }))
+            || plan.is_some_and(|plan| {
+                plan.scenes.iter().any(|scene| {
+                    !cleared(scene.content_rating.as_ref().or_else(|| {
+                        saved_ratings
+                            .get(&scene.scene_order)
+                            .and_then(Option::as_ref)
+                    }))
+                })
             })
         {
             return None;

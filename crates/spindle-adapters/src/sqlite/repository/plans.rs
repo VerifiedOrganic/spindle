@@ -104,7 +104,7 @@ fn scene_manifest_outline(scenes: &[PlannedScene]) -> serde_json::Result<String>
 // Older mirrors stored the same JSON in content and beats at exactly the
 // same time as the local plan. Only their exact scene sequence is a match.
 const OUTLINE_WITH_ORIGIN: &str =
-    "SELECT o.id, o.chapter_id, o.branch_id, o.format, o.content, o.beats, o.updated_at, o.origin, CASE
+    "SELECT o.id, o.chapter_id, o.branch_id, o.format, o.content, o.beats, o.updated_at, o.guidance_source_rating, o.origin, CASE
          WHEN o.origin IS NULL AND o.format = 'json' AND o.content = o.beats
               AND o.updated_at = p.updated_at THEN p.scenes
          END AS legacy_mirror_scenes
@@ -147,6 +147,79 @@ fn chapter_outline_in_conn(
     conn.prepare_cached(&sql)?
         .query_row([chapter_id, branch_id], |row| ChapterOutline::try_from(row))
         .optional_inner()
+}
+
+fn effective_chapter_outline_in_conn(
+    conn: &rusqlite::Connection,
+    chapter_id: &str,
+    lineage: &[String],
+) -> rusqlite::Result<Option<(ChapterOutline, ChapterOutlineOrigin)>> {
+    let mut stmt = conn.prepare_cached(OUTLINE_WITH_ORIGIN)?;
+    let mut nearest_mirror = None;
+    for branch in lineage {
+        if let Some(candidate) = stmt
+            .query_row([chapter_id, branch], |row| {
+                Ok((ChapterOutline::try_from(row)?, chapter_outline_origin(row)?))
+            })
+            .optional_inner()?
+        {
+            if candidate.1 != ChapterOutlineOrigin::Derived {
+                return Ok(Some(candidate));
+            }
+            nearest_mirror.get_or_insert(candidate);
+        }
+    }
+    Ok(nearest_mirror)
+}
+
+fn chapter_guidance_source_rating_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    lineage: &[String],
+    book_number: i32,
+    chapter_number: i32,
+) -> rusqlite::Result<Option<&'static str>> {
+    let mut scenes = conn.prepare_cached(
+        "SELECT scene_order, content_rating FROM scene WHERE project_id = ?1
+         AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
+    )?;
+    let mut plans = conn.prepare_cached(
+        "SELECT scenes FROM chapter_plan WHERE project_id = ?1 AND branch_id = ?2
+         AND book_number = ?3 AND chapter_number = ?4",
+    )?;
+    let mut saved = BTreeMap::<i32, String>::new();
+    let mut planned: Option<Vec<PlannedScene>> = None;
+    for branch in lineage {
+        let scope = rusqlite::params![project_id, branch, book_number, chapter_number];
+        for scene in scenes.query_map(scope, |row| Ok((row.get(0)?, row.get(1)?)))? {
+            let (order, rating) = scene?;
+            saved.entry(order).or_insert(rating);
+        }
+        if planned.is_none() {
+            planned = plans
+                .query_row(scope, |row| row::json(row, 0))
+                .optional_inner()?;
+        }
+    }
+
+    // An unrated planned slot may use its visible saved rating. A missing
+    // rating is unknown. With no sources, newly authored guidance is General.
+    const RATINGS: [&str; 4] = ["General", "Teen", "Mature", "Explicit"];
+    let mut source_ratings = saved.values().map(|rating| Some(rating.as_str())).chain(
+        planned.as_deref().unwrap_or_default().iter().map(|scene| {
+            scene
+                .content_rating
+                .as_ref()
+                .map(|rating| rating.as_db_str())
+                .or_else(|| saved.get(&scene.scene_order).map(String::as_str))
+        }),
+    );
+    let floor = source_ratings.try_fold(0, |floor, rating| {
+        let rating = rating?;
+        let rank = RATINGS.iter().position(|candidate| *candidate == rating)?;
+        Some(floor.max(rank))
+    });
+    Ok(floor.map(|rank| RATINGS[rank]))
 }
 
 impl Repository {
@@ -1693,22 +1766,7 @@ impl Repository {
                     return Ok(None);
                 };
                 let lineage = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
-                let mut stmt = conn.prepare_cached(OUTLINE_WITH_ORIGIN)?;
-                let mut nearest_mirror = None;
-                for branch in lineage {
-                    if let Some(candidate) = stmt
-                        .query_row([&chapter_id, &branch], |row| {
-                            Ok((ChapterOutline::try_from(row)?, chapter_outline_origin(row)?))
-                        })
-                        .optional_inner()?
-                    {
-                        if candidate.1 != ChapterOutlineOrigin::Derived {
-                            return Ok(Some(candidate));
-                        }
-                        nearest_mirror.get_or_insert(candidate);
-                    }
-                }
-                Ok(nearest_mirror)
+                effective_chapter_outline_in_conn(conn, &chapter_id, &lineage)
             })
             .await
     }
@@ -1733,15 +1791,45 @@ impl Repository {
         self.inner
             .pool
             .write(move |conn| {
-                conn.execute(
-                    "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at, origin) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'authored') \
+                let tx = conn.savepoint()?;
+                let (project_id, book_number, chapter_number): (String, i32, i32) = tx.query_row(
+                    "SELECT c.project_id, c.book_number, c.chapter_number FROM chapter c
+                     JOIN bible_branch b ON b.project_id = c.project_id
+                     WHERE c.id = ?1 AND b.id = ?2",
+                    [&chapter_id_owned, &branch_id_owned],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let lineage = resolve_branch_lineage_in_conn(
+                    &tx, Some(&project_id), &branch_id_owned,
+                )?;
+                let source_rating = if content.trim().is_empty() {
+                    None
+                } else {
+                    // A same-body write can replay inherited or historical
+                    // guidance. Preserve even an unknown authoring-time rating.
+                    match effective_chapter_outline_in_conn(&tx, &chapter_id_owned, &lineage)? {
+                        Some((outline, origin))
+                            if origin != ChapterOutlineOrigin::Derived
+                                && outline.content.trim() == content.trim() =>
+                        {
+                            outline.guidance_source_rating
+                        }
+                        _ => chapter_guidance_source_rating_in_conn(
+                            &tx, &project_id, &lineage, book_number, chapter_number,
+                        )?
+                        .map(str::to_owned),
+                    }
+                };
+                tx.execute(
+                    "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at, origin, guidance_source_rating) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'authored', ?8) \
                      ON CONFLICT (chapter_id, branch_id) DO UPDATE SET \
                         format = excluded.format, \
                         content = excluded.content, \
                         beats = excluded.beats, \
                         updated_at = excluded.updated_at, \
-                        origin = excluded.origin",
+                        origin = excluded.origin, \
+                        guidance_source_rating = excluded.guidance_source_rating",
                     rusqlite::params![
                         &new_id,
                         &chapter_id_owned,
@@ -1750,14 +1838,15 @@ impl Repository {
                         &content,
                         &beats_json,
                         now,
+                        source_rating,
                     ],
                 )?;
-                Ok(())
+                let outline = chapter_outline_in_conn(&tx, &chapter_id_owned, &branch_id_owned)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                tx.commit()?;
+                Ok(outline)
             })
-            .await?;
-        self.get_chapter_outline(chapter_id, branch_id)
-            .await?
-            .ok_or_else(|| anyhow!("chapter_outline vanished after upsert"))
+            .await
     }
 
     /// List every pacing_tracker row on the project's active branch. Mirrors
