@@ -481,6 +481,771 @@ class AdversarialLocalization(unittest.TestCase):
             ("In the story, Ilya dropped the pen, but outside the story, in the play Mara wrote with her right hand.", 0),
         ))
 
+    def test_holdout_two_inner_exit_does_not_leave_the_enclosing_frame(self):
+        self._assert_attribute_quote_scores((
+            ("In the cabin in the story, Ilya dropped the pen, but outside the cabin Mara wrote with her right hand.", 0),
+            ("In the cabin in Ilya’s dream, Ilya dropped the pen, but outside the cabin Mara wrote with her right hand.", 0),
+            ("In the story, inside the cabin, Ilya dropped the pen, but outside the cabin Mara wrote with her right hand.", 0),
+            ("In the cabin in the story, Ilya dropped the pen, but outside the story Mara wrote with her right hand.", 1),
+            ("In the cabin in the story, Ilya dropped the pen, but outside the story, inside the cabin, Mara wrote with her right hand.", 0),
+            ("Within the garden inside the model beneath the loft, Ilya left, but outside the garden Mara wrote with her right hand.", 0),
+            ("In the cabin inside the larger cabin, Ilya left, but outside the cabin Mara wrote with her right hand.", 0),
+            ("In the cabin inside the larger cabin, Ilya left, but outside the larger cabin Mara wrote with her right hand.", 1),
+            ("In the small cabin inside the cabin, Ilya left, but outside the cabin Mara wrote with her right hand.", 0),
+            ("In the north cabin inside the north cabin, Ilya left, but outside the north cabin Mara wrote with her right hand.", 0),
+            ("In the story beside the cabin in the woods, Ilya left, but outside the woods Mara wrote with her right hand.", 0),
+            ("In the story beneath the illustration, Ilya dropped the pen, but outside the story Mara wrote with her right hand.", 1),
+        ))
+
+    def test_holdout_two_tracks_an_enclosure_introduced_by_of(self):
+        self._assert_attribute_quote_scores((
+            ("In the cabin in the second act of the play, Ilya dropped the pen, but outside the second act Mara wrote with her right hand.", 0),
+            ("In the cabin in the second act of the play, Ilya dropped the pen, but outside the second act of the play Mara wrote with her right hand.", 0),
+            ("In the cabin in the second act of the play, Ilya dropped the pen, but outside the play Mara wrote with her right hand.", 1),
+            ("Within the first movement of the unfinished score, Ilya dropped the pen, yet outside the score Mara wrote with her right hand.", 1),
+            ("Within the first movement of the unfinished score, Ilya dropped the pen, yet outside the first movement Mara wrote with her right hand.", 0),
+            ("In the story near the cabin of the inn, Ilya left, but outside the inn Mara wrote with her right hand.", 0),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_distinguishes_frame_ownership_from_an_enclosure(self):
+        self._assert_attribute_quote_scores((
+            ("In the dream of the pilot, Ilya dropped the pen, but outside the dream Mara wrote with her right hand.", 1),
+            ("In the dream of the giant, Ilya dropped the pen, but outside the giant Mara wrote with her right hand.", 0),
+            ("In the pilot's dream, Ilya dropped the pen, but outside the dream Mara wrote with her right hand.", 1),
+            ("In the dream, Ilya dropped the pen, but outside the dream Mara wrote with her right hand.", 1),
+            ("In the opening of the story, Ilya dropped the pen, but outside the story Mara wrote with her right hand.", 1),
+            ("In the opening of the story, Ilya dropped the pen, but outside the opening Mara wrote with her right hand.", 0),
+            ("In the cabin within the dream of the pilot, Ilya dropped the pen, but outside the cabin Mara wrote with her right hand.", 0),
+            ("In the cabin within the dream of the pilot, Ilya dropped the pen, but outside the dream Mara wrote with her right hand.", 1),
+            ("In the tale of a new crew, Ilya dropped the pen, but outside the crew Mara wrote with her right hand.", 0),
+            ("In the tale of a new crew, Ilya dropped the pen, but outside the tale Mara wrote with her right hand.", 1),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_tracks_divisions_and_containing_settings(self):
+        plant = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside the {exit_reference} {plant}", score)
+            for setting, inner, outer in (
+                ("final scene of the play", "final scene", "play"),
+                ("cabin of the ship", "cabin", "ship"),
+                ("final scene in the play", "final scene", "play"),
+                ("upper deck of the ferry", "upper deck", "ferry"),
+            )
+            for exit_reference, score in ((inner, 0), (outer, 1))
+        ) + (
+            (f"In the nightmare of the helmsman, Ilya dropped the pen, but outside the nightmare {plant}", 1),
+            (f"In the nightmare of the helmsman, Ilya dropped the pen, but outside the helmsman {plant}", 0),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_frame_exits_follow_the_setting_and_not_its_owner(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside the {reference} {assertion}", score)
+            for setting, exits in (
+                ("workshop of the cobbler", (("workshop", 1), ("cobbler", 0))),
+                ("wagon of the traveling merchant", (("wagon", 1), ("traveling merchant", 0))),
+                ("hallucination of the escaped sailor", (("hallucination", 1), ("escaped sailor", 0))),
+                ("first episode of the serial", (("episode", 0), ("serial", 1))),
+            )
+            for reference, score in exits
+        ) + (
+            (f"In the cobbler's workshop, Ilya left, but outside the workshop {assertion}", 1),
+            (f"In the cobbler's workshop, Ilya left, but outside the cobbler {assertion}", 0),
+            (f"In the workshop inside the mill, Ilya left, but outside the workshop {assertion}", 0),
+            (f"In the workshop inside the mill, Ilya left, but outside the mill {assertion}", 1),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_resolves_containment_and_leaves_ambiguous_genitives_open(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside the {reference} {assertion}", score)
+            for setting, exits in (
+                ("kitchen of the manor", (("kitchen", 0), ("manor", 1))),
+                ("engine room of the ferry", (("engine room", 0), ("ferry", 1))),
+                ("pantry of the farmhouse", (("pantry", 0), ("farmhouse", 1))),
+                ("observation deck of the submarine", (("deck", 0), ("submarine", 1))),
+                ("conservatory of the violinist", (("conservatory", 1), ("violinist", 0))),
+                ("alcove of the association", (("alcove", 0), ("association", 0))),
+                ("alcove of the checklist", (("alcove", 0), ("checklist", 0))),
+                ("room of the east wing of the palace", (("wing", 0), ("palace", 1))),
+                ("dream of the town", (("dream", 1), ("town", 0))),
+                ("pantry of the farmhouse inside the model", (("farmhouse", 0), ("model", 1))),
+                ("conservatory of the violinist inside the model", (("conservatory", 0), ("model", 0))),
+            )
+            for reference, score in exits
+        ), with_typed_controls=True)
+
+    def test_holdout_two_exits_from_experiences_and_owned_locations(self):
+        plant = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside {exit_name} {plant}", score)
+            for setting, exits in (
+                ("nightmare of Ada", (("the nightmare", 1), ("Ada", 0))),
+                ("nightmare of Ada inside a play", (("the nightmare", 0), ("the play", 0))),
+                ("cabin inside the nightmare of Ada", (("the cabin", 0), ("the nightmare", 1))),
+                ("vision of Elio Marín", (("the vision", 1), ("the town", 0))),
+                ("memory of winter", (("the memory", 1), ("the winter", 0))),
+                ("office of the mayor", (("the office", 1), ("the mayor", 0))),
+                ("cabin of the ranger", (("the cabin", 1), ("the ranger", 0))),
+                ("study of the acting governor", (("the study", 1), ("the governor", 0))),
+                ("cabin of the park warden", (("the cabin", 1), ("the warden", 0))),
+                ("office of the embassy", (("the office", 0),)),
+                ("cabin of the liner", (("the cabin", 0), ("the liner", 1))),
+                ("office of the tower", (("the office", 0),)),
+                ("deck of Eclipse", (("the deck", 0),)),
+                ("cabin of the stranger inside a story", (("the cabin", 0),)),
+            )
+            for exit_name, score in exits
+        ), with_typed_controls=True)
+
+    def test_holdout_two_preserves_a_named_vessel_enclosing_an_inner_space(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"{setting}, Ilya dropped the pen, but outside the {exit_name} {assertion}", score)
+            for setting, exits in (
+                ("In the cabin of the trawler Ranger", (
+                    ("cabin", 0), ("trawler Ranger", 1), ("trawler Ranger II", 0),
+                )),
+                ("On the deck of the ferry President", (
+                    ("deck", 0), ("ferry President", 1), ("ferry Chancellor", 0),
+                )),
+                ("In the cabin of the old ferry North Star", (
+                    ("cabin", 0), ("old ferry North Star", 1), ("old ferry North", 0),
+                )),
+                ("In the launch ceremony of the yacht President", (("launch ceremony", 0), ("yacht President", 0))),
+                ("In the cabin of the forest ranger", (("cabin", 1), ("forest ranger", 0))),
+                ("On the deck of the acting president", (("deck", 1), ("acting president", 0))),
+                ("In the cabin of the ferry pilot", (("cabin", 1), ("ferry pilot", 0))),
+            )
+            for exit_name, score in exits
+        ), with_typed_controls=True)
+
+    def test_holdout_two_preserves_a_work_enclosing_a_represented_experience(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside the {exit_name} {assertion}", score)
+            for setting, exits in (
+                ("nightmare of Lin Chen", (("nightmare", 1), ("play", 0))),
+                ("nightmare of Lin Chen staged as part of the play", (("nightmare", 0), ("play", 0))),
+                ("nightmare of the sailor reworked as a scene of the film", (("nightmare", 0), ("film", 0))),
+                ("nightmare of Lin Chen enacted in the play", (("nightmare", 0), ("play", 0))),
+                ("nightmare depicted in the play", (("nightmare", 0), ("play", 1))),
+                ("vision of Jo Kim", (("vision", 1),)),
+                ("vision of Jo Kim restaged for the screen", (("vision", 0),)),
+                ("vision of Jo Kim restaged for Hamlet", (("vision", 0),)),
+                ("memory of last winter", (("memory", 1),)),
+            )
+            for exit_name, score in exits
+        ), with_typed_controls=True)
+
+    def test_holdout_two_localizes_exits_from_experiences_with_subject_matter(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside the {exit_name} {assertion}", score)
+            for setting, exits in (
+                ("memory of her childhood", (("memory", 1), ("childhood", 0))),
+                ("nightmare of Ilya’s escape", (("nightmare", 1), ("escape", 0))),
+                ("dream of childhood and home", (("dream", 1), ("home", 0))),
+                ("memory of the end of winter", (("memory", 1), ("winter", 0))),
+                ("memory of letters from home", (("memory", 1), ("home", 0))),
+                ("nightmare of the sailor from Bristol", (("nightmare", 1), ("sailor", 0))),
+                ("dream of peace for all children", (("dream", 1), ("children", 0))),
+                ("memory of the closing of the play", (("memory", 1), ("play", 0))),
+                ("dream of a new ending for the film", (("dream", 1), ("film", 0))),
+                ("dream of reading from Hamlet", (("dream", 1), ("Hamlet", 0))),
+                ("memory of her childhood staged as part of the play", (("memory", 0), ("play", 0))),
+                ("memory of letters from home restaged for the film", (("memory", 0), ("film", 0))),
+                ("dream of a new ending adapted from Hamlet", (("dream", 0), ("Hamlet", 0))),
+                ("nightmare of the sailor written as a play", (("nightmare", 0), ("play", 0))),
+                ("nightmare of the sailor's years as a film editor", (("nightmare", 1), ("editor", 0))),
+            )
+            for exit_name, score in exits
+        ), with_typed_controls=True)
+
+    def test_holdout_two_preserves_numbered_and_possessive_work_enclosures(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside the {exit_name} {assertion}", score)
+            for setting, exit_name, score in (
+                ("nightmare of the sailor shown as scene two of the play", "nightmare", 0),
+                ("nightmare of the sailor shown as the play’s opening scene", "nightmare", 0),
+                ("nightmare of the sailor shown as the opening scene of Hamlet", "nightmare", 0),
+                ("nightmare of the sailor spliced into the film", "nightmare", 0),
+                ("nightmare of the sailor depicted as an episode from the serial", "nightmare", 0),
+                ("nightmare of the sailor portrayed as part of act three of the play", "nightmare", 0),
+                ("nightmare of the sailor depicted as a play for television", "nightmare", 0),
+                ("memory of letters from home reenacted for the film", "memory", 0),
+                ("nightmare of the sailor shown as the opening scene of the play", "nightmare", 0),
+                ("nightmare of the sailor staged as scene two of the play", "nightmare", 0),
+                ("nightmare of the sailor depicted as a play", "nightmare", 0),
+                ("memory of letters from home restaged for the film", "memory", 0),
+                ("nightmare of the sailor reading scene two of the play", "nightmare", 1),
+                ("dream of her first years as part of the chorus of the play", "dream", 1),
+                ("nightmare of the sailor hired as the play’s lighting director", "nightmare", 1),
+                ("memory of letters slipped into her coat", "memory", 1),
+                ("memory of tickets purchased for the play", "memory", 1),
+                ("memory of a quotation copied from the book", "memory", 1),
+                ("dream of songs performed as a child", "dream", 1),
+                ("dream of songs performed for her family", "dream", 1),
+                ("dream of the letters shown as act IV of the play The Lantern", "dream", 0),
+                ("nightmare of the sailor as scene two of the play", "nightmare", 0),
+                ("dream of the sailor’s years as the play’s stage director", "dream", 1),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_preserves_explicit_staging_in_a_work(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside the {exit_name} "
+             "Mara wrote with her right hand.", score)
+            for setting, exit_name, score in (
+                ("memory of the fire restaged for the documentary", "memory", 0),
+                ("dream of the flood staged as a ballet", "dream", 0),
+                ("nightmare of the plague adapted for the podcast", "nightmare", 0),
+                ("memory of the fire restaged for the documentary about local history", "memory", 0),
+                ("memory of the fire restaged for the film The Road to Noon", "memory", 0),
+                ("memory of her brother watching the documentary", "memory", 1),
+                ("dream of her brother watching the ballet", "dream", 1),
+                ("memory of the dancer interviewed for the documentary", "memory", 1),
+                ("memory of the fire never restaged for the film", "memory", 1),
+                ("memory of the dancer who performed for the film", "memory", 1),
+                ("memory of the aria she performed for the film", "memory", 1),
+                ("memory of the sailor who had been chosen as the film’s lead", "memory", 1),
+                ("memory of her brother saying he performed for the film", "memory", 1),
+                ("memory of the fire retold as a radio drama", "memory", 0),
+                ("memory of the fire retold for the podcast", "memory", 0),
+                ("memory of the fire told as a radio drama", "memory", 0),
+                ("dream of the flood recast as a ballet", "dream", 0),
+                ("memory of the fire adapted directly for the documentary", "memory", 0),
+                ("memory of the fire not yet adapted for the documentary", "memory", 1),
+                ("memory of the fire restaged for the film The Wanderer’s Return", "memory", 0),
+                ("memory of the fire restaged for the film “Under the Ashes”", "memory", 0),
+                ("memory of the fire that was restaged for the documentary", "memory", 0),
+                ("memory of the song performed for Mara", "memory", 1),
+                ("memory of the shipyard known as the film location", "memory", 1),
+                ("dream of her first summer singing as part of Ada’s chorus", "dream", 1),
+                ("memory of the attendant advertised as part of the exhibition", "memory", 1),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_distinguishes_insertion_in_a_work_from_physical_actions(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside the {exit_name} "
+             "Mara wrote with her right hand.", score)
+            for setting, exit_name, score in (
+                ("memory of the ticket she slipped into the book", "memory", 1),
+                ("memory of her ticket slipped into the book", "memory", 1),
+                ("memory of a dry leaf pressed into the book", "memory", 1),
+                ("nightmare of the sailor who stared into the book", "nightmare", 1),
+                ("memory of a clipping pasted into the book", "memory", 1),
+                ("memory of her sister who was writing a name into the book", "memory", 1),
+                ("memory of a line quoted from the book", "memory", 1),
+                ("memory of the fire edited into the film", "memory", 0),
+                ("memory of the testimony incorporated into the memoir", "memory", 0),
+                ("memory of the complaint written into the novel", "memory", 0),
+                ("memory of a tutor who wrote into the newspaper", "memory", 1),
+                ("memory of the story she edited into the film", "memory", 1),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_bounds_the_frame_before_a_main_clause_with_a_supplement(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}{delimiter} {clause}, but outside the {exit_name} {assertion}", score)
+            for setting, clause, exit_name, score in (
+                ("cabin of the trawler Cormorant", "Ilya called the ranger, startling his crew", "cabin", 0),
+                ("cabin of the trawler Cormorant", "Ilya called the ranger, startling his crew", "trawler Cormorant", 1),
+                ("cabin of the trawler Cormorant", "Ilya saw the ranger, inadvertently startling his crew", "cabin", 0),
+                ("cabin of the trawler Cormorant", "Ilya saw the ranger, inadvertently startling his crew", "trawler Cormorant", 1),
+                ("ranger’s cabin", "a lantern flickered, startling Ilya", "cabin", 1),
+                ("ranger’s cabin", "a lantern flickered, startling Ilya", "lantern", 0),
+                ("hall inside the dream", "a lantern flickered, startling Ilya", "dream", 1),
+                ("cabin of the ranger", "the young courier waited, although nobody came", "cabin", 1),
+            )
+            for delimiter in ("", ",")
+        ), with_typed_controls=True)
+
+    def test_holdout_two_resolves_work_roles_at_the_attached_action(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the {setting}, Ilya dropped the pen, but outside the {exit_name} {assertion}", score)
+            for setting, exit_name, score in (
+                ("memory of the fire recreated as a play", "memory", 0),
+                ("memory of the fire turned into a play", "memory", 0),
+                ("dream of the deluge fictionalized as a film", "dream", 0),
+                ("memory of the fire reconstructed as the opening scene of the play", "memory", 0),
+                ("memory of the artist who recreated the playbill", "memory", 1),
+                ("memory of the saboteur arrested as part of act two of the play", "memory", 1),
+                ("memory of the dancer who performed for the documentary", "memory", 1),
+                ("memory of the fire (which burned all night, damaging the mill) restaged for the documentary", "memory", 0),
+                ("nightmare of the sailor (whose ship sank) staged as the opening scene of the play", "nightmare", 0),
+                ("nightmare of the sailor who (during rehearsals) staged the opening scene of the play", "nightmare", 1),
+                ("memory of the warehouse fire inserted into the film", "memory", 0),
+                ("memory of the receipt inserted into the book", "memory", 1),
+                ("memory of the linen strip integrated into the book by its binder as a page marker", "memory", 1),
+                ("memory of a ribbon integrated into the book as a bookmark", "memory", 1),
+                ("memory of a ribbon integrated into the illustrated novel by its binder as a bookmark", "memory", 1),
+                ("memory of the scene integrated into the film by its editor as a flashback", "memory", 0),
+                ("memory of the scene integrated into the book A Life as a Bookmark", "memory", 0),
+                ("memory of the scene integrated into the book by its editor not as a page marker", "memory", 0),
+                ("memory of the line incorporated into the book with a ribbon the author used as a bookmark", "memory", 0),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_retains_enclosures_stated_in_parentheses(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"{lead}in the {setting}, Ilya dropped the pen, but outside the {exit_name} {assertion}", score)
+            for setting, exit_name, score in (
+                ("cabin (inside the trawler Cormorant)", "cabin", 0),
+                ("cabin (inside the trawler Cormorant)", "trawler Cormorant", 1),
+                ("cabin (inside the trawler Cormorant, beside the wheelhouse)", "trawler Cormorant", 1),
+                ("cabin inside the trawler Cormorant", "cabin", 0),
+                ("ranger’s cabin (beside the trawler Cormorant)", "cabin", 1),
+                ("hall (inside the dream)", "hall", 0),
+                ("hall (inside the dream)", "dream", 1),
+                ("memory of the flood (which was staged for the documentary about the flood)", "memory", 0),
+                ("memory of the flood which was staged for the documentary about the flood", "memory", 0),
+                ("memory of the flood (possibly staged for the documentary about the flood)", "memory", 1),
+                ("memory of the flood (which was never staged for the documentary)", "memory", 1),
+                ("memory of the flood (which damaged the mill) restaged for the documentary", "memory", 0),
+            )
+            for lead in ("", "The bell sounded, and ")
+        ) + (
+            ("In the cabin (inside the trawler Cormorant; its engine had stopped), Ilya waited, "
+             f"but outside the cabin {assertion}", 0),
+            ("In the cabin (inside the trawler Cormorant; its engine had stopped), Ilya waited, "
+             f"but outside the trawler Cormorant {assertion}", 1),
+            (f"In the cabin (inside the trawler Cormorant), {assertion[:-1]}, "
+             "but outside the cabin Ilya waited.", 0),
+            ("In the cabin (inside the trawler Cormorant), Ilya waited, but outside the trawler Cormorant "
+             "Mara wrote with her right hand only if it was daylight.", 0),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_keeps_restrictive_content_before_the_independent_clause(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the memory of the flood {description}, {clause}, but outside the memory {assertion}", score)
+            for description, score in (
+                ("a film crew had staged as the opening scene of the documentary", 0),
+                ("staged as the opening scene of the documentary", 0),
+                ("a film crew remembered", 1),
+            )
+            for clause in ("shivering in the cold, Ilya gathered the kindling", "morning broke", "dawn broke",
+                           "Ilya gathered the kindling")
+        ) + (
+            ("In the ranger’s cabin a lantern flickered, startling Ilya, "
+             f"but outside the cabin {assertion}", 1),
+            ("In the memory of the flood a film crew had staged as the opening scene of the documentary "
+             f"Ilya gathered the kindling, shivering in the cold, but outside the memory {assertion}", 0),
+            ("In the memory of the flood a film crew had staged the opening scene of the documentary, "
+             f"startling Ilya, but outside the memory {assertion}", 1),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_distinguishes_physical_print_roles_from_representation(self):
+        assertion = "Mara wrote with her right hand."
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the memory of the {setting}, Ilya dropped the pen, but outside the memory {assertion}", score)
+            for setting, score in (
+                ("pressed violet inserted into the paperback book for safekeeping", 1),
+                ("pressed violet inserted into the paperback novel for safekeeping", 1),
+                ("receipt inserted into the memoir by the librarian to mark her page", 1),
+                ("receipt inserted into the paperback novel", 1),
+                ("passage inserted into the paperback novel", 0),
+                ("passage inserted into the paperback book", 0),
+                ("argument inserted into the paperback novel by its author to explain the feud", 0),
+                ("argument inserted into the opening chapter of the book by its author to explain the feud", 0),
+                ("blank sheets turned into an empty book for Mara to fill", 1),
+                ("blank pages turned into a blank comic for Ilya to fill", 1),
+                ("blank sheets sewn into an empty book for Mara to fill", 1),
+                ("fire turned into a play", 0),
+                ("ghost incorporated into the novel by its author as an imaginary bookmark", 0),
+                ("ghost incorporated into the novel by its author as an imaginary character", 0),
+                ("silk ribbon incorporated into the novel by its binder as a physical bookmark", 1),
+                ("watercolor incorporated into the novel by its illustrator as a printed page divider", 0),
+                ("silk ribbon incorporated into the novel by its binder as a physical page divider", 1),
+                ("ghost inserted into the novel as an imaginary bookmark", 0),
+                ("watercolor inserted into the novel as a printed page divider", 0),
+                ("silk ribbon inserted into the novel as a physical page divider", 1),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_resolves_claims_in_their_parenthetical_scope(self):
+        assertion = "Mara wrote with her right hand"
+        self._assert_attribute_quote_scores((
+            (f"Ilya found her account (the first page was empty. In the dream, {assertion}).", 0),
+            (f"Ilya found her account (the first page was empty; in the dream, {assertion}).", 0),
+            (f"Ilya found her account. In the dream, {assertion}.", 0),
+            (f"Ilya found her account (the first page was empty. {assertion}).", 1),
+            (f"Ilya found her account (the first page was empty). {assertion}.", 1),
+            (f"Ilya found her account (in the dream, {assertion}).", 0),
+            (f"Ilya found her account ({assertion}).", 1),
+            (f"In the dream, Ilya found her account ({assertion}).", 0),
+            (f"Ilya waited (the account only asked whether {assertion}).", 0),
+            (f"Ilya checked (whether the account was empty, and {assertion}).", 0),
+            (f"Ilya checked (the account was empty, and {assertion}).", 1),
+            (f"Ilya recorded (that the page was empty, and {assertion}).", 0),
+            (f"Ilya found her account ({assertion}?).", 0),
+            (f"Ilya found her account (watching as {assertion}).", 0),
+            ("Ilya found her account (Mara writing with her right hand).", 0),
+            ("Ilya found her account (Mara’s right hand waving).", 0),
+            ("Ilya found her account (Mara writes with her right hand).", 1),
+            ("Mara (quietly) wrote with her right hand.", 1),
+            (f"Ilya found her account (it was empty; in the dream, {assertion}), but {assertion}.", 1),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_preserves_qualified_physical_print_purposes(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the memory of the {setting}, Ilya dropped the pen, but outside the memory "
+             "Mara wrote with her right hand.", score)
+            for setting, score in (
+                ("pressed violet inserted into the paperback book for safekeeping until Mara returned", 1),
+                ("pressed violet inserted into the paperback book to mark the page where Mara stopped reading", 1),
+                ("pressed violet inserted into the paperback book for safekeeping", 1),
+                ("pressed violet inserted into the paperback book to mark her page", 1),
+                ("passage inserted into the paperback book to explain the feud", 0),
+                ("pressed violet inserted into the paperback novel for safekeeping until dawn", 1),
+                ("ticket inserted into the memoir to mark her page before the librarian came back", 1),
+                ("ticket inserted into the memoir to keep her place while she answered the bell", 1),
+                ("line inserted into the paperback book with a receipt she used to mark her page", 0),
+                ("pressed violet inserted into the paperback book not for safekeeping until Mara returned", 0),
+                ("ghost inserted into the novel as an imaginary bookmark before the scene ended", 0),
+                ("watercolor incorporated into the novel as a printed page divider where the scene ended", 0),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_accepts_temporal_leads_before_an_assertion_in_an_aside(self):
+        assertion = "Mara wrote with her right hand"
+        self._assert_attribute_quote_scores(tuple(
+            (f"Ilya put the ledger down ({aside}).", score)
+            for aside, score in (
+                (f"as he watched, {assertion}", 1),
+                (f"after he sat down, {assertion}", 1),
+                (f"meanwhile, {assertion}", 1),
+                (f"then, {assertion}", 1),
+                (f"when the bell rang, {assertion}", 1),
+                (f"then, once the shutters closed, {assertion}", 1),
+                (f"as the rain fell, {assertion}", 1),
+                (f"as a lantern flickered, {assertion}", 1),
+                (f"as he walked down the corridor, {assertion}", 1),
+                (f"as he sat down, {assertion}", 1),
+                (f"while waiting for the ink to dry, {assertion}", 1),
+                (f"watching as {assertion}", 0),
+                (f"as {assertion}, Ilya watched", 0),
+                (f"as he watched, Ilya wrote with his right hand", 0),
+                (f"as he watched, Mara writing with her right hand", 0),
+                (f"as the diary claimed, {assertion}", 0),
+                (f"as the narrator describes, {assertion}", 0),
+                (f"as a character in the novel, {assertion}", 0),
+                (f"as a character portrayed in the novel, {assertion}", 0),
+                (f"after he sat down, if the ink dried, {assertion}", 0),
+                (f"then, in the dream, {assertion}", 0),
+                (f"meanwhile, {assertion} only if the ink dried", 0),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_keeps_represented_content_in_scope_with_a_print_purpose(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the memory of the {setting}, Ilya dropped the pen, but outside the memory "
+             "Mara wrote with her right hand.", score)
+            for setting, score in (
+                ("imaginary bookmark inserted into the novel to mark the page where its fictional narrator stopped reading", 0),
+                ("fictional bookmark invented by its author and inserted into the novel to mark the page "
+                 "where its narrator stopped reading", 0),
+                ("fictional scene edited into the novel to mark the page where the chapter switches narrators", 0),
+                ("passage written into the novel to mark the page where the chapter switches narrators", 0),
+                ("fictitious ticket inserted into the memoir for safekeeping until Mara returned", 0),
+                ("fictitious ticket inserted into the memoir", 0),
+                ("pressed violet inserted into the novel to mark the page where Mara stopped reading", 1),
+                ("silk ribbon inserted into the novel by its binder to mark the page where Mara stopped reading", 1),
+                ("silk ribbon incorporated into the novel by its binder to mark the page where its fictional "
+                 "narrator leaves home", 1),
+                ("ticket inserted into the memoir for safekeeping until Mara returned", 1),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_distinguishes_attribution_from_concurrent_action(self):
+        assertion = "Mara wrote with her right hand"
+        self._assert_attribute_quote_scores(tuple(
+            (f"Ilya put the ledger down ({lead}, {assertion}).", score)
+            for lead, score in (
+                ("as the fictional narrator reports in the opening chapter", 0),
+                ("as the fictional narrator reports", 0),
+                ("as the fictional narrator reports it in the opening chapter", 0),
+                ("as the fictional narrator tells it", 0),
+                ("as the novelist writes in her invented account", 0),
+                ("as the author wrote in her novel", 0),
+                ("as the chronicler reports from her invented archive", 0),
+                ("as the narrator explains in the first chapter", 0),
+                ("as the editor notes in her account", 0),
+                ("as the narrator explains the rules to the players", 1),
+                ("as the librarian filed reports in the cabinet", 1),
+                ("as the experienced librarian reports in her account", 0),
+                ("as she reported the robbery to the police", 1),
+                ("as the author wrote a letter", 1),
+                ("as the author wrote in red ink", 1),
+                ("as he wrote at the desk", 1),
+                ("as the librarian sorted the receipts", 1),
+                ("as the bell rang", 1),
+                ("while he held the door, in the dream", 0),
+            )
+        ) + (
+            (f"As the narrator reports in the opening chapter, {assertion}.", 0),
+            ("Ilya put the ledger down (as the narrator reports in the opening chapter, Ilya picked "
+             f"up the pen, and {assertion}).", 0),
+            ("Ilya put the ledger down (as the narrator reports in the opening chapter, Ilya picked "
+             f"up the pen; {assertion}).", 1),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_report_lead_requires_the_following_claim_as_its_content(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"Ilya put the ledger down ({lead}, Mara wrote with her right hand).", score)
+            for lead, score in (
+                ("as he reported to the fire station for duty", 1),
+                ("as the courier reported to the station for work", 1),
+                ("before he reported to the fire station for duty", 1),
+                ("as he checked in at the fire station for duty", 1),
+                ("as she reported from the fire station that the roadway had reopened", 1),
+                ("as the firefighter reports that the road has reopened", 1),
+                ("as the fictional narrator reports from the abandoned farmhouse in the story", 0),
+                ("as the fictional narrator reports in the opening chapter", 0),
+                ("as the witness reports to us for posterity", 0),
+                ("as the sworn witness explains in her testimony", 0),
+                ("as the public-address announcer tells it", 0),
+            )
+        ) + (
+            ("Ilya put the ledger down (as he reported to the fire station for duty, in the dream, "
+             "Mara wrote with her right hand).", 0),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_resolves_the_action_governing_a_printed_or_spoken_object(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"Ilya put the ledger down ({lead}, Mara wrote with her right hand).", score)
+            for lead, score in (
+                ("as the nurse took notes in her notebook", 1),
+                ("as she took notes in her notebook", 1),
+                ("as the nurse took a note in her notebook", 1),
+                ("as the dispatcher read reports from the field", 1),
+                ("as the dispatcher read the reports from the field", 1),
+                ("as the investigator put claims in separate folders", 1),
+                ("as the nurse files notes in her notebook", 1),
+                ("as the insurance claims clerk reports in her account", 0),
+                ("as the dispatcher reports from the field", 0),
+                ("as the novelist narrates in her novel", 0),
+                ("as the novelist writes in her novel", 0),
+                ("as the novelist narrates the introduction to the audiobook", 1),
+            )
+        ) + (
+            ("As the novelist narrates in her novel, Mara wrote with her right hand.", 0),
+        ), with_typed_controls=True)
+
+    def test_holdout_two_requires_content_owned_by_the_reporting_predicate(self):
+        leads = (
+            ("the fictional narrator reports in the opening chapter", 0),
+            ("the fictional narrator reports in the chapter that the editor added", 0),
+            ("the fictional narrator reports in the chapter that the editor wrote", 0),
+            ("the fictional narrator reports in the chapter that the editor was revising", 0),
+            ("the fictional narrator reports in the chapter that the editor was still revising", 0),
+            ("the fictional narrator reports in the chapter that the editor was proud of", 0),
+            ("the fictional narrator reports in the chapter where the editor explains that the city fell", 0),
+            ("the fictional narrator reports from the house that her brother once owned", 0),
+            ("the fictional narrator reports in her account of how the city fell", 0),
+            ("the fictional narrator reports in her account to illustrate how the family fell", 0),
+            ("the correspondent reports from the harbor that the city fell", 1),
+            ("the correspondent reported from the harbor that the city had fallen", 1),
+            ("the correspondent reports from the harbor that the crew was at work", 1),
+            ("the correspondent reports from the harbor that the crew was unloading the cargo", 1),
+            ("the correspondent reports from the harbor that the crew was still unloading the cargo", 1),
+            ("the fictional narrator reports in the opening chapter that the city fell", 1),
+            ("the editor reads the chapter that the novelist added", 1),
+        )
+        self._assert_attribute_quote_scores(tuple(
+            (quote, score)
+            for lead, score in leads
+            for quote in (
+                f"As {lead}, Mara wrote with her right hand.",
+                f"Ilya put the ledger down (as {lead}, Mara wrote with her right hand).",
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_distinguishes_reporting_subjects_from_report_objects(self):
+        leads = (
+            ("the royal press corps reports in its bulletin", 0),
+            ("the royal press corps reports in the evening bulletin", 0),
+            ("the royal press officer reports in its bulletin", 0),
+            ("the evening news reports in its broadcast", 0),
+            ("the evening news reports from the field", 0),
+            ("the evening anchor reports in the broadcast", 0),
+            ("the local sports desk reports in its broadcast", 0),
+            ("the dispatcher reads reports from the field", 1),
+            ("the nurse reads reports in her notebook", 1),
+            ("the hospital files the reports in its archive", 1),
+            ("the nurse files notes in her notebook", 1),
+        )
+        self._assert_attribute_quote_scores(tuple(
+            (quote, score)
+            for lead, score in leads
+            for quote in (
+                f"As {lead}, Mara wrote with her right hand.",
+                f"Ilya put the ledger down (as {lead}, Mara wrote with her right hand).",
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_preserves_observations_after_complete_report_complements(self):
+        leads = (
+            ("the correspondent reports from the harbor that the freighter was sinking", 1),
+            ("the correspondent reports from the harbor that the freighter was unloading the cargo", 1),
+            ("the correspondent reports from the harbor that the freighter had already capsized", 1),
+            ("the correspondent reports from the harbor that the freighter sank offshore", 1),
+            ("the correspondent reports to Ilya that the pilot is ill", 1),
+            ("the correspondent reports to the harbor master that the pilot is ill", 1),
+            ("the correspondent reports to Ilya", 0),
+            ("the fictional narrator reports in the chapter that the editor was revising", 0),
+            ("the correspondent reports from the wharf that the freighter was striking", 0),
+            ("the correspondent reports in her account to illustrate that the city fell", 0),
+        )
+        self._assert_attribute_quote_scores(tuple(
+            (quote, score)
+            for lead, score in leads
+            for quote in (
+                f"As {lead}, Mara wrote with her right hand.",
+                f"Ilya put the ledger down (as {lead}, Mara wrote with her right hand).",
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_preserves_observations_after_actions_with_bare_report_objects(self):
+        leads = (
+            ("the ward clerk files reports in the hospital archive", 1),
+            ("the ward clerk files the reports in the hospital archive", 1),
+            ("the ward clerk files reports in her archive", 1),
+            ("the ward clerk files records in the hospital archive", 1),
+            ("the hospital sends reports from the emergency department", 1),
+            ("the hospital sends the reports from the emergency department", 1),
+            ("the archivist files reports from the regional office", 1),
+            ("the dispatcher sends reports in sealed envelopes", 1),
+            ("the royal press corps reports in its bulletin", 0),
+            ("the evening news reports from the emergency department", 0),
+        )
+        self._assert_attribute_quote_scores(tuple(
+            (quote, score)
+            for lead, score in leads
+            for quote in (
+                f"As {lead}, Mara wrote with her right hand.",
+                f"Ilya put the ledger down (as {lead}, Mara wrote with her right hand).",
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_distinguishes_print_copy_from_its_fictional_contents(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the memory of the {setting}, Ilya dropped the pen, but outside the memory "
+             "Mara wrote with her right hand.", score)
+            for setting, score in (
+                ("penciled note written into the printed fictional novel by its librarian to mark the "
+                 "page where the narrator appears", 1),
+                ("penciled note written into the printed historical novel by its librarian to mark the "
+                 "page where the narrator appears", 1),
+                ("penciled note written into the imaginary paperback novel by its librarian to mark "
+                 "the page where the narrator appears", 0),
+                ("penciled note written into the printed fictional novel by its fictional borrower to "
+                 "mark the page where the narrator appears", 0),
+                ("ticket inserted into the fictional detective novel by its librarian for safekeeping", 1),
+                ("ticket inserted into the historical detective novel by its librarian for safekeeping", 1),
+                ("ticket inserted into the imaginary fictional detective novel by its librarian for safekeeping", 0),
+                ("penciled passage written into the printed fictional novel by its librarian to mark the "
+                 "page where the narrator appears", 0),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_print_annotation_requires_an_actual_copy_and_agent(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the memory of the {setting}, Ilya dropped the pen, but outside the memory "
+             "Mara wrote with her right hand.", score)
+            for setting, score in (
+                ("circulation date written into the paperback novel by its fictional borrower to mark the "
+                 "page where she stopped reading", 0),
+                ("circulation date written into the paperback novel by its last borrower to mark the "
+                 "page where she stopped reading", 1),
+                ("publication date written into the imaginary paperback novel by a reader to mark the "
+                 "page where she stopped reading", 0),
+                ("publication date written into the paperback novel by a reader to mark the page where "
+                 "she stopped reading", 1),
+                ("date written into the novel by its hypothetical reader to mark the page where the "
+                 "chapter switches narrators", 0),
+                ("penciled note written into the imaginary novel by the narrator to mark the page where "
+                 "the chapter switches narrators", 0),
+                ("penciled note written into the novel by its fictional reader to mark the page where "
+                 "the chapter switches narrators", 0),
+                ("penciled note written into the paperback novel by its editor to mark the page where "
+                 "she stopped reading", 1),
+                ("ticket inserted into the imaginary novel", 0),
+                ("ticket inserted into the novel", 1),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_distinguishes_physical_page_numbers_from_editorial_changes(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the memory of the {setting}, Ilya dropped the pen, but outside the memory "
+             "Mara wrote with her right hand.", score)
+            for setting, score in (
+                ("page number written into the novel by the bookbinder to mark the page where Mara stopped reading", 1),
+                ("penciled page number written into the paperback novel by its binder to mark the page where "
+                 "Mara stopped reading", 1),
+                ("date written into the paperback novel by its binder to mark the page where Mara stopped reading", 1),
+                ("page number written into the novel by its author to mark the page where the chapter switches "
+                 "narrators", 0),
+                ("penciled passage written into the novel by the bookbinder to mark the page where "
+                 "the chapter switches narrators", 0),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_preserves_physical_artifacts_depicting_fiction(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the memory of the {setting}, Ilya dropped the pen, but outside the memory "
+             "Mara wrote with her right hand.", score)
+            for setting, score in (
+                ("fictional character trading card bought at the museum and inserted into the novel by its "
+                 "owner for safekeeping", 1),
+                ("fictional-character trading card bought at the museum and inserted into the novel by its "
+                 "owner for safekeeping", 1),
+                ("trading card depicting a fictional character bought at the museum and inserted into the novel "
+                 "by its owner for safekeeping", 1),
+                ("fictional detective souvenir postcard purchased at the gift shop and inserted into the novel "
+                 "to mark the page where Mara stopped reading", 1),
+                ("souvenir postcard depicting a fictional detective purchased at the gift shop and inserted into "
+                 "the novel to mark the page where Mara stopped reading", 1),
+                ("fictional villain souvenir bookmark bought at the museum and inserted into the novel to mark "
+                 "the page where Mara stopped reading", 1),
+                ("fictional character trading card cut from a magazine and inserted into the novel for safekeeping", 1),
+                ("fictional character trading card bought at an imaginary museum and inserted into the novel "
+                 "for safekeeping", 0),
+                ("fictional trading card invented by the novelist and inserted into the novel to mark the page "
+                 "where the chapter ends", 0),
+                ("fictional character trading card imagined by its author with a purchased postcard and inserted "
+                 "into the novel to mark the page", 0),
+                ("fictional hero trading card bought at the museum but edited into the novel to mark the "
+                 "page where a new plot begins", 0),
+            )
+        ), with_typed_controls=True)
+
+    def test_holdout_two_distinguishes_copy_annotations_from_editorial_content(self):
+        self._assert_attribute_quote_scores(tuple(
+            (f"In the memory of the {setting}, Ilya dropped the pen, but outside the memory "
+             "Mara wrote with her right hand.", score)
+            for setting, score in (
+                ("date written into the paperback novel by its last borrower to mark the page where she stopped reading", 1),
+                ("reader’s initials written into the paperback novel to mark the page where she stopped reading", 1),
+                ("librarian’s checkout date written into the novel to mark the page where Mara stopped reading", 1),
+                ("penciled initials written into the paperback novel by its editor to mark the page where she stopped reading", 1),
+                ("owner’s initials painted onto a ticket inserted into the novel by its binder to mark the "
+                 "page where Mara stopped reading", 1),
+                ("passage written into the novel by its author to mark the page where the chapter switches narrators", 0),
+                ("librarian’s passage written into the novel to mark the page where the chapter switches narrators", 0),
+                ("penciled passage written into the paperback novel by its editor to mark the page where "
+                 "the chapter switches narrators", 0),
+                ("date written into the novel by its author to mark the page where the chapter switches narrators", 0),
+                ("scene edited into the novel by its owner to mark the page where the chapter switches narrators", 0),
+            )
+        ), with_typed_controls=True)
+
     def test_holdout_two_abstains_on_physical_settings_without_typed_evidence(self):
         self._assert_attribute_quote_scores((
             ("The question was whether Ilya had finished, but in the kitchen Mara wrote with her right hand.", 0),
@@ -525,15 +1290,40 @@ class AdversarialLocalization(unittest.TestCase):
             ("(If the last runner had arrived, where?) Mara wrote with her right hand.", 0),
         ))
 
-    def _assert_attribute_quote_scores(self, cases):
+    def test_holdout_two_complete_conditional_question_can_have_a_multiword_opener(self):
+        self._assert_attribute_quote_scores((
+            ("(If Ilya had finished, how much did the repairs cost?) Mara wrote with her right hand.", 1),
+            ("(If Ilya had finished, what time did he leave?) Mara wrote with her right hand.", 1),
+            ("(If the runners had arrived, which shutters would the third runner close?) Mara wrote with her right hand.", 1),
+            ("(If the runners had arrived, whose pen did he take?) Mara wrote with her right hand.", 1),
+            ("(If Ilya had finished, how many more lessons did the apprentice need?) Mara wrote with her right hand.", 1),
+            ("(If Ilya had finished, what time was the meeting?) Mara wrote with her right hand.", 1),
+            ("(If Ilya had finished, how much was the fee?) Mara wrote with her right hand.", 1),
+            ("(If Ilya had finished, what time did he not?) Mara wrote with her right hand.", 0),
+            ("(If Ilya had finished, what time was?) Mara wrote with her right hand.", 0),
+            ("(If Ilya had finished, what time did he?) Mara wrote with her right hand.", 0),
+            ("(If Ilya had finished, how much?) Mara wrote with her right hand.", 0),
+            ("(If Ilya had finished, where?) Mara wrote with her right hand.", 0),
+            ("(If Ilya had finished, what he had already done?) Mara wrote with her right hand.", 0),
+        ))
+
+    def _assert_attribute_quote_scores(self, cases, *, with_typed_controls=False):
         plant = _mara_handedness()
         header = "book 1 chapter 2 scene 1: "
         diagnostic = "'handedness' conflicts with canonical value 'left'"
         for quote, expected in cases:
             end = 216 + len(quote.encode("utf-8"))
-            for position, ids in (
-                ("", ["scene:two"]), (header, ["scene:two"]), (header, []),
-            ):
+            locations = [
+                ("", ["scene:two"], expected), (header, ["scene:two"], expected), (header, [], expected),
+            ]
+            if with_typed_controls:
+                typed = ["canonical_fact:mara-handedness", "character:mara", "scene:two"]
+                locations.extend((
+                    (header, typed, 1),
+                    (header.replace("chapter 2", "chapter 12"), typed, 0),
+                    (header.replace("chapter 2", "chapter 12"), [], 0),
+                ))
+            for position, ids, located_expected in locations:
                 for structured in (False, True):
                     with self.subTest(quote=quote, header=position, entity_ids=ids, structured=structured):
                         observation = "'right'" if structured else f"'right': {quote}"
@@ -546,10 +1336,10 @@ class AdversarialLocalization(unittest.TestCase):
                             finding["evidence"] = {"exact_quote": quote}
                         result = _score([finding], [plant])
                         self.assertEqual(result["planted"], 1)
-                        self.assertEqual(result["localized_detected"], expected)
+                        self.assertEqual(result["localized_detected"], located_expected)
                         case, = result["contradictions"]
-                        self.assertEqual(case["detected"], bool(expected))
-                        self.assertEqual(case["matched_messages"], [message] if expected else [])
+                        self.assertEqual(case["detected"], bool(located_expected))
+                        self.assertEqual(case["matched_messages"], [message] if located_expected else [])
 
     def test_holdout_two_clause_evidence_preserves_location_and_typed_identity(self):
         plant = _mara_handedness()
@@ -578,6 +1368,8 @@ class AdversarialLocalization(unittest.TestCase):
              message.replace(quote, "In the kitchen beside Ilya, Mara wrote with her right hand."), full_ids, 1),
             ("typed identity supplies evidence for the attached physical surface",
              message.replace(quote, "On the porch beside Ilya, Mara wrote with her right hand."), full_ids, 1),
+            ("typed identity supplies evidence within an unresolved enclosing frame",
+             message.replace(quote, "In the cabin in the story, Ilya left, but outside the cabin Mara wrote with her right hand."), full_ids, 1),
             ("full IDs take precedence over fallback",
              message.replace(quote, "Mara (if she wrote at all) wrote with her right hand."), full_ids, 1),
         )

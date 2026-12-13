@@ -8,8 +8,8 @@ use crate::sqlite::source_bridge::{
 
 use spindle_core::canon::{
     KnowledgeValidationFactV1, SceneValidationInputV1, SecretValidationCandidateV1,
-    detect_knowledge_paraphrase_leak, detect_secret_generic_disclosure,
-    detect_secret_narration_leak,
+    detect_knowledge_reference, detect_secret_generic_disclosure, detect_secret_narration_leak,
+    secret_dialogue_assertion,
 };
 use spindle_core::character_mentions::{CharacterMentionRecord, CharacterMentionResolver};
 use spindle_core::models::PriceMention;
@@ -684,6 +684,13 @@ impl SqliteSpindleService {
             .repository
             .list_scenes_by_project_and_branch(&project_id, &active_branch.id)
             .await?;
+        // A target scene may need its previous in-thread clock outside the
+        // requested chapter or subject filter. Only emit for scoped scenes.
+        let chronology_scene_ids = if should_run_check(&requested_checks_set, "chronology") {
+            scenes_raw.iter().map(|scene| scene.id.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let scenes_scoped = scoped_scenes(scenes_raw, &scope);
         let scenes = self
             .narrow_scenes_by_subjects(
@@ -1166,8 +1173,8 @@ impl SqliteSpindleService {
                     .map(|clock| (clock.scene_id.clone(), clock))
                     .collect();
             let mut last_linear: BTreeMap<String, (i64, String)> = BTreeMap::new();
-            for scene in &scenes {
-                let Some(scene_clock) = clock_by_scene.get(&scene.id) else {
+            for scene_id in &chronology_scene_ids {
+                let Some(scene_clock) = clock_by_scene.get(scene_id) else {
                     continue;
                 };
                 let Some(index) = scene_clock.clock.total_index(&calendar.calendar) else {
@@ -1182,6 +1189,7 @@ impl SqliteSpindleService {
                     Some("flashback") | Some("flashforward") | Some("concurrent")
                 );
                 if !is_out_of_line
+                    && scene_ids.contains(scene_id)
                     && let Some((prev_index, prev_scene_id)) = last_linear.get(&thread)
                     && index < *prev_index
                 {
@@ -1193,7 +1201,7 @@ impl SqliteSpindleService {
                             scene_clock.clock.day_index.unwrap_or_default(),
                             thread
                         ),
-                        entity_ids: vec![prev_scene_id.clone(), scene.id.clone()],
+                        entity_ids: vec![prev_scene_id.clone(), scene_id.clone()],
                         suggested_action: Some(
                             "set temporal_mode to 'flashback'/'concurrent' or correct the scene's day_index"
                                 .to_string(),
@@ -1202,7 +1210,7 @@ impl SqliteSpindleService {
                     });
                 }
                 if !is_out_of_line {
-                    last_linear.insert(thread, (index, scene.id.clone()));
+                    last_linear.insert(thread, (index, scene_id.clone()));
                 }
             }
         }
@@ -1462,14 +1470,18 @@ impl SqliteSpindleService {
             );
         }
 
-        // ── Quantity drift: an unexplained multi-band jump ──────────────
-        // For subjects with a declared scheme, flag when a measure's band moves
-        // more than `max_band_jump` ordered tiers between consecutive stamps with
-        // no `change_reason`. No scheme / no bands → no-op (fully additive).
+        // ── Quantity drift: unexplained tier jumps and native-unit overspends ──
+        // Declared bands retain their existing transition rule. A native unit
+        // uses the character's prior numeric state without denomination conversion.
         if should_run_check(&requested_checks_set, "quantity_drift") {
             let schemes = self
                 .repository
                 .list_project_quantity_schemes(&project_id, &active_branch.id)
+                .await?;
+            // Rows arrive grouped by account and ordered by story position.
+            let states = self
+                .repository
+                .list_quantity_states_by_project_and_branch(&project_id, &active_branch.id)
                 .await?;
             if !schemes.is_empty() {
                 let scheme_by_measure: BTreeMap<String, &spindle_core::models::QuantityScheme> =
@@ -1477,13 +1489,6 @@ impl SqliteSpindleService {
                         .iter()
                         .map(|stored| (stored.scheme.measure.clone(), &stored.scheme))
                         .collect();
-                // Rows arrive grouped by (subject_table, subject_id, measure) in
-                // position order, so the previous row in the same group is the
-                // prior stamp for that subject's measure.
-                let states = self
-                    .repository
-                    .list_quantity_states_by_project_and_branch(&project_id, &active_branch.id)
-                    .await?;
                 let mut prev: Option<&crate::sqlite::records::StoredQuantityState> = None;
                 for state in &states {
                     if let Some(previous) = prev
@@ -1513,6 +1518,50 @@ impl SqliteSpindleService {
                         });
                     }
                     prev = Some(state);
+                }
+            }
+            let denominated_measures: BTreeSet<&str> = schemes
+                .iter()
+                .filter(|scheme| !scheme.scheme.denominations.is_empty())
+                .map(|scheme| scheme.scheme.measure.as_str())
+                .collect();
+            let denominations: BTreeSet<String> = schemes
+                .iter()
+                .flat_map(|scheme| &scheme.scheme.denominations)
+                .map(|denomination| denomination.name.to_ascii_lowercase())
+                .collect();
+            let accounts: Vec<_> = states
+                .iter()
+                .filter(|state| {
+                    state.subject_table == "character"
+                        && !denominated_measures.contains(state.measure.as_str())
+                })
+                .collect();
+            if accounts
+                .iter()
+                .any(|state| state.state.amount.is_some() && state.state.unit.is_some())
+            {
+                let characters = self
+                    .repository
+                    .list_characters_by_project_and_branch(&project_id, &active_branch.id)
+                    .await?;
+                let records: Vec<_> = characters
+                    .into_iter()
+                    .map(|character| CharacterMentionRecord {
+                        id: character.id,
+                        name: character.name,
+                        aliases: character.aliases,
+                    })
+                    .collect();
+                let resolver = CharacterMentionResolver::new(&records);
+                for scene in &scenes {
+                    audit_native_unit_spend(
+                        scene,
+                        &accounts,
+                        &denominations,
+                        &resolver,
+                        &mut issues,
+                    );
                 }
             }
         }
@@ -1820,61 +1869,39 @@ impl SqliteSpindleService {
                         ) {
                             continue;
                         }
-                        let exact_hit = contains_case_insensitive_phrase(
-                            &scene.full_text,
-                            &fact.normalized_fact,
-                        );
-                        let paraphrase = if exact_hit {
-                            None
-                        } else {
-                            let scene_input = SceneValidationInputV1 {
-                                scene_id: &scene.id,
-                                book_number: scene.book_number,
-                                chapter_number: scene.chapter_number,
-                                scene_order: scene.scene_order,
-                                text: &scene.full_text,
-                            };
-                            let core_fact = KnowledgeValidationFactV1 {
-                                fact_id: fact.id.clone(),
-                                character_id: fact.character_id.clone(),
-                                character_names: vec![character.name.clone()],
-                                character_aliases: mention_resolver
-                                    .aliases_for(&character.id)
-                                    .to_vec(),
-                                first_person_subject: scene_pov.as_deref()
-                                    == Some(character.id.as_str()),
-                                fact: fact.fact.clone(),
-                                learned_book_number: learned_at.book_number,
-                                learned_chapter_number: learned_at.chapter_number,
-                                learned_scene_order: learned_at.scene_order,
-                            };
-                            detect_knowledge_paraphrase_leak(&scene_input, &core_fact)
+                        let scene_input = SceneValidationInputV1 {
+                            scene_id: &scene.id,
+                            book_number: scene.book_number,
+                            chapter_number: scene.chapter_number,
+                            scene_order: scene.scene_order,
+                            text: &scene.full_text,
                         };
-                        if !exact_hit && paraphrase.is_none() {
+                        let core_fact = KnowledgeValidationFactV1 {
+                            fact_id: fact.id.clone(),
+                            character_id: fact.character_id.clone(),
+                            character_names: vec![character.name.clone()],
+                            character_aliases: mention_resolver.aliases_for(&character.id).to_vec(),
+                            first_person_subject: scene_pov.as_deref()
+                                == Some(character.id.as_str()),
+                            fact: fact.fact.clone(),
+                            learned_book_number: learned_at.book_number,
+                            learned_chapter_number: learned_at.chapter_number,
+                            learned_scene_order: learned_at.scene_order,
+                        };
+
+                        let Some(finding) = detect_knowledge_reference(
+                            &scene_input,
+                            &core_fact,
+                            &fact.normalized_fact,
+                            &mention_resolver,
+                        ) else {
                             continue;
-                        }
-                        if let Some(finding) = paraphrase {
-                            issues.push(ConsistencyIssue {
-                                severity: finding.severity.as_str().to_string(),
-                                check_type: finding.check_type,
-                                message: finding.message,
-                                entity_ids: finding.entity_ids,
-                                suggested_action: Some(
-                                    "move the reveal, or record the character learning this earlier"
-                                        .to_string(),
-                                ),
-                                evidence: None,
-                            });
-                            continue;
-                        }
+                        };
                         issues.push(ConsistencyIssue {
-                            severity: "warning".to_string(),
-                            check_type: "knowledge_timing".to_string(),
-                            message: format!(
-                                "scene has '{}' reference knowledge they do not learn until book {} chapter {}",
-                                character.name, learned_at.book_number, learned_at.chapter_number
-                            ),
-                            entity_ids: vec![scene.id.clone(), fact.character_id.clone()],
+                            severity: finding.severity.as_str().to_string(),
+                            check_type: finding.check_type,
+                            message: finding.message,
+                            entity_ids: finding.entity_ids,
                             suggested_action: Some(
                                 "move the reveal, or record the character learning this earlier"
                                     .to_string(),
@@ -3105,27 +3132,17 @@ impl SqliteSpindleService {
                         leakers.sort_by(|a, b| a.id.cmp(&b.id));
 
                         for character in leakers {
-                            let dialogue_leak =
-                                spindle_core::voice::attributed_dialogue_ranges_for_aliases(
-                                    &scene.full_text,
-                                    mention_resolver.aliases_for(&character.id),
-                                )
-                                .into_iter()
-                                .filter(|range| {
-                                    range.end > range.start && range.end <= scene.full_text.len()
-                                })
-                                .any(|range| {
-                                    crate::sqlite::validators::contains_case_insensitive_word(
-                                        &scene.full_text[range.start..range.end],
-                                        &value,
-                                    )
-                                });
+                            let dialogue_leak = secret_dialogue_assertion(
+                                &scene.full_text,
+                                mention_resolver.aliases_for(&character.id),
+                                &value,
+                            );
                             let suggested_action = |medium: &str| {
                                 format!(
                                     "record the reveal (record_knowledge with secret_of_fact_id) if intended, or revise the {medium}"
                                 )
                             };
-                            if dialogue_leak {
+                            if dialogue_leak.is_some() {
                                 issues.push(ConsistencyIssue {
                                     severity: "warning".to_string(),
                                     check_type: "secret_leak".to_string(),
@@ -3747,6 +3764,130 @@ fn record_deep_stage(
 ) {
     if let Some(tracker) = tracker {
         tracker.stage_complete(stage, issues, audit_coverage);
+    }
+}
+
+/// An explicitly named spender and one native-unit account can establish
+/// that a payment exceeds a ratified balance. Other buyers, denominations,
+/// unresolved pronouns and possible intra-scene changes need review.
+fn audit_native_unit_spend(
+    scene: &crate::sqlite::records::Scene,
+    accounts: &[&crate::sqlite::records::StoredQuantityState],
+    denominations: &std::collections::BTreeSet<String>,
+    resolver: &CharacterMentionResolver,
+    issues: &mut Vec<spindle_core::models::ConsistencyIssue>,
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let position = (scene.book_number, scene.chapter_number, scene.scene_order);
+    let opening: BTreeMap<_, _> = accounts
+        .iter()
+        .copied()
+        .filter(|state| (state.book_number, state.chapter_number, state.scene_order) < position)
+        .map(|state| ((state.subject_id.as_str(), state.measure.as_str()), state))
+        .collect();
+    let units: Vec<_> = opening
+        .values()
+        .filter_map(|state| state.state.unit.as_ref())
+        .map(|unit| unit.to_ascii_lowercase())
+        .filter(|unit| !denominations.contains(unit))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mentions = spindle_core::models::extract_price_mentions(&scene.full_text, &units);
+    let mut occurrences = BTreeMap::new();
+    for mention in &mentions {
+        *occurrences.entry(mention.unit.as_str()).or_insert(0) += 1;
+    }
+    for mention in &mentions {
+        if !mention.amount.is_finite() || occurrences[mention.unit.as_str()] != 1 {
+            continue;
+        }
+        let (start, end) = price_sentence_bounds(&scene.full_text, mention.start, mention.end);
+        let sentence = &scene.full_text[start..end];
+        let suffix = &scene.full_text[mention.end..end];
+        let (object, supplement) = suffix.split_once(',').unwrap_or((suffix, ""));
+        let supplement = supplement.trim().to_ascii_lowercase();
+        if scene.full_text[end..].starts_with('?')
+            || sentence_has_dialogue(sentence)
+            || contains_any_marker(object, &["if", "unless"])
+            || [
+                "if ",
+                "unless ",
+                "only if ",
+                "only unless ",
+                "but only if ",
+                "but only unless ",
+            ]
+            .iter()
+            .any(|marker| supplement.starts_with(marker))
+        {
+            continue;
+        }
+        let Some((verb_start, verb_end)) =
+            spending_verb_for_mention(sentence, mention.start - start)
+        else {
+            continue;
+        };
+        if matches!(
+            &sentence[verb_start..verb_end].to_ascii_lowercase()[..],
+            "cost" | "costs"
+        ) {
+            continue;
+        }
+        let speaker = sentence[..verb_start].trim();
+        let Some(subject_id) = resolver.single_mentioned_character(speaker) else {
+            continue;
+        };
+        if !resolver
+            .aliases_for(&subject_id)
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(speaker))
+        {
+            continue;
+        }
+        let mut matching = opening.values().filter(|state| {
+            state.subject_id == subject_id
+                && state
+                    .state
+                    .unit
+                    .as_ref()
+                    .is_some_and(|unit| unit.eq_ignore_ascii_case(&mention.unit))
+        });
+        let Some(state) = matching.next() else {
+            continue;
+        };
+        let Some(amount) = state.state.amount else {
+            continue;
+        };
+        if matching.next().is_some() || !amount.is_finite() || mention.amount <= amount {
+            continue;
+        }
+        issues.push(spindle_core::models::ConsistencyIssue {
+            severity: "warning".to_string(),
+            check_type: "quantity_drift".to_string(),
+            message: format!(
+                "book {} chapter {} scene {}: {} spends {} {}, above their tracked {} of {} {}",
+                scene.book_number,
+                scene.chapter_number,
+                scene.scene_order,
+                speaker,
+                mention.amount,
+                mention.unit,
+                state.measure,
+                amount,
+                mention.unit,
+            ),
+            entity_ids: vec![scene.id.clone(), subject_id, state.id.clone()],
+            suggested_action: Some("record the replenishment or correct the payment".to_string()),
+            evidence: Some(spindle_core::semantic_continuity::SemanticEvidenceSpanV1 {
+                scene_id: scene.id.clone(),
+                scene_sha256: spindle_core::semantic_continuity::scene_sha256(&scene.full_text),
+                start_byte: start,
+                end_byte: mention.end,
+                exact_quote: scene.full_text[start..mention.end].to_string(),
+            }),
+        });
     }
 }
 

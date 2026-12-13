@@ -3052,6 +3052,12 @@ def _run(args: argparse.Namespace) -> int:
             accepted_artifacts_dir=accepted_dir,
         )
     report["scorer_version"] = scorer.get()
+    if (scorer.get() == CURRENT and not args.deep and agent_config is None
+            and accepted_dir is None and args.command != "verify-accepted-prose"):
+        from compare_continuity import comparison_evidence
+
+        corpus = "baseline" if args.command in (None, "run") else args.command
+        report["comparison_evidence"] = comparison_evidence(report, corpus, binary)
     rendered = json.dumps(report, indent=2) + "\n"
     if args.output:
         out_path = Path(args.output)

@@ -3,6 +3,7 @@
 
 use super::{StyleIntent, is_negated_before, is_qualified_tonal_humor};
 use regex::Regex;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -56,22 +57,23 @@ const REQUEST_LEAD: &str = concat!(
     r"please|(?:can|could|will|would) you(?: please)?|",
     r"(?:i|we)(?:(?:'d| would) (?:like|love|prefer) to| (?:should|must|need to))|let's",
 );
+const SEQUENCE_LEAD: &str = r"(?:then[ \t]+)?";
 static EXPLICIT_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"^(?:(?:{REQUEST_LEAD})\b|(?:i|we) (?:(?:do not|never) )?(?:want|prefer|need)\b)"
+        r"^{SEQUENCE_LEAD}(?:(?:{REQUEST_LEAD})\b|(?:i|we) (?:(?:do not|never) )?(?:want|prefer|need)\b)"
     ))
     .unwrap()
 });
 static REQUEST_START: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"^(?:(?:and|or) )?(?:(?:{REQUEST_LEAD}) )?(?:(?:do not|never) )?(?:{})\b",
+        r"^(?:(?:and|or) )?{SEQUENCE_LEAD}(?:(?:{REQUEST_LEAD}) )?(?:(?:do not|never) )?(?:{})\b",
         *ACTION_VERBS
     ))
     .unwrap()
 });
 static NEGATIVE_LIST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"^(?:no|avoid|without|never|do not|don't|zero|{REMOVAL_VERBS})\b"
+        r"^{SEQUENCE_LEAD}(?:(?:{REQUEST_LEAD}) not|(?:(?:{REQUEST_LEAD}) )?(?:no|avoid|without|never|do not|don't|zero|{REMOVAL_VERBS}))\b"
     ))
     .unwrap()
 });
@@ -326,6 +328,9 @@ fn negative_at(text: &str, start: usize, suffix: &str) -> bool {
         || REJECTION.is_match(suffix)
         || REJECTED_LIST.is_match(suffix)
         || DENIED_ACTION.is_match(suffix)
+        || coordinated_subject_modal(text).is_some_and(|modal| {
+            start < modal.end && text[modal.end..].split_whitespace().next() == Some("not")
+        })
 }
 
 // A relative clause immediately after the beat can use placement verbs in
@@ -524,7 +529,7 @@ fn after_prior_work_context<'a>(item: &'a str, work: regex::Match<'_>) -> Option
     });
     static LOCATION_HEAD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"\b(?:drafts?|revisions?|rewrites?|versions?|edits?|cuts?|parts?|chapters?|",
+            r"\b(?:drafts?|revisions?|rewrites?|versions?|editions?|edits?|cuts?|parts?|chapters?|",
             r"episodes?|sections?|scenes?|acts?|prologues?|epilogues?|openings?|endings?)\s+",
             r"(?:(?:\d+|[ivxlcdm]+)\s+)?",
         ))
@@ -542,7 +547,11 @@ fn after_prior_work_context<'a>(item: &'a str, work: regex::Match<'_>) -> Option
         // supply a reason for the assertion.
         LOCATION_HEAD
             .find_iter(before_person)
-            .find(|head| has_main_predicate(&before_person[head.end()..]))
+            .find(|head| {
+                let direction = &before_person[head.end()..];
+                !has_subordinate_predicate(&before_person[..head.end()])
+                    && (REQUEST_START.is_match(direction) || has_main_predicate(direction))
+            })
             .map(|head| &possessive[head.end()..])
             .or_else(|| has_main_predicate(before_person).then_some(possessive))
             .or_else(|| person.map(|start| possessive[start.start()..].trim_start()))
@@ -627,7 +636,7 @@ fn has_subordinate_predicate(prefix: &str) -> bool {
         AUXILIARY.is_match(tail)
             || (matches!(
                 marker.as_str(),
-                "where" | "when" | "whenever" | "while" | "if" | "unless" | "because"
+                "where" | "when" | "whenever" | "while" | "until" | "if" | "unless" | "because"
             ) && INFLECTED_PREDICATE.is_match(tail))
             || SUBJECT_AND_VERB.captures(tail).is_some_and(|parts| {
                 !matches!(
@@ -662,6 +671,15 @@ fn coordinated_actions(item: &str) -> impl Iterator<Item = (usize, usize)> {
         start = parts.get(1).unwrap().start();
         Some((end, start))
     })
+}
+
+fn after_negative_auxiliary(text: &str) -> Option<&str> {
+    static NEGATIVE_AUXILIARY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"^{SEQUENCE_LEAD}(?:(?:{REQUEST_LEAD}) )?do not ")).unwrap()
+    });
+    NEGATIVE_AUXILIARY
+        .find(text)
+        .map(|head| &text[head.end()..])
 }
 
 fn observe_prohibited_actions(intent: &mut ClauseIntent, item: &str, ending_field: bool) {
@@ -720,6 +738,613 @@ fn has_main_predicate(text: &str) -> bool {
         .is_some_and(|modal| !has_subordinate_predicate(&tail[..modal.end()]))
 }
 
+struct CoordinatedModal {
+    end: usize,
+    starts_direction: bool,
+}
+
+// An explicit modal can govern all of the nouns in a subject. Separately
+// track whether the subject marks a boundary after an earlier object list.
+fn coordinated_subject_modal(text: &str) -> Option<CoordinatedModal> {
+    static FOLLOWING_SUBJECT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(and|or)[ \t]+").unwrap());
+    static MODAL_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[\w'-]+(?:[ \t]+[\w'-]+)*?[ \t]+(?:should|must|shall)\b").unwrap()
+    });
+
+    let marker = text.split_whitespace().next()?;
+    let coordinator = match marker {
+        "either" => "or",
+        "both" | "a" | "an" | "the" => "and",
+        _ => return None,
+    };
+    let correlative = matches!(marker, "either" | "both");
+    let mut starts_direction = true;
+    let mut links = FOLLOWING_SUBJECT.captures_iter(text).peekable();
+    let head_end = links.peek()?.get(0).unwrap().start();
+    if has_subordinate_predicate(&text[..head_end]) {
+        return None;
+    }
+    while let Some(parts) = links.next() {
+        if &parts[1] != coordinator {
+            return None;
+        }
+        let link = parts.get(0).unwrap();
+        let end = links
+            .peek()
+            .map_or(text.len(), |next| next.get(0).unwrap().start());
+        let subject = text[link.end()..end].trim_end();
+        // Adjacent definite nouns can form a subject in their own
+        // sentence. After an object list, a fresh definite noun could
+        // instead be the entire new subject unless explicitly paired.
+        starts_direction &= correlative || !subject.starts_with("the ");
+        if REQUEST_START.is_match(subject) || EXPLICIT_REQUEST.is_match(subject) {
+            return None;
+        }
+        if let Some(predicate) = MODAL_SUBJECT.find(subject) {
+            return (!has_subordinate_predicate(predicate.as_str())).then_some(CoordinatedModal {
+                end: link.end() + predicate.end(),
+                starts_direction,
+            });
+        }
+        if has_main_predicate(subject) || has_subordinate_predicate(subject) {
+            return None;
+        }
+    }
+    None
+}
+
+// Quoted speech can contain its own sentences, commas, and coordinated
+// requests. Mask it before the parser considers any of those boundaries.
+fn omit_avoided_scene_speech(text: &str) -> String {
+    static QUOTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)(?:^|[^\w])(?P<speech>"[^"\n]*"|'(?:[^'\n]|'\w)*')"#).unwrap()
+    });
+    static HOST_VERB: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^where\s+(?:[\w'-]+\s+){2,}\p{L}+(?:s|ed)\s*$").unwrap());
+    static CONTINUING_AUXILIARY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:am|is|are|was|were|will|would|shall|should|can|could|may|might|must|do|does|did|has|have|had)\b").unwrap()
+    });
+    let mut output = String::with_capacity(text.len());
+    let mut start = 0;
+    for quote in QUOTE.captures_iter(text) {
+        let speech = quote.name("speech").unwrap();
+        output.push_str(&text[start..speech.start()]);
+        let host = CLAUSE.split(&output).last().unwrap_or_default();
+        if let Some(description) = EMBEDDED_WHERE.captures(host).and_then(|parts| parts.get(1)) {
+            let tail = text[speech.end()..].trim_start();
+            let next = CLAUSE.split(tail).next().unwrap_or_default();
+            let body = &speech.as_str()[..speech.len() - 1];
+            // A quote used as the subject of "where" still needs its
+            // predicate. A quote inside an existing predicate can close
+            // the sentence before a new, independently stated subject.
+            if body.ends_with(['.', '!', '?'])
+                && !tail.starts_with("and ")
+                && !tail.starts_with("or ")
+                && (REQUEST_START.is_match(next)
+                    || EXPLICIT_REQUEST.is_match(next)
+                    || ((has_subordinate_predicate(description.as_str())
+                        || HOST_VERB.is_match(description.as_str()))
+                        && !CONTINUING_AUXILIARY.is_match(next)
+                        && has_main_predicate(next)))
+            {
+                output.push('.');
+            } else {
+                output.push(' ');
+            }
+        } else {
+            output.push_str(speech.as_str());
+        }
+        start = speech.end();
+    }
+    output.push_str(&text[start..]);
+    output
+}
+
+const PROP_LOCATIVE: &str = concat!(
+    r"inside|into|beneath|under|behind|onto|above|below|over|past|near|beside|",
+    r"across|through|around|against|towards?|(?:next|close)\s+to",
+);
+
+fn keep_interrupted_scene_placement(text: &str) -> Cow<'_, str> {
+    static INTERRUPTED_LOCATIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"\b(?:{locative})[ \t]*—[ \t]*",
+                r"(?:(?:\p{{L}}+ly|just|right)[ \t]+)*(?:{locative})[ \t]*—[ \t]*",
+                r"(?:a|an|the|this|that|my|our|their)\b",
+            ),
+            locative = PROP_LOCATIVE,
+        ))
+        .unwrap()
+    });
+    INTERRUPTED_LOCATIVE.replace_all(text, |parts: &regex::Captures<'_>| {
+        let interruption = parts.get(0).unwrap();
+        let host = CLAUSE
+            .split(&text[..interruption.start()])
+            .last()
+            .unwrap_or_default();
+        let item = host.rsplit(',').next().unwrap_or_default();
+        if EMBEDDED_WHERE.is_match(item) && !interruption.as_str().contains(['\r', '\n']) {
+            interruption.as_str().replace('—', " ")
+        } else {
+            interruption.as_str().to_owned()
+        }
+    })
+}
+
+const WORK_NOUN: &str = r"books?|novels?|manuscripts?|stories|story|series|chapters?|endings?";
+const TEMPORAL_CONNECTOR: &str = r"before|after|until|when|whenever|while";
+const EDITORIAL_VERBS: &str = r"draft|edit|plan|revise|rewrite|review|write";
+const NARRATIVE_CHANGE: &str = r"shifts?|switches?|moves?|changes?";
+const NARRATIVE_TECHNIQUE: &str = concat!(
+    r"(?:first|second|third)[ -]person|points? of view|perspectives?|viewpoints?|pov|",
+    r"(?:past|present|future) tense",
+);
+
+fn has_narrative_timing(timing: &str, scene: &str) -> bool {
+    const OPENING_WORK: &str = r"novels?|manuscripts?|series";
+    const WORK_DETERMINERS: &str = r"(?:(?:a|an|the|each|every|this|that|our|my|next|last|first|second|third|final|\d+(?:st|nd|rd|th)?)\s+)*";
+    const PROP_PREPOSITION: &str =
+        r"of|for|from|in|on|at|to|by|with|inside|into|beneath|under|behind|onto";
+    static WORK_TIMING: LazyLock<Regex> = LazyLock::new(|| {
+        let boundary = format!(r"\s*(?:$|(?:and|or)\s+(?:{TEMPORAL_CONNECTOR})\b)");
+        let narration = format!(r"(?:[\w'-]+'s\s+)?(?:{NARRATIVE_TECHNIQUE})");
+        Regex::new(&format!(
+            concat!(
+                r"^(?:(?:i|we)\s+(?:{editing})\s+{determiners}(?:{work})\b|",
+                r"{determiners}(?:{work})(?:",
+                r"'s\s+{determiners}(?:scenes?|openings?|endings?)\b|",
+                r"\s+(?:begins?|ends?|starts?|concludes?)\b{boundary}|",
+                r"\s+(?:{change})\s+(?:from\s+{determiners}{narration}\s+)?",
+                r"(?:to|into)\s+{determiners}{narration}\b|",
+                r"\s+(?:(?:still|now)\s+)?uses?\s+{determiners}{narration}\b|",
+                r"\s+reaches?\s+its\s+(?:opening|midpoint|climax|ending)\b)|",
+                r"(?P<opening_determiners>{determiners})(?P<opening_work>{opening_work})\s+opens?\b",
+                r"(?:{boundary}|\s+(?P<complement>(?:with|on)\s+.*))|",
+                r"{determiners}chapters?\s+(?:opens?|closes?|begins?|ends?|starts?)\b)",
+            ),
+            determiners = WORK_DETERMINERS,
+            work = WORK_NOUN,
+            opening_work = OPENING_WORK,
+            editing = EDITORIAL_VERBS,
+            change = NARRATIVE_CHANGE,
+            narration = narration,
+            boundary = boundary,
+        ))
+        .unwrap()
+    });
+    // A work opened inside a scene can be a prop. Look for a reference
+    // to the same noun in a physical role or for a complement describing
+    // the object itself opening.
+    static PROP_PLACEMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\b(?:inside|into|beneath|under|behind|onto|",
+            r"put(?:s|ting)?|set(?:s|ting)?|plac(?:e|es|ed|ing)|",
+            r"lay(?:s|ing)?|laid|held|hold(?:s|ing)?|carr(?:y|ies|ied|ying))\s+",
+            r"(?:a|an|the|this|that|my|our|their)\s+",
+        ))
+        .unwrap()
+    });
+    static PROP_DEPENDENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"\s+(?:{PROP_PREPOSITION})\s+")).unwrap());
+    static PROP_OBJECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"^(?:[\p{{L}}'-]+\s+){{0,4}}({OPENING_WORK})\b")).unwrap()
+    });
+    static COPY_HEAD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[\p{L}'-]+\s+){0,4}cop(?:y|ies)$").unwrap());
+    static COPY_COMPLEMENT_BOUNDARY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"\s+(?:(?:[\p{{L}}]+ly|right)\s+)*(?:{particle}\s+)*",
+                r"(?:{preposition}|{locative}|and|or|that|which|{temporal})(?:\s|$)",
+                r"|\s+{particle}(?:\s+{particle})*\s*$",
+            ),
+            particle = "(?:back|down|up|out|off|aside|away)",
+            preposition = PROP_PREPOSITION,
+            locative = PROP_LOCATIVE,
+            temporal = TEMPORAL_CONNECTOR,
+        ))
+        .unwrap()
+    });
+    static OPENING_MECHANICS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:with|on)\s+(?:[\p{L}'-]+\s+){0,5}(?:its|of)\s+",
+            r"(?:(?:the|its)\s+)?(?:covers?|binding|spine|pages?)\b",
+        ))
+        .unwrap()
+    });
+
+    let Some(event) = WORK_TIMING.captures(timing) else {
+        return false;
+    };
+    let Some(work) = event.name("opening_work") else {
+        return true;
+    };
+    let refers_to_scene_prop = matches!(&event["opening_determiners"], "the " | "this " | "that ")
+        && PROP_PLACEMENT.find_iter(scene).any(|placement| {
+            let object = &scene[placement.end()..];
+            let dependent = PROP_DEPENDENT.find(object);
+            let head = dependent.map_or(object, |dependent| &object[..dependent.start()]);
+            // When the object is a copy, its direct complement names the
+            // copied item. A work inside that phrase must be its head, as
+            // in "copy of the novel" versus "copy of the novel outline".
+            let (head, copied) = if COPY_HEAD.is_match(head)
+                && let Some(of) = dependent.filter(|part| part.as_str().trim() == "of")
+            {
+                let copied = &object[of.end()..];
+                // Find the boundary before taking the object's head, so a
+                // multiword locative stays intact ("next to the window")
+                // and a compound modifier ("near-final") stays with its noun.
+                let head = COPY_COMPLEMENT_BOUNDARY
+                    .find(copied)
+                    .map_or(copied, |boundary| &copied[..boundary.start()]);
+                (head, true)
+            } else {
+                (head, false)
+            };
+            PROP_OBJECT.captures(head).is_some_and(|prop| {
+                let noun = prop.get(1).unwrap();
+                let suffix = &head[noun.end()..];
+                noun.as_str() == work.as_str()
+                    && !suffix.starts_with(['\'', '-'])
+                    && (!copied || suffix.trim().is_empty())
+            })
+        });
+    !refers_to_scene_prop
+        && !event
+            .name("complement")
+            .is_some_and(|complement| OPENING_MECHANICS.is_match(complement.as_str()))
+}
+
+const PUBLISHING_ROLE: &str = r"(?:the|a|our|their|its)\s+(?:[\p{L}-]+\s+){0,2}?publishers?";
+static AUDIENCE_ROLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:they|(?:(?:a|the)\s+)?reader|(?:(?:the|these|those|our)\s+)?readers)$")
+        .unwrap()
+});
+static AUDIENCE_ROUTINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:on\s+(?:the|their)\s+way\s+to\s+work|",
+        r"(?:on|during)\s+(?:the|their)\s+(?:\p{L}+\s+){0,2}commutes?)\b",
+    ))
+    .unwrap()
+});
+
+fn has_scene_audio_playback(clause: &str, audience_follows_work: bool) -> bool {
+    static PLAYBACK_SOURCE: LazyLock<Regex> = LazyLock::new(|| {
+        let edition =
+            r"(?:in|for)\s+(?:(?:an|the|this|that|our|their)\s+)?audio(?:book)?\s+editions?\b";
+        Regex::new(&format!(
+            concat!(
+                r"\b(?:(?P<edition_before>{edition})\s+)?",
+                r"(?:from|through|over|on|in)\s+(?:[\p{{L}}'-]+\s+){{0,4}}",
+                r"(?:(?:head|ear)phones?|earbuds?|(?:loud)?speakers?|recordings?)\b",
+                r"(?:\s+(?P<edition_after>{edition}))?",
+            ),
+            edition = edition,
+        ))
+        .unwrap()
+    });
+    static PLAYBACK_OWNER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"^(?:of\s+(?:(?:a|an|the|this|that|our|their)\s+)?",
+                r"(?:[\p{{L}}'-]+\s+){{0,3}}?(?:{work}|recordings?|audiobooks?)\s+)?",
+                r"(?:(?:that|which)\s+)?(?:",
+                r"(?P<subject>(?:[\p{{L}}'-]+\s+){{1,4}}?)(?:(?:am|is|are|was|were)\s+)?",
+                r"(?:play(?:s|ed|ing)?|stream(?:s|ed|ing)?|broadcast(?:s|ing)?)\b|",
+                r"(?:(?:is|was|being)\s+)*(?:played|streamed|broadcast)\s+by\b)",
+            ),
+            work = WORK_NOUN,
+        ))
+        .unwrap()
+    });
+
+    static PUBLISHER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"^{PUBLISHING_ROLE}$")).unwrap());
+    static DISTRIBUTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^to\s+(?:(?:its|their)\s+)?(?:\p{L}+\s+){0,2}subscribers?\b").unwrap()
+    });
+
+    PLAYBACK_SOURCE.captures_iter(clause).any(|parts| {
+        let tail = clause[parts.get(0).unwrap().end()..].trim_start();
+        if parts.name("edition_before").is_none() && parts.name("edition_after").is_none() {
+            return !(audience_follows_work && AUDIENCE_ROUTINE.is_match(tail));
+        }
+        PLAYBACK_OWNER.captures(tail).is_some_and(|owner| {
+            let Some(subject) = owner.name("subject") else {
+                return true;
+            };
+            let subject = subject.as_str().trim_end();
+            if subject.split_whitespace().any(|word| {
+                matches!(
+                    word,
+                    "and" | "or" | "while" | "when" | "until" | "if" | "so" | "to"
+                )
+            }) {
+                return false;
+            }
+            // An attached playback actor can still describe how the edition
+            // reaches its readers or how they listen to it.
+            let activity = tail[owner.get(0).unwrap().end()..].trim_start();
+            !(PUBLISHER.is_match(subject) && DISTRIBUTION.is_match(activity)
+                || AUDIENCE_ROLE.is_match(subject) && AUDIENCE_ROUTINE.is_match(activity))
+        })
+    })
+}
+
+fn has_editorial_audience_timing(event: &str) -> bool {
+    const NARRATION_SUBJECT: &str = r"narration|(?P<narrator>narrators?)|narrative voice";
+    const DETERMINER: &str = r"(?:(?:a|an|the|both|our|my|your|their|this|that)\s+)*";
+    static READER_SUBJECT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:they|(?:(?:the|these|those)\s+)?readers)\s+").unwrap());
+    static AUDIENCE_NARRATION: LazyLock<Regex> = LazyLock::new(|| {
+        let adverbs = r"(?:(?:\p{L}+ly|already|even|just|never|not|now|still)\s+)*";
+        let auxiliaries = format!(
+            r"(?:(?:am|is|are|was|were|be|been|being|has|have|had|do|does|did|can|could|will|would|may|might|must|shall|should)\s+{adverbs})*",
+        );
+        let verb_lead =
+            format!(r"{adverbs}{auxiliaries}(?:\p{{L}}+\s+to\s+{adverbs}{auxiliaries})*?");
+        let adjustment = format!(
+            concat!(
+                r"(?:(?:adjust|adapt)(?:s|ed|ing)?|",
+                r"(?:(?:get(?:s|ting)?|got(?:ten)?|becom(?:e|es|ing)|became|grow(?:s|ing|n)?|grew)\s+{adverbs})?",
+                r"(?:used|accustomed))\s+to\s+",
+            ),
+            adverbs = adverbs,
+        );
+        let predicate = r"\p{L}+\s+(?:(?:to|with|from|into)\s+)?";
+        let determiner = r"(?:(?:the|a|an|this|that|my|our|your|their)\s+)?";
+        let owner = format!(r"{determiner}(?:{WORK_NOUN})'s\s+");
+        Regex::new(&format!(
+            concat!(
+                r"^{verb_lead}",
+                r"(?:{adjustment}(?:{owner}|{determiner})|{predicate}{owner})",
+                r"(?P<modifiers>(?:[\p{{L}}-]+\s+){{0,5}}?)",
+                r"(?:(?:{change})\s+(?:in|of)\s+{determiner})?(?:{narration}|{technique})\b",
+            ),
+            verb_lead = verb_lead,
+            adjustment = adjustment,
+            predicate = predicate,
+            owner = owner,
+            determiner = determiner,
+            change = NARRATIVE_CHANGE,
+            narration = NARRATION_SUBJECT,
+            technique = NARRATIVE_TECHNIQUE,
+        ))
+        .unwrap()
+    });
+    static BENEFICIARY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"\bso\s+(?:that\s+)?(?P<subject>",
+            r"(?:(?:a|an|the|these|those|our|their|his|her)\s+(?:[\p{L}'-]+\s+){0,3}?)?[\p{L}'-]+)\s+",
+            r"(?:can|could|will|would|may|might)\s+",
+        ))
+        .unwrap()
+    });
+    static EDITORIAL_PURPOSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"^(?:(?:{editing})\s+{determiner}(?:{work})|(?:{action})\s+{determiner}(?:{technique}))(?:\s|$)",
+            editing = EDITORIAL_VERBS,
+            action = *ACTION_VERBS,
+            determiner = DETERMINER,
+            work = WORK_NOUN,
+            technique = NARRATIVE_TECHNIQUE,
+        ))
+        .unwrap()
+    });
+
+    static EDITOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:an?|the|our)\s+(?:[\p{L}-]+\s+){0,2}editors?$").unwrap());
+    static SUBMISSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"\b(?:before|for)\s+(?:submission|",
+                r"(?:i|we|you|they)\s+(?:send|submit|deliver)\s+(?:it|{determiner}(?:{work})))",
+                r"\s+to\s+{publisher}\b",
+            ),
+            determiner = DETERMINER,
+            work = WORK_NOUN,
+            publisher = PUBLISHING_ROLE,
+        ))
+        .unwrap()
+    });
+    static READING_PURPOSE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"^(?:follow|read|hear|listen\s+to)\s+{determiner}",
+                r"(?:(?:{change})\s+(?:in|of)\s+{determiner})?",
+                r"(?:(?:earlier|later|first|last|next|opening|closing|final)\s+)?",
+                r"(?:{technique}|{work})\b",
+            ),
+            determiner = DETERMINER,
+            change = NARRATIVE_CHANGE,
+            technique = NARRATIVE_TECHNIQUE,
+            work = WORK_NOUN,
+        ))
+        .unwrap()
+    });
+    static LIVE_EVENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^\s+(?P<activity>(?:[\p{L}'-]+\s+){0,5}?)(?:at|during)\s+",
+            r"(?:[\p{L}'-]+\s+){0,4}?",
+            r"(?:live\s+(?:readings?|performances?)|reading\s+(?:groups?|circles?)|recitals?)\b",
+        ))
+        .unwrap()
+    });
+
+    let Some(subject) = READER_SUBJECT.find(event) else {
+        return false;
+    };
+    let response = &event[subject.end()..];
+    let mut beneficiaries = BENEFICIARY.captures_iter(response).peekable();
+    let response_end = beneficiaries
+        .peek()
+        .map_or(response.len(), |parts| parts.get(0).unwrap().start());
+    let reaction = &response[..response_end];
+    // Narration must be the reader's response target. A work mentioned in
+    // a separate conversation or purpose cannot supply that target.
+    let Some(narration) = AUDIENCE_NARRATION.captures(reaction) else {
+        return false;
+    };
+    // A dependent phrase cannot turn an object into a narration term.
+    if narration["modifiers"].split_whitespace().any(|word| {
+        matches!(
+            word,
+            "a" | "an"
+                | "the"
+                | "about"
+                | "at"
+                | "by"
+                | "for"
+                | "from"
+                | "in"
+                | "of"
+                | "on"
+                | "to"
+                | "with"
+                | "and"
+                | "or"
+                | "that"
+                | "which"
+                | "who"
+        )
+    }) {
+        return false;
+    }
+    let narration_tail = &reaction[narration.get(0).unwrap().end()..];
+    // A person performing at a live event is a participant in the scene.
+    let live_participant = narration.name("narrator").is_some()
+        && LIVE_EVENT
+            .captures(narration_tail)
+            .is_some_and(|event| !has_subordinate_predicate(&event["activity"]));
+    if live_participant || has_scene_audio_playback(narration_tail, false) {
+        return false;
+    }
+    while let Some(parts) = beneficiaries.next() {
+        let start = parts.get(0).unwrap().end();
+        let end = beneficiaries
+            .peek()
+            .map_or(response.len(), |next| next.get(0).unwrap().start());
+        let purpose = &response[start..end];
+        let subject = &parts["subject"];
+        let same_audience = AUDIENCE_ROLE.is_match(subject);
+        let reading = same_audience && READING_PURPOSE.is_match(purpose);
+        if has_scene_audio_playback(purpose, reading) {
+            return false;
+        }
+        if same_audience && (reading || !subject.starts_with("our ")) {
+            continue;
+        }
+        let author = matches!(subject, "i" | "we" | "you");
+        let publishing_editor = EDITOR.is_match(subject) && SUBMISSION.is_match(purpose);
+        if !(author || publishing_editor) || !EDITORIAL_PURPOSE.is_match(purpose.trim_end()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn request_has_local_purpose(text: &str, scene: &str) -> bool {
+    // A first-person character can express a need for a local purpose.
+    // Keep that purpose in the scene unless the request names a project
+    // or chapter-level target. An author addressing the writer directly
+    // still gives an independent instruction.
+    static FIRST_PERSON: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"^{SEQUENCE_LEAD}(?:i|we)\b")).unwrap());
+    static ADJUNCT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"\b(?:in order to|so as to|so that|to|(?P<temporal>{TEMPORAL_CONNECTOR}))\b"
+        ))
+        .unwrap()
+    });
+    static WORK_TARGET: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"\b(?:{WORK_NOUN})\b")).unwrap());
+    const PURPOSE_INFINITIVE: &str = r"(?:in order to|so as to|to)";
+    const AUDIENCE_DETERMINER: &str = r"(?:(?:a|the|my|our|your|their)\s+)?";
+    // With "more" or "less", look for an adjectival form in the degree
+    // phrase. The same words can quantify a compound like "meter readers".
+    const DEGREE_MODIFIER: &str = concat!(
+        r"(?:(?:(?:young|old|new|slow|fast)(?:er|est)|better|best|worse|worst|",
+        r"(?:more|less|most|least)\s+(?:(?:well|ill|\p{L}+ly)[ -]+)*",
+        r"(?:familiar|mature|(?:\p{L}+-)*\p{L}+(?:able|ible|al|ant|ent|ful|ic|ive|less|ous|ed|ing)))\s+)+",
+    );
+    static READER_AUDIENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            concat!(
+                r"^(?:(?:{infinitive}\s+{verb}\s+(?:(?:to|for)\s+)?|so that\s+){determiner}readers?\b|",
+                r"(?:(?:{infinitive}\s+{verb}\s+(?:to|for)\s+|so that\s+){determiner}|",
+                r"{infinitive}\s+{verb}\s+){degree}readers\b|",
+                r"{infinitive}\s+(?:keep|make|leave|let|get|have)\s+{determiner}{degree}readers?\s+\p{{L}})",
+            ),
+            infinitive = PURPOSE_INFINITIVE,
+            verb = r"\p{L}[\w'-]*",
+            determiner = AUDIENCE_DETERMINER,
+            degree = DEGREE_MODIFIER,
+        ))
+        .unwrap()
+    });
+    static COUNTED_PARTICIPLES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bmore\s+[\p{L}-]+(?:ed|ing)\s+readers\b").unwrap());
+    let text = text
+        .strip_prefix("and ")
+        .or_else(|| text.strip_prefix("or "))
+        .unwrap_or(text);
+    let Some(request) = EXPLICIT_REQUEST
+        .find(text)
+        .filter(|_| FIRST_PERSON.is_match(text))
+    else {
+        return false;
+    };
+    // The request lead can itself select an infinitive ("need to",
+    // "would like to"). Look for a purpose following its object.
+    let content = text[request.end()..].trim_start();
+    let content = content.strip_prefix("to ").unwrap_or(content);
+    let mut adjuncts = ADJUNCT.captures_iter(content);
+    let Some(first) = adjuncts.next() else {
+        return false;
+    };
+    let target = &content[..first.get(0).unwrap().start()];
+    if WORK_TARGET.is_match(target) || has_subordinate_predicate(target) {
+        return false;
+    }
+
+    // A coordinated adjunct can independently name the time or audience
+    // of the request. A later infinitive can instead belong to its host.
+    let follows_coordinator =
+        |prefix: &str| matches!(prefix.split_whitespace().next_back(), Some("and" | "or"));
+    let peers =
+        adjuncts.filter(|parts| follows_coordinator(&content[..parts.get(0).unwrap().start()]));
+    !std::iter::once(first).chain(peers).any(|parts| {
+        let marker = parts.get(0).unwrap();
+        if parts.name("temporal").is_some() {
+            return has_narrative_timing(content[marker.end()..].trim_start(), scene);
+        }
+
+        let purpose = &content[marker.start()..];
+        let Some(audience) = READER_AUDIENCE.find(purpose) else {
+            return false;
+        };
+        // A bare participle can describe what a group is doing in the
+        // scene. An attached action supports that reading unless it times
+        // the work itself or describes an audience's response to narration.
+        if !COUNTED_PARTICIPLES.is_match(audience.as_str()) {
+            return true;
+        }
+        let tail = &purpose[audience.end()..];
+        let temporal = ADJUNCT
+            .captures_iter(tail)
+            .find_map(|parts| parts.name("temporal"));
+        !temporal.is_some_and(|time| {
+            let event = tail[time.end()..].trim_start();
+            !follows_coordinator(&tail[..time.start()])
+                && has_subordinate_predicate(&tail[time.start()..])
+                && !has_narrative_timing(event, scene)
+                && !has_editorial_audience_timing(event)
+        })
+    })
+}
+
 fn split_coordinated_directions(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
     for clause in CLAUSE.split(text) {
@@ -743,12 +1368,33 @@ fn append_coordinated_directions(text: &str, output: &mut String) {
 
     let mut start = 0;
     let mut links = LINK.captures_iter(text).peekable();
+    let mut left_start = 0;
+    let mut left_is_complete = false;
     let mut candidates = std::iter::from_fn(|| {
         while let Some(parts) = links.next() {
+            let link = parts.get(0).unwrap();
+            let left = text[left_start..link.start()]
+                .trim_end()
+                .trim_end_matches(',');
+            let (earlier, left) = left.rsplit_once(',').unwrap_or(("", left));
+            let left = left.trim();
+            let open_prohibition = NEGATIVE_LIST.is_match(left);
+            if !earlier.is_empty() || open_prohibition {
+                left_is_complete = false;
+            }
+            if !open_prohibition
+                && (has_main_predicate(left)
+                    || REQUEST_START.is_match(left)
+                    || EXPLICIT_REQUEST.is_match(left))
+            {
+                // Descriptions coordinated within this predicate do not
+                // reopen an object list.
+                left_is_complete = true;
+            }
+            left_start = link.end();
             if parts.get(1).is_none() {
                 continue;
             }
-            let link = parts.get(0).unwrap();
             // An action or subject starts immediately after this coordinator.
             // Search for its predicate only as far as the next list item.
             let head_end = links
@@ -757,7 +1403,10 @@ fn append_coordinated_directions(text: &str, output: &mut String) {
             let head = text[link.end()..head_end].split(',').next().unwrap();
             let lead = ACTION.captures(head).and_then(|action| action.name("lead"));
             let explicit = EXPLICIT_REQUEST.is_match(head);
-            let predicate = !head.starts_with("still ") && has_main_predicate(head);
+            let predicate = !head.starts_with("still ")
+                && (has_main_predicate(head)
+                    || coordinated_subject_modal(text[link.end()..].split(',').next().unwrap())
+                        .is_some_and(|modal| modal.starts_direction || left_is_complete));
             if lead.is_some() || explicit || predicate {
                 return Some((link, parts.get(2).is_some(), lead, explicit));
             }
@@ -790,7 +1439,7 @@ fn append_coordinated_directions(text: &str, output: &mut String) {
         // Bare verbs in one prohibition can share the auxiliary before the
         // first verb. A relative predicate still belongs to its own subject.
         let shared = action_lead.is_some_and(|lead| lead.is_empty())
-            && before.starts_with("do not ")
+            && after_negative_auxiliary(before).is_some()
             && (!before.contains(',')
                 || before
                     .strip_suffix(',')
@@ -799,7 +1448,11 @@ fn append_coordinated_directions(text: &str, output: &mut String) {
                         REQUEST_START.is_match(preceding.trim())
                             && !EXPLICIT_REQUEST.is_match(preceding.trim())
                     }));
+        let preceding_item = before.trim_end_matches(',').rsplit(',').next().unwrap();
         if (!explicit && EMBEDDED_WHERE.is_match(item_before))
+            || (explicit
+                && EMBEDDED_WHERE.is_match(preceding_item)
+                && request_has_local_purpose(action, preceding_item))
             || (shared && !replacement)
             || (replacement && !explicit && has_subordinate_predicate(item_before))
         {
@@ -825,6 +1478,7 @@ fn collect_intent(text: &str, ending_field: bool) -> ClauseIntent {
     let normalized = PAGE_TURNER
         .replace_all(text, "pageturner")
         .replace(['’', '‘'], "'")
+        .replace(['“', '”'], "\"")
         .replace("no:", "no ")
         .replace("avoid:", "avoid ")
         .replace("instead of ", ".avoid ")
@@ -847,6 +1501,10 @@ fn collect_intent(text: &str, ending_field: bool) -> ClauseIntent {
     });
     let normalized = NEGATIVE_AUXILIARY.replace_all(&normalized, "$1 not");
     let normalized = ADDITIVE.replace_all(&normalized, "$1");
+    // Boundary recognition also uses the normalized request after a quote.
+    let normalized = omit_avoided_scene_speech(&normalized);
+    // Paired dashes can interrupt a locative without starting a new clause.
+    let normalized = keep_interrupted_scene_placement(&normalized);
     // A paired comma around a hook description does not split the direction.
     static PARENTHETICAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(hooks?|cliffhangers?),[ \t]+((?:that|which)[ \t]+[^,.;!?—–\n]+),[ \t]+")
@@ -881,13 +1539,14 @@ fn collect_intent(text: &str, ending_field: bool) -> ClauseIntent {
         // of prohibited actions.
         // Only the main action in each list item can share "do not".
         // A nested "when they relax or make dinner" describes the scene.
-        let shared_auxiliary = clause.trim_start().starts_with("do not ")
+        let shared_auxiliary = after_negative_auxiliary(clause.trim_start()).is_some()
             && clause
                 .split(',')
                 .skip(1)
                 .any(|item| coordinated_actions(item).next().is_some());
         let mut negative_list = false;
         let mut past_location = false;
+        let mut avoided_scene = None;
         let mut items = clause
             .split(',')
             .map(str::trim)
@@ -918,11 +1577,17 @@ fn collect_intent(text: &str, ending_field: bool) -> ClauseIntent {
                 past_location = after_context.is_some() && items.peek().is_some();
                 continue;
             }
+            // Commas within an avoided scene can introduce a character's
+            // stated purpose without turning it into a style direction.
+            if avoided_scene.is_some_and(|scene| request_has_local_purpose(item, scene)) {
+                continue;
+            }
+            avoided_scene = EMBEDDED_WHERE.is_match(item).then_some(item);
             let independent_predicate = item.starts_with("i ")
                 || item.starts_with("we ")
                 || EXPLICIT_REQUEST.is_match(item)
                 || has_main_predicate(item);
-            if let Some(prohibited) = item.strip_prefix("do not ") {
+            if let Some(prohibited) = after_negative_auxiliary(item) {
                 observe_prohibited_actions(&mut intent, prohibited, ending_field);
                 negative_list = coordinated;
             } else if negative_list && shared_auxiliary && !independent_predicate {

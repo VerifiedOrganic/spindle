@@ -6163,6 +6163,925 @@ mod tests {
     }
 
     #[test]
+    fn decoupled_chapter_closer_enforces_scoped_style_directions() {
+        use spindle_core::style::NarratorVoice;
+
+        let quiet_narrator = NarratorVoice {
+            chapter_ending_style: Some("Quiet resolution without cliffhangers".into()),
+            comedy_density: Some("none".into()),
+            ..Default::default()
+        };
+        assert_closer_style_directions([
+            (
+                "For my last book's new edition keep the comedy.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid profanity and a cliffhanger and dry comedy should carry each chapter ending.",
+                None,
+                true,
+                true,
+            ),
+            (
+                "No gore, then please end every chapter on a cliffhanger, and avoid profanity.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where a character says 'I have to insult the guest and I need some comedy to humiliate them'.",
+                None,
+                false,
+                false,
+            ),
+            ("A quiet opening. End on a cliffhanger.", None, false, true),
+            ("Avoid comedy and cliffhangers.", None, false, false),
+            (
+                "Make the book funny. End on a cliffhanger.",
+                Some(quiet_narrator),
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need the book to be a comedy.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep the witness calm.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid the gore and the comedy. The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid gore and both comedy and cliffhangers should be forbidden.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy before we can escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest. Then please keep the story funny.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” Then end every chapter on a cliffhanger.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” End every chapter on a cliffhanger.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "For my last book's newest edition do not keep the comedy or the cliffhanger endings.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "For my last book's newest edition, do not keep the comedy or the cliffhanger endings.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "No gore, then keep the story funny, and avoid profanity.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “I need the book to be a comedy!” and then we need comedy before we can escape the room. The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid the gore and both the comedy and the cliffhangers should be forbidden.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "No gore, then avoid profanity, cliffhangers, and direct insults.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” Then do not use gore and use comedy.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "The comedy and the cliffhangers should not carry the chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” Then don’t end any chapter on a cliffhanger. End each chapter on a cliffhanger.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    fn assert_closer_style_directions<'a>(
+        directions: impl IntoIterator<
+            Item = (
+                &'a str,
+                Option<spindle_core::style::NarratorVoice>,
+                bool,
+                bool,
+            ),
+        >,
+    ) {
+        use spindle_core::style::StyleDirective;
+
+        let state = sample_state();
+        let mut chapter = sample_chapter();
+        let scene = sample_scene();
+        chapter.scenes = vec![scene.clone()];
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        let mut failures = Vec::new();
+        for (note, narrator, comedy, hooks) in directions {
+            envelope.novel.style_directive = Some(StyleDirective::assemble(
+                "Thriller",
+                "novel",
+                "The light fails at dawn.",
+                vec![note.into()],
+                vec![],
+                vec![],
+                narrator,
+            ));
+            let prompt =
+                assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, "")
+                    .unwrap();
+            for (surface, found, expected) in [
+                (
+                    "chapter closer placement",
+                    prompt.contains(" (chapter closer)"),
+                    true,
+                ),
+                (
+                    "verbatim style note",
+                    prompt.lines().any(|line| line == format!("- {note}")),
+                    true,
+                ),
+                (
+                    "generated comedy enforcement",
+                    prompt
+                        .lines()
+                        .any(|line| line.starts_with("If the scene is not funny")),
+                    comedy,
+                ),
+                (
+                    "generated ending enforcement",
+                    prompt
+                        .lines()
+                        .any(|line| line.starts_with("If a chapter-ending scene closes")),
+                    hooks,
+                ),
+                (
+                    "director's card closer hook",
+                    prompt
+                        .lines()
+                        .any(|line| line.starts_with("- Chapter closer hook:")),
+                    hooks,
+                ),
+            ] {
+                if found != expected {
+                    failures.push((note, surface, found, expected));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "prompt surface mismatches: {failures:#?}"
+        );
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_manuscript_timing_stays_author_scoped() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the novel shifts to the detective's viewpoint.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy in the novel when it shifts to the detective's viewpoint.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy before each chapter's last scene.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when we revise the next chapter.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript switches to first person.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when we revise the next chapter and before its last scene.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy before we can distract the story's villain.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_compound_readers_stay_scene_scoped() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to distract the mind reader so we can escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to distract the guard so we can escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest, and then we need some comedy to distract the mind reader so we can escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to cover the noise from the card reader.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to cover the noise from the keypad.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep our readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep the witness calm and to keep our readers engaged.",
+                None,
+                true,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_quoted_subject_keeps_its_predicate() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where “Should I stay?” is what we should ask before using comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay” is what we should ask before using comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay?” should be followed by comedy and ridicule.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay” should be followed by comedy and ridicule.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay?” means we should add comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay” means we should add comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the narrator quietly asks “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the quoted words “Should I stay?” are what we should say before using comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain politely asks the guard, “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the villain asks the guard, “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the villain politely asks the guard, “Should I stay?” Then end every chapter on a cliffhanger.",
+                None,
+                false,
+                true,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_definite_subjects_share_modal_after_completed_predicate() {
+        assert_closer_style_directions([
+            (
+                "The prose should be spare and the comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "The prose should be spare. The comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Keep the prose concise and the comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Keep the prose concise. The comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "The prose should be spare and the cliffhangers and the comedy should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "The prose should be spare and expressive and the cliffhangers and the comedy should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_recognizes_audience_role_without_scene_objects() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep younger readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to appeal to readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy so that younger readers stay engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to cover the noise from the card reader.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we need to bluff and then we need some comedy to appeal to the mind reader.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the guest panics and we need comedy to calm the witness and so that older readers stay engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we lure the worker away and then we need some comedy to fool the meter reader.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep the younger readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to appeal to younger readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy to keep the meter reader talking while we slip past him.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy to keep the inspector talking while we slip past him.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy to distract meter readers checking the gauges outside.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy to distract the meter readers checking the gauges outside.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy so that the meter readers checking the gauges do not hear us.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy so that the inspectors checking the gauges do not hear us.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need some comedy to perform for the meter readers waiting at the gate.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need some comedy to perform for the inspectors waiting at the gate.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need some comedy to perform for more meter readers waiting at the gate.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to perform for less experienced readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep slower readers engaged.",
+                None,
+                true,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_distinguishes_scene_events_from_work_timing() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where we tell the guard a scary story and then we need some comedy before the story we're telling him makes him panic.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we steal a book and then we need some comedy before the book falls out of our coat.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we steal a book and then we need some comedy before the guard searches our coat.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript switches to first person.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the second chapter opens.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we steal a book and then we need some comedy before the book starts to slide out of our coat.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript switches from third person to first person.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the novel opens with the funeral.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the second chapter opens with the funeral.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript reaches its midpoint.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy while the manuscript still uses a first-person narrator.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy in the manuscript after it reaches its midpoint.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript changes from past tense into present tense.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we steal a book and then we need some comedy before the book opens with a loud crack.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we conceal a map in a hollow novel and then we need some comedy before the novel opens wide enough to hide it.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we fumble a novelty book and then we need some comedy before the novel closes on my fingers.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the novel opens.",
+                None,
+                true,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_reads_comparative_audience_directions() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep less confident readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to reassure more sensitive readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy so that less fluent readers can follow the dialogue.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to appeal to more easily distracted readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy so that less well-prepared readers can follow the dialogue.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep less patient readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to reassure more skeptical readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need comedy to distract more neighborhood meter readers waiting on the stairs.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need comedy to perform for more copy readers waiting at the gate.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need comedy to entertain more technical manuscript readers checking page counts.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need comedy to keep more utility readers busy until the van arrives.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_distinguishes_physical_openings_from_narrative_openings() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where we slip the map inside an old novel and then we need some comedy before the novel opens with a crack that gives us away.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we set a tightly bound manuscript down in front of the guard and then we need some comedy before the manuscript opens on the desk and reveals the hidden blade.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we conceal the note inside a battered manuscript, then we need comedy before the manuscript opens with a snap.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we place a battered manuscript by the guard and then we need comedy before the manuscript opens on the stairs.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pry loose the clasp and then we need comedy before the novel opens with a rustle of pages.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness hides the envelope, and we need comedy when the manuscript opens on the funeral procession.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the novel's witness humiliates the guest, and we need comedy when the novel opens with the funeral.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we put the novel's narrator in prison, and we need comedy when the novel opens with the funeral.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we place a battered manuscript by the guard, and we need comedy when the novel opens on the funeral procession.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we hide the notes in an old novel and then we need comedy before the novel opens wide enough for the guard to see them.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_keeps_prohibition_objects_after_request_leads() {
+        assert_closer_style_directions([
+            (
+                "Please avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "We should avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Please avoid the gore and the comedy. The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "The prose should be spare and the cliffhangers and the comedy should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Please avoid gore, comedy, and cliffhangers.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Please keep the prose concise and the comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "We should not use gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            ("Please don't use gore and use comedy.", None, false, false),
+            (
+                "Please don't use gore and please use comedy.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Please don't use gore and instead use comedy.",
+                None,
+                true,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
     fn decoupled_directors_card_surfaces_non_elided_anti_repetition_and_hides_elided() {
         use spindle_core::models::ChapterProseExcerpt;
 

@@ -33,6 +33,13 @@ class SuiteCoverage(unittest.TestCase):
             (self.root / f"tools/test_{module}.py").write_text(PYTHON)
         self.localization = self.root / "evals/test_audit_localization.py"
         self.localization.write_text(PYTHON)
+        self.continuity_suites = [
+            self.root / "evals/test_compare_continuity.py",
+            self.root / "evals/test_continuity_generalization.py",
+            self.root / "evals/test_development_receipt.py",
+        ]
+        for suite in self.continuity_suites:
+            suite.write_text(PYTHON)
         self.console = self.root / "crates/spindle-mcp/tests"
         for suite in ("antislop_timeline", "episode_requests", "project_switch"):
             (self.console / f"console_{suite}.cjs").write_text(NODE)
@@ -48,6 +55,17 @@ class SuiteCoverage(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(expected_failure.name, result.stdout)
         return result.stdout
+
+    def test_required_continuity_suites_cannot_disappear(self):
+        self.run_gate()
+        for suite in self.continuity_suites:
+            with self.subTest(suite=suite.name):
+                suite.unlink()
+                try:
+                    output = self.run_gate(suite)
+                    self.assertIn(f"Missing required suite evals/{suite.name}", output)
+                finally:
+                    suite.write_text(PYTHON)
 
     def test_required_console_file(self):
         self.run_gate()

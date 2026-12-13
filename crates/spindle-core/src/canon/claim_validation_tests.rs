@@ -134,6 +134,1916 @@ fn knowledge_paraphrase_both_manuscripts_are_detected() {
 }
 
 #[test]
+fn deterministic_claim_validation_accepts_an_asserted_negative_fact() {
+    let fact = knowledge_fact(
+        "the western hatch never opens during a surge",
+        &["Nell Oran", "Nell"],
+        15,
+    );
+    let context = ClaimValidationContextV1 {
+        attributes: Vec::new(),
+        secrets: Vec::new(),
+        knowledge: vec![fact.clone()],
+    };
+    let assertion = "“The western hatch never opens during a surge,” Nell said.";
+    let report = validate_scene_claims(&scene(assertion), &context, None);
+    let [finding] = report.findings.as_slice() else {
+        panic!(
+            "expected the asserted knowledge warning: {:?}",
+            report.findings
+        );
+    };
+    assert_eq!(finding.check_type, "knowledge_timing");
+    assert_eq!(finding.severity, ClaimValidationSeverity::Warning);
+    assert_eq!(
+        finding.entity_ids,
+        [fact.fact_id, fact.character_id, "scene:1".into()]
+    );
+    assert!(finding.message.contains("book 1 chapter 11 scene 1"));
+    assert!(finding.message.contains("book 1 chapter 15"));
+    for nonassertion in [
+        "“The western hatch never opens during a surge?” Nell said.",
+        "“Possibly the western hatch never opens during a surge,” Nell said.",
+    ] {
+        let report = validate_scene_claims(&scene(nonassertion), &context, None);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+}
+
+#[test]
+fn verbatim_knowledge_predicate_warns_through_the_exact_detector() {
+    use crate::character_mentions::CharacterMentionRecord;
+
+    let proposition = "knows the vault password is raven";
+    let fact = knowledge_fact(proposition, &["Mara"], 15);
+    let cast = CharacterMentionResolver::new(&[CharacterMentionRecord {
+        id: fact.character_id.clone(),
+        name: "Mara".into(),
+        aliases: vec![],
+    }]);
+    let prose = "Mara knows the vault password is raven, but the archivist says nothing.";
+    let finding = detect_knowledge_reference(&scene(prose), &fact, proposition, &cast)
+        .expect("verbatim narrated predicate should warn");
+    assert_eq!(finding.check_type, "knowledge_timing");
+    assert_eq!(finding.severity, ClaimValidationSeverity::Warning);
+    assert_eq!(finding.lane, ClaimValidationLane::Deterministic);
+    assert_eq!(
+        finding.entity_ids,
+        [fact.fact_id.as_str(), fact.character_id.as_str(), "scene:1"]
+    );
+    assert_eq!(finding.dedup_key, "knowledge:knowledge_fact:1:scene:1");
+    assert!(
+        finding
+            .message
+            .contains("before learning it in book 1 chapter 15")
+    );
+    assert!(finding.message.contains("(quoted:"), "{finding:?}");
+    let range = finding.byte_range.expect("localized warning");
+    assert_eq!(
+        &prose[range.start..range.end],
+        "Mara knows the vault password is raven"
+    );
+}
+
+#[test]
+fn verbatim_knowledge_predicate_warns_through_scene_validation() {
+    let context = ClaimValidationContextV1 {
+        attributes: vec![],
+        secrets: vec![],
+        knowledge: vec![knowledge_fact(
+            "knows the vault password is raven",
+            &["Mara"],
+            15,
+        )],
+    };
+    let report = validate_scene_claims(
+        &scene("Mara knows the vault password is raven."),
+        &context,
+        None,
+    );
+    let [finding] = report.findings.as_slice() else {
+        panic!("expected a single timing warning: {:?}", report.findings);
+    };
+    assert_eq!(finding.check_type, "knowledge_timing");
+    assert_eq!(finding.severity, ClaimValidationSeverity::Warning);
+    assert!(finding.message.contains("(quoted:"), "{finding:?}");
+}
+
+#[test]
+fn verbatim_knowledge_predicate_separates_content_polarity_from_denial() {
+    for proposition in ["the vault is not locked", "knows the vault is not locked"] {
+        let fact = knowledge_fact(proposition, &["Mara"], 15);
+        let assertion = "Mara knows the vault is not locked.";
+        let denied = "Mara never knows the vault is not locked.";
+        assert!(
+            detect_knowledge_paraphrase_leak(&scene(denied), &fact).is_none(),
+            "{proposition}: {denied}"
+        );
+        let warning = detect_knowledge_paraphrase_leak(&scene(assertion), &fact)
+            .expect("negation in the stored proposition does not deny the knowledge act");
+        assert_eq!(warning.severity, ClaimValidationSeverity::Warning);
+        assert!(warning.message.contains("(quoted:"), "{warning:?}");
+    }
+}
+
+#[test]
+fn verbatim_knowledge_predicate_requires_word_boundaries() {
+    let fact = knowledge_fact("knows raven", &["Mara"], 15);
+    for prose in ["Mara knows Ravené.", "Mara knows Skyknows Raven."] {
+        assert!(
+            detect_knowledge_paraphrase_leak(&scene(prose), &fact).is_none(),
+            "{prose}"
+        );
+    }
+    let warning = detect_knowledge_paraphrase_leak(&scene("Mara knows Raven."), &fact)
+        .expect("the stored words match at both boundaries");
+    assert_eq!(warning.severity, ClaimValidationSeverity::Warning);
+    assert!(warning.message.contains("(quoted:"), "{warning:?}");
+}
+
+#[test]
+fn deterministic_knowledge_validation_respects_independent_clauses() {
+    for (recorded, prose, expected) in [
+        (
+            "the south turbine floods at dawn",
+            "Nell said the south turbine floods at dawn, and Ewan was probably angry.",
+            true,
+        ),
+        (
+            "the south turbine floods at dawn",
+            "Nell said the south turbine floods at dawn. Ewan was probably angry.",
+            true,
+        ),
+        (
+            "the south turbine floods at dawn",
+            "Nell probably said the south turbine floods at dawn, and Ewan opened the door.",
+            false,
+        ),
+        (
+            "the south turbine floods at dawn",
+            "In a dream, Ewan opened the door, and Nell said the south turbine floods at dawn.",
+            false,
+        ),
+        (
+            "the south turbine floods at dawn",
+            "Ewan imagined that he opened the door, and Nell said the south turbine floods at dawn.",
+            false,
+        ),
+        (
+            "the south turbine floods at dawn",
+            "Ewan imagined that he opened the door; Nell said the south turbine floods at dawn.",
+            true,
+        ),
+        (
+            "the south turbine floods at dawn",
+            "According to a rumor, Ewan opened the hatch, and Nell said the south turbine floods at dawn.",
+            false,
+        ),
+        (
+            "the south turbine floods at dawn",
+            "According to a witness, Ewan opened the hatch, and Nell said the south turbine floods at dawn.",
+            true,
+        ),
+        (
+            "the south turbine floods at dawn",
+            "It was only a dream that Ewan opened the hatch and Nell said the south turbine floods at dawn.",
+            false,
+        ),
+        (
+            "it failed, and Ewan won",
+            "Nell said it failed, and Ewan won.",
+            false,
+        ),
+        (
+            "it failed, and Ewan won",
+            "“It failed, and Ewan won,” Nell said.",
+            true,
+        ),
+    ] {
+        let fact = knowledge_fact(recorded, &["Nell Oran", "Nell"], 15);
+        let context = ClaimValidationContextV1 {
+            attributes: Vec::new(),
+            secrets: Vec::new(),
+            knowledge: vec![fact.clone()],
+        };
+        let report = validate_scene_claims(&scene(prose), &context, None);
+        assert_eq!(report.findings.len(), usize::from(expected), "{prose}");
+        if let Some(finding) = report.findings.first() {
+            assert_eq!(finding.check_type, "knowledge_timing");
+            assert_eq!(finding.severity, ClaimValidationSeverity::Warning);
+            assert_eq!(
+                finding.entity_ids,
+                [fact.fact_id, fact.character_id, "scene:1".into()]
+            );
+        }
+    }
+}
+
+fn assert_knowledge_attribution(prose: &str, evidence_start: Option<&str>, standalone: bool) {
+    use crate::character_mentions::CharacterMentionRecord;
+
+    let proposition = "the lantern chamber sinks after midnight";
+    let mut fact = knowledge_fact(proposition, &["Mina"], 15);
+    fact.character_id = "character:mina".into();
+    let cast = CharacterMentionResolver::new(&[
+        CharacterMentionRecord {
+            id: fact.character_id.clone(),
+            name: "Mina Reyes".into(),
+            aliases: vec![],
+        },
+        CharacterMentionRecord {
+            id: "character:nik".into(),
+            name: "Nik Petrov".into(),
+            aliases: vec![],
+        },
+    ]);
+    let scene = scene(prose);
+    let exact = detect_knowledge_reference(&scene, &fact, proposition, &cast);
+    let mut findings = vec![exact];
+    if standalone {
+        let context = ClaimValidationContextV1 {
+            attributes: vec![],
+            secrets: vec![],
+            knowledge: vec![fact.clone()],
+        };
+        let report = validate_scene_claims(&scene, &context, None);
+        assert!(report.findings.len() <= 1, "{prose}: {:?}", report.findings);
+        findings.push(report.findings.into_iter().next());
+    }
+    for finding in findings {
+        assert_eq!(
+            finding.is_some(),
+            evidence_start.is_some(),
+            "{prose}: {finding:?}"
+        );
+        if let (Some(finding), Some(start)) = (finding, evidence_start) {
+            assert_eq!(finding.check_type, "knowledge_timing");
+            assert_eq!(finding.severity, ClaimValidationSeverity::Warning);
+            assert_eq!(
+                finding.entity_ids,
+                [fact.fact_id.as_str(), "character:mina", "scene:1"]
+            );
+            assert_eq!(finding.dedup_key, "knowledge:knowledge_fact:1:scene:1");
+            assert!(finding.message.contains("book 1 chapter 11 scene 1"));
+            assert!(
+                finding
+                    .message
+                    .contains("before learning it in book 1 chapter 15")
+            );
+            let range = finding.byte_range.expect("localized reference");
+            let span = &prose[range.start..range.end];
+            assert!(span.starts_with(start), "{prose}: {span:?}");
+            assert!(span.contains(proposition), "{prose}: {span:?}");
+        }
+    }
+}
+
+#[test]
+fn source_qualification_distinguishes_proposition_from_utterance() {
+    for (prefix, spoken) in [
+        (
+            "Nik's prediction was unequivocal: the lantern chamber sinks after midnight. According to a guard who doubts the allegation is correct",
+            true,
+        ),
+        (
+            "According to a guard who could not verify whether the statement was true",
+            true,
+        ),
+        (
+            "According to a guard who denies the lantern chamber sinks after midnight",
+            true,
+        ),
+        (
+            "According to a guard who could not confirm either incident took place",
+            false,
+        ),
+        (
+            "According to a guard who could not verify that either statement had been made",
+            false,
+        ),
+        ("According to a guard who doubts Mina said anything", false),
+        (
+            "According to a guard who doubts Mina had actually said anything",
+            false,
+        ),
+        ("According to a guard who doubts Nik said anything", true),
+    ] {
+        let prose = format!(
+            "{prefix}, Nik turned aside, and Mina said the lantern chamber sinks after midnight."
+        );
+        assert_knowledge_attribution(&prose, spoken.then_some("Mina said"), true);
+    }
+}
+
+#[test]
+fn source_qualification_tracks_attributed_overheard_speech() {
+    for (doubt, spoken) in [
+        ("doubts Mina said anything", false),
+        ("doubts Nik heard anything", false),
+        ("doubts that the statement is true", true),
+    ] {
+        let prose = format!(
+            "According to a guard who {doubt}, Mina folded her yellow scarf, and Nik heard her say the lantern chamber sinks after midnight."
+        );
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn framed_knowledge_distinguishes_subject_relatives_from_finite_complements() {
+    for (prefix, coordinate, spoken) in [
+        (
+            "It was a dream that bruised Nik finally came downstairs",
+            ", and",
+            false,
+        ),
+        (
+            "Nik remembered the dream that frightened Nik badly",
+            ", and",
+            true,
+        ),
+        (
+            "It was a dream that disgruntled Nik came downstairs",
+            "and",
+            false,
+        ),
+        (
+            "It was a dream that injured the driver was looking away",
+            "and",
+            false,
+        ),
+        (
+            "It was a dream that opening the new gate hurt Nik",
+            "and",
+            false,
+        ),
+        ("It was a dream that Nik came downstairs", ", and", false),
+        ("The disgruntled Nik came downstairs", "and", true),
+        (
+            "Nik remembered the dream that held the crew spellbound",
+            ", and",
+            true,
+        ),
+        (
+            "Nik dismissed the rumor that sent the crew below",
+            ", and",
+            true,
+        ),
+        (
+            "Nik remembered the dream that left the older sailor speechless",
+            ", and",
+            true,
+        ),
+        (
+            "Nik remembered the dream that frightened Nik",
+            ", and",
+            true,
+        ),
+        (
+            "Nik remembered the dream that had terrified the crew",
+            ", and",
+            true,
+        ),
+        ("Nik wondered whether Nik came downstairs", ";", true),
+        ("Nik wondered whether Nik came downstairs", ", and", false),
+    ] {
+        let space = if coordinate.starts_with([',', ';']) {
+            ""
+        } else {
+            " "
+        };
+        let prose = format!(
+            "{prefix}{space}{coordinate} Mina said the lantern chamber sinks after midnight."
+        );
+        assert_knowledge_attribution(&prose, spoken.then_some("Mina said"), true);
+    }
+}
+
+#[test]
+fn overheard_knowledge_requires_an_unambiguous_antecedent() {
+    for (preceding, spoken) in [
+        ("Mina brought her yellow scarves", false),
+        ("Mina gave her a yellow scarf", false),
+        ("Mina handed her yellow scarves", false),
+        ("Mina lent her leather gloves", false),
+        ("Mina silently folded her pale yellow scarves", true),
+        (
+            "Mina smoothed the worn outer edge of her coarse wool coat",
+            true,
+        ),
+        ("Mina put on her new leather gloves", true),
+        (
+            "Mina tightened the loose chin strap of her own dented helmet",
+            true,
+        ),
+        ("Mina tightened the leather strap of her helmet", false),
+        ("Mina folded her son's yellow scarf", false),
+        ("Mina adjusted the cuff of her new nurse's coat", false),
+        ("Mina helped her young assistant", false),
+        ("Mina took off her old and worn gloves", true),
+        ("Mina arranged her sat waiting", false),
+        ("Mina waited", true),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn source_uncertainty_requires_an_uncertain_governing_predicate() {
+    for (source, spoken) in [
+        ("did not doubt the report was given", true),
+        ("never denied the report was given", true),
+        ("doesn’t doubt the report was given", true),
+        ("was not at all uncertain the report was given", true),
+        ("was not unable to confirm the report was given", true),
+        ("doubts whether the report was given", false),
+        ("denied that the report was given", false),
+        ("was unable to confirm whether the report was given", false),
+        (
+            "did not actually confirm whether the report was given",
+            false,
+        ),
+        ("doubts Mina had potentially said anything", false),
+        ("doubts Nik had potentially said anything", true),
+    ] {
+        let prose = format!(
+            "According to a guard who {source}, Mina said the lantern chamber sinks after midnight."
+        );
+        assert_knowledge_attribution(&prose, spoken.then_some("Mina said"), true);
+    }
+}
+
+#[test]
+fn framed_knowledge_preserves_nonfinite_object_complements() {
+    for (prefix, boundary) in [
+        (
+            "Nik remembered the dream that startled Nik shivering",
+            ", and",
+        ),
+        ("Nik remembered the dream that startled Nik", ", and"),
+        ("Nik remembered the dream that startled Nik shivering", ";"),
+        (
+            "Nik remembered the dream that woke Nik at the shuttered gate",
+            ", and",
+        ),
+        (
+            "Nik remembered the dream that woke the watchman at the shuttered gate",
+            ", and",
+        ),
+        ("Nik remembered the dream that left Nik silent", ", and"),
+    ] {
+        let prose =
+            format!("{prefix}{boundary} Mina said the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, Some("Mina said"), true);
+    }
+}
+
+#[test]
+fn framed_knowledge_checks_for_a_predicate_after_an_adjunct() {
+    for (prefix, boundary, spoken) in [
+        (
+            "It was a dream that startled Nik at long last opened the gate",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that frightened the night guard at long last opened the gate",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that startled Nik opened the gate",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that Nik at long last opened the gate",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that startled Nik at long last opened the gate",
+            ";",
+            true,
+        ),
+    ] {
+        let prose =
+            format!("{prefix}{boundary} Mina said the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Mina said"), true);
+    }
+}
+
+#[test]
+fn overheard_knowledge_accepts_ordinary_direct_garment_objects() {
+    for preceding in [
+        "Mina gripped her coat",
+        "Mina donned her faded blue coat",
+        "Mina donned her own faded blue coat",
+        "Mina folded her freshly washed scarves",
+        "Mina straightened the rough bottom seam of her coat",
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, Some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn overheard_knowledge_rejects_a_second_object_after_the_recipient() {
+    for preceding in [
+        "Mina helped her fold pale yellow gloves",
+        "Mina let her iron coarse wool scarves",
+        "Mina folded her two freshly washed scarves",
+        "Mina folded her twelve freshly washed scarves",
+        "Mina folded her those freshly washed scarves",
+        "Mina folded her my freshly washed scarf",
+        "Mina folded her some freshly washed scarves",
+        "Mina folded her several freshly washed scarves",
+        "Mina folded her this freshly washed scarf",
+        "Mina sewed her pale yellow gloves",
+        "Mina handed her pale yellow gloves",
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, None, false);
+    }
+}
+
+#[test]
+fn additive_negation_does_not_qualify_the_report() {
+    for (predicate, spoken) in [
+        ("did not merely corroborate the account", true),
+        ("didn’t only confirm that the account was given", true),
+        ("did not just confirm that the account was given", true),
+        ("did not independently corroborate the account", false),
+        ("did not even confirm that the account was given", false),
+        (
+            "did not just then confirm that the account was given",
+            false,
+        ),
+        ("had no doubt the account was given", true),
+    ] {
+        let prose = format!(
+            "According to a guard who {predicate}, Mina said the lantern chamber sinks after midnight."
+        );
+        assert_knowledge_attribution(&prose, spoken.then_some("Mina said"), true);
+    }
+}
+
+fn assert_framed_speech(prefix: &str, boundary: &str, spoken: bool) {
+    let prose = format!("{prefix}{boundary} Mina said the lantern chamber sinks after midnight.");
+    assert_knowledge_attribution(&prose, spoken.then_some("Mina said"), true);
+}
+
+#[test]
+fn temporal_subordinate_predicate_stays_inside_its_adjunct() {
+    for (prefix, boundary, spoken) in [
+        (
+            "Nik recalled the dream that woke Nik after the siren wailed",
+            ", and",
+            true,
+        ),
+        (
+            "Nik recalled the dream that woke Nik after the siren wailed",
+            ";",
+            true,
+        ),
+        (
+            "Nik recalled the dream that woke Nik after dusk",
+            ", and",
+            true,
+        ),
+        (
+            "It was a dream that bruised Nik after the siren wailed slipped on the stairs",
+            ", and",
+            false,
+        ),
+        (
+            "Nik recalled the dream that woke Nik when the siren had stopped",
+            ", and",
+            true,
+        ),
+    ] {
+        assert_framed_speech(prefix, boundary, spoken);
+    }
+}
+
+#[test]
+fn place_adjunct_can_modify_the_named_object_with_a_full_noun_phrase() {
+    assert_framed_speech(
+        "Nik recalled the dream that woke Nik by the narrow rusted arch",
+        ", and",
+        true,
+    );
+    assert_framed_speech(
+        "Nik recalled the dream that woke Nik by the rusted arch",
+        ", and",
+        true,
+    );
+    assert_framed_speech(
+        "It was a dream that injured Nik by the narrow rusted arch slipped",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn place_adjunct_can_modify_the_determined_object_with_a_full_noun_phrase() {
+    assert_framed_speech(
+        "Nik recalled the dream that woke the guide by the narrow rusted arch",
+        ", and",
+        true,
+    );
+    assert_framed_speech(
+        "Nik recalled the dream that woke the guide by the rusted arch",
+        ", and",
+        true,
+    );
+    assert_framed_speech(
+        "It was a dream that injured the guide by the narrow rusted arch slipped",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn irregular_predicate_after_a_participial_phrase_keeps_speech_inside_the_dream() {
+    for predicate in ["sank", "swam", "drowned"] {
+        assert_framed_speech(
+            &format!("It was a dream that bruised Nik crossing the canal {predicate}"),
+            ", and",
+            false,
+        );
+    }
+    assert_framed_speech(
+        "Nik recalled the dream that startled Nik wading through the canal",
+        ", and",
+        true,
+    );
+}
+
+#[test]
+fn overheard_knowledge_keeps_ambiguous_transfer_recipients_unresolved() {
+    for (preceding, spoken) in [
+        ("Mina flung her wool scarves", false),
+        ("Mina tossed her wool scarves", false),
+        ("Mina flung her own wool scarves", true),
+        ("Mina gripped her thick scarf", true),
+        ("Mina donned her wool scarves", true),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn overheard_knowledge_keeps_ambiguous_award_recipients_unresolved() {
+    for (preceding, spoken) in [
+        ("Mina granted her knitted gloves", false),
+        ("Mina gave her knitted gloves", false),
+        ("Mina granted her own knitted gloves", true),
+        ("Mina folded her merely two faded scarves", false),
+        ("Mina folded her two-tone faded scarves", true),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn an_adjunct_nominal_head_does_not_hide_the_main_predicate() {
+    assert_framed_speech(
+        "It was a dream that injured Nik by the narrow rusted arch stumbled forward",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn a_garment_word_that_is_also_an_infinitive_cannot_resolve_the_antecedent() {
+    for (preceding, spoken) in [
+        ("Mina helped her dress", false),
+        ("Mina helped her quickly dress", false),
+        ("Mina folded her faded dress", true),
+        ("Mina saw her own faded dress", true),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn inability_stays_uncertain_with_a_manner_modifier() {
+    for (predicate, spoken) in [
+        (
+            "was unable to simply establish that the account was given",
+            false,
+        ),
+        ("was unable to establish that the account was given", false),
+        ("did not merely establish that the account was given", true),
+    ] {
+        let prose = format!(
+            "According to a guard who {predicate}, Mina said the lantern chamber sinks after midnight."
+        );
+        assert_knowledge_attribution(&prose, spoken.then_some("Mina said"), true);
+    }
+}
+
+#[test]
+fn a_nominal_head_can_end_in_ly() {
+    for event in ["assembly", "parade"] {
+        assert_framed_speech(
+            &format!("Nik recalled the dream that woke Nik during the planned {event}"),
+            ", and",
+            true,
+        );
+    }
+}
+
+#[test]
+fn time_noun_does_not_supply_a_subordinate_subject() {
+    for (boundary, spoken) in [(", and", false), (";", true)] {
+        assert_framed_speech(
+            "It was a dream that exhausted Nik after the deadline stumbled home",
+            boundary,
+            spoken,
+        );
+    }
+    assert_framed_speech(
+        "Nik recalled the dream that woke Nik after the siren wailed",
+        ", and",
+        true,
+    );
+}
+
+#[test]
+fn a_completed_place_noun_phrase_leaves_a_following_finite_predicate() {
+    for place in ["garden wall", "rusted wall", "wall"] {
+        assert_framed_speech(
+            &format!("It was a dream that exhausted Nik by the {place} carried parcels"),
+            ", and",
+            false,
+        );
+    }
+}
+
+#[test]
+fn clothing_fit_and_fastening_supply_direct_possession() {
+    for preceding in [
+        "Mina outgrew her canvas coats",
+        "Mina outgrew her own canvas coats",
+        "Mina unfastened her old jackets",
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, Some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn garment_size_and_independent_quantity_are_distinct() {
+    for (preceding, spoken) in [
+        ("Mina wore her size three coat", true),
+        ("Mina wore her own size three coat", true),
+        ("Mina folded her just three fresh scarves", false),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn a_bare_garment_word_can_instead_be_another_participants_action() {
+    for (preceding, spoken) in [
+        ("Mina watched her coat", false),
+        ("Mina watched her quickly coat", false),
+        ("Mina adjusted her coat", true),
+        ("Mina noticed her own coat", true),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn modal_uncertainty_is_not_additive_affirmation() {
+    assert_knowledge_attribution(
+        "According to a guard who could not only verify that the account was given, Mina said the lantern chamber sinks after midnight.",
+        None,
+        true,
+    );
+}
+
+#[test]
+fn removing_a_fastener_can_supply_a_direct_garment_object() {
+    for action in ["unbuckled", "unfastened"] {
+        let prose = format!(
+            "Mina {action} her old jackets, and Nik heard her say the lantern chamber sinks after midnight."
+        );
+        assert_knowledge_attribution(&prose, Some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn an_adverb_keeps_the_scope_of_do_negation() {
+    for (predicate, spoken) in [
+        (
+            "did indeed not merely verify that the account was given",
+            true,
+        ),
+        ("did emphatically not simply corroborate the account", true),
+        ("did not merely verify that the account was given", true),
+        ("did indeed not verify that the account was given", false),
+        (
+            "could indeed not merely verify that the account was given",
+            false,
+        ),
+    ] {
+        let prose = format!(
+            "According to a guard who {predicate}, Mina said the lantern chamber sinks after midnight."
+        );
+        assert_knowledge_attribution(&prose, spoken.then_some("Mina said"), true);
+    }
+}
+
+#[test]
+fn an_intensified_adverb_keeps_the_do_auxiliary() {
+    for (predicate, spoken) in [
+        (
+            "does quite emphatically not merely corroborate the account",
+            true,
+        ),
+        ("does quite emphatically not corroborate the account", false),
+        (
+            "could quite emphatically not merely corroborate the account",
+            false,
+        ),
+    ] {
+        let prose = format!(
+            "According to a guard who {predicate}, Mina said the lantern chamber sinks after midnight."
+        );
+        assert_knowledge_attribution(&prose, spoken.then_some("Mina said"), true);
+    }
+}
+
+#[test]
+fn a_temporal_predicates_frequency_modifier_stays_in_its_clause() {
+    for (prefix, spoken) in [
+        (
+            "Nik recalled the dream that woke Nik after the siren sounded twice",
+            true,
+        ),
+        (
+            "Nik recalled the dream that woke Nik after the siren sounded",
+            true,
+        ),
+        (
+            "It was a dream that bruised Nik after the siren sounded twice stumbled downstairs",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik after the storm staggered home",
+            false,
+        ),
+    ] {
+        assert_framed_speech(prefix, ", and", spoken);
+    }
+}
+
+#[test]
+fn a_temporal_predicates_manner_modifier_stays_in_its_clause() {
+    for (prefix, spoken) in [
+        (
+            "Nik recalled the dream that woke Nik before the siren sounded repeatedly",
+            true,
+        ),
+        (
+            "Nik recalled the dream that woke Nik before the siren had sounded repeatedly",
+            true,
+        ),
+        (
+            "It was a dream that bruised Nik before the siren sounded repeatedly fell downstairs",
+            false,
+        ),
+    ] {
+        assert_framed_speech(prefix, ", and", spoken);
+    }
+}
+
+#[test]
+fn a_temporal_predicate_keeps_its_direct_object() {
+    for (prefix, spoken) in [
+        (
+            "Nik recalled the dream that woke Nik after the sentry struck the gong",
+            true,
+        ),
+        (
+            "Nik recalled the dream that woke Nik after the sentry had struck the gong",
+            true,
+        ),
+        (
+            "It was a dream that bruised Nik after the sentry struck the gong fell downstairs",
+            false,
+        ),
+    ] {
+        assert_framed_speech(prefix, ", and", spoken);
+    }
+}
+
+#[test]
+fn a_named_temporal_subject_sustains_the_clause_through_an_object() {
+    for (prefix, spoken) in [
+        (
+            "Nik recalled the dream that woke Nik after Mina struck the gong",
+            true,
+        ),
+        (
+            "Nik recalled the dream that woke Nik after Mina struck the gong with a mallet",
+            true,
+        ),
+        (
+            "It was a dream that bruised Nik after Mina struck the gong fell downstairs",
+            false,
+        ),
+    ] {
+        assert_framed_speech(prefix, ", and", spoken);
+    }
+}
+
+#[test]
+fn a_place_noun_phrase_can_stack_ordinary_modifiers_before_its_head() {
+    for (prefix, spoken) in [
+        (
+            "Nik recalled the dream that woke Nik at the remote shuttered gate",
+            true,
+        ),
+        (
+            "Nik recalled the dream that woke Nik at the vacant shuttered gate",
+            true,
+        ),
+        (
+            "Nik recalled the dream that woke Nik at the old shuttered gate",
+            true,
+        ),
+        (
+            "It was a dream that bruised Nik at the remote shuttered gate stepped outside",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik at the gate carried water",
+            false,
+        ),
+    ] {
+        assert_framed_speech(prefix, ", and", spoken);
+    }
+}
+
+#[test]
+fn a_locative_phrase_can_end_in_a_word_with_a_directional_sense() {
+    for place in [
+        "in the abandoned home",
+        "near the rusted bridge",
+        "at the arched shuttered gate",
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled the dream that woke Nik {place}"),
+            ", and",
+            true,
+        );
+    }
+    assert_framed_speech(
+        "It was a dream that bruised Nik at the gate staggered home",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn an_irregular_participle_can_still_open_a_finite_dream_complement() {
+    assert_framed_speech(
+        "It was a dream that hurt Nik at the quay hauled ropes",
+        ", and",
+        false,
+    );
+    assert_framed_speech(
+        "Nik recalled the dream that woke Nik at the remote shuttered quay",
+        ", and",
+        true,
+    );
+}
+
+#[test]
+fn a_bare_complement_can_follow_a_nominal_time_adjunct() {
+    assert_framed_speech(
+        "It was a dream that bruised Nik after the deadline carried parcels",
+        ", and",
+        false,
+    );
+    assert_framed_speech(
+        "Nik recalled the dream that woke Nik after the crew carried parcels",
+        ", and",
+        true,
+    );
+}
+
+#[test]
+fn a_singular_garment_can_be_the_only_object_of_repair() {
+    for (preceding, spoken) in [
+        ("Mina repaired her jacket", true),
+        ("Mina repaired her green jacket", true),
+        ("Mina repaired her own jacket", true),
+        ("Mina lent her that jacket", false),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn a_singular_garment_can_be_the_only_object_of_mending() {
+    for (preceding, spoken) in [
+        ("Mina mended her shirt", true),
+        ("Mina adjusted her shirt", true),
+        ("Mina mended her a shirt", false),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn an_ordinal_does_not_resolve_an_ambiguous_infinitive() {
+    for (preceding, spoken) in [
+        ("Mina watched her first dress", false),
+        ("Mina noticed her own first dress", true),
+        ("Mina adjusted her first dress", true),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn a_repetition_adverb_can_modify_someone_elses_action() {
+    for (preceding, spoken) in [
+        ("Mina watched her again dress", false),
+        ("Mina watched her slowly dress", false),
+        ("Mina watched her faded dress", true),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn overt_temporal_subject_leaves_later_speech_independent() {
+    for adjunct in [
+        "after the children signed their names",
+        "before the children signed their names",
+        "after the volunteers assembled inside",
+        "after the electricity failed without warning",
+        "after the children had signed their names",
+        "when the children signed their names",
+        "when someone knocked on the door",
+        "while the crew waited outside",
+        "after the standing crew carried parcels",
+        "before the short recorded interview",
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled the dream that startled Nik {adjunct}"),
+            ", and",
+            true,
+        );
+    }
+    assert_framed_speech(
+        "Nik recalled the unsettling dream that startled Nik before the committee adjourned",
+        ", and",
+        true,
+    );
+    for prefix in [
+        "It was a dream that bruised Nik after the deadline signed his name",
+        "It was the unsettling dream that bruised Nik before the committee meeting closed his door",
+        "It was the dream that bruised Nik before the ceremony carried parcels",
+        "It was a dream that bruised Nik when the crew waited outside carried parcels",
+    ] {
+        assert_framed_speech(prefix, ", and", false);
+    }
+}
+
+#[test]
+fn finite_when_and_while_clauses_admit_overt_nominal_subjects() {
+    for (adjunct, spoken) in [
+        ("when this machine failed without warning", true),
+        ("when the machine failed without warning", true),
+        ("when those doors slammed shut", true),
+        ("when every volunteer signed in", true),
+        ("when machinery stopped suddenly", true),
+        ("when equipment failed", true),
+        ("when doors slammed shut", true),
+        ("when no one answered", true),
+        ("when nobody answered", true),
+        ("while both attendants waited outside", true),
+        ("when ready signed his name", false),
+        ("when alone reached for the bell", false),
+        ("while anxious closed his eyes", false),
+        ("while running quietly raised his hand", false),
+        ("when upstairs signed his name", false),
+        ("while outdoors raised his hand", false),
+        ("when afterwards raised his hand", false),
+        ("when perhaps signed his name", false),
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled the dream that startled Nik {adjunct}"),
+            ", and",
+            spoken,
+        );
+    }
+}
+
+#[test]
+fn an_established_relative_can_contain_a_temporal_clause_outside_object_position() {
+    for (prefix, spoken) in [
+        (
+            "It was a dream that drew Nik into the kitchen after the children signed their names",
+            true,
+        ),
+        (
+            "It was a dream that shook Nik before the shutters slammed shut",
+            true,
+        ),
+        (
+            "Nik laughed at the dream that shook Nik after the children signed their names",
+            true,
+        ),
+        (
+            "Nik recounted the dream that shook Nik after the children signed their names",
+            true,
+        ),
+        (
+            "It was a dream that shook Nik after the televised hearing",
+            true,
+        ),
+        (
+            "It was a dream that bruised Nik after the deadline signed his name",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik before the evacuation closed his eyes",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik when the shutters slammed shut closed his eyes",
+            false,
+        ),
+    ] {
+        assert_framed_speech(prefix, ", and", spoken);
+    }
+    assert_framed_speech(
+        "It was a dream that bruised Nik after the deadline signed his name",
+        ";",
+        true,
+    );
+}
+
+#[test]
+fn reduced_temporal_adjunct_keeps_the_following_action_in_the_dream() {
+    for adjunct in [
+        "when alone signed his name",
+        "when ready signed his name",
+        "when patrolling signed his name",
+        "when in doubt signed his name",
+        "while alone signed his name",
+        "while patrolling signed his name",
+        "when alone reached for the bell",
+    ] {
+        assert_framed_speech(
+            &format!("It was a dream that bruised Nik {adjunct}"),
+            ", and",
+            false,
+        );
+    }
+    for (prefix, boundary, spoken) in [
+        (
+            "It was a dream that bruised Nik, when alone, signed his name",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik, when alone, signed his name",
+            ";",
+            true,
+        ),
+        (
+            "Nik recalled the dream that startled Nik when the volunteers signed their names",
+            ", and",
+            true,
+        ),
+    ] {
+        assert_framed_speech(prefix, boundary, spoken);
+    }
+}
+
+#[test]
+fn comma_closed_reduced_temporal_modifiers_leave_the_next_verb_with_the_dream_subject() {
+    for (prefix, boundary, spoken) in [
+        (
+            "Nik had a dream that retired Admiral Nik, while overseas again, signed a treaty",
+            " and",
+            false,
+        ),
+        (
+            "Nik had a dream that retired Admiral Nik, when overseas again, signed a treaty",
+            ", and",
+            false,
+        ),
+        (
+            "Nik had a dream that retired Admiral Nik, while abroad again, signed a treaty",
+            " and",
+            false,
+        ),
+        (
+            "Nik had a dream that retired Admiral Nik while overseas signed a treaty",
+            " and",
+            false,
+        ),
+        (
+            "Nik had a dream that retired Admiral Nik, while overseas again, signed a treaty",
+            ";",
+            true,
+        ),
+        (
+            "Nik recalled a dream that startled Admiral Nik while delegates signed the treaty",
+            " and",
+            true,
+        ),
+        (
+            "Nik recalled a dream that startled Admiral Nik, while delegates signed the treaty,",
+            " and",
+            true,
+        ),
+        (
+            "Nik recalled a dream that startled Admiral Nik while the delegates, despite objections, waited outside",
+            ", and",
+            true,
+        ),
+    ] {
+        assert_framed_speech(prefix, boundary, spoken);
+    }
+}
+
+#[test]
+fn comma_closed_temporal_noun_phrases_stay_distinct_from_finite_temporal_clauses() {
+    for (prefix, boundary, spoken) in [
+        (
+            "Nik recalled a dream that retired Admiral Nik, after every parade, saluted the crowd",
+            " and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik, before each voyage, checked the rigging",
+            ", and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik, after the parade, saluted the crowd",
+            " and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik, after noon, saluted the crowd",
+            " and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik, after every parade , saluted the crowd",
+            ", and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik, after every parade,saluted the crowd",
+            ", and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik, after every parade, saluted the crowd",
+            ";",
+            true,
+        ),
+        (
+            "Nik recalled a dream that startled Admiral Nik after every officer saluted the crowd",
+            " and",
+            true,
+        ),
+        (
+            "Nik recalled a dream that startled Admiral Nik after every parade ended",
+            " and",
+            true,
+        ),
+        (
+            "Nik recalled a dream that startled Admiral Nik after the delegates, despite objections, waited outside",
+            ", and",
+            true,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik, after every parade, despite objections, saluted the crowd",
+            ", and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that startled Admiral Nik after every parade",
+            " and",
+            true,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik, after every parade ended, saluted the crowd",
+            " and",
+            false,
+        ),
+    ] {
+        assert_framed_speech(prefix, boundary, spoken);
+    }
+}
+
+#[test]
+fn a_balanced_nonfinite_interruption_keeps_the_temporal_subject() {
+    for suffix in [
+        "while the delegates, as expected, waited outside",
+        "while the delegates, visibly tired, waited outside",
+        "while the delegates, unarmed, waited outside",
+        "after the delegates, as planned, waited outside",
+        "after the delegates, visibly tired, waited outside",
+        "before the guards, as promised, signed the log",
+        "while the delegates had, as expected, waited outside",
+        "while Captain Reid, as expected, waited outside",
+        "while they, as expected, waited outside",
+        "when the guards, having signed the log, left the room",
+        "when the guards, who had signed the log, left the room",
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled a dream that woke Admiral Nik {suffix}"),
+            ", and",
+            true,
+        );
+    }
+    assert_framed_speech(
+        "Nik recalled a dream that woke Admiral Nik while the delegates, as expected, waited outside",
+        " and",
+        true,
+    );
+    assert_framed_speech(
+        "Nik recalled a dream that retired Admiral Nik while the guards waited outside, signed the release",
+        ", and",
+        false,
+    );
+    assert_framed_speech(
+        "Nik recalled a dream that retired Admiral Nik after every parade, waved, then stepped away",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn a_temporal_relative_can_modify_a_time_phrase_or_a_clause_subject() {
+    for (prefix, boundary, spoken) in [
+        (
+            "Nik recalled a dream that shook Admiral Nik after the parade, which lasted an hour, ended abruptly",
+            ", and",
+            true,
+        ),
+        (
+            "Nik recalled a dream that shook Admiral Nik after the delegates, who waited for hours, signed the register",
+            ", and",
+            true,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik after the parade, which lasted an hour, saluted the crowd",
+            ";",
+            true,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik after the parade, which lasted an hour, saluted the crowd",
+            " and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik before the funeral, whose program listed eleven speakers, saluted the crowd",
+            ", and",
+            false,
+        ),
+    ] {
+        assert_framed_speech(prefix, boundary, spoken);
+    }
+}
+
+#[test]
+fn a_comma_enclosed_regular_past_form_needs_evidence_of_dependence() {
+    for (prefix, boundary, spoken) in [
+        (
+            "Nik recalled a dream that woke Admiral Nik after the delegates, visibly tired, waited outside",
+            ", and",
+            true,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik after every parade, waved, then stepped away",
+            ", and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik after every parade, quietly waved, then stepped away",
+            ";",
+            true,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik after every parade, quietly waved, then stepped away",
+            ", and",
+            false,
+        ),
+        (
+            "Nik recalled a dream that retired Admiral Nik before each voyage, deliberately waved, then stepped away",
+            " and",
+            false,
+        ),
+    ] {
+        assert_framed_speech(prefix, boundary, spoken);
+    }
+}
+
+#[test]
+fn a_resumed_finite_verb_can_agree_with_the_temporal_subject() {
+    for (tail, spoken) in [
+        ("after the guards were relieved", true),
+        ("after the guards, as expected, were relieved", true),
+        (
+            "after the guards, who had been on watch, were relieved",
+            true,
+        ),
+        (
+            "before Captain Reid and Lieutenant May, who had been on watch, were relieved",
+            true,
+        ),
+        (
+            "after the storm shutters, which the apprentice repaired, were opened",
+            true,
+        ),
+        ("after the guards, visibly exhausted, were relieved", true),
+        (
+            "after the guards, who had been on watch, was relieved",
+            false,
+        ),
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled a dream that startled Admiral Nik {tail}"),
+            ", and",
+            spoken,
+        );
+    }
+}
+
+#[test]
+fn an_overt_temporal_subject_can_resume_after_a_relative() {
+    for (head_and_tail, spoken) in [
+        (
+            "startled Admiral Nik after Captain Reid opened the gate",
+            true,
+        ),
+        (
+            "startled Admiral Nik after Captain Reid, whose orders were clear, opened the gate",
+            true,
+        ),
+        (
+            "startled Admiral Nik after the guard, who had been on watch, opened the gate",
+            true,
+        ),
+        (
+            "retired Admiral Nik after the funeral, whose program listed speakers, opened the gate",
+            false,
+        ),
+        (
+            "retired Admiral Nik after the parade, which lasted an hour, saluted the crowd",
+            false,
+        ),
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled a dream that {head_and_tail}"),
+            ", and",
+            spoken,
+        );
+    }
+}
+
+#[test]
+fn a_physical_event_can_resume_after_its_subjects_relative() {
+    for (tail, spoken) in [
+        (
+            "after the boiler, which the engineers had inspected that morning, exploded",
+            true,
+        ),
+        (
+            "before the cylinder, which the crew had pressurized, ruptured",
+            true,
+        ),
+        ("after the boiler exploded", true),
+        (
+            "after the parade, which the guard had photographed, waved",
+            false,
+        ),
+        (
+            "after the parade, which the guard had photographed, exploded with laughter",
+            false,
+        ),
+    ] {
+        assert_framed_speech(
+            &format!("Ewan recalled a dream that startled Admiral Jonas {tail}"),
+            ", and",
+            spoken,
+        );
+    }
+}
+
+#[test]
+fn an_inanimate_possessive_can_link_a_resumed_event_to_its_subject() {
+    for tail in [
+        "after the boiler, which the engineers had inspected that morning, burst its seams",
+        "before the cylinder, whose valve was jammed, ruptured its seal",
+    ] {
+        assert_framed_speech(
+            &format!("Ewan recalled a dream that startled Admiral Jonas {tail}"),
+            ", and",
+            true,
+        );
+    }
+    assert_framed_speech(
+        "Ewan recalled a dream that retired Admiral Jonas before the funeral, whose program listed speakers, opened the gate",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn a_degree_adverb_cannot_turn_a_nominal_time_phrase_into_an_actor() {
+    for (tail, boundary, spoken) in [
+        (
+            "after the rehearsal, visibly winced, staggered to the rail",
+            ", and",
+            false,
+        ),
+        (
+            "after the rehearsal, visibly winced, then staggered to the rail",
+            ", and",
+            false,
+        ),
+        (
+            "before each rehearsal, very nearly fainted, staggered to the rail",
+            ", and",
+            false,
+        ),
+        (
+            "after the rehearsal, visibly relaxed, returned to his cabin",
+            ", and",
+            false,
+        ),
+        (
+            "after the mist, visibly winced, staggered to the rail",
+            ", and",
+            false,
+        ),
+        (
+            "after the guard, visibly relaxed, returned to his cabin",
+            ", and",
+            true,
+        ),
+        (
+            "after the guard, visibly shaken, staggered to the rail",
+            ", and",
+            true,
+        ),
+        (
+            "after the rehearsal, visibly winced, staggered to the rail",
+            ";",
+            true,
+        ),
+    ] {
+        assert_framed_speech(
+            &format!("Ewan recalled a dream that retired Admiral Jonas {tail}"),
+            boundary,
+            spoken,
+        );
+    }
+}
+
+#[test]
+fn joined_nominal_time_phrases_do_not_supply_an_actor_for_the_next_action() {
+    for conjunction in ["and", "but"] {
+        for action in ["visibly winced", "winced"] {
+            assert_framed_speech(
+                &format!(
+                    "Ewan recalled a dream that retired Admiral Jonas, after rehearsal {conjunction} before the inspection, {action}, staggered to the rail"
+                ),
+                ", and",
+                false,
+            );
+        }
+    }
+}
+
+#[test]
+fn an_overt_temporal_subject_can_resume_after_a_reduced_participle() {
+    for (head_and_tail, spoken) in [
+        (
+            "startled Admiral Nik after the guard signed the report",
+            true,
+        ),
+        (
+            "startled Admiral Nik after the guard, visibly exhausted, signed the report",
+            true,
+        ),
+        (
+            "startled Admiral Nik after Captain Reid, visibly exhausted, signed the report",
+            true,
+        ),
+        (
+            "startled Admiral Nik before the conductor, obviously flustered, waved the train through",
+            true,
+        ),
+        (
+            "retired Admiral Nik after every parade, quietly waved, then stepped away",
+            false,
+        ),
+        (
+            "retired Admiral Nik after the rehearsal, nervously laughed, then gripped the rail",
+            false,
+        ),
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled a dream that {head_and_tail}"),
+            ", and",
+            spoken,
+        );
+    }
+}
+
+#[test]
+fn a_named_calendar_date_can_take_a_possessive_relative() {
+    assert_framed_speech(
+        "Nik recalled a dream that retired Admiral Nik after Boxing Day, whose sales lasted past midnight, waved to the crowd",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn a_sequential_adverb_can_follow_another_adverb() {
+    assert_framed_speech(
+        "Nik recalled a dream that retired Admiral Nik after every parade, visibly waved, only then stepped aside",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn a_set_off_temporal_clause_can_contain_its_own_interruption() {
+    for tail in [
+        "while the delegates, as expected, waited outside",
+        "while the delegates, despite objections, waited outside",
+        "while the delegates waited outside",
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled a dream that woke Admiral Nik, {tail}"),
+            ", and",
+            true,
+        );
+    }
+    for tail in [
+        "after every parade, as expected, saluted the crowd",
+        "after every parade, despite objections, saluted the crowd",
+        "when alone, as expected, signed the release",
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled a dream that retired Admiral Nik, {tail}"),
+            ", and",
+            false,
+        );
+    }
+}
+
+#[test]
+fn a_standalone_quantifier_can_govern_a_temporal_predicate() {
+    for link in ["when", "while", "after", "before", "until"] {
+        assert_framed_speech(
+            &format!(
+                "Nik recalled the dream that shook Admiral Nik {link} both moved without warning"
+            ),
+            ", and",
+            true,
+        );
+    }
+    assert_framed_speech(
+        "Nik recalled the dream that shook Admiral Nik when both guards moved",
+        ", and",
+        true,
+    );
+    assert_framed_speech(
+        "Nik recalled a dream that retired Admiral Nik, after both parades, signed a treaty",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn ordinary_garment_work_can_establish_possession_of_a_bare_singular() {
+    for (preceding, spoken) in [
+        ("Mina ironed her dress", true),
+        ("Mina pressed her dress", true),
+        ("Mina sewed her dress", true),
+        ("Mina hemmed her dress", true),
+        ("Mina darned her scarf", true),
+        ("Mina washed her coat", true),
+        ("Mina repaired her coat", true),
+        ("Mina ruined her coat", true),
+        ("Mina ironed her jacket", true),
+        ("Mina lent her a dress", false),
+        ("Mina saw her press a dress", false),
+        ("Mina watched her dress", false),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn an_observed_participant_and_a_garment_modifier_supply_different_antecedents() {
+    for (preceding, spoken) in [
+        ("Mina watched her go dress", false),
+        ("Mina saw her go dress", false),
+        ("Mina watched her go home", false),
+        ("Mina watched her almost dress", false),
+        ("Mina watched her almost completely dress", false),
+        ("Mina watched her almost new dress", true),
+        ("Mina watched her faded dress", true),
+        ("Mina watched her silk dress", true),
+        ("Mina thought she could dress", false),
+        ("Mina thought about dressing", true),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn nominal_time_does_not_supply_the_subject_of_an_imagined_action() {
+    for (prefix, boundary, spoken) in [
+        (
+            "It was a dream that bruised Nik after the deadline signed his name",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik after the curfew buttoned his coat",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik after the curfew coughed regularly",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik after the scheduled drill tightened his grip",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik after midnight signed his name",
+            ", and",
+            false,
+        ),
+        (
+            "It was a dream that bruised Nik after the deadline signed his name",
+            ";",
+            true,
+        ),
+        (
+            "Nik recalled the dream that woke Nik after the watchman signed his name",
+            ", and",
+            true,
+        ),
+        (
+            "Nik recalled the dream that startled Nik after the old doctor called home",
+            ", and",
+            true,
+        ),
+        (
+            "Nik recalled the dream that startled Nik after she had signed her name",
+            ", and",
+            true,
+        ),
+    ] {
+        assert_framed_speech(prefix, boundary, spoken);
+    }
+}
+
+#[test]
+fn a_nominal_time_adjunct_can_have_adjectives_and_participles() {
+    for adjunct in [
+        "after the long televised hearing",
+        "before the short recorded interview",
+        "after the recent televised hearing",
+        "after the televised hearing",
+        "during the long televised hearing",
+    ] {
+        assert_framed_speech(
+            &format!("Nik recalled the dream that startled Nik {adjunct}"),
+            ", and",
+            true,
+        );
+    }
+    assert_framed_speech(
+        "It was a dream that bruised Nik before the short recorded interview phoned home",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn a_temporal_clause_keeps_its_subject_after_the_participle_modifier() {
+    assert_framed_speech(
+        "Nik recalled the dream that woke Nik after the exhausted watchman raised his lantern",
+        ", and",
+        true,
+    );
+    assert_framed_speech(
+        "It was a dream that bruised Nik after the scheduled ceremony lowered his lantern",
+        ", and",
+        false,
+    );
+}
+
+#[test]
+fn nominal_modifiers_establish_possession_of_a_singular_garment() {
+    for (preceding, spoken) in [
+        ("Mina noticed her wool coat", true),
+        ("Mina noticed her leather jacket", true),
+        ("Mina noticed her new wool coat", true),
+        ("Mina watched her silk dress", true),
+        ("Mina looked at her linen dress", true),
+        ("Mina noticed her own wool coat", true),
+        ("Mina adjusted her wool coat", true),
+        ("Mina watched her fold a silk dress", false),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn a_directional_modifier_can_locate_a_garment_part() {
+    for (preceding, spoken) in [
+        ("Mina straightened the near cuff of her jacket", true),
+        ("Mina straightened the far cuff of her jacket", true),
+        ("Mina straightened the worn lower cuff of her jacket", true),
+        ("Mina straightened the cuff of her neighbor's jacket", false),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
+fn a_possible_bare_infinitive_requires_positive_evidence_of_possession() {
+    for (preceding, spoken) in [
+        ("Mina beheld her hurriedly dress", false),
+        ("Mina overheard her hurriedly dress", false),
+        ("Mina perceived her dress", false),
+        ("Mina heard her hurriedly dress", false),
+        ("Mina beheld her own dress", true),
+        ("Mina caught her quickly dress", false),
+        ("Mina beheld her stand and dress", false),
+        ("Mina adjusted her dress", true),
+        ("Mina encountered her worn dress", true),
+        ("Mina mended her shirt", true),
+    ] {
+        let prose =
+            format!("{preceding}, and Nik heard her say the lantern chamber sinks after midnight.");
+        assert_knowledge_attribution(&prose, spoken.then_some("Nik heard her say"), false);
+    }
+}
+
+#[test]
 fn knowledge_negation_time_and_thin_overlap_controls_do_not_flag() {
     let fact = knowledge_fact(
         "Commander Varek poisoned the well at Salt Spire",

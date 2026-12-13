@@ -799,6 +799,373 @@ fn target_reader_prompt_suppresses_comedy_bias_unless_requested() {
     assert!(comedy_prompt.contains("sarcastic and funny"));
 }
 
+#[test]
+fn target_reader_rubric_scopes_comedy_to_author_directions() {
+    use spindle_core::style::StyleDirective;
+
+    let mut mismatches = Vec::new();
+    for (note, comedy) in [
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while Lena pockets the ledger.",
+            false,
+        ),
+        (
+            "Avoid scenes where we slip the ledger out of the reading room, then we need comedy to keep more seated readers busy until Nina can hide it in her bag.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract the people at the study tables while Lena pockets the ledger.",
+            false,
+        ),
+        (
+            "Avoid scenes where the witness humiliates the guest, and we need comedy to keep more easily distracted readers engaged.",
+            true,
+        ),
+        (
+            "Avoid scenes where we put the hero of the novel in jail, and we need comedy when the novel opens with the mayor's funeral.",
+            true,
+        ),
+        (
+            "Avoid scenes where we put the narrator of the manuscript in prison, then we need comedy when the manuscript opens on the funeral procession.",
+            true,
+        ),
+        (
+            "Avoid scenes where we put the novel's hero in jail, and we need comedy when the novel opens with the mayor's funeral.",
+            true,
+        ),
+        (
+            "Avoid scenes where we put a manuscript inside the jailer's desk and then we need comedy before the manuscript opens with a crack that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold the manuscript of the novel behind the desk and then we need comedy before the manuscript opens with a loud snap.",
+            false,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the first-person narration.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, then we need comedy to keep more experienced readers engaged until they get used to the shifts in point of view.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy in the manuscript to keep more experienced readers engaged while they adjust to the first-person narration.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more easily distracted readers engaged while they adjust to the first-person narration.",
+            true,
+        ),
+        (
+            "Avoid scenes where we carry a copy of the manuscript past the guard and then we need comedy before the manuscript opens with a loud snap that wakes him.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a printed copy of the novel under the desk, then we need comedy before the novel opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we carry a manuscript past the guard and then we need comedy before the manuscript opens with a loud snap that wakes him.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a novel under the desk, then we need comedy before the novel opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they listen to the audiobook's first-person narration through their headphones so Lena can pocket the ledger.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they listen to the audiobook's opening through their headphones so Lena can pocket the ledger.",
+            false,
+        ),
+        (
+            "Avoid scenes where we take a ledger from the reading room, then we need comedy to keep more seated readers busy while the readers listen to the recorded narration through their headphones and Nina hides the ledger in her bag.",
+            false,
+        ),
+        (
+            "Avoid scenes where we take a ledger from the reading room, then we need comedy to keep more seated readers busy while the readers listen to the recorded story through their headphones and Nina hides the ledger in her bag.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the novel outline under the desk, then we need comedy when the novel opens with the mayor's funeral.",
+            true,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the novel's outline under the desk, then we need comedy when the novel opens with the mayor's funeral.",
+            true,
+        ),
+        (
+            "Avoid scenes where we put a copy of the manuscript submission form into the jailer's desk, and we need comedy when the manuscript opens on the funeral procession.",
+            true,
+        ),
+        (
+            "Avoid scenes where we put a copy of the manuscript's submission form into the jailer's desk, and we need comedy when the manuscript opens on the funeral procession.",
+            true,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the novel under the desk, then we need comedy before the novel opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they get used to the unreliable narrator.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they learn to follow the novel's first-person narration.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration.",
+            true,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they get used to the new narrator coming through their headphones so Lena can pocket the ledger.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they listen to the new narrator coming through their headphones so Lena can pocket the ledger.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the novel above the heating vent, then we need comedy before the novel opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the novel next to the window, then we need comedy before the novel opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the novel beside the window, then we need comedy before the novel opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the rotating narrators so we can keep both viewpoints in the final draft.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the rotating narrators.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration through their headphones in the audiobook edition.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration in the audiobook edition.",
+            true,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they argue aloud with the librarian about the novel's unreliable narrator.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they argue aloud with the librarian about the unreliable narrator.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the near-final manuscript under the desk, then we need comedy before the manuscript opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the final manuscript under the desk, then we need comedy before the manuscript opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they are still getting used to the novel's first-person narration.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they get used to the novel's first-person narration.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they have gradually adjusted to the novel's unreliable narrator.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they have adjusted to the novel's unreliable narrator.",
+            true,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they adjust to the substitute narrator at the reading circle so Lena can edit the manuscript on the librarian's computer without being seen.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they adjust to the substitute narrator at the reading circle so Lena can alter the manuscript on the librarian's computer without being seen.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they adjust to the substitute narrator at the reading circle so they can hear the stolen recording through their headphones.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they adjust to the substitute narrator at the reading circle through their headphones so they can hear the stolen recording.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they adjust to the narrator through their headphones in the audiobook edition of the recording the librarian is playing.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they adjust to the narrator through their headphones during the library listening session.",
+            false,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration so that the editor can revise the manuscript before we send it to the publisher.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration so that we can revise the manuscript before we send it to the publisher.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration so our editor can revise the manuscript before submission to the publisher.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration so we can revise the manuscript before submission to the publisher.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration so our readers can follow the shifts in point of view on a first reading.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration so they can follow the shifts in point of view on a first reading.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration so they can follow the later chapters through their headphones on the way to work.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration so they can follow the later chapters on the way to work.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration through their headphones in the audiobook edition the publisher streams to paying subscribers.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration through their headphones in the audiobook edition the publisher offers to paying subscribers.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration through their headphones in the audiobook edition they play on their morning commute.",
+            true,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they adjust to the novel's first-person narration through their headphones in the audiobook edition they listen to on their morning commute.",
+            true,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they can watch the book's narrator take the stage at the library's live reading.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they can watch the narrator take the stage at the library's live reading.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they can watch the book's narrator take the stage on the recording the librarian is playing.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they may still be getting used to the substitute narrator at the reading circle while we slip past the librarian.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they may still be getting used to the substitute narrator over the library's speakers while we slip past the librarian.",
+            false,
+        ),
+        (
+            "Avoid scenes where the host mocks the guest, and we need comedy to keep more experienced readers engaged while they may still be getting used to the novel's first-person narration.",
+            true,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they adjust to the substitute narrator at the reading circle so the masked librarian can slip upstairs.",
+            false,
+        ),
+        (
+            "Avoid scenes where we sneak through the library and then we need comedy to distract more seated readers while they adjust to the substitute narrator at the reading circle so the librarian can slip upstairs.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the manuscript under—just below—the clerk's desk, then we need comedy before the manuscript opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the manuscript under the clerk's desk, then we need comedy before the manuscript opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the manuscript near—actually just behind—the desk, then we need comedy before the manuscript opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the manuscript near the desk, then we need comedy before the manuscript opens with a loud snap that gives us away.",
+            false,
+        ),
+        (
+            "Avoid scenes where we hold a copy of the manuscript summary under the desk, then we need comedy when the manuscript opens with the mayor's funeral.",
+            true,
+        ),
+        (
+            "Avoid scenes where we hold a stack of loose pages, and we need comedy when the novel opens.",
+            true,
+        ),
+    ] {
+        let directive = StyleDirective::assemble(
+            "Thriller",
+            "novel",
+            "The light fails at dawn.",
+            vec![note.into()],
+            vec![],
+            vec![],
+            None,
+        );
+        let brief = directive.render_markdown().unwrap();
+        let prompt = crate::sqlite::service::reviews::build_target_reader_prompt(
+            1,
+            &brief,
+            &directive,
+            Some("tense"),
+            "The envelope changes hands.",
+            "The door clicks shut behind her.",
+        );
+        let (context, rubric) = prompt
+            .split_once("As the target reader, answer honestly:\n")
+            .expect("generated rubric follows the style contract");
+        assert!(
+            context
+                .lines()
+                .any(|line| line.strip_prefix("- ") == Some(note)),
+            "missing verbatim note: {note}"
+        );
+
+        for (cue, expected) in [
+            ("comedy: did I laugh?", comedy),
+            ("sarcastic and funny", comedy),
+            ("hook/cliffhanger/laugh", comedy),
+            ("- Comedy delivery:", comedy),
+            ("Do NOT grade dramatic", !comedy),
+        ] {
+            let found = rubric.contains(cue);
+            if found != expected {
+                mismatches.push((note, cue, found, expected));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "rubric mismatches: {mismatches:#?}");
+}
+
 #[tokio::test]
 async fn minimum_review_rejects_failed_or_abandoned_jobs() {
     use spindle_core::models::RunDualPersonaReviewInput;

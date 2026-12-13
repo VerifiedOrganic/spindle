@@ -1,6 +1,6 @@
 use super::*;
 use spindle_core::canon::{
-    KnowledgeValidationFactV1, SceneValidationInputV1, detect_knowledge_paraphrase_leak,
+    KnowledgeValidationFactV1, SceneValidationInputV1, detect_knowledge_reference,
 };
 
 /// True when a deep-tier model call exceeded its wall-clock budget. A timeout
@@ -762,45 +762,38 @@ impl SqliteSpindleService {
             ) {
                 continue;
             }
-            let exact_hit =
-                contains_case_insensitive_phrase(&scene.full_text, &fact.normalized_fact);
-            let paraphrase = if exact_hit {
-                None
-            } else {
-                let scene_input = SceneValidationInputV1 {
-                    scene_id: &scene.id,
-                    book_number: scene.book_number,
-                    chapter_number: scene.chapter_number,
-                    scene_order: scene.scene_order,
-                    text: &scene.full_text,
-                };
-                let core_fact = KnowledgeValidationFactV1 {
-                    fact_id: fact.id.clone(),
-                    character_id: fact.character_id.clone(),
-                    character_names: vec![character.name.clone()],
-                    character_aliases: mention_resolver.aliases_for(&character.id).to_vec(),
-                    first_person_subject: pov_character_id.as_deref()
-                        == Some(character.id.as_str()),
-                    fact: fact.fact.clone(),
-                    learned_book_number: learned_at.book_number,
-                    learned_chapter_number: learned_at.chapter_number,
-                    learned_scene_order: learned_at.scene_order,
-                };
-                detect_knowledge_paraphrase_leak(&scene_input, &core_fact)
+            let scene_input = SceneValidationInputV1 {
+                scene_id: &scene.id,
+                book_number: scene.book_number,
+                chapter_number: scene.chapter_number,
+                scene_order: scene.scene_order,
+                text: &scene.full_text,
             };
-            if !exact_hit && paraphrase.is_none() {
+            let core_fact = KnowledgeValidationFactV1 {
+                fact_id: fact.id.clone(),
+                character_id: fact.character_id.clone(),
+                character_names: vec![character.name.clone()],
+                character_aliases: mention_resolver.aliases_for(&character.id).to_vec(),
+                first_person_subject: pov_character_id.as_deref() == Some(character.id.as_str()),
+                fact: fact.fact.clone(),
+                learned_book_number: learned_at.book_number,
+                learned_chapter_number: learned_at.chapter_number,
+                learned_scene_order: learned_at.scene_order,
+            };
+
+            let Some(finding) = detect_knowledge_reference(
+                &scene_input,
+                &core_fact,
+                &fact.normalized_fact,
+                &mention_resolver,
+            ) else {
                 continue;
-            }
+            };
             findings.push(RetconFinding::PrematureKnowledge {
                 character_id: fact.character_id.clone(),
                 fact: fact.fact.clone(),
                 learned_at: learned_at.clone().into_core(),
-                message: paraphrase.map(|finding| finding.message).unwrap_or_else(|| {
-                    format!(
-                        "scene has '{}' reference knowledge they do not learn until book {} chapter {}",
-                        character.name, learned_at.book_number, learned_at.chapter_number
-                    )
-                }),
+                message: finding.message,
             });
         }
 

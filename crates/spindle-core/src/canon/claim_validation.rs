@@ -7,9 +7,12 @@
 //! configured the report says `Degraded` explicitly instead of treating the
 //! missing lane as a clean scan.
 
+use crate::character_mentions::CharacterMentionResolver;
 use crate::models::TextByteRange;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
+use std::sync::LazyLock;
 
 pub const CLAIM_VALIDATOR_VERSION: &str = "canon-claim-validators-v1";
 
@@ -404,33 +407,6 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn word_indices(haystack: &str, needle: &str) -> Vec<usize> {
-    let needle = needle.to_ascii_lowercase();
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let lower = haystack.to_ascii_lowercase();
-    let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some(rel) = lower[from..].find(&needle) {
-        let start = from + rel;
-        let end = start + needle.len();
-        let before_ok = lower[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let after_ok = lower[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if before_ok && after_ok {
-            out.push(start);
-        }
-        from = end;
-    }
-    out
-}
-
 const NEGATED_VERB_PREFIXES: &[&str] = &[
     "not ",
     "never ",
@@ -562,6 +538,117 @@ pub fn sentence_spans(text: &str) -> Vec<TextByteRange> {
         }
     }
     spans
+}
+
+const ASSERTION_HEDGES: &[&str] = &[
+    "allegedly",
+    "apparently",
+    "maybe",
+    "perhaps",
+    "possibly",
+    "presumably",
+    "probably",
+    "seemingly",
+    "supposedly",
+];
+
+fn affirmative_claim(sentence: &str) -> bool {
+    let normalized = sentence.contains('’').then(|| sentence.replace('’', "'"));
+    let sentence = normalized.as_deref().unwrap_or(sentence);
+    !sentence.trim_end().ends_with('?')
+        && contains_any(sentence, NEGATION_MARKERS).is_none()
+        && contains_any(sentence, KNOWLEDGE_IRREALIS).is_none()
+        && contains_any(sentence, ASSERTION_HEDGES).is_none()
+        && contains_any(sentence, &["cannot", "can't", "whether"]).is_none()
+}
+
+fn exact_proposition_range(text: &str, exact_phrase: Option<&str>) -> Option<Range<usize>> {
+    let needle = exact_phrase?.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices(&needle).find_map(|(start, matched)| {
+        let end = start + matched.len();
+        (lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric())
+            && lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_alphanumeric()))
+        .then_some(start..end)
+    })
+}
+
+/// Mask exact reported content while preserving the bytes used to locate the verb.
+fn outside_known_proposition(
+    text: &str,
+    exact_phrase: Option<&str>,
+    preserved_prefix_len: usize,
+) -> Option<String> {
+    let mut range = exact_proposition_range(text, exact_phrase)?;
+    range.start = range.start.max(preserved_prefix_len);
+    if range.is_empty() {
+        return None;
+    }
+    let mut context = text.to_string();
+    context.replace_range(range, " ");
+    Some(context)
+}
+
+fn affirmative_proposition(text: &str, exact_phrase: Option<&str>) -> bool {
+    // The question mark belongs to the speech act even when the words are
+    // an exact reproduction of an otherwise declarative fact.
+    !text.trim_end().ends_with('?')
+        && affirmative_claim(
+            outside_known_proposition(text, exact_phrase, 0)
+                .as_deref()
+                .unwrap_or(text),
+        )
+}
+
+fn affirmative_dialogue_spans(
+    text: &str,
+    aliases: &[String],
+    resolve_pronoun: impl Fn(&str) -> bool,
+    exact_phrase: Option<&str>,
+) -> Vec<TextByteRange> {
+    let mut spans = Vec::new();
+    for utterance in
+        crate::voice::directly_attributed_dialogue_ranges(text, aliases, resolve_pronoun)
+    {
+        // An affirmative line can still occur inside an unasserted speech act.
+        let outer_prefix = text[..utterance.start]
+            .rsplit(['.', '!', '?', ';', '\n'])
+            .next()
+            .unwrap_or("");
+        if !affirmative_claim(outer_prefix) {
+            continue;
+        }
+        let dialogue = &text[utterance.start..utterance.end];
+        for range in sentence_spans(dialogue) {
+            if affirmative_proposition(&dialogue[range.start..range.end], exact_phrase) {
+                spans.push(TextByteRange {
+                    start: utterance.start + range.start,
+                    end: utterance.start + range.end,
+                });
+            }
+        }
+    }
+    spans
+}
+
+/// Locate the value inside a speaker's affirmative, attributed dialogue.
+pub fn secret_dialogue_assertion(
+    text: &str,
+    aliases: &[String],
+    value: &str,
+) -> Option<TextByteRange> {
+    affirmative_dialogue_spans(text, aliases, |_| false, None)
+        .into_iter()
+        .find(|range| contains_phrase(&text[range.start..range.end], value))
 }
 
 fn is_dialogue(text: &str, range: TextByteRange) -> bool {
@@ -894,13 +981,21 @@ pub fn detect_attribute_prose_contradiction(
             {
                 continue;
             }
-            if let Some((expected, found)) = family_contradiction(
-                *family,
-                &fact.key,
-                &canonical,
-                &lower,
-                numeric_height_verified,
-            ) {
+            let contradiction = if *family == AttributeFamily::Handedness {
+                handedness_side(&canonical)
+                    .zip(subject_handedness(&lower, fact))
+                    .filter(|(expected, found)| expected != found)
+                    .map(|(expected, found)| (expected.to_string(), found.to_string()))
+            } else {
+                family_contradiction(
+                    *family,
+                    &fact.key,
+                    &canonical,
+                    &lower,
+                    numeric_height_verified,
+                )
+            };
+            if let Some((expected, found)) = contradiction {
                 canonical_terms.push(expected);
                 prose_terms.push(found);
             }
@@ -994,12 +1089,8 @@ fn family_contradiction(
             }
             Some((canonical_colors.join(","), term))
         }
-        AttributeFamily::Handedness => {
-            let canonical_side = handedness_side(canonical)?;
-            let prose_side = handedness_side(prose)?;
-            (canonical_side != prose_side)
-                .then(|| (canonical_side.to_string(), prose_side.to_string()))
-        }
+        // Handedness is evaluated against the subject's own claim, not a sentence-wide value.
+        AttributeFamily::Handedness => None,
         AttributeFamily::Height => {
             if numeric_height_verified
                 && let (Some(canonical_inches), Some(prose_inches)) =
@@ -1100,6 +1191,157 @@ fn family_contradiction(
             (canonical_side != prose_side)
                 .then(|| (canonical_side.to_string(), prose_side.to_string()))
         }
+    }
+}
+
+// The lead may be fronted context, but an object of another actor's
+// predicate cannot supply the subject of this claim.
+fn explicit_subject_tail<'a>(
+    sentence: &'a str,
+    aliases: &[String],
+    first_person: bool,
+) -> Option<&'a str> {
+    let sentence = sentence.trim_start();
+    let framed = sentence.split_once(',').and_then(|(prefix, rest)| {
+        let lead = prefix.split_whitespace().next()?;
+        [
+            "after", "at", "before", "beside", "by", "during", "in", "near", "on", "with",
+        ]
+        .iter()
+        .any(|word| lead.eq_ignore_ascii_case(word))
+        .then(|| rest.trim_start())
+    });
+    for lead in std::iter::once(sentence).chain(framed) {
+        for name in aliases
+            .iter()
+            .map(String::as_str)
+            .chain(first_person.then_some("I"))
+        {
+            let Some(prefix) = lead.get(..name.len()) else {
+                continue;
+            };
+            let tail = &lead[name.len()..];
+            if prefix.eq_ignore_ascii_case(name)
+                && tail.starts_with(|ch: char| ch.is_whitespace() || ch == '\'' || ch == '’')
+            {
+                return Some(tail);
+            }
+        }
+    }
+    None
+}
+
+fn after_subject_adverbs(text: &str) -> &str {
+    let mut tail = text.trim_start();
+    while let Some((word, rest)) = tail.split_once(char::is_whitespace) {
+        if !((word.ends_with("ly") && word.starts_with(char::is_lowercase))
+            || ["already", "also", "often", "still", "then"]
+                .iter()
+                .any(|adverb| word.eq_ignore_ascii_case(adverb)))
+        {
+            break;
+        }
+        tail = rest.trim_start();
+    }
+    tail
+}
+
+fn subject_handedness(sentence: &str, fact: &AttributeValidationFactV1) -> Option<&'static str> {
+    let local = sentence.split([';', ',']).next()?.trim_start();
+    if fact.first_person_subject && local.to_ascii_lowercase().starts_with("my ") {
+        return hand_side_at_start(&local[3..]);
+    }
+    let tail = explicit_subject_tail(sentence, &fact.subject_names, fact.first_person_subject)?;
+    if let Some(owned) = tail
+        .strip_prefix("'s ")
+        .or_else(|| tail.strip_prefix("’s "))
+    {
+        return hand_side_at_start(owned);
+    }
+    let predicate = after_subject_adverbs(tail);
+    let (verb, object) = predicate.split_once(char::is_whitespace)?;
+    let object = object.trim_start();
+    if matches!(verb, "am" | "is" | "was" | "were" | "are") {
+        let value = after_subject_adverbs(object)
+            .trim_end_matches(|ch: char| !ch.is_alphanumeric() && ch != '-');
+        return match value.split([';', ',']).next()?.trim() {
+            "left-handed" | "left handed" => Some("left"),
+            "right-handed" | "right handed" => Some("right"),
+            "ambidextrous" => Some("ambidextrous"),
+            _ => None,
+        };
+    }
+    if !matches!(
+        verb,
+        "wrote"
+            | "write"
+            | "writes"
+            | "signed"
+            | "sign"
+            | "signs"
+            | "raised"
+            | "raise"
+            | "raises"
+            | "held"
+            | "hold"
+            | "holds"
+            | "waved"
+            | "wave"
+            | "waves"
+            | "used"
+            | "use"
+            | "uses"
+            | "gripped"
+            | "grips"
+            | "grip"
+    ) {
+        return None;
+    }
+    let words: Vec<_> = object
+        .split([';', ','])
+        .next()?
+        .split_whitespace()
+        .take_while(|word| !matches!(*word, "and" | "but" | "while" | "though" | "as" | "until"))
+        .collect();
+    words.windows(3).find_map(|words| {
+        if matches!(words[0], "my" | "his" | "her" | "their") {
+            direct_hand_side(words[1], words[2])
+        } else {
+            None
+        }
+    })
+}
+
+fn hand_side_at_start(phrase: &str) -> Option<&'static str> {
+    let mut words = phrase.split_whitespace();
+    let side = direct_hand_side(words.next()?, words.next()?)?;
+    // Possession of a body part alone is insufficient. Require its use.
+    matches!(
+        words.next()?,
+        "held"
+            | "holds"
+            | "raised"
+            | "raises"
+            | "gripped"
+            | "grips"
+            | "wrote"
+            | "writes"
+            | "signed"
+            | "signs"
+            | "waved"
+            | "waves"
+    )
+    .then_some(side)
+}
+
+fn direct_hand_side(side: &str, hand: &str) -> Option<&'static str> {
+    if hand.trim_end_matches(|ch: char| ch.is_ascii_punctuation()) != "hand" {
+        return None;
+    }
+    match side {
+        "left" => Some("left"),
+        "right" => Some("right"),
+        _ => None,
     }
 }
 
@@ -1634,6 +1876,1081 @@ fn distinctive_tokens(text: &str, excluded_names: &[String]) -> Vec<String> {
     out
 }
 
+const KNOWLEDGE_PREDICATES: &[&str] = &["knew", "know", "knows", "learned", "known"];
+const HEARING_PREDICATES: &[&str] = &["heard", "hears", "hear"];
+const SPOKEN_INFINITIVES: &[&str] = &["say", "speak", "whisper", "announce", "reply", "remark"];
+
+fn is_knowledge_predicate(word: &str) -> bool {
+    LEAK_VERBS.contains(&word) || KNOWLEDGE_PREDICATES.contains(&word)
+}
+
+fn begins_with_known_actor(clause: &str, cast: &CharacterMentionResolver) -> bool {
+    cast.mentioned_ids(clause)
+        .iter()
+        .any(|actor| explicit_subject_tail(clause, cast.aliases_for(actor), false).is_some())
+}
+
+fn subject_pronoun(word: &str) -> bool {
+    matches!(
+        word,
+        "i" | "you"
+            | "he"
+            | "she"
+            | "it"
+            | "we"
+            | "they"
+            | "someone"
+            | "somebody"
+            | "anyone"
+            | "anybody"
+            | "everyone"
+            | "everybody"
+            | "nobody"
+    )
+}
+
+fn has_independent_subject(
+    clause: &str,
+    cast: Option<&CharacterMentionResolver>,
+    punctuated: bool,
+) -> bool {
+    if cast.is_some_and(|cast| begins_with_known_actor(clause, cast)) {
+        return true;
+    }
+    let mut words = clause.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let lead = first.to_ascii_lowercase();
+    if subject_pronoun(&lead) {
+        return true;
+    }
+    let named = first.starts_with(char::is_uppercase);
+    let determined = matches!(lead.as_str(), "a" | "an" | "the" | "this" | "that");
+    if !(named || determined) {
+        return false;
+    }
+    // A punctuated coordinate can introduce a named subject even in the
+    // standalone validator, which has no cast. Require a following predicate
+    // slot to distinguish that shape from a name at the end of a noun list.
+    if named
+        && punctuated
+        && let Some(predicate) = words
+            .clone()
+            .find(|word| !word.starts_with(char::is_uppercase))
+        && !matches!(
+            predicate,
+            "and" | "or" | "of" | "to" | "with" | "at" | "by" | "in" | "for"
+        )
+    {
+        return true;
+    }
+    words.take(4).any(|word| {
+        let word = word
+            .trim_matches(|ch: char| !ch.is_alphabetic())
+            .to_ascii_lowercase();
+        is_knowledge_predicate(&word)
+            || HEARING_PREDICATES.contains(&word.as_str())
+            || matches!(
+                word.as_str(),
+                "am" | "is" | "are" | "was" | "were" | "did" | "does"
+            )
+    })
+}
+
+fn before_dependent_contrast(clause: &str) -> &str {
+    let lower = clause.to_ascii_lowercase();
+    [", though ", ", although ", ", even though "]
+        .iter()
+        .filter_map(|cue| lower.find(cue))
+        .min()
+        .map_or(clause, |end| &clause[..end])
+}
+
+fn reporting_action(word: &str) -> &str {
+    match word {
+        "says" | "said" => "say",
+        "speaks" | "spoke" | "spoken" => "speak",
+        "hears" | "heard" => "hear",
+        "whispers" | "whispered" => "whisper",
+        "announces" | "announced" => "announce",
+        "replies" | "replied" => "reply",
+        "remarks" | "remarked" => "remark",
+        word => word,
+    }
+}
+
+fn source_action(words: &[String]) -> Option<(&[String], &str, &[String])> {
+    let (predicate, word) = words.iter().enumerate().skip(1).find(|(_, word)| {
+        is_knowledge_predicate(word)
+            || SPOKEN_INFINITIVES.contains(&reporting_action(word))
+            || HEARING_PREDICATES.contains(&word.as_str())
+    })?;
+    let mut subject_end = predicate;
+    while subject_end > 1 {
+        let preceding = words[subject_end - 1].as_str();
+        if !matches!(
+            preceding,
+            "had"
+                | "has"
+                | "have"
+                | "did"
+                | "actually"
+                | "ever"
+                | "really"
+                | "already"
+                | "even"
+                | "just"
+                | "potentially"
+        ) && !ASSERTION_HEDGES.contains(&preceding)
+        {
+            break;
+        }
+        subject_end -= 1;
+    }
+    Some((
+        &words[..subject_end],
+        reporting_action(word),
+        &words[predicate + 1..],
+    ))
+}
+
+fn clause_adverb(word: &str) -> bool {
+    const ADVERBS: &[&str] = &[
+        "again", "already", "also", "always", "ever", "even", "first", "indeed", "just", "never",
+        "not", "now", "often", "once", "quite", "soon", "still", "then", "too", "twice", "very",
+        "yet",
+    ];
+    word.ends_with("ly") || ADVERBS.contains(&word)
+}
+
+fn source_qualifies_clause(relative: &str, clause: &str) -> bool {
+    static UNCERTAIN_EVIDENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)\b(?:
+                (?P<governor>not|never|cannot|can['’]t|won['’]t|unable\s+to|failed\s+to
+                    |(?:do|does|did|is|are|was|were|could|would|has|have|had)n['’]t)\s+
+                    (?P<modifiers>(?:(?:[\p{Ll}]+ly|just|even|then|now)\s+)*)
+                    (?:confirm|verify|corroborate|establish|know|believe|remember|recall|see|hear[ds]?|sure|certain)
+                |doubt(?:s|ed)?|den(?:y|ies|ied)|disput(?:e|es|ed)|uncertain|unsure
+            )\s+(?:(?:that|whether|if)\s+)?(?P<target>.+)$",
+        )
+        .expect("static source uncertainty pattern")
+    });
+    static NEGATED_GOVERNOR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)\b(?:not|never|no(?:\s+longer)?|[\p{L}]+n['’]t|can['’]t|won['’]t|cannot)
+              (?:\s+(?:[\p{Ll}]+ly|at\s+all|seem|appear|remain|feel|be|been))*\s*$",
+        )
+        .expect("static negated source predicate pattern")
+    });
+    static REPORTED_EVENTS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)^(?:(?:any|both|either|neither|all)(?:\s+of)?\s+)?
+              (?:(?:the|these|those|this|that)\s+)?
+              (?:
+                  (?:events?|incidents?|it|what\s+happened)
+                  (?:\s+(?:(?:had|has|have)\s+)?(?:happened|occurred|took\s+place))?
+                | (?:accounts?|reports?)
+                | (?:accounts?|allegations?|claims?|reports?|statements?|utterances?)
+                  \s+(?:(?:had|has|have)\s+been|is|are|was|were)
+                  \s+(?:(?:ever|actually)\s+)?(?:made|given|spoken|uttered|reported)
+              )\s*$",
+        )
+        .expect("static report occurrence pattern")
+    });
+    let Some(qualification) = UNCERTAIN_EVIDENCE.captures(relative) else {
+        return false;
+    };
+    let start = qualification
+        .get(0)
+        .expect("whole qualification match")
+        .start();
+    // Negating the qualifying predicate can affirm the report. The
+    // negation in a cue such as "could not confirm" is part of that cue.
+    let ordinary_negation = qualification.name("governor").is_some_and(|governor| {
+        let governor = governor.as_str().replace('’', "'").to_ascii_lowercase();
+        matches!(governor.as_str(), "don't" | "doesn't" | "didn't")
+            || (governor == "not"
+                && relative[..start]
+                    .split_whitespace()
+                    .rev()
+                    .find(|word| !clause_adverb(&word.to_ascii_lowercase()))
+                    .is_some_and(|word| {
+                        ["do", "does", "did"]
+                            .iter()
+                            .any(|auxiliary| word.eq_ignore_ascii_case(auxiliary))
+                    }))
+    });
+    let additive = ordinary_negation
+        && qualification.name("modifiers").is_some_and(|modifier| {
+            let mut words = modifier.as_str().split_whitespace();
+            words.next().is_some_and(|first| {
+                ["merely", "only", "simply"]
+                    .iter()
+                    .any(|word| first.eq_ignore_ascii_case(word))
+                    || (first.eq_ignore_ascii_case("just")
+                        && words.next().is_none_or(|next| {
+                            !next.eq_ignore_ascii_case("then") && !next.eq_ignore_ascii_case("now")
+                        }))
+            })
+        });
+    if additive || NEGATED_GOVERNOR.is_match(&relative[..start]) {
+        return false;
+    }
+    let target = &qualification["target"];
+    if REPORTED_EVENTS.is_match(target) {
+        return true;
+    }
+    // A truth qualification belongs to the proposition. To qualify an
+    // attributed report, the target must name the same actor and act.
+    let event = tokens(target);
+    let assertion = tokens(clause);
+    if event.len() >= 2 && assertion.starts_with(&event) {
+        return true;
+    }
+    let (Some((actor, act, object)), Some((speaker, predicate, content))) =
+        (source_action(&event), source_action(&assertion))
+    else {
+        return false;
+    };
+    actor == speaker
+        && act == predicate
+        && (content.starts_with(object)
+            || matches!(
+                object.join(" ").as_str(),
+                "anything" | "a word" | "it" | "nothing"
+            ))
+}
+
+fn asserted_narration_body<'a>(
+    sentence: &'a str,
+    exact_phrase: Option<&str>,
+) -> Option<(&'a str, Option<&'a str>)> {
+    if sentence.trim_end().ends_with('?') {
+        return None;
+    }
+    let framed = sentence.split_once(',');
+    let prefix = framed.map_or(sentence, |(prefix, _)| prefix);
+    let lead = prefix
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let conditional = matches!(lead.as_str(), "if" | "unless" | "whether" | "supposing");
+    let source_frame = lead == "according"
+        && prefix
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|word| word.eq_ignore_ascii_case("to"));
+    let nominal_frame =
+        source_frame || matches!(lead.as_str(), "during" | "in" | "inside" | "on" | "within");
+    let fronted_context = nominal_frame || matches!(lead.as_str(), "after" | "before" | "while");
+    static RELATIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\s+(?:who|whom|whose|which)\s+")
+            .expect("static relative clause marker")
+    });
+    // A relative can describe the source or setting, or explicitly qualify
+    // the events in the report. Resolve the latter before unwrapping the body.
+    let relative = nominal_frame.then(|| RELATIVE.find(prefix)).flatten();
+    let frame = relative.map_or(prefix, |relative| &prefix[..relative.start()]);
+    let asserted = !conditional
+        && !ASSERTION_HEDGES.contains(&lead.as_str())
+        && (!fronted_context || affirmative_proposition(frame, exact_phrase));
+    let body = framed
+        .filter(|_| source_frame || relative.is_some())
+        .map_or(sentence, |(_, body)| body.trim_start());
+    let source_relative = relative
+        .filter(|_| source_frame && framed.is_some())
+        .map(|relative| &prefix[relative.end()..]);
+    asserted.then_some((body, source_relative))
+}
+
+fn distinct_frame_past(word: &str) -> bool {
+    // These past forms differ from the participle that can modify a noun.
+    const PAST_FORMS: &[&str] = &[
+        "began", "came", "drew", "fell", "ran", "rode", "sank", "saw", "shook", "spoke", "sprang",
+        "swam", "swore", "took", "went", "woke",
+    ];
+    PAST_FORMS.contains(&word)
+}
+
+const FRAME_AUXILIARIES: &[&str] = &[
+    "am", "are", "is", "was", "were", "be", "been", "can", "could", "did", "does", "had", "has",
+    "have", "must", "will", "would",
+];
+
+fn finite_frame_verb(word: &str) -> bool {
+    const OTHER_FINITE_FORMS: &[&str] = &[
+        "burst", "come", "comes", "cost", "fled", "found", "got", "held", "hurt", "kept", "led",
+        "left", "made", "meant", "met", "put", "sent", "slept", "split", "stood", "struck",
+        "upset",
+    ];
+    (word.len() >= 4 && word.ends_with("ed") && word.chars().all(char::is_lowercase))
+        || is_knowledge_predicate(word)
+        || FRAME_AUXILIARIES.contains(&word)
+        || OTHER_FINITE_FORMS.contains(&word)
+        || distinct_frame_past(word)
+}
+
+fn frame_adjunct(word: &str) -> bool {
+    const ADJUNCT_LEADS: &[&str] = &[
+        "about", "after", "at", "before", "behind", "because", "beneath", "by", "during", "for",
+        "from", "in", "into", "near", "of", "on", "since", "through", "to", "under", "until",
+        "when", "while", "with", "without",
+    ];
+    ADJUNCT_LEADS.contains(&word)
+}
+
+fn frame_determiner(word: &str) -> bool {
+    matches!(word, "a" | "an" | "the" | "his" | "their" | "her")
+}
+
+fn temporal_determiner(word: &str) -> bool {
+    frame_determiner(word)
+        || matches!(
+            word,
+            "all"
+                | "another"
+                | "any"
+                | "both"
+                | "each"
+                | "every"
+                | "few"
+                | "its"
+                | "many"
+                | "my"
+                | "no"
+                | "our"
+                | "several"
+                | "some"
+                | "that"
+                | "these"
+                | "this"
+                | "those"
+                | "your"
+        )
+}
+
+fn frame_nominal_modifier(word: &str) -> bool {
+    const DESCRIPTION_WORDS: &[&str] = &[
+        "broad", "cold", "dark", "dull", "faint", "former", "fresh", "high", "large", "last",
+        "late", "long", "low", "narrow", "new", "next", "old", "previous", "recent", "short",
+        "small", "tall", "warm", "wide", "young",
+    ];
+    DESCRIPTION_WORDS.contains(&word)
+        || COLOR_TERMS.contains(&word)
+        || ["ful", "less", "ous", "ish", "like"]
+            .iter()
+            .any(|suffix| word.ends_with(suffix))
+}
+
+fn bare_temporal_noun(word: &str) -> bool {
+    // Bare plurals and common nominal suffixes can supply a subject without
+    // an article. An adjective or a finite verb cannot supply that evidence.
+    word.chars().all(char::is_lowercase)
+        && !clause_adverb(word)
+        && !ASSERTION_HEDGES.contains(&word)
+        && !frame_directional(word)
+        && !matches!(word, "afterwards" | "indoors" | "outdoors" | "overseas")
+        && !frame_nominal_modifier(word)
+        && !finite_frame_verb(word)
+        && (["ery", "ity", "ment", "ness", "tion"]
+            .iter()
+            .any(|suffix| word.ends_with(suffix))
+            || (word.len() > 3 && word.ends_with('s') && !word.ends_with("ss")))
+}
+
+fn frame_directional(word: &str) -> bool {
+    matches!(
+        word,
+        "ahead" | "away" | "back" | "downstairs" | "forward" | "home" | "outside" | "upstairs"
+    )
+}
+
+fn plural_frame_noun(word: &str) -> bool {
+    matches!(word, "children" | "men" | "people" | "women")
+        || (bare_temporal_noun(word)
+            && word.ends_with('s')
+            && !word.ends_with("is")
+            && !word.ends_with("us")
+            && !matches!(word, "news" | "series" | "species"))
+}
+
+#[derive(Default)]
+struct TemporalSubject<'a> {
+    lead: &'a str,
+    head: &'a str,
+    coordinated: bool,
+}
+
+impl TemporalSubject<'_> {
+    fn has_person_head(&self) -> bool {
+        let head = self.head.strip_suffix('s').unwrap_or(self.head);
+        self.has_personal_title()
+            || GENERIC_TITLES.contains(&head)
+            || matches!(
+                head,
+                "attendant"
+                    | "child"
+                    | "children"
+                    | "conductor"
+                    | "guard"
+                    | "medic"
+                    | "men"
+                    | "nurse"
+                    | "officer"
+                    | "patient"
+                    | "people"
+                    | "sailor"
+                    | "soldier"
+                    | "women"
+                    | "worker"
+            )
+    }
+
+    fn has_personal_title(&self) -> bool {
+        self.head != self.lead
+            && self.head.starts_with(char::is_uppercase)
+            && matches!(
+                self.lead.trim_end_matches('.'),
+                "Mr" | "Mrs"
+                    | "Ms"
+                    | "Dr"
+                    | "Sir"
+                    | "Dame"
+                    | "Lord"
+                    | "Lady"
+                    | "Prince"
+                    | "Princess"
+                    | "Captain"
+                    | "Lieutenant"
+                    | "Admiral"
+            )
+    }
+}
+
+fn frame_interruption_end<'a>(
+    words: impl Iterator<Item = &'a str> + Clone,
+    may_be_time_phrase: bool,
+    set_off_time_phrase: bool,
+    subject: &TemporalSubject<'_>,
+    singular_frame_object: bool,
+) -> Option<usize> {
+    let end = words.clone().position(|word| word.ends_with(','))?;
+    let mut follows_sequence = false;
+    let mut resumed_words = words.clone().skip(end + 1);
+    let resumed_token = resumed_words.by_ref().find(|word| {
+        let word = word.trim_end_matches(',');
+        follows_sequence |= word == "then";
+        !word.is_empty() && !clause_adverb(word)
+    })?;
+    let resumed = resumed_token.trim_end_matches(',');
+    if !finite_frame_verb(resumed) {
+        return None;
+    }
+
+    let plural_subject = subject.coordinated || plural_frame_noun(subject.head);
+    let agrees_with_plural = plural_subject && matches!(resumed, "are" | "were" | "have");
+    let disagrees_with_plural =
+        plural_subject && matches!(resumed, "am" | "is" | "was" | "has" | "does");
+    let agreement_favors_clause = agrees_with_plural && singular_frame_object;
+    let modifier_words = words
+        .take(end + 1)
+        .map(|word| word.trim_end_matches(','))
+        .filter(|word| !word.is_empty());
+    let mut modifiers = modifier_words.clone().filter(|word| !clause_adverb(word));
+    let modifier_head = modifiers.next();
+    let independent_subject = !may_be_time_phrase || agreement_favors_clause;
+    let can_resume_subject = !follows_sequence && !disagrees_with_plural && subject.lead != "no";
+    let resumed_tail = if resumed_token.ends_with(',') {
+        None
+    } else {
+        resumed_words.next()
+    };
+    // A rupture can resume a clause with a physical subject. An inanimate
+    // possessive strengthens the link, including across a possessive relative.
+    let physical_subject = can_resume_subject
+        && singular_frame_object
+        && !subject.head.is_empty()
+        && !subject.has_person_head()
+        && matches!(
+            resumed,
+            "burst" | "exploded" | "imploded" | "ruptured" | "split"
+        )
+        && match modifier_head {
+            Some("which") => resumed_tail.is_none_or(|word| word == "its"),
+            Some("whose") => resumed_tail == Some("its"),
+            _ => false,
+        };
+    if set_off_time_phrase && !agreement_favors_clause && !physical_subject {
+        return None;
+    }
+    let Some(head) = modifier_head else {
+        return Some(end);
+    };
+    let dependent = match head {
+        // A personal relative supports a person as the subject. A title can
+        // supply the same evidence for a possessive relative.
+        "who" | "whom" => independent_subject || can_resume_subject,
+        "whose" => {
+            independent_subject
+                || physical_subject
+                || (can_resume_subject && subject.has_personal_title())
+        }
+        "which" => independent_subject || physical_subject,
+        "being" | "having" => true,
+        "as" if modifiers
+            .clone()
+            .next()
+            .is_some_and(|word| word.ends_with("ed"))
+            && modifiers.clone().nth(1).is_none() =>
+        {
+            true
+        }
+        head if finite_frame_verb(head) => {
+            // A modifier adjoining the participle supports a state reading
+            // when the temporal noun phrase supplies a person for that state.
+            let describes_state = modifier_words
+                .take_while(|word| clause_adverb(word))
+                .last()
+                .is_some_and(|word| {
+                    matches!(
+                        word,
+                        "completely"
+                            | "entirely"
+                            | "obviously"
+                            | "quite"
+                            | "thoroughly"
+                            | "too"
+                            | "unusually"
+                            | "very"
+                            | "visibly"
+                    )
+                });
+            (independent_subject
+                || (can_resume_subject && subject.has_person_head() && describes_state))
+                && head.ends_with("ed")
+                && modifiers.next().is_none()
+        }
+        _ => !modifiers.any(finite_frame_verb),
+    };
+    dependent.then_some(end)
+}
+
+fn has_finite_frame_suffix<'a>(
+    words: impl Iterator<Item = &'a str> + Clone,
+    mut before_nominal_head: bool,
+    established_relative_predicate: bool,
+    frame_is_object: bool,
+    mut follows_comma: bool,
+    singular_frame_object: bool,
+) -> bool {
+    let mut words = words.flat_map(|word| word.split_inclusive(',')).peekable();
+    let mut adjunct_noun = false;
+    let mut adjunct_participle = false;
+    enum TemporalClause {
+        None,
+        NeedsHead { supported: bool, pronominal: bool },
+        Subject,
+        Auxiliary,
+    }
+    impl TemporalClause {
+        fn has_subject(&self) -> bool {
+            matches!(
+                self,
+                Self::Subject
+                    | Self::Auxiliary
+                    | Self::NeedsHead {
+                        pronominal: true,
+                        ..
+                    }
+            )
+        }
+    }
+    let mut temporal = TemporalClause::None;
+    let mut may_be_time_phrase = false;
+    let mut set_off_time_phrase = false;
+    let mut subject = TemporalSubject::default();
+    while let Some(token) = words.next() {
+        let closes_phrase = token.ends_with(',');
+        let starts_after_comma = std::mem::replace(&mut follows_comma, closes_phrase);
+        let word = token.trim_end_matches(',');
+        let next = if closes_phrase {
+            None
+        } else {
+            words
+                .peek()
+                .map(|word| word.trim_end_matches(','))
+                .filter(|word| !word.is_empty())
+        };
+        let adjunct = frame_adjunct(word);
+        if adjunct {
+            let time_clause = matches!(word, "after" | "before" | "until" | "when" | "while");
+            let requires_clause = matches!(word, "when" | "while");
+            let permits_nominal_time = time_clause && !requires_clause;
+            // An established frame relative or an overt subject pronoun
+            // supplies evidence for a clause independently of its modifier.
+            may_be_time_phrase = permits_nominal_time
+                && !established_relative_predicate
+                && !next.is_some_and(subject_pronoun);
+            set_off_time_phrase = permits_nominal_time && starts_after_comma;
+            subject = TemporalSubject {
+                lead: next.unwrap_or(""),
+                ..TemporalSubject::default()
+            };
+            adjunct_noun = next.is_some_and(|next| {
+                frame_determiner(next) || (time_clause && temporal_determiner(next))
+            });
+            adjunct_participle = false;
+            temporal = match next {
+                Some(next) if time_clause && adjunct_noun => TemporalClause::NeedsHead {
+                    supported: requires_clause || frame_is_object || established_relative_predicate,
+                    pronominal: next == "both",
+                },
+                Some(next)
+                    if time_clause
+                        && (next.starts_with(char::is_uppercase)
+                            || subject_pronoun(next)
+                            || (requires_clause && bare_temporal_noun(next))) =>
+                {
+                    TemporalClause::Subject
+                }
+                _ => TemporalClause::None,
+            };
+        }
+        let temporal_needs_head = matches!(temporal, TemporalClause::NeedsHead { .. });
+        let determiner =
+            frame_determiner(word) || (temporal_needs_head && temporal_determiner(word));
+        let attributive = before_nominal_head
+            && word.ends_with("ed")
+            && next.is_some_and(|next| {
+                next.ends_with("ed")
+                    || (!frame_adjunct(next)
+                        && !frame_determiner(next)
+                        && !finite_frame_verb(next)
+                        && (!temporal_needs_head || !clause_adverb(next))
+                        && ((adjunct_noun && established_relative_predicate)
+                            || !frame_directional(next)))
+            });
+        if !attributive && finite_frame_verb(word) {
+            // An object or adverb after a finite verb does not establish
+            // which subject governs it.
+            if !temporal.has_subject() {
+                return true;
+            }
+            temporal = if FRAME_AUXILIARIES.contains(&word) {
+                TemporalClause::Auxiliary
+            } else {
+                TemporalClause::None
+            };
+        } else if matches!(temporal, TemporalClause::Auxiliary) && !clause_adverb(word) {
+            temporal = TemporalClause::None;
+        }
+        if attributive && adjunct_noun {
+            adjunct_participle = true;
+        } else if adjunct_participle {
+            adjunct_noun = false;
+            adjunct_participle = false;
+        }
+        let nominal_modifier = attributive
+            || clause_adverb(word)
+            || (adjunct_noun && frame_nominal_modifier(word))
+            || (adjunct_noun && established_relative_predicate && !temporal_needs_head);
+        if let TemporalClause::NeedsHead { supported, .. } = temporal
+            && before_nominal_head
+            && !determiner
+            && !nominal_modifier
+        {
+            // An identified relative predicate or an independently
+            // governed frame noun allows a temporal clause after its head.
+            // Otherwise after/before can introduce a time phrase inside
+            // the subject of the imagined action.
+            temporal = if supported {
+                TemporalClause::Subject
+            } else {
+                TemporalClause::None
+            };
+        }
+        if matches!(temporal, TemporalClause::Subject)
+            && !adjunct
+            && !determiner
+            && !nominal_modifier
+            && !word.is_empty()
+        {
+            if word == "and" {
+                subject.coordinated = !subject.head.is_empty()
+                    && next.is_some_and(|word| {
+                        word.starts_with(char::is_uppercase)
+                            || temporal_determiner(word)
+                            || bare_temporal_noun(word)
+                    });
+            } else {
+                subject.head = word;
+            }
+        }
+        if closes_phrase {
+            // After/before/until can close a set-off time phrase at
+            // this comma. A clause can resume its pending predicate
+            // after a separately balanced interruption.
+            if temporal.has_subject()
+                && let Some(end) = frame_interruption_end(
+                    words.clone(),
+                    may_be_time_phrase && !matches!(temporal, TemporalClause::Auxiliary),
+                    set_off_time_phrase,
+                    &subject,
+                    singular_frame_object,
+                )
+            {
+                words.nth(end);
+            } else {
+                temporal = TemporalClause::None;
+            }
+            adjunct_noun = false;
+            adjunct_participle = false;
+        }
+        before_nominal_head =
+            !closes_phrase && (determiner || (before_nominal_head && !adjunct && nominal_modifier));
+    }
+    false
+}
+
+fn is_frame_subject_relative(text: &str, punctuated: bool, frame_is_object: bool) -> bool {
+    let mut words = after_subject_adverbs(text).split_whitespace();
+    let Some(verb) = words.next() else {
+        return false;
+    };
+    let perfect = matches!(verb, "had" | "has" | "have");
+    let verb = if perfect {
+        words.next().unwrap_or("")
+    } else {
+        verb
+    };
+    if !finite_frame_verb(verb) {
+        return false;
+    }
+    let Some(object) = words.next() else {
+        return true;
+    };
+    let established_relative_predicate = perfect || distinct_frame_past(verb);
+    if object.starts_with(char::is_uppercase) || matches!(object, "him" | "them" | "us" | "me") {
+        let mut preceding = object;
+        let mut rest = words.peekable();
+        while let Some(word) = rest.next_if(|word| word.starts_with(char::is_uppercase)) {
+            preceding = word;
+        }
+        while let Some(word) = rest.next_if(|word| word.ends_with("ly")) {
+            preceding = word;
+        }
+        let Some(next) = rest.next() else {
+            // With an unpunctuated coordinate, a participle and a name can
+            // instead be part of the complement's compound subject.
+            return punctuated || !verb.ends_with("ed") || !object.starts_with(char::is_uppercase);
+        };
+        let plausible_complement = frame_adjunct(next)
+            || (next.ends_with("ing") && next.chars().all(char::is_lowercase))
+            || (matches!(verb, "held" | "kept" | "left" | "made" | "put" | "sent")
+                && next.chars().all(char::is_lowercase)
+                && rest.clone().next().is_none_or(frame_adjunct));
+        // Even an adjunct can intervene between a separate subject and its
+        // finite predicate. Inspect the entire suffix before fixing scope.
+        return plausible_complement
+            && !has_finite_frame_suffix(
+                std::iter::once(next).chain(rest),
+                false,
+                established_relative_predicate,
+                frame_is_object,
+                preceding.ends_with(','),
+                object.starts_with(char::is_uppercase) || matches!(object, "him" | "me"),
+            );
+    }
+    if frame_determiner(object) {
+        let nominal = object == "her"
+            || words
+                .clone()
+                .next()
+                .is_some_and(|word| !frame_adjunct(word));
+        return nominal
+            && !has_finite_frame_suffix(
+                words,
+                true,
+                established_relative_predicate,
+                frame_is_object,
+                false,
+                false,
+            );
+    }
+    false
+}
+
+fn frame_noun_is_object(prefix: &str) -> bool {
+    // A finite predicate immediately before the frame's noun phrase can
+    // take that noun phrase as its object. A copula or an intervening phrase
+    // leaves the relative and the embedded event readings open.
+    let mut words = prefix.split_whitespace().rev();
+    let article = words
+        .by_ref()
+        .take_while(|word| word.chars().all(|ch| ch.is_lowercase() || ch == '-'))
+        .find(|word| frame_determiner(word) || frame_adjunct(word));
+    article.is_some_and(frame_determiner)
+        && words
+            .find(|word| !clause_adverb(word))
+            .is_some_and(|word| finite_frame_verb(word) && !FRAME_AUXILIARIES.contains(&word))
+}
+
+fn opens_frame_complement(text: &str, punctuated: bool) -> bool {
+    static EMBEDDED_FRAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?P<head>dream(?:ed)?|imagined|supposed|wondered|rumou?r|flashback)\s+(?P<link>that|whether)\s+",
+        )
+        .expect("static frame complement pattern")
+    });
+    EMBEDDED_FRAME.captures_iter(text).any(|frame| {
+        let head = frame.name("head").expect("frame head");
+        if !matches!(
+            head.as_str().to_ascii_lowercase().as_str(),
+            "dream" | "rumor" | "rumour" | "flashback"
+        ) || !frame["link"].eq_ignore_ascii_case("that")
+        {
+            return true;
+        }
+        let end = frame.get(0).expect("whole frame match").end();
+        !is_frame_subject_relative(
+            &text[end..],
+            punctuated,
+            frame_noun_is_object(&text[..head.start()]),
+        )
+    })
+}
+
+fn knowledge_clauses(
+    sentence: &str,
+    cast: Option<&CharacterMentionResolver>,
+    exact_phrase: Option<&str>,
+) -> Vec<Range<usize>> {
+    static BOUNDARY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\s*;\s*|(?:,\s*|\s+)(?:(?:and|but|or|so|yet)(?:\s+then)?|then|while|whereas)\s+",
+        )
+        .expect("static clause boundary")
+    });
+    let exact = exact_proposition_range(sentence, exact_phrase);
+    let mut start = 0;
+    let mut clauses = Vec::new();
+    for boundary in BOUNDARY.find_iter(sentence) {
+        let right = &sentence[boundary.end()..];
+        let explicit_boundary = boundary.as_str().contains([';', ',']);
+        if !explicit_boundary
+            && exact
+                .as_ref()
+                .is_some_and(|exact| exact.contains(&boundary.start()))
+        {
+            // A conjunction inside an exact reported proposition can join
+            // its content without introducing a new speech act.
+            continue;
+        }
+        if !boundary.as_str().contains(';') {
+            if !has_independent_subject(right, cast, explicit_boundary) {
+                continue;
+            }
+            let left = &sentence[start..boundary.start()];
+            let frame = outside_known_proposition(left, exact_phrase, 0);
+            if opens_frame_complement(frame.as_deref().unwrap_or(left), explicit_boundary) {
+                // An ordinary conjunction can still be within the complement
+                // of the imagined or questioned event.
+                continue;
+            }
+        }
+        clauses.push(start..boundary.start());
+        start = boundary.end();
+    }
+    clauses.push(start..sentence.len());
+    clauses
+}
+
+/// Recover the speaker only if a preceding clause supplies the sole
+/// antecedent and the next actor explicitly hears that person speak.
+fn overheard_proposition<'a>(
+    clause: &'a str,
+    previous: &str,
+    cast: &CharacterMentionResolver,
+    fact: &KnowledgeValidationFactV1,
+    aliases: &[String],
+    source_relative: Option<&str>,
+) -> Option<&'a str> {
+    let previous = previous.trim_start();
+    let tail = explicit_subject_tail(previous, aliases, false)?;
+    let lead = &previous[..previous.len() - tail.len()];
+    if !aliases.iter().any(|alias| lead.eq_ignore_ascii_case(alias))
+        || cast.single_mentioned_character(previous).as_deref() != Some(fact.character_id.as_str())
+    {
+        return None;
+    }
+    // A proper name, noun phrase or third-person pronoun can introduce a
+    // competitor absent from the cast, including a possessed relation.
+    static COMPETING_REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?x)\b(?:\p{Lu}\p{L}*|(?i:a|an|the|another|this|that|someone|somebody|anyone|anybody
+              |he|she|they|her|him|them|his|their))\b",
+        )
+        .expect("static overt referent grammar")
+    });
+    // Clothing can leave its owner as the only participant. The direct
+    // object position must be clear before an ambiguous "her" can agree.
+    static POSSESSED_CLOTHING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?x)^\s*(?P<predicate>[\p{Ll}]+(?:\s+(?:off|on|out|up|down|away))?)\s+(?P<preposition>at\s+)?
+              (?P<part>the\s+(?P<part_modifiers>(?:[\p{Ll}-]+\s+)*)
+                (?:cuffs?|edges?|hems?|seams?|straps?)\s+of\s+)?
+              (?P<possessive>her|his|their)\s+
+              (?P<own>own\s+)?
+              (?P<modifiers>(?:[\p{Ll}-]+\s+)*)
+              (?:(?P<equipment>hat|helmet|mask|hood)
+                |(?P<singular>(?P<action_or_garment>coat|dress|scarf)|glove|jacket|shirt|sleeve)
+                |coats|dresses|gloves|jackets|scar(?:fs|ves)|shirts|sleeves|trousers)\s*$",
+        )
+        .expect("static clothing part grammar")
+    });
+    // An ambiguous "her" before a bare plural needs affirmative
+    // evidence of a direct clothing action. A singular count noun already
+    // needs its own determiner to be a separate object.
+    static DIRECT_CLOTHING_ACTION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?x)^(?:
+                (?:adjust|button|clasp|clutch|fasten|fold|grasp|inspect|loosen|smooth|straighten
+                    |tighten|touch|tuck|unbutton|unfasten)(?:ed|s)?
+                |brush(?:ed|es)?|don(?:ned|s)?|examin(?:e|ed|es)|grip(?:ped|s)?
+                |remov(?:e|ed|es)|(?:un)?(?:zip(?:ped|s)?|buckl(?:e|ed|es))|holds?|held
+                |(?:wears?|wore)(?:\s+out)?|outgrow(?:s|n)?|outgrew
+                |(?:take|takes|took)\s+off|puts?\s+on
+                |(?:pull(?:ed|s)?|slip(?:ped|s)?)\s+(?:off|on|up)
+                |(?:set|sets)\s+(?:down|away)
+              )$",
+        )
+        .expect("static direct clothing action grammar")
+    });
+    // Making, cleaning or repairing clothing can also take a beneficiary
+    // and a separate object. A bare singular requires the possessive.
+    static SINGULAR_GARMENT_WORK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?x)^(?:
+                (?:darn|iron|launder|mend|repair|ruin|sew)(?:ed|s)?
+                |(?:bleach|patch|press|stitch|wash)(?:ed|es)?
+                |dy(?:e|ed|es)|hem(?:med|s)?
+              )$",
+        )
+        .expect("static singular garment work grammar")
+    });
+    // These function words introduce additional phrases in this slot.
+    // A positional adjective can instead describe the garment or its part.
+    const GARMENT_MODIFIER_BOUNDARIES: &[&str] = &[
+        "about", "after", "at", "before", "by", "during", "for", "from", "in", "into", "of", "on",
+        "out", "over", "than", "through", "to", "under", "until", "when", "while", "with",
+        "without",
+    ];
+    let competing_reference = COMPETING_REFERENCE.is_match(tail);
+    let owner = POSSESSED_CLOTHING
+        .captures(after_subject_adverbs(tail))
+        .filter(|parts| {
+            let own = parts.name("own").is_some();
+            let distinct_possessive =
+                own || parts.name("part").is_some() || &parts["possessive"] != "her";
+            // A recipient cannot introduce a bare singular count object.
+            // In "her dress", though, "her" can introduce a participant
+            // and "dress" can be their action. Ordinary attributive words
+            // (including nouns) support the garment reading; adverbs do not.
+            let nominal_modifier = parts.name("modifiers").is_some_and(|mods| {
+                let words = mods.as_str().split_whitespace();
+                // Bare go/come can govern another action. A degree
+                // adverb alone likewise leaves the action reading open.
+                !words.clone().any(|word| matches!(word, "go" | "come"))
+                    && words.last().is_some_and(|last| {
+                        !clause_adverb(last)
+                            && !matches!(
+                                last,
+                                "and"
+                                    | "but"
+                                    | "or"
+                                    | "almost"
+                                    | "nearly"
+                                    | "rather"
+                                    | "fast"
+                                    | "hard"
+                                    | "right"
+                                    | "well"
+                            )
+                    })
+            });
+            let direct_object = DIRECT_CLOTHING_ACTION.is_match(&parts["predicate"])
+                || parts.name("preposition").is_some()
+                || (parts.name("singular").is_some()
+                    && (SINGULAR_GARMENT_WORK.is_match(&parts["predicate"])
+                        || nominal_modifier
+                        || (parts.name("action_or_garment").is_none()
+                            && parts.name("modifiers").is_none_or(|mods| mods.is_empty()))));
+            const SECOND_OBJECT_DETERMINERS: &[&str] = &[
+                "all", "any", "both", "each", "either", "enough", "every", "few", "many", "more",
+                "neither", "no", "several", "some", "such", "dozen",
+            ];
+            let second_object = parts.name("modifiers").is_some_and(|words| {
+                let mut size = false;
+                words.as_str().split_whitespace().any(|word| {
+                    let quantity = !size && word.split('-').all(|part| number_word(part).is_some());
+                    size = word == "size";
+                    SECOND_OBJECT_DETERMINERS.contains(&word) || quantity
+                })
+            });
+            (own || parts.name("equipment").is_none())
+                && (distinct_possessive || (direct_object && !second_object))
+                && ["part_modifiers", "modifiers"]
+                    .into_iter()
+                    .filter_map(|name| parts.name(name))
+                    .flat_map(|words| words.as_str().split_whitespace())
+                    .all(|word| {
+                        !COMPETING_REFERENCE.is_match(word)
+                            && !matches!(word, "my" | "our" | "your" | "its" | "these" | "those")
+                            && !GARMENT_MODIFIER_BOUNDARIES.contains(&word)
+                            && !word.ends_with("ing")
+                    })
+        })
+        .and_then(|parts| parts.name("possessive"));
+    for listener in cast.mentioned_ids(clause) {
+        if listener == fact.character_id {
+            continue;
+        }
+        let Some(tail) = explicit_subject_tail(clause, cast.aliases_for(&listener), false) else {
+            continue;
+        };
+        let tail = after_subject_adverbs(tail);
+        let Some((verb, object)) = tail.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some((pronoun, speech)) = object.trim_start().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some((speech_verb, content)) = speech.trim_start().split_once(char::is_whitespace)
+        else {
+            continue;
+        };
+        let possessive = match pronoun.to_ascii_lowercase().as_str() {
+            "her" => "her",
+            "him" => "his",
+            "them" => "their",
+            _ => continue,
+        };
+        if HEARING_PREDICATES.contains(&verb.to_ascii_lowercase().as_str())
+            && (!competing_reference || owner.is_some_and(|owner| owner.as_str() == possessive))
+            && SPOKEN_INFINITIVES.contains(&speech_verb.to_ascii_lowercase().as_str())
+            && !source_relative.is_some_and(|relative| {
+                source_qualifies_clause(relative, &format!("{lead} {speech_verb} {content}"))
+            })
+        {
+            return Some(content);
+        }
+    }
+    None
+}
+
 /// Deterministic paraphrase leak: the learner is named near at least three
 /// distinctive fact tokens plus a communication/recording verb, before the
 /// recorded learned position (the caller filters that position).
@@ -1641,76 +2958,187 @@ pub fn detect_knowledge_paraphrase_leak(
     scene: &SceneValidationInputV1<'_>,
     fact: &KnowledgeValidationFactV1,
 ) -> Option<ClaimValidationFindingV1> {
+    detect_knowledge_reference_inner(scene, fact, None, None)
+}
+
+/// Give an exact reference and a paraphrase the same actor and polarity checks.
+pub fn detect_knowledge_reference(
+    scene: &SceneValidationInputV1<'_>,
+    fact: &KnowledgeValidationFactV1,
+    exact_phrase: &str,
+    resolver: &CharacterMentionResolver,
+) -> Option<ClaimValidationFindingV1> {
+    detect_knowledge_reference_inner(scene, fact, Some(exact_phrase), Some(resolver))
+}
+
+fn detect_knowledge_reference_inner(
+    scene: &SceneValidationInputV1<'_>,
+    fact: &KnowledgeValidationFactV1,
+    exact_phrase: Option<&str>,
+    resolver: Option<&CharacterMentionResolver>,
+) -> Option<ClaimValidationFindingV1> {
     let mut excluded_names = fact.character_names.clone();
     excluded_names.extend(fact.character_aliases.iter().cloned());
     let fact_tokens = distinctive_tokens(&fact.fact, &excluded_names);
-    if fact_tokens.len() < 3 {
-        return None;
-    }
-    for range in sentence_spans(scene.text) {
+    let aliases = if fact.character_aliases.is_empty() {
+        &fact.character_names
+    } else {
+        &fact.character_aliases
+    };
+    // The standalone deterministic context supplies stored wording without
+    // the adapter's normalized exact-match key. Its literal assertion still
+    // supplies exact content and can carry its own polarity.
+    let exact_phrase = exact_phrase.or(Some(fact.fact.as_str()));
+    let content_matches = |text: &str| {
+        if exact_phrase.is_some_and(|phrase| contains_phrase(text, phrase)) {
+            return Some(true);
+        }
+        if fact_tokens.len() < 3 {
+            return None;
+        }
+        let mut matched = fact_tokens
+            .iter()
+            .filter(|token| contains_stemmed_word(text, token));
+        let distinctive = matched.clone().any(|token| token.len() >= 5);
+        (distinctive && matched.nth(1).is_some()).then_some(false)
+    };
+    let matching_narrated_predicate = |tail: &str| {
+        let lower_tail = tail.to_ascii_lowercase();
+        let coordinated = lower_tail
+            .match_indices(" and ")
+            .filter_map(|(offset, word)| {
+                // A shared subject can govern a following bare verb. A named
+                // intervening actor leaves the attachment open.
+                let before = &tail[..offset];
+                if before.contains(',')
+                    || resolver.is_some_and(|cast| !cast.mentioned_ids(before).is_empty())
+                {
+                    return None;
+                }
+                Some(&tail[offset + word.len()..])
+            });
+        std::iter::once(tail).chain(coordinated).find_map(|clause| {
+            let mut predicate = after_subject_adverbs(clause);
+            if let Some((auxiliary, rest)) = predicate.split_once(char::is_whitespace)
+                && ["had", "has", "have"]
+                    .iter()
+                    .any(|verb| auxiliary.eq_ignore_ascii_case(verb))
+            {
+                predicate = after_subject_adverbs(rest);
+            }
+            let lower = predicate.to_ascii_lowercase();
+            let verb = lower.split(|ch: char| !ch.is_alphabetic()).next()?;
+            if !is_knowledge_predicate(verb) {
+                return None;
+            }
+            // An exact proposition can include the verb itself. Keep its
+            // bytes so the polarity check still starts after the verb.
+            let predicate_frame = outside_known_proposition(&lower, exact_phrase, verb.len());
+            if communication_is_negated(predicate_frame.as_deref().unwrap_or(&lower), 0, verb) {
+                return None;
+            }
+            content_matches(&lower)
+        })
+    };
+    let narration = sentence_spans(scene.text).into_iter().filter_map(|range| {
         let sentence = &scene.text[range.start..range.end];
-        let lower = sentence.to_ascii_lowercase();
-        if contains_any(&lower, KNOWLEDGE_IRREALIS).is_some() {
-            continue;
+        if sentence.contains(['"', '“', '”']) || is_dialogue(scene.text, range) {
+            return None;
         }
-        let mention_aliases = if fact.character_aliases.is_empty() {
-            &fact.character_names
-        } else {
-            &fact.character_aliases
-        };
-        let mentioned = mention_aliases
-            .iter()
-            .any(|name| contains_phrase(sentence, name))
-            || (fact.first_person_subject
-                && crate::character_mentions::first_person_narration(sentence));
-        if !mentioned {
-            continue;
+        let (body, source_relative) = asserted_narration_body(sentence, exact_phrase)?;
+        let body_start = range.start + sentence.len() - body.len();
+        let clauses = knowledge_clauses(body, resolver, exact_phrase);
+        for (index, clause_range) in clauses.iter().enumerate() {
+            let clause = &body[clause_range.clone()];
+            let span = TextByteRange {
+                start: body_start + clause_range.start,
+                end: body_start + clause_range.end,
+            };
+            if source_relative.is_some_and(|relative| source_qualifies_clause(relative, clause))
+                || !affirmative_proposition(before_dependent_contrast(clause), exact_phrase)
+            {
+                continue;
+            }
+            if let Some(tail) = explicit_subject_tail(clause, aliases, fact.first_person_subject)
+                && let Some(exact) = matching_narrated_predicate(tail)
+            {
+                return Some((span, exact));
+            }
+            if let Some(previous) = index.checked_sub(1).and_then(|i| clauses.get(i))
+                && let Some(cast) = resolver
+                && let Some(proposition) = overheard_proposition(
+                    clause,
+                    &body[previous.clone()],
+                    cast,
+                    fact,
+                    aliases,
+                    source_relative,
+                )
+                && let Some(exact) = content_matches(&proposition.to_ascii_lowercase())
+            {
+                return Some((span, exact));
+            }
         }
-        let leak_verb_present = LEAK_VERBS.iter().any(|verb| {
-            word_indices(&lower, verb)
-                .into_iter()
-                .any(|index| !communication_is_negated(&lower, index, verb))
+        None
+    });
+    let resolve_pronoun = |previous: &str| {
+        explicit_subject_tail(previous, aliases, false).is_some()
+            && resolver
+                .and_then(|cast| cast.single_mentioned_character(previous))
+                .as_deref()
+                == Some(fact.character_id.as_str())
+    };
+    let dialogue = affirmative_dialogue_spans(scene.text, aliases, resolve_pronoun, exact_phrase)
+        .into_iter()
+        .filter_map(|range| {
+            let sentence = scene.text[range.start..range.end].to_ascii_lowercase();
+            let exact = content_matches(&sentence)?;
+            let phrase = sentence.trim_matches(|ch: char| !ch.is_alphanumeric());
+            // Merely naming a noun phrase copied from the fact does not
+            // establish that the speaker knows the rest of the proposition.
+            if !exact
+                && contains_phrase(&fact.fact, phrase)
+                && !tokens(phrase).iter().any(|word| {
+                    word.ends_with("ed")
+                        || matches!(
+                            word.as_str(),
+                            "am" | "is" | "are" | "was" | "were" | "has" | "have" | "had"
+                        )
+                })
+            {
+                return None;
+            }
+            Some((range, exact))
         });
-        if !leak_verb_present {
-            continue;
-        }
-        let matched: Vec<String> = fact_tokens
-            .iter()
-            .filter(|token| contains_stemmed_word(&lower, token))
-            .cloned()
-            .collect();
-        // Two strong content tokens are enough; a single generic overlap is
-        // not. At least one token must carry substantive length/specificity.
-        if matched.len() < 2 || !matched.iter().any(|token| token.len() >= 5) {
-            continue;
-        }
-        let quote = context_quote(scene.text, range);
-        let message = format!(
-            "book {} chapter {} scene {}: '{}' references '{}' before learning it in book {} chapter {} (paraphrased: '{}')",
-            scene.book_number,
-            scene.chapter_number,
-            scene.scene_order,
-            fact.character_names.join(" / "),
-            fact.fact,
-            fact.learned_book_number,
-            fact.learned_chapter_number,
-            quote
-        );
-        return Some(finding(
-            "knowledge_timing",
-            ClaimValidationSeverity::Warning,
-            message,
-            range,
-            vec![
-                fact.fact_id.clone(),
-                fact.character_id.clone(),
-                scene.scene_id.to_string(),
-            ],
-            quote,
-            format!("knowledge:{}:{}", fact.fact_id, scene.scene_id),
-        ));
-    }
-    None
+    let (range, exact) = narration
+        .chain(dialogue)
+        .min_by_key(|(range, _)| range.start)?;
+    let quote = context_quote(scene.text, range);
+    let qualifier = if exact { "quoted" } else { "paraphrased" };
+    let message = format!(
+        "book {} chapter {} scene {}: '{}' references '{}' before learning it in book {} chapter {} ({qualifier}: '{}')",
+        scene.book_number,
+        scene.chapter_number,
+        scene.scene_order,
+        fact.character_names.join(" / "),
+        fact.fact,
+        fact.learned_book_number,
+        fact.learned_chapter_number,
+        quote
+    );
+    Some(finding(
+        "knowledge_timing",
+        ClaimValidationSeverity::Warning,
+        message,
+        range,
+        vec![
+            fact.fact_id.clone(),
+            fact.character_id.clone(),
+            scene.scene_id.to_string(),
+        ],
+        quote,
+        format!("knowledge:{}:{}", fact.fact_id, scene.scene_id),
+    ))
 }
 
 // ── deterministic secret narration lane ─────────────────────────────────
@@ -1726,12 +3154,11 @@ pub fn detect_secret_narration_leak(
         return None;
     }
     for range in sentence_spans(scene.text) {
-        if is_dialogue(scene.text, range) {
-            continue;
-        }
         let sentence = &scene.text[range.start..range.end];
-        let lower = sentence.to_ascii_lowercase();
-        if contains_any(&lower, NEGATION_MARKERS).is_some() {
+        if is_dialogue(scene.text, range)
+            || sentence.contains(['"', '“', '”'])
+            || !affirmative_claim(sentence)
+        {
             continue;
         }
         let lower_sentence = sentence.to_ascii_lowercase();
@@ -1938,8 +3365,10 @@ pub fn detect_secret_generic_disclosure(
     for range in sentence_spans(scene.text) {
         let sentence = &scene.text[range.start..range.end];
         let lower = sentence.to_ascii_lowercase();
-        if contains_any(&lower, IRREALIS_MARKERS).is_some()
-            || contains_any(&lower, NEGATION_MARKERS).is_some()
+        if !affirmative_claim(sentence)
+            || sentence.contains("?\"")
+            || sentence.contains("?”")
+            || contains_any(&lower, IRREALIS_MARKERS).is_some()
         {
             continue;
         }
