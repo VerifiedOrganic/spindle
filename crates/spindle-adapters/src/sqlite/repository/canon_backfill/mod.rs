@@ -342,16 +342,33 @@ fn load_promise_journal_source_maps(
     conn: &rusqlite::Connection,
     project_id: &str,
     migration_version: u32,
+    promise_id: Option<&str>,
 ) -> Result<PromiseJournalSourceMaps> {
+    // Bound the live write to the promise's source maps using the primary key.
+    let bounds = promise_id.map(|id| {
+        (
+            promise_journal_event_key(id, ""),
+            format!("{id}:journal-event;"),
+        )
+    });
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&project_id, &migration_version];
+    let range = if let Some((start, end)) = &bounds {
+        params.push(start);
+        params.push(end);
+        "AND legacy_primary_key >= ?3 AND legacy_primary_key < ?4"
+    } else {
+        ""
+    };
     Ok(conn
-        .prepare(
+        .prepare_cached(&format!(
             "SELECT legacy_primary_key, branch_id, raw_snapshot
              FROM canon_source_map
              WHERE project_id = ?1 AND migration_version = ?2
                AND source_table = 'narrative_promise' AND status = 'mapped'
-               AND legacy_primary_key GLOB '*:journal-event:*'",
-        )?
-        .query_map(rusqlite::params![project_id, migration_version], |row| {
+               AND legacy_primary_key GLOB '*:journal-event:*'
+               {range}",
+        ))?
+        .query_map(rusqlite::params_from_iter(params), |row| {
             Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -370,6 +387,17 @@ fn load_promise_journal_lineages<'a>(
             ))
         })
         .collect()
+}
+
+fn load_project_promise_journal_lineages(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> Result<PromiseJournalLineages> {
+    let branches: Vec<String> = conn
+        .prepare_cached("SELECT id FROM bible_branch WHERE project_id = ?1")?
+        .query_map([project_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    load_promise_journal_lineages(conn, project_id, branches.iter())
 }
 
 fn load_promise_journal_reservations(
@@ -448,9 +476,20 @@ fn order_promise_journal(
         {
             (order, raw.clone())
         } else {
-            let order = if let Some((_, order)) = reserved.get(&(branch.clone(), event.id.clone()))
-            {
-                *order
+            // A linked mirror also published this ordinal, without a source map.
+            let published_order = published_promise_mirror(
+                conn,
+                &promise.project_id,
+                &branch,
+                &promise.id,
+                &event.id,
+            )?
+            .and_then(|(_, order)| order);
+            let reserved_order = reserved
+                .get(&(branch.clone(), event.id.clone()))
+                .map(|(_, order)| *order);
+            let order = if let Some(order) = published_order.or(reserved_order) {
+                order
             } else {
                 // A forward restore can bring back decisions that predate this one.
                 let prior_absent_order = absent_orders
@@ -481,6 +520,29 @@ fn order_promise_journal(
     Ok(grouped)
 }
 
+/// Use the same order for new live mirrors, first backfill and save-point restore.
+pub(super) fn promise_journal_mirror_order(
+    conn: &rusqlite::Connection,
+    promise: &NarrativePromise,
+    author: &str,
+    journal_id: &str,
+) -> Result<u32> {
+    let project_id = &promise.project_id;
+    let source_maps = load_promise_journal_source_maps(
+        conn,
+        project_id,
+        CANON_BACKFILL_MIGRATION_VERSION_V1,
+        Some(&promise.id),
+    )?;
+    let lineages = load_project_promise_journal_lineages(conn, project_id)?;
+    let reserved = load_promise_journal_reservations(conn, promise)?;
+    order_promise_journal(conn, promise, &source_maps, &lineages, &reserved)?
+        .get(author)
+        .and_then(|entries| entries.iter().find(|entry| entry.event.id == journal_id))
+        .map(|entry| entry.order)
+        .context("could not order authored promise journal decision")
+}
+
 /// Remember order before restore removes decisions that may have never been backfilled.
 pub(super) fn reserve_promise_journal_orders(
     conn: &rusqlite::Transaction<'_>,
@@ -491,13 +553,13 @@ pub(super) fn reserve_promise_journal_orders(
     if promises.is_empty() {
         return Ok(());
     }
-    let source_maps =
-        load_promise_journal_source_maps(conn, project_id, CANON_BACKFILL_MIGRATION_VERSION_V1)?;
-    let branches: Vec<String> = conn
-        .prepare_cached("SELECT id FROM bible_branch WHERE project_id = ?1")?
-        .query_map([project_id], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let lineages = load_promise_journal_lineages(conn, project_id, branches.iter())?;
+    let source_maps = load_promise_journal_source_maps(
+        conn,
+        project_id,
+        CANON_BACKFILL_MIGRATION_VERSION_V1,
+        None,
+    )?;
+    let lineages = load_project_promise_journal_lineages(conn, project_id)?;
     let mut read = conn.prepare_cached(&format!(
         "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise
          WHERE project_id = ?1 AND branch_id = ?2 AND id = ?3"
@@ -556,7 +618,7 @@ fn load_promise_journals(
 ) -> Result<BTreeMap<String, Vec<PromiseJournal>>> {
     use super::narrative::{promise_event_origin, scope_promise_history};
 
-    let source_maps = load_promise_journal_source_maps(conn, project_id, migration_version)?;
+    let source_maps = load_promise_journal_source_maps(conn, project_id, migration_version, None)?;
     let lineages = load_promise_journal_lineages(conn, project_id, legacy_by_branch.keys())?;
     let mut journals: BTreeMap<String, Vec<PromiseJournal>> = BTreeMap::new();
     for owner in legacy_by_branch.values() {
@@ -1596,15 +1658,32 @@ pub(super) fn mirrored_promise_status_event(
     promise_id: &str,
     journal_id: &str,
 ) -> Result<Option<String>> {
+    Ok(
+        published_promise_mirror(tx, project_id, branch_id, promise_id, journal_id)?
+            .map(|(id, _)| id),
+    )
+}
+
+fn published_promise_mirror(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    promise_id: &str,
+    journal_id: &str,
+) -> Result<Option<(String, Option<u32>)>> {
     let revision = format!("legacy:{journal_id}");
-    Ok(tx
+    Ok(conn
+        .prepare_cached(
+            "SELECT id, CASE WHEN provenance = 'manual_author' THEN within_scene_order END
+             FROM canon_event INDEXED BY idx_canon_event_stream_position
+             WHERE project_id = ?1 AND branch_id = ?2
+             AND subject_id = ?3 AND predicate = 'promise'
+             AND (source_revision_id = ?4 OR instr(source_revision_id, ?4 || '#supersedes:') = 1)
+             ORDER BY append_seq DESC LIMIT 1",
+        )?
         .query_row(
-            "SELECT id FROM canon_event WHERE project_id = ?1 AND branch_id = ?2
-         AND subject_id = ?3 AND predicate = 'promise'
-         AND (source_revision_id = ?4 OR instr(source_revision_id, ?4 || '#supersedes:') = 1)
-         ORDER BY append_seq DESC LIMIT 1",
             rusqlite::params![project_id, branch_id, promise_id, revision],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional_inner()?)
 }

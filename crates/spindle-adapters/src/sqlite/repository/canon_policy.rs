@@ -453,13 +453,6 @@ pub(super) fn mirror_legacy_claims_with_promise_predecessor(
             speaker: claim.proposed.speaker.clone(),
             experiencer: claim.proposed.experiencer.clone(),
         };
-        let new_fingerprint = semantic_event_fingerprint(
-            &claim.proposed.subject,
-            &new_payload,
-            story_placement_to_canon_position(&claim.binding.position),
-            claim.proposed.within_scene_order,
-            &claim.proposed.in_world_time,
-        );
         let is_scene_delta = matches!(
             claim.proposed.assertion,
             ClaimAssertion::Relationship {
@@ -504,6 +497,21 @@ pub(super) fn mirror_legacy_claims_with_promise_predecessor(
         {
             supersedes_event_id.clone_from(predecessor);
         } else if let Some(prior) = prior {
+            // The journal assigns a fresh order even on an identical retry.
+            let comparison_order = if source_revision_id.starts_with("legacy:promise_event:")
+                && matches!(claim.proposed.assertion, ClaimAssertion::Promise { .. })
+            {
+                prior.within_scene_order
+            } else {
+                claim.proposed.within_scene_order
+            };
+            let new_fingerprint = semantic_event_fingerprint(
+                &claim.proposed.subject,
+                &new_payload,
+                story_placement_to_canon_position(&claim.binding.position),
+                comparison_order,
+                &claim.proposed.in_world_time,
+            );
             // An exact retry is already reflected in canon; skip it. A changed
             // (or reverted) value must not deduplicate against an older
             // decision, so bind this mirror to the event it replaces.

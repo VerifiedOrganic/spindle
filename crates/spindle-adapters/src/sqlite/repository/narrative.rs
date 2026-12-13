@@ -220,11 +220,16 @@ pub(super) fn scope_promise_history(
 
 pub(super) fn mirror_promise_status_in_tx(
     tx: &rusqlite::Connection,
-    promise: &NarrativePromise,
+    journal: &NarrativePromise,
+    scoped: &NarrativePromise,
     event: &PromiseStatusEvent,
     scene_id: Option<&str>,
     correction: PromiseMirrorCorrection,
 ) -> Result<Option<RecordCanonPolicyOutputV1>> {
+    if !super::canon_cutover::canon_cutover_mode_in_conn(tx, &journal.project_id)?.mirrors_writes()
+    {
+        return Ok(None);
+    }
     let branch_id = event
         .source_branch_id
         .as_deref()
@@ -248,35 +253,37 @@ pub(super) fn mirror_promise_status_in_tx(
     if let Some(position) = super::canon_backfill::promise_journal_position(event) {
         placement.scene_order = Some(position.scene_order);
     }
+    let order =
+        super::canon_backfill::promise_journal_mirror_order(tx, journal, branch_id, &event.id)?;
     let claim = legacy_claim(
-        &promise.project_id,
+        &scoped.project_id,
         branch_id,
         &revision_id,
         scene_id,
         &placement,
-        resolved_entity(&promise.id),
+        resolved_entity(&scoped.id),
         ClaimAssertion::Promise {
             operation,
-            thread: resolved_entity(&promise.id),
+            thread: resolved_entity(&scoped.id),
         },
-        None,
+        Some(order),
         1,
     );
     let snapshot = legacy_snapshot_claim(
-        &promise.project_id,
+        &scoped.project_id,
         branch_id,
         &revision_id,
         scene_id,
         &placement,
-        &promise.id,
+        &scoped.id,
         "legacy.narrative_promise".to_string(),
-        promise,
+        scoped,
         None,
         0,
     )?;
     mirror_legacy_claims_with_promise_predecessor(
         tx,
-        &promise.project_id,
+        &scoped.project_id,
         branch_id,
         &revision_id,
         scene_id,
@@ -856,7 +863,7 @@ impl Repository {
                             rusqlite::params![serde_json::to_string(&promise.status_history)?, &promise.id],
                         )?;
                     }
-                    mirror_promise_status_in_tx(&tx, &scoped, &event, source_scene_id.as_deref(), PromiseMirrorCorrection::InferFromScene)?;
+                    mirror_promise_status_in_tx(&tx, &promise, &scoped, &event, source_scene_id.as_deref(), PromiseMirrorCorrection::InferFromScene)?;
                     tx.commit()?;
                     Ok(scoped.status)
                 })())

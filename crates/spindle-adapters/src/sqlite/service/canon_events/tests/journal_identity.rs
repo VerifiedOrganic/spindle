@@ -849,3 +849,17 @@ async fn legacy_to_dual_restore_keeps_the_later_same_placement_decision() {
     assert_eq!(&repeated.open_threads[&promise], thread);
     assert_eq!(repeated.decision_watermark, restored.decision_watermark);
 }
+
+#[tokio::test]
+async fn repeating_a_mirrored_promise_decision_keeps_its_canon_identity() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) = promise_rewind_fixture(&svc, "Repeat a promise decision").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    let original = ratified(&svc, &project, &project.branch_id, None).await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    let repeated = ratified(&svc, &project, &project.branch_id, None).await;
+    assert_eq!(
+        repeated.open_threads[&promise],
+        original.open_threads[&promise]
+    );
+}

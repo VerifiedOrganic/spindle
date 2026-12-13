@@ -19,6 +19,7 @@ pub(super) fn require_merge_write(succeeded: bool, table: &str) -> rusqlite::Res
 
 fn mirror_promoted_promise(
     tx: &rusqlite::Connection,
+    journal: &NarrativePromise,
     promise: &NarrativePromise,
     target_lineage: &[String],
     source_branch: &str,
@@ -68,6 +69,7 @@ fn mirror_promoted_promise(
         };
     let published = mirror_promise_status_in_tx(
         tx,
+        journal,
         promise,
         event,
         scene_id,
@@ -229,7 +231,7 @@ impl Repository {
                     promise.status_history.push(event.clone());
                     if mirror {
                         let scoped = super::narrative::scope_promise_history(tx, &lineage, promise.clone())?.promise;
-                        mirror_promoted_promise(tx, &scoped, &lineage, &source_branch, &source_journal_id, &event)?;
+                        mirror_promoted_promise(tx, &promise, &scoped, &lineage, &source_branch, &source_journal_id, &event)?;
                     }
                 }
                 if promise.status_history.len() == original_len {
