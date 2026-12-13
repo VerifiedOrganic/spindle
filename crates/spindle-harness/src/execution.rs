@@ -3085,6 +3085,7 @@ struct BuiltScenePrompt {
 
 fn format_extraction_evolving_fact_keys(
     canonical_facts: &[spindle_core::models::CanonicalFactReadModel],
+    scoped_constraints: &[spindle_core::models::HardConstraint],
 ) -> Vec<String> {
     let mut by_key = std::collections::BTreeMap::<String, String>::new();
     for fact in canonical_facts {
@@ -3095,18 +3096,17 @@ fn format_extraction_evolving_fact_keys(
         if key.is_empty() {
             continue;
         }
-        let value = fact
-            .value_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| fact.value_number.map(|n| n.to_string()));
-        let formatted = match value {
-            Some(val) if val.len() <= 48 && !val.contains('\n') => {
-                format!("{key} (current: {val})")
-            }
-            _ => key.to_string(),
+        let Some(constraint) = scoped_constraints
+            .iter()
+            .find(|constraint| constraint.id == key)
+        else {
+            continue;
+        };
+        let value = constraint.statement.trim();
+        let formatted = if !value.is_empty() && value.len() <= 48 && !value.contains('\n') {
+            format!("{key} (current: {value})")
+        } else {
+            key.to_string()
         };
         by_key.entry(key.to_string()).or_insert(formatted);
     }
@@ -3264,7 +3264,12 @@ async fn build_scene_prompt(
             )
         }
         Err(error) => {
-            tracing::warn!("scene preparation unavailable; using scene context: {error:#}");
+            let source = verify_legacy_scene_source(client, state, chapter, scene)
+                .await
+                .with_context(|| format!("scene preparation unavailable: {error:#}"))?;
+            tracing::warn!(
+                "scene preparation unavailable; using verified scene context: {error:#}"
+            );
             let context = client
                 .get_scene_context(&GetSceneContextInput {
                     project_id: state.project_id.clone(),
@@ -3281,6 +3286,10 @@ async fn build_scene_prompt(
                     sections: Some(host_path_scene_context_sections()),
                 })
                 .await?;
+            anyhow::ensure!(
+                source == verify_legacy_scene_source(client, state, chapter, scene).await?,
+                "legacy scene source changed while loading context"
+            );
             (context, None)
         }
     };
@@ -3336,8 +3345,10 @@ async fn build_scene_prompt(
 
     let extraction_cast_roster = format_extraction_cast_roster(scene, &scene_context);
     let extraction_location_label = format_extraction_location_label(scene, &scene_context);
-    let extraction_evolving_fact_keys =
-        format_extraction_evolving_fact_keys(&briefing.canonical_facts);
+    let extraction_evolving_fact_keys = format_extraction_evolving_fact_keys(
+        &briefing.canonical_facts,
+        &scene_context.hard_constraints,
+    );
 
     if effective_draft_mode(state, draft_route) == AuthoringDraftMode::DecoupledProse {
         let prompt = assemble_decoupled_prose_prompt(
@@ -3366,7 +3377,6 @@ async fn build_scene_prompt(
         state,
         chapter,
         scene,
-        &briefing.briefing_markdown,
         &scene_context,
         &scene_writer_skill,
         research_section,
@@ -3378,6 +3388,62 @@ async fn build_scene_prompt(
         extraction_location_label,
         extraction_evolving_fact_keys,
     })
+}
+
+async fn verify_legacy_scene_source(
+    client: &McpHarnessClient,
+    state: &HarnessState,
+    chapter: &ChapterState,
+    scene: &SceneState,
+) -> Result<(String, String, ContentRating)> {
+    use spindle_core::models::{ListChapterScenesInput, ListChapterScenesOutput};
+
+    let spine: ListChapterScenesOutput = client
+        .call_tool(
+            "list_chapter_scenes",
+            &ListChapterScenesInput {
+                project_id: state.project_id.clone(),
+                chapter_id: None,
+                book_number: state.book_number,
+                chapter_number: chapter.chapter_number,
+            },
+        )
+        .await
+        .context("cannot verify legacy scene scope and rating")?;
+    anyhow::ensure!(
+        spine.project_id == state.project_id
+            && spine.branch_id == state.active_branch_id
+            && spine.book_number == state.book_number
+            && spine.chapter_number == chapter.chapter_number,
+        "legacy scene listing does not match the run project, branch, and chapter"
+    );
+    let entry = spine
+        .scenes
+        .iter()
+        .find(|entry| entry.scene_order == scene.scene_order)
+        .context("cannot verify legacy target rating without a saved scene at this placement")?;
+    let source: DraftSource = client
+        .read_json_resource(format!("bible://{}", entry.scene_id))
+        .await
+        .context("cannot verify legacy scene source rating")?;
+    anyhow::ensure!(
+        source.id == entry.scene_id
+            && source.project_id == state.project_id
+            && source.branch_id == state.active_branch_id
+            && source.book_number == state.book_number
+            && source.chapter_number == chapter.chapter_number
+            && source.scene_order == scene.scene_order
+            && scene.scene_id.as_ref().is_none_or(|id| id == &source.id),
+        "legacy scene source does not match the run project, branch, and placement"
+    );
+    let rating = source
+        .content_rating
+        .context("legacy scene source has no rating")?;
+    anyhow::ensure!(
+        content_rating_rank(&rating) <= content_rating_rank(&scene.content_rating),
+        "legacy scene source rating exceeds the run scene rating"
+    );
+    Ok((source.id, source.draft_source_revision, rating))
 }
 
 fn previous_scene_in_state(
@@ -4079,7 +4145,6 @@ fn assemble_host_scene_prompt(
     state: &HarnessState,
     chapter: &crate::state::ChapterState,
     scene: &crate::state::SceneState,
-    briefing_markdown: &str,
     scene_context: &crate::mcp::SceneContextEnvelope,
     scene_writer_skill: &str,
     research_section: String,
@@ -4123,13 +4188,6 @@ fn assemble_host_scene_prompt(
         envelope_for_prompt.standards.clear();
     }
     let scene_context_json = serde_json::to_string_pretty(&envelope_for_prompt)?;
-    // The embedded briefing's scene context may have used the saved scene's
-    // rating, while preparation used the new plan's rating for this draft.
-    let briefing_section = if prepared_purpose.is_none() {
-        format!("Chapter briefing markdown:\n{briefing_markdown}\n\n")
-    } else {
-        String::new()
-    };
     let hard_constraints_section = format_hard_constraints_section(&scene_context.hard_constraints);
     let packet_section = {
         use spindle_core::style::antislop::{
@@ -4182,7 +4240,6 @@ fn assemble_host_scene_prompt(
             "Scene manifest:\n{manifest_json}\n\n",
             "{research_section}",
             "{hard_constraints_section}",
-            "{briefing_section}",
             "Scene context envelope:\n{scene_context_json}\n\n",
             "Scene-writer skill guidance:\n{scene_writer_skill}\n"
         ),
@@ -4194,7 +4251,6 @@ fn assemble_host_scene_prompt(
         manifest_json = manifest_json,
         research_section = research_section,
         hard_constraints_section = hard_constraints_section,
-        briefing_section = briefing_section,
         scene_context_json = scene_context_json,
         scene_writer_skill = scene_writer_skill,
     ))
@@ -4287,7 +4343,7 @@ fn build_scene_mcp_pull_prompt(
             "Required context pulls before drafting:\n",
             "- Call set_active_project with the manifest's project_id and branch_id if your MCP session is scoped elsewhere.\n",
             "- Call prepare_scene for this project, branch, book, chapter, scene_order, cast, and location with budget_tokens {budget}. Use intent revise when a saved manuscript is attached.\n",
-            "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. The chapter closes at the highest chapter_scene_orders value. When preparation is unavailable, call get_chapter_briefing and get_scene_context for the same placement and cast.\n",
+            "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. The chapter closes at the highest chapter_scene_orders value. If preparation is unavailable, use get_chapter_briefing and get_scene_context only after list_chapter_scenes and its matching saved scene confirm the manifest project, branch, placement, and rating. Report missing context if that scope or rating cannot be established.\n",
             "- Use the prepared emotional_state, emotional_profile, goals, voice_profile, and relationships for the scene cast. Preserve the manifest's POV even if that character's details are unavailable. Check the preparation matches the manifest and only use it if its content_rating is at or below the manifest's rating.\n",
             "- Read the reader_contract and style_directive. {craft_guidance}\n",
             "- Use compact_shelf_digest, voice_samples, and scene_negatives from those packets. Full catalog: bible://references/anti-slop.\n",
@@ -5342,7 +5398,6 @@ mod tests {
             &state,
             &chapter,
             &scene,
-            "chapter briefing markdown",
             &envelope,
             "scene-writer skill text",
             String::new(),
@@ -5434,7 +5489,6 @@ mod tests {
             &state,
             &chapter,
             &scene,
-            "chapter briefing markdown",
             &envelope,
             "scene-writer skill text",
             String::new(),
@@ -5498,7 +5552,6 @@ mod tests {
             &state,
             &chapter,
             &scene,
-            "chapter briefing markdown",
             &envelope,
             "scene-writer skill text",
             String::new(),
@@ -5577,7 +5630,6 @@ mod tests {
             &state,
             &chapter,
             &scene,
-            "chapter briefing markdown",
             &envelope,
             "scene-writer skill text",
             String::new(),
@@ -5751,7 +5803,7 @@ mod tests {
     }
 
     #[test]
-    fn host_prompt_carries_hard_constraints_untruncated_when_briefing_compacts_them() {
+    fn host_prompt_carries_scene_hard_constraints_untruncated() {
         use spindle_core::models::HardConstraint;
 
         let state = sample_state();
@@ -5780,14 +5832,10 @@ mod tests {
             },
         ];
 
-        // Simulate a budget-pressured chapter briefing whose hard constraints were
-        // compacted/omitted.
-        let truncated_briefing = "# Chapter Briefing\n\n## Hard constraints\n- **briefing_constraints_compacted**: Constraint statements omitted; increase budget_tokens for full details.";
         let prompt = assemble_host_scene_prompt(
             &state,
             &chapter,
             &scene,
-            truncated_briefing,
             &envelope,
             "scene-writer skill text",
             String::new(),
@@ -5841,7 +5889,6 @@ mod tests {
             &state,
             &chapter,
             &scene,
-            "chapter briefing markdown",
             &envelope,
             skill_marker,
             String::new(),
@@ -7591,7 +7638,19 @@ mod tests {
                 valid_until: None,
             },
         ];
-        let keys = format_extraction_evolving_fact_keys(&canonical_facts);
+        let keys = format_extraction_evolving_fact_keys(
+            &canonical_facts,
+            &[
+                spindle_core::models::HardConstraint {
+                    id: "fen_fuel_cores".into(),
+                    statement: "2".into(),
+                },
+                spindle_core::models::HardConstraint {
+                    id: "immutable_charter".into(),
+                    statement: "permanent".into(),
+                },
+            ],
+        );
         assert_eq!(keys, vec!["fen_fuel_cores (current: 2)"]);
     }
 

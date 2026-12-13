@@ -27,6 +27,7 @@ pub(crate) struct DraftFixture {
     pub source_scene_order: i32,
     pub writer_skill: &'static str,
     pub briefing_markdown: &'static str,
+    pub briefing_facts: Vec<Value>,
     pub prepared_context: Option<Value>,
     pub finding: &'static str,
     pub persisted_plan: Option<&'static str>,
@@ -54,6 +55,7 @@ impl DraftFixture {
             source_scene_order: 1,
             writer_skill: "Finish with a concrete action.",
             briefing_markdown: "Close the shop.",
+            briefing_facts: Vec::new(),
             prepared_context: None,
             finding: "Use a concrete ending.",
             persisted_plan: None,
@@ -218,12 +220,28 @@ impl ServerHandler for DraftFixture {
                     "report_sections":[],"semantic_scene_summaries":[]})
             }
             "get_chapter_briefing" => {
-                json!({"hard_constraints":[],"canonical_facts":[],"continuity_sheets":[],
+                json!({"hard_constraints":[],"canonical_facts":self.briefing_facts,"continuity_sheets":[],
                 "briefing_markdown":self.briefing_markdown,"recent_chapter_summaries":[],"active_threads":[],
                 "chapter_plan":self.persisted_plan.map(|synopsis| json!({"synopsis":synopsis,"scenes":[]})),
                 "scene_seed":{"character_ids":[],"missing_fields":[],"scene_context_available":false}})
             }
             "research_pack_for_scene" => json!({"sources":[],"notes":[],"claims":[]}),
+            "list_chapter_scenes" => json!({
+                "project_id": args["project_id"],
+                "branch_id": "branch:main",
+                "book_id": "book:test",
+                "chapter_id": "chapter:test",
+                "book_number": args["book_number"],
+                "chapter_number": args["chapter_number"],
+                "scenes": [{
+                    "scene_id": "scene:shop",
+                    "scene_order": self.source_scene_order,
+                    "word_count": 23,
+                    "summary_first_line": "The shop closed.",
+                    "has_canonical_facts": false,
+                    "content_rating": self.source_rating
+                }]
+            }),
             "get_scene_context" => self.context.clone(),
             "prepare_scene" => self.prepared_context.clone().ok_or_else(|| {
                 ErrorData::internal_error("fixture preparation unavailable", None)

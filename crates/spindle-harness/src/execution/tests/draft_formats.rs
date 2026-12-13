@@ -1188,11 +1188,57 @@ async fn scene_handoff_rejects_preparation_from_wrong_rating() {
 
 #[tokio::test]
 async fn scene_handoff_recovers_when_preparation_is_unavailable() {
-    let server = fixture(false);
+    let mut server = fixture(false);
+    server.source_scene_order = 8;
     scene_handoff_dispatch(&server, false, 8, "character:dave")
         .await
         .unwrap();
     assert_eq!(server.calls("prepare_scene").len(), 1);
     assert_eq!(server.calls("get_scene_context").len(), 1);
     assert!(scene_handoff_prompt(&server).starts_with(HOST_JSON_OPENING));
+}
+
+#[tokio::test]
+async fn scene_handoff_legacy_fallback_blocks_higher_rated_scene_and_briefing() {
+    let mut server = scene_handoff_fixture(false, 8);
+    server.prepared_context = None;
+    server.source_scene_order = 8;
+    server.source_rating = "Explicit";
+    server.briefing_markdown = "HIGHER RATED BRIEFING CONTENT";
+    let error = scene_handoff_dispatch(&server, false, 8, "character:dave")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("rating"), "{error:#}");
+    assert!(server.calls("get_scene_context").is_empty());
+    assert!(server.calls("test_agent").is_empty());
+}
+
+#[tokio::test]
+async fn scene_handoff_legacy_fallback_blocks_unknown_target_rating() {
+    let server = fixture(false);
+    let error = scene_handoff_dispatch(&server, false, 8, "character:dave")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("rating"), "{error:#}");
+    assert!(server.calls("test_agent").is_empty());
+}
+
+#[tokio::test]
+async fn scene_handoff_decoupled_extracts_only_scoped_fact_values() {
+    use serde_json::json;
+    let mut server = scene_handoff_fixture(false, 8);
+    server.briefing_facts = vec![json!({
+        "canonical_fact_id": "fact:ledger", "predicate": "ledger_custodian", "subject_table": "project",
+        "scope": "evolving", "value_kind": "string", "value_text": "UNSCOPED CUSTODIAN"
+    })];
+    server.prepared_context.as_mut().unwrap()["hard_constraints"] = json!([{
+        "id": "ledger_custodian", "statement": "Dave guarded the ledger"
+    }]);
+    scene_handoff_dispatch(&server, true, 8, "character:dave")
+        .await
+        .unwrap();
+    let calls = server.calls("test_agent");
+    let extraction = calls[1]["test_prompt"].as_str().unwrap();
+    assert!(extraction.contains("ledger_custodian (current: Dave guarded the ledger)"));
+    assert!(!extraction.contains("UNSCOPED CUSTODIAN"));
 }
