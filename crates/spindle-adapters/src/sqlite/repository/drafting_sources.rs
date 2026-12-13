@@ -59,6 +59,11 @@ pub(crate) struct DraftingCueSource {
     retained: Vec<RetainedCueSource>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unresolved: bool,
+    // A merge verifies the source revision before attaching the state to the
+    // accepted scene's identity. That target revision proves placement, while
+    // this rating is still the one under which the state was authored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) merged_state_rating: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +80,7 @@ impl DraftingCueSource {
             revision,
             retained: Vec::new(),
             unresolved: false,
+            merged_state_rating: None,
         }
     }
 
@@ -165,6 +171,87 @@ pub(super) fn drafting_cue_source_json_in_conn(
         .map(|source| serde_json::to_string(&source))
         .transpose()
         .map_err(Into::into)
+}
+
+pub(super) fn rehome_character_state_source_in_conn(
+    conn: &rusqlite::Connection,
+    source_id: &str,
+    target_id: &str,
+    position: (i32, i32, i32),
+    prior: Option<&DraftingCueSource>,
+) -> Result<Option<DraftingCueSource>> {
+    if prior.is_some_and(|prior| {
+        prior.scene_id != source_id || prior.unresolved || !prior.retained.is_empty()
+    }) {
+        return Ok(None);
+    }
+    let Some(live) = drafting_cue_source_in_conn(conn, Some(source_id))?
+        .and_then(|source| source.revision)
+        .filter(|live| live.position == position)
+    else {
+        return Ok(None);
+    };
+    let effective_rating = if let Some(bound) = prior.and_then(|prior| prior.revision.as_ref()) {
+        if bound.position != position {
+            return Ok(None);
+        }
+        if bound != &live {
+            let archived = conn
+                .query_row(
+                    "SELECT v.summary, v.full_text, v.content_rating, v.tone
+                 FROM scene_version v JOIN scene s ON s.id = v.scene_id
+                 AND s.project_id = v.project_id AND s.branch_id = v.branch_id
+                 WHERE v.scene_id = ?1 AND v.version_number = ?2
+                   AND v.book_number = ?3 AND v.chapter_number = ?4 AND v.scene_order = ?5",
+                    rusqlite::params![source_id, bound.number, position.0, position.1, position.2],
+                    |row| {
+                        let summary = row::text(row, 0)?;
+                        let full_text = row::text(row, 1)?;
+                        let rating = row::text(row, 2)?;
+                        let tone = row::opt_text(row, 3)?;
+                        Ok(rating == bound.rating
+                            && super::reviews::scene_material_fingerprint(
+                                &summary,
+                                &full_text,
+                                &rating,
+                                tone.as_deref(),
+                            ) == bound.fingerprint)
+                    },
+                )
+                .optional_inner()?;
+            if archived != Some(true) {
+                return Ok(None);
+            }
+        }
+        prior
+            .and_then(|prior| prior.merged_state_rating.clone())
+            .unwrap_or_else(|| bound.rating.clone())
+    } else {
+        // Legacy links do not identify an authored revision. All observed
+        // candidates must clear, so transfer their highest rating.
+        conn.query_row(
+            "SELECT rating FROM (
+                SELECT content_rating AS rating FROM scene WHERE id = ?1
+                UNION ALL
+                SELECT v.content_rating FROM scene_version v JOIN scene s ON s.id = v.scene_id
+                AND s.project_id = v.project_id AND s.branch_id = v.branch_id WHERE v.scene_id = ?1
+             ) ORDER BY CASE rating WHEN 'Explicit' THEN 3 WHEN 'Mature' THEN 2 WHEN 'Teen' THEN 1 ELSE 0 END DESC LIMIT 1",
+            [source_id],
+            |row| row::text(row, 0),
+        )?
+    };
+    let accepted = drafting_cue_source_in_conn(conn, Some(target_id))?;
+    Ok(accepted
+        .filter(|source| {
+            source
+                .revision
+                .as_ref()
+                .is_some_and(|revision| revision.position == position)
+        })
+        .map(|mut source| {
+            source.merged_state_rating = Some(effective_rating);
+            source
+        }))
 }
 
 pub(super) fn voice_cue_source_json_in_conn(

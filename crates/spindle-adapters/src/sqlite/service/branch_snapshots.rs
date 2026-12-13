@@ -469,7 +469,7 @@ impl SqliteSpindleService {
         });
         let mut source_states: Vec<_> = self
             .repository
-            .list_character_states_by_project_and_branch(&project.id, &input.source_branch_id)
+            .list_character_state_history_for_branch(&project.id, &input.source_branch_id)
             .await?
             .into_iter()
             .filter(|s| s.branch_id == input.source_branch_id)
@@ -580,7 +580,18 @@ impl SqliteSpindleService {
                 target_branch_id,
                 merge_type: input.merge_type,
                 applied_scenes: source_scenes.len(),
-                applied_character_states: source_states.len(),
+                applied_character_states: source_states
+                    .iter()
+                    .map(|s| {
+                        (
+                            &s.character_id,
+                            s.book_number,
+                            s.chapter_number,
+                            s.scene_order,
+                        )
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .len(),
                 applied_relationships: source_relationships.len(),
                 applied_pacing_trackers: source_pacing.len(),
                 has_conflicts: !conflicts.is_empty(),

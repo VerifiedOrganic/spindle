@@ -4054,3 +4054,343 @@ async fn scene_craft_voice_retention_short_standalone_sentence_keeps_declared_ra
             .contains(new_sample)
     );
 }
+
+#[tokio::test]
+async fn t21_29_review_replayed_character_state_keeps_same_scene_binding() {
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let marker = "Private continuity goal from the exact replayed commit.";
+    review_commit_marker(&f, source.clone(), marker).await;
+    let mut higher = f.prepare_input(9);
+    higher.scene_id = Some(f.save_scene(9, ContentRating::Explicit).await);
+    higher.character_ids = vec![f.inez.clone()];
+    assert!(
+        serde_json::to_string(&f.svc.prepare_scene(higher).await.unwrap())
+            .unwrap()
+            .contains(marker)
+    );
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(!serde_json::to_string(&before).unwrap().contains(marker));
+    review_commit_marker(&f, source, marker).await;
+    let after = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&after).unwrap().contains(marker),
+        "exact commit replay established private state under the new General revision"
+    );
+}
+
+#[tokio::test]
+async fn t21_29_review_later_explicit_patch_preserves_prior_general_state_at_same_source() {
+    use spindle_core::models::CommitCharacterStateInput;
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::General).await;
+    let public_status = "Inez logged the arrival with the harbor master.";
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(source.clone()),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: None,
+                status: Some(vec![public_status.into()]),
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&before)
+            .unwrap()
+            .contains(public_status)
+    );
+    assert_eq!(f.save_scene(2, ContentRating::Explicit).await, source);
+    let rerated = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&rerated)
+            .unwrap()
+            .contains(public_status)
+    );
+    let private_goal = "A private objective added in the later scene revision.";
+    review_commit_marker(&f, source, private_goal).await;
+    let after = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let actual = serde_json::to_string(&after).unwrap();
+    assert!(!actual.contains(private_goal));
+    assert!(
+        actual.contains(public_status),
+        "a withheld patch discarded an earlier cleared state at the same source scene"
+    );
+}
+
+#[tokio::test]
+async fn t21_29_review_clean_scene_merge_keeps_exactly_accepted_state_visible() {
+    use spindle_core::models::{CreateBranchInput, MergeBranchInput, SwitchBranchInput};
+    let f = CraftFixture::new().await;
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            name: "Branch with new scene and state".into(),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.branch_id.clone(),
+        })
+        .await
+        .unwrap();
+    let scene = f.save_scene(2, ContentRating::General).await;
+    let marker = "Inez seeks the bell keeper after the accepted scene.";
+    review_commit_marker(&f, scene.clone(), marker).await;
+    let mut child_input = f.prepare_input(8);
+    child_input.character_ids = vec![f.inez.clone()];
+    assert!(
+        serde_json::to_string(&f.svc.prepare_scene(child_input).await.unwrap())
+            .unwrap()
+            .contains(marker)
+    );
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: f.project.branch_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !serde_json::to_string(&f.svc.prepare_scene(f.prepare_input(8)).await.unwrap())
+            .unwrap()
+            .contains(marker)
+    );
+    let merged = f
+        .svc
+        .merge_branch(MergeBranchInput {
+            project_id: f.project.project_id.clone(),
+            source_branch_id: child.branch_id,
+            target_branch_id: Some(f.project.branch_id.clone()),
+            merge_type: "fast_forward".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!merged.has_conflicts);
+    assert_eq!(merged.applied_scenes, 1);
+    assert_eq!(merged.applied_character_states, 1);
+    let visible = f
+        .svc
+        .repository()
+        .list_scenes_resolved_for_branch(&f.project.project_id, &f.project.branch_id)
+        .await
+        .unwrap();
+    let copied = visible.iter().find(|row| row.scene_order == 2).unwrap();
+    assert_ne!(copied.id, scene);
+    assert_eq!(copied.content_rating, "General");
+    let states = f
+        .svc
+        .repository()
+        .list_character_states_by_project_and_branch(&f.project.project_id, &f.project.branch_id)
+        .await
+        .unwrap();
+    let accepted = states
+        .iter()
+        .find(|state| state.goals.iter().any(|goal| goal == marker))
+        .unwrap();
+    assert_eq!(accepted.scene_id.as_deref(), Some(copied.id.as_str()));
+    assert_eq!(
+        (
+            accepted.book_number,
+            accepted.chapter_number,
+            accepted.scene_order
+        ),
+        (1, 1, 2)
+    );
+    let mut at_source = f.prepare_input(2);
+    at_source.scene_id = Some(copied.id.clone());
+    at_source.character_ids = vec![f.inez.clone()];
+    let entry = f.svc.prepare_scene(at_source).await.unwrap();
+    assert!(
+        !serde_json::to_string(&entry.scene.characters)
+            .unwrap()
+            .contains(marker)
+    );
+    let actual = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&actual).unwrap().contains(marker),
+        "state reported as accepted by the merge stays tied to the now-off-branch scene"
+    );
+}
+
+#[tokio::test]
+async fn t21_29_review_batch_replay_with_a_new_status_keeps_each_field_rating() {
+    use spindle_core::models::{CharacterStatePatchEntry, CommitSceneChangesInput};
+
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let marker = "A restricted goal replayed as part of the batch.";
+    let public_status = "Inez counts the lamps on the landing.";
+    let batch = |status| CommitSceneChangesInput {
+        project_id: f.project.project_id.clone(),
+        scene_id: source.clone(),
+        character_states: vec![CharacterStatePatchEntry {
+            character_id: f.inez.clone(),
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: Some(vec![marker.into()]),
+                status,
+                notes: None,
+                source_summary: None,
+            },
+        }],
+        canonical_facts: Vec::new(),
+        relationship_updates: Vec::new(),
+        accept_world_rule_risks: false,
+        accept_continuity_risks: false,
+        continuity_gate: None,
+    };
+    f.svc.commit_scene_changes(batch(None)).await.unwrap();
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+    f.svc
+        .commit_scene_changes(batch(Some(vec![public_status.into()])))
+        .await
+        .unwrap();
+    let actual =
+        serde_json::to_string(&f.svc.prepare_scene(f.prepare_input(8)).await.unwrap()).unwrap();
+    assert!(actual.contains(public_status));
+    assert!(
+        !actual.contains(marker),
+        "a new status lowered the rating of an unchanged goal"
+    );
+}
+
+#[tokio::test]
+async fn t21_29_review_scene_commit_replay_after_intervening_replacement_keeps_original_binding() {
+    use spindle_core::models::{CommitSceneInput, CommitSceneOutput};
+
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let marker = "A restricted goal replayed in a scene commit.";
+    review_commit_marker(&f, source.clone(), marker).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+    let replacement = "Inez shutters the oil lamp.";
+    review_commit_marker(&f, source.clone(), replacement).await;
+    let before =
+        serde_json::to_string(&f.svc.prepare_scene(f.prepare_input(8)).await.unwrap()).unwrap();
+    assert!(before.contains(replacement));
+    assert!(!before.contains(marker));
+    let input: CommitSceneInput = serde_json::from_value(serde_json::json!({
+        "project_id": f.project.project_id,
+        "scene_id": source,
+        "expected_scene_version": 2,
+        "full_text": "The ferry pulled up to the landing. Inez closed the gate.",
+        "summary": "The ferry landed and Inez closed the gate.",
+        "content_rating": "General",
+        "continuity": {"character_states": [{
+            "character_id": f.inez,
+            "changes": {"goals": [marker]}
+        }]}
+    }))
+    .unwrap();
+    let committed: CommitSceneOutput = f.svc.commit_scene(input).await.unwrap();
+    assert_eq!(committed.applied.character_state_ids.len(), 1);
+    let actual =
+        serde_json::to_string(&f.svc.prepare_scene(f.prepare_input(8)).await.unwrap()).unwrap();
+    assert!(actual.contains(replacement));
+    assert!(
+        !actual.contains(marker),
+        "replay rebound an earlier restricted goal after a replacement"
+    );
+}
+
+#[tokio::test]
+async fn t21_29_review_clean_merge_preserves_historical_state_rating() {
+    use spindle_core::models::{
+        CommitCharacterStateInput, CreateBranchInput, MergeBranchInput, SwitchBranchInput,
+    };
+
+    let f = CraftFixture::new().await;
+    let branch = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            name: "Branch with a re-rated source".into(),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    let switch = |branch_id| SwitchBranchInput {
+        project_id: f.project.project_id.clone(),
+        branch_id,
+    };
+    f.svc
+        .switch_branch(switch(branch.branch_id.clone()))
+        .await
+        .unwrap();
+    let source = f.save_scene(2, ContentRating::General).await;
+    let public = "Inez checked the cargo manifest.";
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(source.clone()),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: None,
+                status: Some(vec![public.into()]),
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.save_scene(2, ContentRating::Explicit).await, source);
+    let restricted = "Inez kept the evidence in a private ledger.";
+    review_commit_marker(&f, source.clone(), restricted).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+    let mut before = f.prepare_input(8);
+    before.character_ids = vec![f.inez.clone()];
+    assert!(
+        !serde_json::to_string(&f.svc.prepare_scene(before).await.unwrap())
+            .unwrap()
+            .contains(restricted)
+    );
+    f.svc
+        .switch_branch(switch(f.project.branch_id.clone()))
+        .await
+        .unwrap();
+    let merged = f
+        .svc
+        .merge_branch(MergeBranchInput {
+            project_id: f.project.project_id.clone(),
+            source_branch_id: branch.branch_id,
+            target_branch_id: Some(f.project.branch_id.clone()),
+            merge_type: "fast_forward".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!merged.has_conflicts);
+    assert_eq!(merged.applied_character_states, 1);
+
+    let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let actual = serde_json::to_string(&general).unwrap();
+    assert!(!actual.contains(restricted));
+    assert!(
+        actual.contains(public),
+        "the accepted state lost its earlier public field"
+    );
+    let mut explicit = f.prepare_input(9);
+    explicit.scene_id = Some(f.save_scene(9, ContentRating::Explicit).await);
+    explicit.character_ids = vec![f.inez.clone()];
+    let actual = serde_json::to_string(&f.svc.prepare_scene(explicit).await.unwrap()).unwrap();
+    assert!(
+        actual.contains(restricted),
+        "the accepted state lost its original Explicit source"
+    );
+}

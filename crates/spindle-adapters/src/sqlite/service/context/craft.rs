@@ -52,6 +52,15 @@ impl DraftingEvidenceScope<'_> {
     }
 
     fn allows_cue_revision(&self, id: &str, bound: Option<&DraftingCueRevision>) -> bool {
+        self.allows_cue_revision_with_rating(id, bound, None)
+    }
+
+    fn allows_cue_revision_with_rating(
+        &self,
+        id: &str,
+        bound: Option<&DraftingCueRevision>,
+        source_rating: Option<&str>,
+    ) -> bool {
         let Some(scene) = self.scenes.iter().find(|scene| scene.id == id) else {
             return false;
         };
@@ -75,7 +84,7 @@ impl DraftingEvidenceScope<'_> {
                     revision.position < self.position && cleared(&revision.rating)
                 });
         };
-        if bound.position >= self.position || !cleared(&bound.rating) {
+        if bound.position >= self.position || !cleared(source_rating.unwrap_or(&bound.rating)) {
             return false;
         }
         let live_number = history
@@ -99,7 +108,21 @@ impl DraftingEvidenceScope<'_> {
         }
         match state.scene_id.as_deref() {
             Some(id) => {
-                self.allows_cue(Some(id), state.drafting_source.as_ref())
+                let clears = match state.drafting_source.as_ref() {
+                    Some(source) if source.merged_state_rating.is_some() => {
+                        source.scene_id == id
+                            && source.all_sources_clear(|id, revision| {
+                                revision.is_some()
+                                    && self.allows_cue_revision_with_rating(
+                                        id,
+                                        revision,
+                                        source.merged_state_rating.as_deref(),
+                                    )
+                            })
+                    }
+                    source => self.allows_cue(Some(id), source),
+                };
+                clears
                     && self.scenes.iter().any(|scene| {
                         scene.id == id
                             && (scene.book_number, scene.chapter_number, scene.scene_order)
@@ -137,90 +160,64 @@ impl DraftingEvidenceScope<'_> {
             .filter(|state| self.allows_state(state))
             .map(|state| state.id.as_str())
             .collect();
+        let state_history = StateHistory {
+            revisions: revisions_by_position,
+            branch_depth,
+            eligible,
+        };
         let mut visible = BTreeMap::new();
-        for ((id, _, _, _), revisions) in &revisions_by_position {
-            // The repository supplies nearest-branch precedence and then the
-            // newest revision at each narrative position.
-            let state = revisions[0];
-            if !eligible.contains(state.id.as_str()) {
-                continue;
+        for ((id, _, _, _), revisions) in &state_history.revisions {
+            // Keep nearest-branch precedence while allowing cleared revisions
+            // of that branch's scene to contribute their own fields.
+            for &state in revisions.iter().rev().filter(|state| {
+                state.branch_id == revisions[0].branch_id
+                    && state_history.eligible.contains(state.id.as_str())
+            }) {
+                let history = state_history.inherited_from(state);
+                let mut entry = state.clone();
+                let prior = visible.get(id);
+                state_history.retain_eligible_field(
+                    &mut entry.emotional_state,
+                    state,
+                    prior,
+                    &history,
+                    |s| &s.emotional_state,
+                    |f| f.emotional_state,
+                );
+                state_history.retain_eligible_field(
+                    &mut entry.goals,
+                    state,
+                    prior,
+                    &history,
+                    |s| &s.goals,
+                    |f| f.goals,
+                );
+                state_history.retain_eligible_field(
+                    &mut entry.status,
+                    state,
+                    prior,
+                    &history,
+                    |s| &s.status,
+                    |f| f.status,
+                );
+                state_history.retain_eligible_field(
+                    &mut entry.notes,
+                    state,
+                    prior,
+                    &history,
+                    |s| &s.notes,
+                    |f| f.notes,
+                );
+                state_history.retain_eligible_field(
+                    &mut entry.source_summary,
+                    state,
+                    prior,
+                    &history,
+                    |s| &s.source_summary,
+                    |f| f.source_summary,
+                );
+                visible.insert(*id, entry);
             }
-
-            // Full snapshots can carry fields from records that existed when
-            // they were written. Continuity writes merge through scene_order + 1,
-            // including when a following scene was written first.
-            let mut history = Vec::new();
-            let mut source = state;
-            let start = (*id, i32::MIN, i32::MIN, i32::MIN);
-            while let Some(source_depth) = branch_depth.get(source.branch_id.as_str()) {
-                let max_order = if source.scene_order == 0 {
-                    0
-                } else {
-                    source.scene_order.saturating_add(1)
-                };
-                let end = (*id, source.book_number, source.chapter_number, max_order);
-                let Some(next) =
-                    revisions_by_position
-                        .range(start..=end)
-                        .rev()
-                        .find_map(|(_, revisions)| {
-                            revisions.iter().copied().find(|next| {
-                                next.rowid < source.rowid
-                                    && branch_depth
-                                        .get(next.branch_id.as_str())
-                                        .is_some_and(|next_depth| next_depth >= source_depth)
-                            })
-                        })
-                else {
-                    break;
-                };
-                history.push((next, eligible.contains(next.id.as_str())));
-                source = next;
-            }
-            let mut entry = state.clone();
-            let prior = visible.get(id);
-            let authored = state.authored_fields;
-            retain_eligible_field(
-                &mut entry.emotional_state,
-                prior,
-                &history,
-                authored,
-                |s| &s.emotional_state,
-                |f| f.emotional_state,
-            );
-            retain_eligible_field(
-                &mut entry.goals,
-                prior,
-                &history,
-                authored,
-                |s| &s.goals,
-                |f| f.goals,
-            );
-            retain_eligible_field(
-                &mut entry.status,
-                prior,
-                &history,
-                authored,
-                |s| &s.status,
-                |f| f.status,
-            );
-            retain_eligible_field(
-                &mut entry.notes,
-                prior,
-                &history,
-                authored,
-                |s| &s.notes,
-                |f| f.notes,
-            );
-            retain_eligible_field(
-                &mut entry.source_summary,
-                prior,
-                &history,
-                authored,
-                |s| &s.source_summary,
-                |f| f.source_summary,
-            );
-            visible.insert(*id, entry);
         }
         visible
     }
@@ -284,35 +281,118 @@ impl DraftingEvidenceScope<'_> {
     }
 }
 
-fn retain_eligible_field<T: PartialEq + Clone + Default>(
-    field: &mut T,
-    eligible: Option<&CharacterState>,
-    history: &[(&CharacterState, bool)],
-    authored: Option<AuthoredCharacterStateFields>,
-    value: impl Fn(&CharacterState) -> &T,
-    field_was_authored: impl Fn(AuthoredCharacterStateFields) -> bool,
-) {
-    if authored.is_some_and(&field_was_authored) {
-        return;
+type StatePosition<'a> = (&'a str, i32, i32, i32);
+
+struct StateHistory<'a, 'branch> {
+    revisions: BTreeMap<StatePosition<'a>, Vec<&'a CharacterState>>,
+    branch_depth: BTreeMap<&'branch str, usize>,
+    eligible: BTreeSet<&'a str>,
+}
+
+impl StateHistory<'_, '_> {
+    fn inherited_from<'a>(&'a self, mut source: &'a CharacterState) -> Vec<&'a CharacterState> {
+        // A stored snapshot can inherit from a following scene if it was
+        // written first, because continuity writes merge through scene_order + 1.
+        let mut history = Vec::new();
+        let id = source.character_id.as_str();
+        let start = (id, i32::MIN, i32::MIN, i32::MIN);
+        loop {
+            let max_order = if source.scene_order == 0 {
+                0
+            } else {
+                source.scene_order.saturating_add(1)
+            };
+            let end = (id, source.book_number, source.chapter_number, max_order);
+            let Some(next) = self
+                .revisions
+                .range(start..=end)
+                .rev()
+                .find_map(|(_, revisions)| {
+                    revisions
+                        .iter()
+                        .copied()
+                        .find(|next| self.precedes(next, source))
+                })
+            else {
+                break;
+            };
+            history.push(next);
+            source = next;
+        }
+        history
     }
-    let mut has_witness = false;
-    for (source, allowed) in history
-        .iter()
-        .take_while(|(source, _)| value(source) == field)
-    {
-        if !allowed {
-            *field = eligible.map(value).cloned().unwrap_or_default();
+
+    fn precedes(&self, prior: &CharacterState, state: &CharacterState) -> bool {
+        prior.rowid < state.rowid
+            && self
+                .branch_depth
+                .get(state.branch_id.as_str())
+                .is_some_and(|depth| {
+                    self.branch_depth
+                        .get(prior.branch_id.as_str())
+                        .is_some_and(|prior| prior >= depth)
+                })
+    }
+
+    fn retain_eligible_field<T: PartialEq + Clone + Default>(
+        &self,
+        field: &mut T,
+        state: &CharacterState,
+        prior: Option<&CharacterState>,
+        history: &[&CharacterState],
+        value: impl Fn(&CharacterState) -> &T,
+        was_authored: impl Fn(AuthoredCharacterStateFields) -> bool,
+    ) {
+        let allows_authorship = |source: &CharacterState| {
+            if source.scene_id.is_none() {
+                return true;
+            }
+            let key = (
+                source.character_id.as_str(),
+                source.book_number,
+                source.chapter_number,
+                source.scene_order,
+            );
+            // A same-scene replay does not establish an unchanged field under
+            // a new rating, even after a different value was written in between.
+            self.revisions[&key]
+                .iter()
+                .copied()
+                .filter(|earlier| {
+                    earlier.scene_id == source.scene_id
+                        && self.precedes(earlier, source)
+                        && earlier.authored_fields.is_none_or(&was_authored)
+                        && value(earlier) == value(source)
+                })
+                .min_by_key(|earlier| earlier.rowid)
+                .is_none_or(|origin| self.eligible.contains(origin.id.as_str()))
+        };
+        let fallback = || prior.map(&value).cloned().unwrap_or_default();
+        if state.authored_fields.is_some_and(&was_authored) {
+            if !allows_authorship(state) {
+                *field = fallback();
+            }
             return;
         }
-        has_witness = true;
-        if source.authored_fields.is_some_and(&field_was_authored) {
-            return;
+        let mut has_witness = false;
+        for source in history.iter().take_while(|source| value(source) == field) {
+            if !self.eligible.contains(source.id.as_str()) {
+                *field = fallback();
+                return;
+            }
+            has_witness = true;
+            if source.authored_fields.is_some_and(&was_authored) {
+                if !allows_authorship(source) {
+                    *field = fallback();
+                }
+                return;
+            }
         }
-    }
-    // A modern patch that omitted this field proves the merged snapshot
-    // alone cannot establish it. This matters if a merge discarded history.
-    if authored.is_some() && !has_witness {
-        *field = eligible.map(value).cloned().unwrap_or_default();
+        // A modern patch that omitted this field proves the merged snapshot
+        // alone cannot establish it when no inherited observation survives.
+        if state.authored_fields.is_some() && !has_witness {
+            *field = fallback();
+        }
     }
 }
 

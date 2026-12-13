@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 pub(super) fn merge_write_error(message: impl Into<String>) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(
@@ -379,11 +380,15 @@ impl Repository {
             status_json: String,
             notes_json: String,
             source_summary: Option<String>,
-            drafting_source: Option<String>,
-            authored_fields: String,
+            drafting_source: Option<DraftingCueSource>,
+            authored_fields: Option<String>,
         }
-        let states_owned: Vec<StateRow> = source_states
-            .iter()
+        // Preserve the original write order, including history copied across
+        // positions, so subsequent partial patches find their original donors.
+        let mut states_in_write_order: Vec<_> = source_states.iter().collect();
+        states_in_write_order.sort_by_key(|state| state.rowid);
+        let states_owned: Vec<StateRow> = states_in_write_order
+            .into_iter()
             .map(|s| {
                 Ok(StateRow {
                     character_id: s.character_id.clone(),
@@ -400,12 +405,12 @@ impl Repository {
                     notes_json: serde_json::to_string(&s.notes)
                         .context("serializing character_state.notes")?,
                     source_summary: s.source_summary.clone(),
-                    drafting_source: s
-                        .drafting_source
+                    drafting_source: s.drafting_source.clone(),
+                    authored_fields: s
+                        .authored_fields
                         .as_ref()
                         .map(serde_json::to_string)
                         .transpose()?,
-                    authored_fields: serde_json::to_string(&s.authored_fields.unwrap_or_default())?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -479,6 +484,7 @@ impl Repository {
             .with_transaction(move |unit| {
                 let tx = unit.raw_tx();
                 let mut accepted_revisions = Vec::new();
+                let mut accepted_scene_ids = BTreeMap::new();
 
                 // Existing target slots keep their identity, location and origin.
                 // New slots have their own identity and retain the source location.
@@ -502,6 +508,7 @@ impl Repository {
                         };
                         let (scene, revised) = unit.replace_existing_scene_in_tx(&prior, &next)?;
                         if !revised {
+                            accepted_scene_ids.insert(source.id, scene.id);
                             continue;
                         }
                         (scene, "scene_edit")
@@ -542,25 +549,44 @@ impl Repository {
                     super::memory::invalidate_layered_memory_for_scene_in_conn(
                         tx, &project_id, &target_branch_id, &accepted.id, reason,
                     )?;
+                    accepted_scene_ids.insert(source.id, accepted.id.clone());
                     accepted_revisions.push(accepted);
                 }
 
-                // character_state: DELETE-then-INSERT keyed by
-                // (branch_id, character_id, book#, chapter#, scene_order).
+                let mut state_counts = BTreeMap::new();
                 for state in &states_owned {
-                    tx.execute(
-                        "DELETE FROM character_state \
-                         WHERE branch_id = ?1 AND character_id = ?2 \
-                           AND book_number = ?3 AND chapter_number = ?4 \
+                    let position = (state.book_number, state.chapter_number, state.scene_order);
+                    let count = state_counts.entry((&state.character_id, position)).or_insert(0i64);
+                    // Replace the target slot with all accepted observations.
+                    if *count == 0 {
+                        tx.execute(
+                            "DELETE FROM character_state \
+                             WHERE branch_id = ?1 AND character_id = ?2 \
+                               AND book_number = ?3 AND chapter_number = ?4 \
                            AND scene_order = ?5",
-                        rusqlite::params![
-                            &target_branch_id,
-                            &state.character_id,
-                            state.book_number,
-                            state.chapter_number,
-                            state.scene_order,
-                        ],
-                    )?;
+                            rusqlite::params![
+                                &target_branch_id,
+                                &state.character_id,
+                                state.book_number,
+                                state.chapter_number,
+                                state.scene_order,
+                            ],
+                        )?;
+                    }
+                    *count += 1;
+                    let mut scene_id = state.scene_id.as_deref();
+                    let mut source = state.drafting_source.clone();
+                    if let Some(original) = scene_id
+                        && let Some(accepted) = accepted_scene_ids.get(original)
+                        && original != accepted
+                        && let Some(rehomed) = super::drafting_sources::rehome_character_state_source_in_conn(
+                            tx, original, accepted, position, source.as_ref(),
+                        )?
+                    {
+                        scene_id = Some(accepted);
+                        source = Some(rehomed);
+                    }
+                    let drafting_source = source.as_ref().map(serde_json::to_string).transpose()?;
                     let new_id = mint_id_local("character_state");
                     let inserted = tx.execute(
                         "INSERT INTO character_state (id, project_id, branch_id, \
@@ -574,7 +600,7 @@ impl Repository {
                             &project_id,
                             &target_branch_id,
                             &state.character_id,
-                            &state.scene_id,
+                            scene_id,
                             state.book_number,
                             state.chapter_number,
                             state.scene_order,
@@ -584,12 +610,12 @@ impl Repository {
                             &state.notes_json,
                             &state.source_summary,
                             now,
-                            state.drafting_source,
+                            drafting_source,
                             state.authored_fields,
                         ],
                     )?;
                     let copied: bool = tx.query_row(
-                        "SELECT COUNT(*) = 1 AND COALESCE(SUM(
+                        "SELECT COUNT(*) = ?17 AND COALESCE(SUM(
                             id = ?6 AND project_id = ?7 AND scene_id IS ?8
                             AND emotional_state = ?9 AND goals = ?10 AND status = ?11
                             AND notes = ?12 AND source_summary IS ?13 AND created_at = ?14
@@ -600,9 +626,9 @@ impl Repository {
                         rusqlite::params![
                             &target_branch_id, &state.character_id, state.book_number,
                             state.chapter_number, state.scene_order, &new_id, &project_id,
-                            &state.scene_id, &state.emotional_json, &state.goals_json,
+                            scene_id, &state.emotional_json, &state.goals_json,
                             &state.status_json, &state.notes_json, &state.source_summary, now,
-                            state.drafting_source, state.authored_fields,
+                            drafting_source, state.authored_fields, *count,
                         ],
                         |row| row.get(0),
                     )?;
