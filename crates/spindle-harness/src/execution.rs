@@ -3204,6 +3204,7 @@ struct PreparedScenePromptContext {
     purpose: spindle_core::models::PrepareScenePurpose,
     chapter_placement: Option<(u32, bool)>,
     unavailable_chapter_guidance: Option<String>,
+    planned_guidance_omission: Option<String>,
     approved_pull: Option<serde_json::Value>,
     dependencies: spindle_core::models::ScenePreparationDependencies,
 }
@@ -3215,6 +3216,7 @@ struct ScenePromptPlanning<'a> {
     prepared_chapter_placement: Option<(u32, bool)>,
     legacy_source_rating: Option<&'a ContentRating>,
     unavailable_chapter_guidance: Option<&'a str>,
+    planned_guidance_omission: Option<&'a str>,
     approved_pull: Option<&'a serde_json::Value>,
 }
 
@@ -3325,7 +3327,12 @@ impl ScenePromptPlanning<'_> {
             .or(self.unavailable_chapter_guidance)
             .unwrap_or("No chapter guidance was supplied for this scene.");
         let content = truncate_on_char_boundary(content, 640);
-        format!("## Chapter guidance\n{content}\n\n")
+        let omission = self
+            .planned_guidance_omission
+            .map_or_else(String::new, |notice| {
+                format!("\n\n{}", truncate_on_char_boundary(notice, 640))
+            });
+        format!("## Chapter guidance\n{content}{omission}\n\n")
     }
 }
 
@@ -3459,6 +3466,19 @@ async fn build_scene_prompt(
                 .iter()
                 .find(|pass| pass.pass == "chapter_guidance")
                 .map(|pass| pass.reason.clone());
+            let planned_guidance_omission = prepared
+                .coverage
+                .unavailable_passes
+                .iter()
+                .find(|pass| pass.pass == "planned_guidance")
+                .filter(|_| {
+                    prepared
+                        .coverage
+                        .truncated_sections
+                        .iter()
+                        .any(|section| section == "planned_guidance")
+                })
+                .map(|pass| pass.reason.clone());
             (
                 Ok(crate::mcp::SceneContextEnvelope {
                     hard_constraints: prepared.hard_constraints,
@@ -3479,6 +3499,7 @@ async fn build_scene_prompt(
                     purpose: prepared.scene_purpose,
                     chapter_placement,
                     unavailable_chapter_guidance,
+                    planned_guidance_omission,
                     approved_pull: draft_route
                         .caller_should_send_brief
                         .then_some(prepare_scene_request),
@@ -3533,6 +3554,9 @@ async fn build_scene_prompt(
         unavailable_chapter_guidance: preparation
             .as_ref()
             .and_then(|prepared| prepared.unavailable_chapter_guidance.as_deref()),
+        planned_guidance_omission: preparation
+            .as_ref()
+            .and_then(|prepared| prepared.planned_guidance_omission.as_deref()),
         approved_pull: preparation
             .as_ref()
             .and_then(|prepared| prepared.approved_pull.as_ref()),

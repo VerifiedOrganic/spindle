@@ -16127,6 +16127,245 @@ async fn host_run_target_budgeted_briefing_trims_plan_without_invalidating_curre
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_plan_preparation_preserves_closing_beat_and_canon() {
+    use spindle_core::models::{CreateWorldRuleInput, PrepareSceneOutput};
+
+    let fx = draft_parse_fixture(&"The watch continues until sunrise. ".repeat(1500)).await;
+    let repo = fx._svc.repository();
+    let plan = repo
+        .list_chapter_plans_by_project(&fx.project_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let closing_beat = "End when Mara offers the sentry her place by the fire.";
+    let rule = "The bronze bell only rings at dawn. ".repeat(8);
+    fx._svc
+        .create_world_rule(CreateWorldRuleInput {
+            project_id: fx.project_id.clone(),
+            rule_name: "Bell law".into(),
+            rule_type: "magic".into(),
+            description: rule.clone(),
+            scan_pattern: None,
+            relevance_tags: Vec::new(),
+            established_in: None,
+        })
+        .await
+        .unwrap();
+    let oversized_beat = "The sentry looks over the meadow. ".repeat(1700);
+    let plan_id = plan.id.clone();
+    repo.pool()
+        .write(move |conn| {
+            let beats = serde_json::json!([oversized_beat, closing_beat]).to_string();
+            conn.execute(
+                "UPDATE chapter_plan SET scenes = json_set(scenes, '$[0].beat_structure', json(?1)) WHERE id = ?2",
+                [&beats, &plan_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let router = fx.router.with_profile(Some("full".into()));
+    let mut request = serde_json::json!({
+        "project_id": fx.project_id, "branch_id": plan.branch_id, "book_number": 1,
+        "chapter_number": 1, "scene_order": 1, "intent": "draft", "budget_tokens": 1200,
+    });
+    let result = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let prepared: PrepareSceneOutput =
+        serde_json::from_value(result.structured_content.unwrap()).unwrap();
+    assert!(prepared.coverage.estimated_tokens <= 1200);
+    assert!(
+        prepared
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "planned_guidance")
+    );
+    assert_eq!(prepared.scene_purpose.expected_beats, [closing_beat]);
+    assert!(prepared.scene_purpose.chapter_synopsis.is_none());
+    assert_eq!(
+        prepared.scene_purpose.planned_purpose.as_deref(),
+        Some("establishing")
+    );
+    assert_eq!(
+        prepared.scene_purpose.scene_summary.as_deref(),
+        Some("Mara takes the watch")
+    );
+    assert!(prepared.scene_purpose.chapter_placement.unwrap().is_closer);
+    assert_eq!(
+        prepared.scene_purpose.content_rating,
+        ContentRating::Explicit
+    );
+    assert!(
+        prepared
+            .hard_constraints
+            .iter()
+            .any(|c| c.id == "Bell law" && c.statement == rule)
+    );
+
+    let mut too_small = request.clone();
+    too_small["budget_tokens"] = serde_json::json!(40);
+    let refusal = router
+        .call_tool("prepare_scene", too_small.as_object())
+        .await
+        .unwrap();
+    assert_eq!(refusal.is_error, Some(true), "{refusal:?}");
+    assert!(format!("{:?}", refusal.content).contains("too small to fit hard constraints"));
+
+    request["approved_context"] = serde_json::json!({
+        "expected_preparation_id": prepared.preparation_id,
+        "expected_context_revision_token": prepared.context_revision_token,
+        "max_content_rating": "explicit",
+    });
+    let result = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    assert_eq!(
+        result.structured_content.unwrap()["scene_purpose"]["expected_beats"],
+        serde_json::json!([closing_beat])
+    );
+
+    // The approved request still guards edits to plan text it could not disclose.
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE chapter_plan SET synopsis = synopsis || ' The sentry arrives early.' WHERE id = ?1",
+                [plan.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stale = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(stale.is_error, Some(true), "{stale:?}");
+    assert!(stale.structured_content.is_none());
+    fx.ct.cancel();
+    fx.server_handle.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_plan_reports_omitted_guidance_to_the_draft_agent() {
+    use spindle_adapters::ai::DispatchRecord;
+
+    let oversized_synopsis = "Until daylight, the sentry patrols the stone wall. ".repeat(3000);
+    let fx = draft_parse_fixture(&oversized_synopsis).await;
+    let args =
+        serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id, "mode": "agent"});
+    let result = fx
+        .router
+        .call_tool("authoring_execute_next", args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    {
+        let dispatches = fx.dispatch_log.lock().unwrap();
+        let prompts = dispatches
+            .iter()
+            .filter_map(|record| match record {
+                DispatchRecord::Dispatch { route, prompt, .. } if route == "draft" => Some(prompt),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("Mara takes the watch"));
+        assert!(!prompts[0].contains("Until daylight, the sentry patrols"));
+        assert!(prompts[0].contains("The preparation budget omitted some planned guidance."));
+    }
+    fx.ct.cancel();
+    fx.server_handle.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_plan_revision_preserves_full_saved_prose_and_rating() {
+    use spindle_core::models::{PrepareSceneOutput, SaveSceneDraftInput};
+
+    let fx = draft_parse_fixture(&"The late shift is about to change. ".repeat(1500)).await;
+    let repo = fx._svc.repository();
+    let plan = repo
+        .list_chapter_plans_by_project(&fx.project_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let plan_id = plan.id.clone();
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE chapter_plan SET scenes = json_set(scenes, '$[0].content_rating', 'general') WHERE id = ?1",
+                [plan_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let incumbent = "The sentry studied the names in the ledger by candlelight. ".repeat(52)
+        + "\n\nAt the bottom, in ink still wet, was Maëlys.";
+    let saved = fx
+        ._svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: fx.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            summary: "The watch ledger gains an entry.".into(),
+            full_text: incumbent.clone(),
+            content_rating: ContentRating::Mature,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let router = fx.router.with_profile(Some("full".into()));
+    let mut request = serde_json::json!({
+        "project_id": fx.project_id, "branch_id": plan.branch_id, "scene_id": saved.scene_id,
+        "intent": "revise", "budget_tokens": 900,
+    });
+    let result = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let prepared: PrepareSceneOutput =
+        serde_json::from_value(result.structured_content.unwrap()).unwrap();
+    assert!(prepared.coverage.estimated_tokens <= 900);
+    assert!(
+        prepared
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "planned_guidance")
+    );
+    assert_eq!(prepared.scene_id.as_deref(), Some(saved.scene_id.as_str()));
+    assert_eq!(prepared.existing_prose.as_deref(), Some(incumbent.as_str()));
+    assert_eq!(prepared.scene_purpose.content_rating, ContentRating::Mature);
+
+    request["approved_context"] = serde_json::json!({
+        "expected_preparation_id": prepared.preparation_id,
+        "expected_context_revision_token": prepared.context_revision_token,
+        "max_content_rating": "general",
+    });
+    let denied = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(denied.is_error, Some(true), "{denied:?}");
+    assert!(denied.structured_content.is_none());
+    let durable = repo.get_scene(&saved.scene_id).await.unwrap();
+    assert_eq!(durable.full_text, incumbent);
+    assert_eq!(durable.content_rating, ContentRating::Mature.as_db_str());
+    fx.ct.cancel();
+    fx.server_handle.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_report_pointer_commit_preserves_the_previously_selected_report() {
     let fx = mining_run_fixture("", Some("disabled")).await;
     host_draft_and_save_scene_1(&fx, "The river kept the secret.").await;

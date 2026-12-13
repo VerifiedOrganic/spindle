@@ -3930,14 +3930,14 @@ impl SqliteSpindleService {
             })
             .map(|scene| scene.summary.as_str());
         let nonblank_saved_summary = saved_summary.filter(|summary| !summary.trim().is_empty());
-        let scene_summary = if prefer_branch_plan {
-            planned_summary
-                .filter(|summary| !summary.trim().is_empty())
-                .or(nonblank_saved_summary)
+        let selected_planned_summary = if prefer_branch_plan {
+            planned_summary.filter(|summary| !summary.trim().is_empty())
         } else {
-            nonblank_saved_summary.or(planned_summary)
-        }
-        .map(str::to_owned);
+            planned_summary.filter(|_| nonblank_saved_summary.is_none())
+        };
+        let scene_summary = selected_planned_summary
+            .or(nonblank_saved_summary)
+            .map(str::to_owned);
 
         // A plan with zero scenes is a current decision. Sending it lets the
         // writer distinguish a cleared plan from a legacy missing field.
@@ -3970,7 +3970,16 @@ impl SqliteSpindleService {
         let effective_budget = input
             .budget_tokens
             .unwrap_or(DEFAULT_SCENE_CONTEXT_BUDGET_TOKENS);
-        let purpose_cursor_tokens = purpose_and_cursor_tokens(&scene_purpose, &writer_cursor);
+        let existing_prose_source = match intent {
+            PrepareSceneIntent::Revise | PrepareSceneIntent::Continue => target_scene
+                .as_ref()
+                .map(|scene| scene.full_text.as_str())
+                .filter(|text| !text.trim().is_empty()),
+            PrepareSceneIntent::Draft => None,
+        };
+        let mut existing_prose_tokens = existing_prose_source
+            .map(spindle_core::context_bundle::estimate_text_tokens)
+            .unwrap_or(0);
 
         let scene_context_with_cov = self
             .get_scene_context_for_branch(
@@ -3999,6 +4008,20 @@ impl SqliteSpindleService {
             gate.1.notified().await;
         }
 
+        // Clear planning normally survives supplementary context trims. If it
+        // exceeds the available budget, fit whole directives after reserving
+        // canon and any saved prose. The source plan stays in the dependency hash.
+        let plan_budget = effective_budget
+            .saturating_sub(scene_context_with_cov.hard_constraint_tokens)
+            .saturating_sub(existing_prose_tokens);
+        let planned_guidance_trimmed = fit_scene_plan_guidance(
+            &mut scene_purpose,
+            &writer_cursor,
+            cleared_plan_synopsis.is_some(),
+            selected_planned_summary.is_some(),
+            plan_budget,
+        );
+        let purpose_cursor_tokens = purpose_and_cursor_chars(&scene_purpose, &writer_cursor) / 4;
         let hard_constraint_tokens = scene_context_with_cov
             .hard_constraint_tokens
             .saturating_add(purpose_cursor_tokens);
@@ -4009,12 +4032,20 @@ impl SqliteSpindleService {
         }
 
         let mut unavailable_passes = scene_context_with_cov.unavailable_passes;
-        if (planned_scene.is_some() && cleared_planned_scene.is_none())
-            || (plan_with_synopsis.is_some() && cleared_plan_synopsis.is_none())
-        {
+        let planned_guidance_rating_limited = (planned_scene.is_some()
+            && cleared_planned_scene.is_none())
+            || (plan_with_synopsis.is_some() && cleared_plan_synopsis.is_none());
+        if let Some(reason) = match (planned_guidance_trimmed, planned_guidance_rating_limited) {
+            (true, true) => {
+                Some("The preparation budget and scene's rating omitted some planned guidance.")
+            }
+            (true, false) => Some("The preparation budget omitted some planned guidance."),
+            (false, true) => Some("Some planned guidance exceeds this scene's content rating."),
+            (false, false) => None,
+        } {
             unavailable_passes.push(PrepareSceneUnavailablePass {
                 pass: "planned_guidance".into(),
-                reason: "Some planned guidance exceeds this scene's content rating.".into(),
+                reason: reason.into(),
             });
         }
         if chapter_guidance_unavailable {
@@ -4126,13 +4157,7 @@ impl SqliteSpindleService {
             );
         }
 
-        let mut existing_prose = match intent {
-            PrepareSceneIntent::Revise | PrepareSceneIntent::Continue => target_scene
-                .as_ref()
-                .map(|s| s.full_text.clone())
-                .filter(|text| !text.trim().is_empty()),
-            PrepareSceneIntent::Draft => None,
-        };
+        let mut existing_prose = existing_prose_source.map(str::to_owned);
 
         let current_scene_order = placement.scene_order.unwrap_or(1);
         let prior_memory_scenes: Vec<spindle_core::drafting::AcceptedSceneMemoryInputV1> = self
@@ -4261,6 +4286,10 @@ impl SqliteSpindleService {
             }
         };
 
+        if planned_guidance_trimmed {
+            push_truncated(&mut truncated_sections, "planned_guidance");
+        }
+
         let had_existing_prose = existing_prose.is_some();
         let had_research = !research.is_empty();
         let had_drafting_packet = drafting_packet_v1.is_some();
@@ -4296,10 +4325,6 @@ impl SqliteSpindleService {
         } else {
             estimate_value_tokens(&research)
         };
-        let mut existing_prose_tokens = existing_prose
-            .as_deref()
-            .map(spindle_core::context_bundle::estimate_text_tokens)
-            .unwrap_or(0);
 
         let bundle_tokens = if intent == PrepareSceneIntent::Revise {
             // Charge the full compulsory prefix, including the scene context heading.
@@ -4413,7 +4438,12 @@ impl SqliteSpindleService {
             }
         }
 
-        if estimated_tokens > effective_budget && existing_prose.is_some() {
+        let preserve_full_incumbent = planned_guidance_trimmed
+            && existing_prose_tokens <= effective_budget.saturating_sub(hard_constraint_tokens);
+        if estimated_tokens > effective_budget
+            && existing_prose.is_some()
+            && !preserve_full_incumbent
+        {
             // The lower-context trims above leave only editorial threads. Reserve the
             // incumbent's budget before fitting those whole notes for a revision.
             let editorial_tokens = if intent == PrepareSceneIntent::Revise {
@@ -5358,41 +5388,86 @@ fn estimate_value_tokens(value: &impl serde::Serialize) -> usize {
         .unwrap_or(0)
 }
 
-fn purpose_and_cursor_tokens(
+fn purpose_and_cursor_chars(
     purpose: &spindle_core::models::PrepareScenePurpose,
     cursor: &spindle_core::models::PrepareSceneCursor,
 ) -> usize {
-    let mut text = String::new();
-    if let Some(s) = purpose.chapter_synopsis.as_deref() {
-        text.push_str(s);
-        text.push('\n');
+    [
+        purpose.chapter_synopsis.as_deref(),
+        purpose.scene_title.as_deref(),
+        purpose.scene_summary.as_deref(),
+        purpose.planned_purpose.as_deref(),
+        cursor.notes.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(purpose.expected_beats.iter().map(String::as_str))
+    .map(|text| text.chars().count() + 1)
+    .sum::<usize>()
+        + purpose.chapter_guidance.as_ref().map_or(0, |guidance| {
+            "- Chapter guidance: ".len() + guidance.content.chars().count() + 1
+        })
+}
+
+fn fit_scene_plan_guidance(
+    purpose: &mut spindle_core::models::PrepareScenePurpose,
+    cursor: &spindle_core::models::PrepareSceneCursor,
+    has_planned_synopsis: bool,
+    has_planned_summary: bool,
+    budget_tokens: usize,
+) -> bool {
+    if purpose_and_cursor_chars(purpose, cursor) / 4 <= budget_tokens {
+        return false;
     }
-    if let Some(s) = purpose.scene_title.as_deref() {
-        text.push_str(s);
-        text.push('\n');
+
+    let synopsis = if has_planned_synopsis {
+        purpose.chapter_synopsis.take()
+    } else {
+        None
+    };
+    let summary = if has_planned_summary {
+        purpose.scene_summary.take()
+    } else {
+        None
+    };
+    let planned_purpose = purpose.planned_purpose.take();
+    let guidance = purpose.chapter_guidance.take();
+    let mut beats = std::mem::take(&mut purpose.expected_beats);
+
+    let mut remaining_chars = budget_tokens
+        .saturating_mul(4)
+        .saturating_sub(purpose_and_cursor_chars(purpose, cursor));
+    let mut omitted = false;
+    let mut fits = |text: &str, heading_chars: usize| {
+        let cost = heading_chars + text.chars().count() + 1;
+        if let Some(left) = remaining_chars.checked_sub(cost) {
+            remaining_chars = left;
+            true
+        } else {
+            omitted = true;
+            false
+        }
+    };
+
+    purpose.planned_purpose = planned_purpose.filter(|text| fits(text, 0));
+    // Prefer the final beat for the closer, without changing narrative order.
+    let closing_beat = if purpose.chapter_placement.is_some_and(|slot| slot.is_closer) {
+        beats.pop().filter(|text| fits(text, 0))
+    } else {
+        None
+    };
+    beats.retain(|text| fits(text, 0));
+    beats.extend(closing_beat);
+    purpose.expected_beats = beats;
+    purpose.chapter_guidance =
+        guidance.filter(|guidance| fits(&guidance.content, "- Chapter guidance: ".len()));
+    if has_planned_summary {
+        purpose.scene_summary = summary.filter(|text| fits(text, 0));
     }
-    if let Some(s) = purpose.scene_summary.as_deref() {
-        text.push_str(s);
-        text.push('\n');
+    if has_planned_synopsis {
+        purpose.chapter_synopsis = synopsis.filter(|text| fits(text, 0));
     }
-    if let Some(s) = purpose.planned_purpose.as_deref() {
-        text.push_str(s);
-        text.push('\n');
-    }
-    if let Some(guidance) = &purpose.chapter_guidance {
-        text.push_str("- Chapter guidance: ");
-        text.push_str(&guidance.content);
-        text.push('\n');
-    }
-    for beat in &purpose.expected_beats {
-        text.push_str(beat);
-        text.push('\n');
-    }
-    if let Some(s) = cursor.notes.as_deref() {
-        text.push_str(s);
-        text.push('\n');
-    }
-    spindle_core::context_bundle::estimate_text_tokens(&text)
+    omitted
 }
 
 fn active_thread_tokens(threads: &[spindle_core::models::ActiveThreadSummary]) -> usize {
