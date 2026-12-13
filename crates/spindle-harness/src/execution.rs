@@ -5924,6 +5924,8 @@ mod tests {
         let scene = sample_scene();
         let mut envelope = sample_envelope(Vec::new(), Vec::new());
         envelope.scene.characters.push(CharacterStateSummary {
+            emotional_profile: None,
+            voice_profile: None,
             character_id: "character:dave".to_string(),
             name: "Dave".to_string(),
             role: "protagonist".to_string(),
@@ -5934,6 +5936,8 @@ mod tests {
             notes: Vec::new(),
         });
         envelope.scene.characters.push(CharacterStateSummary {
+            emotional_profile: None,
+            voice_profile: None,
             character_id: "character:ricky".to_string(),
             name: "Ricky".to_string(),
             role: "rival".to_string(),
@@ -6068,6 +6072,8 @@ mod tests {
         envelope.scene.world_state.sensory_details =
             vec!["green soap ground into bench stitching".to_string()];
         envelope.scene.characters.push(CharacterStateSummary {
+            emotional_profile: None,
+            voice_profile: None,
             character_id: "character:dave".to_string(),
             name: "Dave".to_string(),
             role: "protagonist".to_string(),
@@ -6184,6 +6190,8 @@ mod tests {
             None,
         ));
         envelope.scene.characters.push(CharacterStateSummary {
+            emotional_profile: None,
+            voice_profile: None,
             character_id: "character:dave".to_string(),
             name: "Dave".to_string(),
             role: "protagonist".to_string(),
@@ -6194,6 +6202,8 @@ mod tests {
             notes: Vec::new(),
         });
         envelope.scene.characters.push(CharacterStateSummary {
+            emotional_profile: None,
+            voice_profile: None,
             character_id: "character:ricky".to_string(),
             name: "Ricky".to_string(),
             role: "rival".to_string(),
