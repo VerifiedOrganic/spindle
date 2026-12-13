@@ -1,0 +1,771 @@
+use super::*;
+use spindle_core::models::{
+    CharacterEmotionalProfileData, CharacterStatePatch, CharacterVoiceProfileData, ContentRating,
+    ContextFormat, CreateCharacterInput, CreateLocationInput, CreatePacingConfigInput,
+    CreatePacingCurveInput, CreateProjectOutput, CreateRelationshipInput, FlexRange,
+    GetSceneContextInput, IntensityPoint, PlanChapterInput, PlanChapterSceneInput,
+    PrepareSceneInput, PrepareSceneIntent, SaveSceneDraftInput, SetCharacterVoiceProfileInput,
+};
+use std::collections::BTreeMap;
+
+const SUMMARY: &str = "Inez discovers who altered the ferry log.";
+const PURPOSE: &str = "Make readers doubt the rescue before they doubt Inez.";
+
+struct CraftFixture {
+    _tmp: tempfile::TempDir,
+    svc: SqliteSpindleService,
+    project: CreateProjectOutput,
+    location: String,
+    inez: String,
+    rowan: String,
+    tess: String,
+}
+
+async fn create_project(svc: &SqliteSpindleService, name: &str) -> CreateProjectOutput {
+    svc.create_project(CreateProjectInput {
+        name: name.into(),
+        project_type: "novel".into(),
+        genre: "mystery".into(),
+        reader_contract: ReaderContract {
+            promise: "A coastal mystery".into(),
+            style_notes: Vec::new(),
+            boundaries: Vec::new(),
+        },
+    })
+    .await
+    .unwrap()
+}
+
+async fn speaker(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    name: &str,
+    voice_profile: CharacterVoiceProfileData,
+    emotional_profile: CharacterEmotionalProfileData,
+    initial_state: Option<CharacterStatePatch>,
+) -> String {
+    svc.create_character(CreateCharacterInput {
+        project_id: project_id.into(),
+        name: name.into(),
+        summary: "A ferry worker.".into(),
+        role: "supporting".into(),
+        realm: None,
+        aliases: Vec::new(),
+        voice_profile,
+        emotional_profile,
+        initial_state,
+    })
+    .await
+    .unwrap()
+    .character_id
+}
+
+fn voice(tone: &str, sample: &str) -> CharacterVoiceProfileData {
+    CharacterVoiceProfileData {
+        tone: Some(tone.into()),
+        example_lines: vec![sample.into()],
+        ..Default::default()
+    }
+}
+
+impl CraftFixture {
+    async fn new() -> Self {
+        let (_tmp, svc) = fresh_service().await;
+        let project = create_project(&svc, "The Ferryman").await;
+        let location = svc
+            .create_location(CreateLocationInput {
+                project_id: project.project_id.clone(),
+                name: "Ferry office".into(),
+                kind: "office".into(),
+                realm: None,
+                summary: "The night dispatcher keeps the log here.".into(),
+                initial_state: Default::default(),
+            })
+            .await
+            .unwrap()
+            .location_id;
+        let inez = speaker(
+            &svc,
+            &project.project_id,
+            "Inez",
+            CharacterVoiceProfileData {
+                vocabulary: vec!["tide tables".into()],
+                sentence_structure: vec!["short imperatives".into()],
+                tics: vec!["ends questions with eh".into()],
+                forbidden_words: vec!["whatever".into()],
+                ..voice("measured", "Check the knot twice.")
+            },
+            CharacterEmotionalProfileData {
+                base_emotions: BTreeMap::from([("unease".into(), serde_json::json!("steady"))]),
+                suppressed: vec!["shame".into()],
+                triggers: vec!["struck names".into()],
+                defense_mechanisms: vec!["counts tools".into()],
+                flex_range: Some(FlexRange {
+                    low: Some("goes silent".into()),
+                    high: Some("interrupts a superior".into()),
+                }),
+            },
+            Some(CharacterStatePatch {
+                emotional_state: BTreeMap::from([("hope".into(), serde_json::json!("guarded"))]),
+                goals: Some(vec!["find the original log".into()]),
+                status: None,
+                notes: None,
+                source_summary: None,
+            }),
+        )
+        .await;
+        let rowan = speaker(
+            &svc,
+            &project.project_id,
+            "Rowan",
+            voice("ornate", "A fine hour to borrow trouble."),
+            CharacterEmotionalProfileData {
+                suppressed: vec!["envy".into()],
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        let tess = speaker(
+            &svc,
+            &project.project_id,
+            "Tess",
+            voice("dry", "The last captain wore orange."),
+            Default::default(),
+            None,
+        )
+        .await;
+        svc.create_relationship(CreateRelationshipInput {
+            character_a_id: inez.clone(),
+            character_b_id: rowan.clone(),
+            relationship_type: "former partners".into(),
+            initial_trust: 2,
+            initial_tension: 8,
+            dynamics: vec!["Inez owes Rowan a favor".into()],
+        })
+        .await
+        .unwrap();
+        let fixture = Self {
+            _tmp,
+            svc,
+            project,
+            location,
+            inez,
+            rowan,
+            tess,
+        };
+        fixture.plan().await;
+        fixture
+    }
+
+    async fn plan(&self) {
+        self.svc
+            .plan_chapter(PlanChapterInput {
+                project_id: self.project.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                pov_character_id: Some(self.inez.clone()),
+                synopsis: "Inez checks the official rescue record.".into(),
+                target_theme_ids: Vec::new(),
+                target_conflict_ids: Vec::new(),
+                target_plot_line_ids: Vec::new(),
+                scenes: vec![
+                    self.planned_scene(
+                        8,
+                        "Inez pockets the original.",
+                        "Leave the reader fearing an audit.",
+                    ),
+                    self.planned_scene(3, SUMMARY, PURPOSE),
+                ],
+            })
+            .await
+            .unwrap();
+    }
+
+    fn planned_scene(&self, order: i32, summary: &str, purpose: &str) -> PlanChapterSceneInput {
+        PlanChapterSceneInput {
+            scene_order: order,
+            summary: summary.into(),
+            beat_structure: vec!["Read the disputed entry".into()],
+            character_ids: vec![self.inez.clone(), self.rowan.clone()],
+            location_id: Some(self.location.clone()),
+            content_rating: Some(ContentRating::General),
+            purpose: purpose.into(),
+            research_required: None,
+            research_tags: Vec::new(),
+            explicit_query: None,
+        }
+    }
+
+    fn prepare_input(&self, order: i32) -> PrepareSceneInput {
+        PrepareSceneInput {
+            project_id: self.project.project_id.clone(),
+            branch_id: None,
+            scene_id: None,
+            chapter_id: None,
+            book_number: Some(1),
+            chapter_number: Some(1),
+            scene_order: Some(order),
+            character_ids: Vec::new(),
+            location_id: Some(self.location.clone()),
+            intent: Some(PrepareSceneIntent::Draft),
+            budget_tokens: Some(24_000),
+            research_query: None,
+        }
+    }
+
+    fn context_input(&self, order: i32) -> GetSceneContextInput {
+        GetSceneContextInput {
+            project_id: self.project.project_id.clone(),
+            chapter_id: None,
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: order,
+            character_ids: vec![self.inez.clone(), self.rowan.clone()],
+            location_id: self.location.clone(),
+            sections: None,
+            format: Some(ContextFormat::Markdown),
+            budget_tokens: Some(24_000),
+            token_budget: None,
+            max_character_count: None,
+        }
+    }
+
+    async fn save_scene(&self, order: i32, rating: ContentRating) -> String {
+        self.svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: self.project.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: order,
+                full_text: "The ferry pulled up to the landing.".into(),
+                summary: "The ferry landed.".into(),
+                content_rating: rating,
+                location_id: Some(self.location.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .scene_id
+    }
+
+    async fn set_voice(&self, character_id: &str, profile: CharacterVoiceProfileData) {
+        self.svc
+            .set_character_voice_profile(SetCharacterVoiceProfileInput {
+                project_id: self.project.project_id.clone(),
+                character_id: character_id.into(),
+                branch_id: self.project.branch_id.clone(),
+                profile,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_keeps_distinct_stored_character_cues_and_time_correct_state() {
+    use spindle_core::models::CommitCharacterStateInput;
+
+    let f = CraftFixture::new().await;
+    let later_scene = f.save_scene(8, ContentRating::General).await;
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(later_scene),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::from([("hope".into(), serde_json::json!("gone"))]),
+                goals: Some(vec!["burn the duplicate".into()]),
+                status: None,
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let prepared = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    let inez = &prepared
+        .scene
+        .characters
+        .iter()
+        .find(|c| c.character_id == f.inez)
+        .unwrap();
+    let rowan = &prepared
+        .scene
+        .characters
+        .iter()
+        .find(|c| c.character_id == f.rowan)
+        .unwrap();
+    assert_eq!(inez.emotional_state["hope"], "guarded");
+    assert_eq!(inez.goals, ["find the original log"]);
+    assert!(
+        prepared
+            .scene
+            .characters
+            .iter()
+            .all(|c| c.character_id != f.tess)
+    );
+    assert!(prepared.scene.relationships.iter().any(|r| {
+        r.source_character_id == f.inez
+            && r.target_character_id == f.rowan
+            && r.dynamics == ["Inez owes Rowan a favor"]
+    }));
+
+    let inez = serde_json::to_value(inez).unwrap();
+    let rowan = serde_json::to_value(rowan).unwrap();
+    assert_eq!(
+        inez["emotional_profile"]["base_emotions"]["unease"],
+        "steady"
+    );
+    assert_eq!(inez["emotional_profile"]["suppressed"][0], "shame");
+    assert_eq!(inez["emotional_profile"]["triggers"][0], "struck names");
+    assert_eq!(
+        inez["emotional_profile"]["defense_mechanisms"][0],
+        "counts tools"
+    );
+    assert_eq!(
+        inez["emotional_profile"]["flex_range"]["low"],
+        "goes silent"
+    );
+    assert_eq!(
+        inez["emotional_profile"]["flex_range"]["high"],
+        "interrupts a superior"
+    );
+    assert_eq!(rowan["emotional_profile"]["suppressed"][0], "envy");
+    assert_eq!(inez["voice_profile"]["tone"], "measured");
+    assert_eq!(inez["voice_profile"]["vocabulary"][0], "tide tables");
+    assert_eq!(
+        inez["voice_profile"]["sentence_structure"][0],
+        "short imperatives"
+    );
+    assert_eq!(inez["voice_profile"]["tics"][0], "ends questions with eh");
+    assert_eq!(inez["voice_profile"]["forbidden_words"][0], "whatever");
+    assert_eq!(
+        inez["voice_profile"]["example_lines"][0],
+        "Check the knot twice."
+    );
+    assert_eq!(
+        rowan["voice_profile"]["example_lines"][0],
+        "A fine hour to borrow trouble."
+    );
+
+    let ctx = f
+        .svc
+        .get_scene_context_envelope(f.context_input(3))
+        .await
+        .unwrap();
+    let markdown = ctx.context_markdown.unwrap();
+    assert_eq!(markdown.matches("Check the knot twice.").count(), 1);
+    assert!(markdown.contains("whatever"));
+    assert!(!markdown.contains("The last captain wore orange."));
+    assert!(!markdown.contains("burn the duplicate"));
+}
+
+#[tokio::test]
+async fn scene_craft_keeps_authored_reader_effect_when_packet_is_trimmed() {
+    let f = CraftFixture::new().await;
+    let mut input = f.prepare_input(3);
+    let full = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert!(full.drafting_packet_v1.is_some());
+    assert_eq!(full.scene_purpose.scene_summary.as_deref(), Some(SUMMARY));
+    assert_eq!(
+        full.scene_purpose.pov_character_id.as_deref(),
+        Some(f.inez.as_str())
+    );
+    input.budget_tokens = Some(full.coverage.hard_constraint_tokens + 10);
+    let small = f.svc.prepare_scene(input).await.unwrap();
+    assert!(small.drafting_packet_v1.is_none());
+    assert!(
+        small
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "drafting_packet_v1")
+    );
+    assert!(small.coverage.estimated_tokens <= small.coverage.budget_tokens);
+    assert_eq!(small.scene_purpose.scene_summary.as_deref(), Some(SUMMARY));
+    assert_eq!(
+        small.scene_purpose.expected_beats,
+        ["Read the disputed entry"]
+    );
+    assert_eq!(
+        serde_json::to_value(small.scene_purpose).unwrap()["planned_purpose"],
+        PURPOSE
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_preserves_named_pov_even_when_cast_omits_them() {
+    let f = CraftFixture::new().await;
+    let mut input = f.prepare_input(3);
+    input.character_ids = vec![f.rowan.clone()];
+    let prepared = f.svc.prepare_scene(input).await.unwrap();
+    assert_eq!(
+        prepared.scene_purpose.pov_character_id.as_deref(),
+        Some(f.inez.as_str())
+    );
+    assert!(
+        prepared.drafting_packet_v1.is_none(),
+        "the packet cannot substitute Rowan for Inez"
+    );
+    assert!(
+        prepared
+            .coverage
+            .unavailable_passes
+            .iter()
+            .any(|p| p.pass == "drafting_packet_v1")
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_uses_sparse_manifest_to_identify_closer() {
+    let f = CraftFixture::new().await;
+    let first = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    let last = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let first_chapter = first.drafting_packet_v1.unwrap().scene_card.chapter;
+    let last_chapter = last.drafting_packet_v1.unwrap().scene_card.chapter;
+    assert_eq!(first_chapter.planned_scene_count, Some(2));
+    assert_eq!(first_chapter.scene_index, 3);
+    assert!(!first_chapter.is_closer);
+    assert_eq!(last_chapter.scene_index, 8);
+    assert!(last_chapter.is_closer);
+}
+
+#[tokio::test]
+async fn scene_craft_intensity_uses_planned_horizon_before_more_prose_exists() {
+    let f = CraftFixture::new().await;
+    f.svc
+        .create_pacing_config(CreatePacingConfigInput {
+            project_id: f.project.project_id.clone(),
+            total_planned_books: 1,
+            avg_chapters_per_book: 10,
+            avg_scenes_per_chapter: 2,
+            tension_model: "rising".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .create_pacing_curve(CreatePacingCurveInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            act_breakpoints: BTreeMap::new(),
+            scene_type_density: BTreeMap::new(),
+            intensity_points: vec![
+                IntensityPoint {
+                    position: 0.0,
+                    intensity: 0.0,
+                },
+                IntensityPoint {
+                    position: 1.0,
+                    intensity: 1.0,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    seed_annotated_chapter(&f.svc, &f.project.project_id, 1, Some(0.42)).await;
+    let mut input = f.prepare_input(1);
+    input.chapter_number = Some(2);
+    let prepared = f.svc.prepare_scene(input).await.unwrap();
+    let trend = prepared.novel.realized_intensity_trend.unwrap();
+    assert!(trend.contains("0.42"), "{trend}");
+    assert!(trend.contains("curve expects 0.20 here"), "{trend}");
+}
+
+#[tokio::test]
+async fn scene_craft_profile_edits_invalidate_preparation() {
+    let f = CraftFixture::new().await;
+    let prepared = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    let freshness = || {
+        f.svc.check_prepare_scene_freshness(
+            &prepared.project_id,
+            &prepared.branch_id,
+            &prepared.placement,
+            prepared.scene_id.as_deref(),
+            &prepared.dependency_tokens,
+        )
+    };
+    assert!(freshness().await.unwrap().fresh);
+    f.set_voice(&f.inez, voice("hesitant", "Does anyone have the old log?"))
+        .await;
+    let check = freshness().await.unwrap();
+    assert!(
+        !check.fresh,
+        "changing a used voice profile must invalidate preparation"
+    );
+    assert_eq!(check.stale_components, ["canon"]);
+}
+
+#[tokio::test]
+async fn scene_craft_withholds_future_and_rating_ineligible_voice_cues() {
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(6, ContentRating::Explicit).await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source),
+            ..voice("private", "Cleared for the explicit scene only.")
+        },
+    )
+    .await;
+    // An Explicit target before the Explicit source exercises the time gate
+    // independently of the rating check.
+    f.save_scene(4, ContentRating::Explicit).await;
+    let future = f
+        .svc
+        .get_scene_context_envelope(f.context_input(4))
+        .await
+        .unwrap();
+    assert!(
+        serde_json::to_value(&future.scene.characters[0])
+            .unwrap()
+            .get("voice_profile")
+            .is_none()
+    );
+    let ineligible = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&ineligible)
+            .unwrap()
+            .contains("Cleared for the explicit scene only.")
+    );
+    assert!(
+        !serde_json::to_string(&future)
+            .unwrap()
+            .contains("Cleared for the explicit scene only.")
+    );
+    let ineligible = serde_json::to_value(
+        ineligible
+            .scene
+            .characters
+            .iter()
+            .find(|c| c.character_id == f.inez)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(ineligible.get("voice_profile").is_none());
+    let cleared_scene = f.save_scene(9, ContentRating::Explicit).await;
+    let mut input = f.prepare_input(9);
+    input.scene_id = Some(cleared_scene);
+    input.character_ids = vec![f.inez.clone(), f.rowan.clone()];
+    let cleared = f.svc.prepare_scene(input).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&cleared.scene.characters[0]).unwrap()["voice_profile"]["example_lines"]
+            [0],
+        "Cleared for the explicit scene only."
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_empty_profiles_are_absent_and_cross_project_cast_is_rejected() {
+    let f = CraftFixture::new().await;
+    let extra = speaker(
+        &f.svc,
+        &f.project.project_id,
+        "Porter",
+        Default::default(),
+        Default::default(),
+        None,
+    )
+    .await;
+    let mut input = f.context_input(3);
+    input.character_ids.push(extra);
+    let scene = f.svc.get_scene_context(input.clone()).await.unwrap().scene;
+    let porter = serde_json::to_value(scene.characters.last().unwrap()).unwrap();
+    assert_eq!(porter["name"], "Porter");
+    assert!(porter.get("voice_profile").is_none());
+    assert!(porter.get("emotional_profile").is_none());
+    let missing_profile_character = input.character_ids.last().unwrap().clone();
+    f.svc
+        .repository()
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "DELETE FROM character_voice_profile WHERE character_id = ?1",
+                [&missing_profile_character],
+            )?;
+            conn.execute(
+                "DELETE FROM character_emotional_profile WHERE character_id = ?1",
+                [&missing_profile_character],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let missing = f.svc.get_scene_context(input.clone()).await.unwrap().scene;
+    let porter = serde_json::to_value(missing.characters.last().unwrap()).unwrap();
+    assert!(porter.get("voice_profile").is_none());
+    assert!(porter.get("emotional_profile").is_none());
+
+    let foreign_project = create_project(&f.svc, "Another Ferry").await;
+    let foreign_id = speaker(
+        &f.svc,
+        &foreign_project.project_id,
+        "Inez",
+        voice("foreign accent", "Another ferry entirely."),
+        Default::default(),
+        None,
+    )
+    .await;
+    input.character_ids.push(foreign_id);
+    let error = f.svc.get_scene_context(input).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not belong to the requested project")
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_bounds_long_speaker_cues_across_context_carriers() {
+    let f = CraftFixture::new().await;
+    let oversized = format!("Tie once. {} This is beyond the excerpt.", "é".repeat(4000));
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            vocabulary: (1..=20).map(|n| format!("term {n}")).collect(),
+            ..voice("measured", &oversized)
+        },
+    )
+    .await;
+    let prepared = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    let all_output = serde_json::to_string(&prepared).unwrap();
+    assert!(!all_output.contains("This is beyond the excerpt."));
+    let speaker = serde_json::to_value(&prepared.scene.characters[0]).unwrap();
+    let voice = &speaker["voice_profile"];
+    assert_eq!(voice["tone"], "measured");
+    let example = voice["example_lines"][0].as_str().unwrap();
+    assert!(example.starts_with("Tie once."));
+    assert!(example.chars().count() < 350);
+    assert!(voice["vocabulary"].as_array().unwrap().len() < 20);
+}
+
+#[tokio::test]
+async fn scene_craft_keeps_unrecorded_packet_emotions_open() {
+    let f = CraftFixture::new().await;
+    f.set_voice(&f.inez, voice("measured", "Check the knot twice."))
+        .await;
+    let mut plan = PlanChapterInput {
+        project_id: f.project.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        pov_character_id: Some(f.rowan.clone()),
+        synopsis: "Inez checks the official rescue record.".into(),
+        target_theme_ids: Vec::new(),
+        target_conflict_ids: Vec::new(),
+        target_plot_line_ids: Vec::new(),
+        scenes: vec![f.planned_scene(3, SUMMARY, PURPOSE)],
+    };
+    f.svc.plan_chapter(plan.clone()).await.unwrap();
+    let packet = f
+        .svc
+        .prepare_scene(f.prepare_input(3))
+        .await
+        .unwrap()
+        .drafting_packet_v1
+        .unwrap();
+    assert_eq!(packet.scene_card.pov.character_id, f.rowan);
+    assert!(packet.scene_card.emotion.entry.is_empty());
+    assert!(packet.scene_card.emotion.exit.is_empty());
+    plan.pov_character_id = Some(f.inez.clone());
+    f.svc.plan_chapter(plan).await.unwrap();
+    let packet = f
+        .svc
+        .prepare_scene(f.prepare_input(3))
+        .await
+        .unwrap()
+        .drafting_packet_v1
+        .unwrap();
+    assert_eq!(packet.scene_card.emotion.entry, "hope: guarded");
+}
+
+#[tokio::test]
+async fn scene_craft_rejects_same_project_character_on_unrelated_branch() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+
+    let f = CraftFixture::new().await;
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "Alternate ferry".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.branch_id,
+        })
+        .await
+        .unwrap();
+    let alternate = speaker(
+        &f.svc,
+        &f.project.project_id,
+        "Alternate ferryman",
+        voice("clipped", "This boat is out of service."),
+        Default::default(),
+        None,
+    )
+    .await;
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: f.project.branch_id.clone(),
+        })
+        .await
+        .unwrap();
+    let mut input = f.context_input(3);
+    input.character_ids.push(alternate);
+    let error = f.svc.get_scene_context(input).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("not visible on the requested branch")
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_writer_briefing_gates_voice_profiles_for_the_requested_scene() {
+    use spindle_core::models::GetChapterBriefingInput;
+
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(6, ContentRating::Explicit).await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source),
+            ..voice("PRIVATE TONE", "PRIVATE EXAMPLE")
+        },
+    )
+    .await;
+    let input = GetChapterBriefingInput {
+        project_id: f.project.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: Some(8),
+        character_ids: vec![f.inez.clone(), f.rowan.clone()],
+        location_id: Some(f.location.clone()),
+        format: Some(ContextFormat::Markdown),
+        budget_tokens: Some(24_000),
+        recent_chapter_limit: None,
+        token_budget: None,
+    };
+    let general = f.svc.get_chapter_briefing(input.clone()).await.unwrap();
+    assert!(!general.briefing_markdown.contains("PRIVATE TONE"));
+    assert!(general.briefing_markdown.contains("ornate"));
+    assert!(
+        !serde_json::to_string(&general)
+            .unwrap()
+            .contains("PRIVATE EXAMPLE")
+    );
+
+    f.save_scene(9, ContentRating::Explicit).await;
+    let mut input = input;
+    input.scene_order = Some(9);
+    let explicit = f.svc.get_chapter_briefing(input).await.unwrap();
+    assert!(explicit.briefing_markdown.contains("PRIVATE TONE"));
+}

@@ -122,6 +122,14 @@ impl SubjectSnapshot {
         self.voice_profile.as_ref()
     }
 
+    /// Filter or bound speaker guidance when building drafting context.
+    pub fn filter_voice_profile(
+        &mut self,
+        filter: impl FnOnce(VoiceProfileSummary) -> Option<VoiceProfileSummary>,
+    ) {
+        self.voice_profile = self.voice_profile.take().and_then(filter);
+    }
+
     pub fn current_state(&self) -> Option<&CharacterStateSummary> {
         self.current_state.as_ref()
     }

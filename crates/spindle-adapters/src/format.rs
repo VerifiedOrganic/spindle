@@ -1702,6 +1702,48 @@ pub fn format_scene_context_characters_markdown(items: &[CharacterStateSummary])
             push_briefing_list(&mut lines, "  goals", &character.goals);
             push_briefing_list(&mut lines, "  status", &character.status);
             push_briefing_list(&mut lines, "  notes", &character.notes);
+            if let Some(profile) = &character.emotional_profile {
+                if !profile.base_emotions.is_empty() {
+                    lines.push(format!("  typical emotions: {:?}", profile.base_emotions));
+                }
+                push_briefing_list(&mut lines, "  suppressed emotions", &profile.suppressed);
+                push_briefing_list(&mut lines, "  emotional triggers", &profile.triggers);
+                push_briefing_list(
+                    &mut lines,
+                    "  defense mechanisms",
+                    &profile.defense_mechanisms,
+                );
+                if let Some(range) = &profile.flex_range {
+                    if let Some(low) = &range.low {
+                        lines.push(format!("  lower emotional range: {low}"));
+                    }
+                    if let Some(high) = &range.high {
+                        lines.push(format!("  upper emotional range: {high}"));
+                    }
+                }
+            }
+            if let Some(profile) = &character.voice_profile {
+                if let Some(tone) = &profile.tone {
+                    lines.push(format!("  voice tone: {tone}"));
+                }
+                push_briefing_list(&mut lines, "  vocabulary", &profile.vocabulary);
+                push_briefing_list(
+                    &mut lines,
+                    "  sentence patterns",
+                    &profile.sentence_structure,
+                );
+                push_briefing_list(&mut lines, "  speech habits", &profile.tics);
+                push_briefing_list(
+                    &mut lines,
+                    "  disallowed phrasing",
+                    &profile.forbidden_words,
+                );
+                push_briefing_list(
+                    &mut lines,
+                    "  illustrative voice examples",
+                    &profile.example_lines,
+                );
+            }
         }
     }
     lines.join("\n")

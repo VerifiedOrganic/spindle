@@ -2286,6 +2286,12 @@ pub struct CharacterStateSummary {
     pub goals: Vec<String>,
     pub status: Vec<String>,
     pub notes: Vec<String>,
+    /// Stored emotional tendencies and range, separate from state at this placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emotional_profile: Option<CharacterEmotionalProfileData>,
+    /// Bounded guidance for this speaker. Example lines illustrate voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_profile: Option<CharacterVoiceProfileData>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2564,6 +2570,9 @@ pub struct PrepareScenePurpose {
     /// Summary of the target scene when persisted or planned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_summary: Option<String>,
+    /// The purpose recorded in the branch's scene plan, including any intended reader effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_purpose: Option<String>,
     /// Point-of-view character identifier for the scene, if assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pov_character_id: Option<String>,

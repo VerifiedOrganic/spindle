@@ -198,9 +198,17 @@ impl Repository {
         &self,
         character_id: &str,
     ) -> Result<CharacterVoiceProfile> {
+        self.find_character_voice_profile(character_id)
+            .await?
+            .ok_or_else(|| anyhow!("voice profile not found"))
+    }
+
+    pub(crate) async fn find_character_voice_profile(
+        &self,
+        character_id: &str,
+    ) -> Result<Option<CharacterVoiceProfile>> {
         let character_id = character_id.to_string();
-        let profile = self
-            .inner
+        self.inner
             .pool
             .read(move |conn| {
                 let sql = format!(
@@ -211,18 +219,24 @@ impl Repository {
                 stmt.query_row([&character_id], |r| CharacterVoiceProfile::try_from(r))
                     .optional_inner()
             })
-            .await?
-            .ok_or_else(|| anyhow!("voice profile not found"))?;
-        Ok(profile)
+            .await
     }
 
     pub async fn get_character_emotional_profile(
         &self,
         character_id: &str,
     ) -> Result<CharacterEmotionalProfile> {
+        self.find_character_emotional_profile(character_id)
+            .await?
+            .ok_or_else(|| anyhow!("emotional profile not found"))
+    }
+
+    pub(crate) async fn find_character_emotional_profile(
+        &self,
+        character_id: &str,
+    ) -> Result<Option<CharacterEmotionalProfile>> {
         let character_id = character_id.to_string();
-        let profile = self
-            .inner
+        self.inner
             .pool
             .read(move |conn| {
                 let sql = format!(
@@ -233,9 +247,7 @@ impl Repository {
                 stmt.query_row([&character_id], |r| CharacterEmotionalProfile::try_from(r))
                     .optional_inner()
             })
-            .await?
-            .ok_or_else(|| anyhow!("emotional profile not found"))?;
-        Ok(profile)
+            .await
     }
 
     // =========================================================================

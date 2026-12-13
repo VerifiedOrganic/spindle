@@ -5895,3 +5895,6 @@ mod secret_knowledge_gating {
         );
     }
 }
+
+#[path = "tests/scene_craft.rs"]
+mod scene_craft;
