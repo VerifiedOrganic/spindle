@@ -3226,8 +3226,8 @@ async fn check_consistency_flags_pacing_drift_on_sustained_sag() {
     .await
     .unwrap();
 
-    // Four chapters with steadily falling realized intensity.
-    for (idx, intensity) in [0.9_f64, 0.7, 0.5, 0.3].iter().enumerate() {
+    // Five chapters with steadily falling realized intensity.
+    for (idx, intensity) in [0.9_f64, 0.7, 0.5, 0.3, 0.1].iter().enumerate() {
         let chapter = idx as i32 + 1;
         svc.create_chapter(CreateChapterInput {
             project_id: proj.project_id.clone(),
@@ -3304,7 +3304,7 @@ async fn check_consistency_flags_pacing_drift_on_sustained_sag() {
             .issues
             .iter()
             .any(|issue| issue.check_type == "pacing_drift"),
-        "The rewritten third chapter has no current intensity: {:?}",
+        "The rewritten third chapter breaks the consecutive run: {:?}",
         revised.issues
     );
 }

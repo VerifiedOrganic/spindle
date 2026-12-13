@@ -1972,7 +1972,10 @@ impl SqliteSpindleService {
                     let mut run = 1usize;
                     let mut max_run = 1usize;
                     for window in chapters.windows(2) {
-                        if window[1].1 < window[0].1 - 0.01 {
+                        let (previous_chapter, previous_intensity) = window[0];
+                        let (chapter, intensity) = window[1];
+                        if chapter == previous_chapter + 1 && intensity < previous_intensity - 0.01
+                        {
                             run += 1;
                             max_run = max_run.max(run);
                         } else {
