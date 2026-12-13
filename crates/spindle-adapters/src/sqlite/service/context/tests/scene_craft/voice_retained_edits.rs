@@ -340,6 +340,17 @@ async fn scene_craft_voice_retention_profile_keeps_a_single_quote_after_s_before
 }
 
 #[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_a_single_quote_before_a_nested_quote() {
+    assert_short_quote_retention(
+        "Ros said, “Look! Glass”, before the latch moved.",
+        "The recorder played 'Look! Glass' before '“Stand clear”' cut it off.",
+        "Look! Glass",
+        "Inez answered, ‘Look for green glass’ over the radio.",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn scene_craft_voice_retention_profile_keeps_nested_quote_punctuation() {
     assert_short_quote_retention(
         "Ros repeated ‘Look! “Glass”’, before the latch moved.",

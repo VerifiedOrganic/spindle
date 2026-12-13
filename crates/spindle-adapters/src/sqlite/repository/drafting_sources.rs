@@ -103,10 +103,16 @@ fn quoted_voice_passages(text: &str, opener: char, closer: char) -> impl Iterato
                 return None;
             }
 
+            let starts_another_quote = possible_end.is_some()
+                && (precedes_word
+                    || before.ends_with(char::is_whitespace)
+                        && after
+                            .trim_start_matches(|ch| {
+                                SENTENCE_WRAPPERS.iter().any(|&(opener, _)| opener == ch)
+                            })
+                            .starts_with(voice_word_char));
             let opens_quote = mark.starts_with(opener)
-                && (opener != closer
-                    || !follows_word
-                        && (start.is_none() || possible_end.is_some() && precedes_word));
+                && (opener != closer || !follows_word && (start.is_none() || starts_another_quote));
             if opens_quote {
                 return start.replace(end).zip(possible_end.take());
             }
