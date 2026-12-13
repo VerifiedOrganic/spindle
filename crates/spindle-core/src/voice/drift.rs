@@ -239,23 +239,26 @@ fn dialogue_ranges_for_tags(
             })
         });
         if let Some(tag_start) = named_intro {
-            if colon_intro.is_none() {
-                return assert_intro(quote_start, None);
-            }
+            let assert_named_intro = |frame: &str| {
+                let clause = frame.rsplit(['.', '!', '?', ';']).next().unwrap_or("");
+                !starts_reporting_condition(clause) && assert_intro(quote_start, Some(frame))
+            };
             // A break in the adjacent window is already outside earlier
             // quotes and starts the reporting paragraph.
             let paragraph = paragraph_start(trimmed_before);
             if paragraph > 0 || before_quote.len() == quote_start {
-                return assert_intro(quote_start, Some(&trimmed_before[paragraph..]));
+                return assert_named_intro(&trimmed_before[paragraph..]);
             }
             // The scope of the assertion can extend past the adjacent tag window.
             let narration = reporting_narration.get_or_init(|| ReportingNarration::new(scene_text));
             let intro_end = quote_start - (before_quote.len() - trimmed_before.len());
             let intro_start = quote_start - before_quote.len() + paragraph + tag_start;
-            return assert_intro(
-                quote_start,
-                Some(&narration.frame(scene_text, intro_start, intro_end, aliases)),
-            );
+            return assert_named_intro(&narration.frame(
+                scene_text,
+                intro_start,
+                intro_end,
+                aliases,
+            ));
         }
         if let Some((previous, tag)) = preceding_dialogue_tag(before, complete_start)
             && pronoun_tag.captures(tag).is_some_and(|matched| {
@@ -315,16 +318,38 @@ const TEMPORAL_PREPOSITION: &str =
 const TEMPORAL_PARTICIPLE: &str = r"(?:\p{Ll}[\p{L}\p{M}]*ly\s+)*\p{Ll}[\p{L}\p{M}]*ing\b";
 
 fn opens_temporal_introduction(narration: &str) -> bool {
-    static INTRO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(&format!(
-            r"(?i:^\s*if\s+){TEMPORAL_PREPOSITION}{TEMPORAL_PARTICIPLE}",
-        ))
-        .expect("static conditional temporal introduction")
+    CONDITIONAL_TAIL
+        .find(narration)
+        .filter(|condition| condition.start() == 0)
+        .or_else(|| LEADING_REPORTING_HEDGE.find(narration))
+        .is_some_and(|qualifier| opens_temporal_adjunct(&narration[qualifier.end()..]))
+}
+
+fn opens_temporal_adjunct(adjunct: &str) -> bool {
+    static PARTICIPIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!(r"^{TEMPORAL_PREPOSITION}{TEMPORAL_PARTICIPLE}"))
+            .expect("static participial temporal introduction")
     });
-    let Some(intro) = INTRO.find(narration) else {
+    static FINITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:(?:just|right|\p{L}+ly)\s+)*(?:after|before|while)\s+")
+            .expect("static finite temporal introduction")
+    });
+    let adjunct = adjunct.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ',');
+    // A comma adjacent to the opening quote can belong to its speech tag.
+    // A following clause in the narration can complete the temporal adjunct.
+    let adjunct = adjunct.trim_end().trim_end_matches(',');
+    if let Some((_, continuation)) = adjunct.split_once(',')
+        && !continuation.trim().is_empty()
+    {
         return false;
-    };
-    !has_temporal_consequence(&narration[intro.end()..])
+    }
+    if let Some(intro) = PARTICIPIAL.find(adjunct) {
+        return !has_temporal_consequence(&adjunct[intro.end()..]);
+    }
+    FINITE.find(adjunct).is_some_and(|intro| {
+        let clause = &adjunct[intro.end()..];
+        finite_clause(clause).is_some() && !has_temporal_consequence(clause)
+    })
 }
 
 fn has_temporal_consequence(tail: &str) -> bool {
@@ -410,7 +435,7 @@ impl ReportingNarration {
         static TEMPORAL_COORDINATION: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| {
                 regex::Regex::new(&format!(
-                    r"(?i:^\s*(?:and|or)\s+)(?:$|(?:{TEMPORAL_PREPOSITION})?{TEMPORAL_PARTICIPLE})",
+                    r"(?i:^\s*(?:and|or)\s+)(?P<bare>$|{TEMPORAL_PARTICIPLE})?",
                 ))
                 .expect("static coordination in a temporal introduction")
             });
@@ -428,22 +453,26 @@ impl ReportingNarration {
                 .unwrap_or("");
             let new_clause = starts_sentence || narration.len() < gap.len();
             if new_clause {
-                open_condition = CONDITIONAL_TAIL
-                    .find(narration)
-                    .is_some_and(|condition| condition.start() == 0);
+                open_condition = starts_reporting_condition(narration);
             }
             // A narrator comma can introduce the consequence. Punctuation
             // inside a quoted fragment leaves the outer condition open.
             open_condition = open_condition && !narration.contains(',');
-            // A quote in an introductory participial phrase ("if after
-            // hearing …") precedes the conditional's subject and finite
-            // verb. Its own ending cannot separate them from their "if".
-            temporal_intro = open_condition
-                && if new_clause {
-                    opens_temporal_introduction(narration)
-                } else {
-                    temporal_intro && TEMPORAL_COORDINATION.is_match(narration)
-                };
+            // A quote inside a time adjunct does not end the qualified
+            // introduction, even when the quote ends in terminal punctuation.
+            temporal_intro = if new_clause {
+                opens_temporal_introduction(narration)
+            } else {
+                temporal_intro
+                    && TEMPORAL_COORDINATION
+                        .captures(narration)
+                        .is_some_and(|coordination| {
+                            coordination.name("bare").is_some()
+                                || opens_temporal_adjunct(
+                                    &narration[coordination.get(0).unwrap().end()..],
+                                )
+                        })
+            };
             let may_end_sentence =
                 !temporal_intro && quotation_has_terminal_punctuation(quote.as_str());
             let restarts_narration = !open_condition
@@ -552,26 +581,58 @@ fn independent_adversative_report(
     static EARLIER_REPORT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         let verbs = direct_speech_verbs();
         regex::Regex::new(&format!(
-            r"(?x)^\s*(?P<name>\p{{Lu}}\p{{L}}*(?:\s+\p{{Lu}}\p{{L}}*){{0,2}})\s+
-                (?i:apparently|maybe|perhaps|possibly|probably|supposedly)\s+(?i:{verbs})\s*$",
+            r"(?x)^\s*(?P<name>\p{{Lu}}[\p{{L}}\p{{M}}'’-]*(?:\s+\p{{Lu}}[\p{{L}}\p{{M}}'’-]*){{0,2}}?)\s+
+                (?:(?P<hedge>(?i:{REPORTING_HEDGES}))\s+)?(?i:{verbs})\s*[:,]?\s*$",
         ))
         .expect("static independently hedged speech report")
     });
-    let Some(conjunction) = conjunction.strip_prefix(',') else {
+    static SUBORDINATE_REASON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^[\s,]*(?:because|since|as|while|although|though)\s+")
+            .expect("static subordinator after a report")
+    });
+    let Some((reason, conjunction)) = conjunction.rsplit_once(',') else {
         return false;
     };
-    if conjunction.trim() != "but" || !report.starts_with(char::is_uppercase) {
+    if !conjunction.trim().eq_ignore_ascii_case("but")
+        || starts_reporting_condition(earlier)
+        || LEADING_REPORTING_HEDGE.is_match(earlier)
+        || SUBORDINATE_REASON.is_match(earlier)
+    {
         return false;
     }
     let Some(tag) = EARLIER_REPORT.captures(earlier) else {
         return false;
     };
+    if !((reason.trim().is_empty() && tag.name("hedge").is_some())
+        || SUBORDINATE_REASON
+            .find(reason)
+            .is_some_and(|subordinator| finite_clause(&reason[subordinator.end()..]).is_some()))
+    {
+        return false;
+    }
     let earlier_speaker = normalize_alias(&tag["name"]);
+    let first_word = earlier_speaker.split_whitespace().next().unwrap_or("");
     // Capitalization at a sentence boundary does not establish a name.
-    if matches!(
-        earlier_speaker.as_str(),
-        "i" | "you" | "he" | "she" | "it" | "we" | "they" | "someone" | "somebody"
-    ) {
+    if FUNCTION_WORD.is_match(first_word)
+        || matches!(
+            first_word,
+            "i" | "you"
+                | "he"
+                | "she"
+                | "it"
+                | "we"
+                | "they"
+                | "someone"
+                | "somebody"
+                | "the"
+                | "a"
+                | "an"
+                | "once"
+                | "until"
+                | "whenever"
+                | "whether"
+        )
+    {
         return false;
     }
     !aliases
@@ -595,6 +656,21 @@ static CONDITIONAL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock
     )
     .expect("static speech qualifier pattern")
 });
+
+fn starts_reporting_condition(text: &str) -> bool {
+    CONDITIONAL_TAIL
+        .find(text)
+        .is_some_and(|condition| condition.start() == 0)
+}
+
+const REPORTING_HEDGES: &str =
+    "allegedly|apparently|maybe|perhaps|possibly|presumably|probably|seemingly|supposedly";
+
+static LEADING_REPORTING_HEDGE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!(r"(?i)^\s*(?:{REPORTING_HEDGES})\b"))
+            .expect("static introductory reporting hedge")
+    });
 
 // Match individual line endings first, so CRLF is one token. A paragraph
 // separator is itself a boundary, while other line endings need a blank line.

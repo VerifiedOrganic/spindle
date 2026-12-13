@@ -4925,6 +4925,149 @@ mod secret_leak_audit {
     }
 
     #[tokio::test]
+    async fn speech_scope_reopened_audits_agree_on_independent_utterances() {
+        let (tmp, svc, project, _mara, _bran, _location, fact) = fixture().await;
+        let speaker = make_character(&svc, &project, "Inés Vidal").await;
+        let quote = "You’re reincarnated.";
+        let report = format!("Inés Vidal told Mara: “{quote}”");
+        let introduced = format!("after hearing “Get down!” {report}");
+        let uncertainty =
+            "Bran whispered “Get down” because he was unsure whether the gate would open";
+        let independent = format!("{uncertainty}, but {report}");
+        let pre_reveal = [
+            (format!("Unless {introduced}, keep the lantern lit."), false),
+            (
+                format!("If after Bran called “Get down!” {report}, keep the lantern lit."),
+                false,
+            ),
+            (format!("Perhaps {introduced}"), false),
+            (
+                format!("À l’aube. After Bran called “Get down!” {report}"),
+                true,
+            ),
+            (independent.clone(), true),
+            (
+                format!("{uncertainty}, but Inés Vidal told Mara, “{quote}”"),
+                true,
+            ),
+            (
+                format!("If {uncertainty}, but {report}, keep the lantern lit."),
+                false,
+            ),
+            (format!("Perhaps {uncertainty}, but {report}"), false),
+            (
+                format!("{uncertainty}, but she told Mara: “{quote}”"),
+                false,
+            ),
+            (
+                format!("{uncertainty}, but Inés Vidal asked Mara: “Are you reincarnated?”"),
+                false,
+            ),
+            ("Mara told Inés Vidal: “I am reincarnated.”".into(), false),
+        ];
+        let reveal_order = pre_reveal.len() as i32 + 1;
+        save_dialogue_scene(&svc, &project, 2, reveal_order, "Mara closed the door.").await;
+        let mut scenes = Vec::new();
+        for (index, (prose, expected)) in pre_reveal
+            .into_iter()
+            .chain([(independent, false)])
+            .enumerate()
+        {
+            let mut order = index as i32 + 1;
+            if order == reveal_order {
+                order += 1;
+            }
+            let scene = save_dialogue_scene(&svc, &project, 2, order, &prose).await;
+            scenes.push((scene, prose, expected));
+        }
+        let knowledge = svc
+            .record_knowledge(RecordKnowledgeInput {
+                project_id: project.clone(),
+                branch_id: None,
+                character_id: speaker.clone(),
+                fact: "reincarnated".into(),
+                source_summary: "Mara revealed the truth privately.".into(),
+                learned_at: Some(StoryPlacement {
+                    book_number: 1,
+                    chapter_number: 2,
+                    scene_order: Some(reveal_order),
+                    note: None,
+                }),
+                confidence: None,
+                tags: Vec::new(),
+                reader_visible: false,
+                secret_of_fact_id: Some(fact.clone()),
+            })
+            .await
+            .unwrap()
+            .fact
+            .knowledge_fact_id;
+        drop(svc);
+
+        let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+            .await
+            .unwrap();
+        let svc = SqliteSpindleService::new(Repository::new(pool, tmp.path().join("data")));
+        let result = svc
+            .check_consistency(CheckConsistencyInput {
+                deep_scan_offset: None,
+                project_id: project,
+                scope: ConsistencyScopeInput::chapter_range(1, 2, 1, 2),
+                checks: vec!["secret_leak".into(), "knowledge_timing".into()],
+                severity_filter: Vec::new(),
+                deep_check: Some(false),
+                semantic_mode: None,
+                semantic_host_reports: Vec::new(),
+                subjects: Vec::new(),
+                format: None,
+                budget_tokens: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status,
+            spindle_core::models::ConsistencyStatus::Complete
+        );
+
+        let mut mismatches = Vec::new();
+        for (scene, prose, expected) in &scenes {
+            let issues_for = |check: &str| {
+                result
+                    .issues
+                    .iter()
+                    .filter(move |issue| {
+                        issue.check_type == check && issue.entity_ids.get(2) == Some(scene)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let disclosures = issues_for("secret_leak");
+            let timing = issues_for("knowledge_timing");
+            let expected_count = usize::from(*expected);
+            if (disclosures.len(), timing.len()) != (expected_count, expected_count) {
+                mismatches.push(format!(
+                    "{prose:?}: expected {expected_count} warning(s) per check, got disclosure {disclosures:?} and timing {timing:?}"
+                ));
+                continue;
+            }
+            if *expected {
+                assert_dialogue_evidence(disclosures[0], &fact, &speaker, scene, prose, quote);
+                assert_eq!(timing[0].severity, "warning");
+                assert_eq!(
+                    timing[0].entity_ids,
+                    [knowledge.as_str(), speaker.as_str(), scene.as_str()]
+                );
+                assert!(timing[0].message.ends_with(&format!("(quoted: '{quote}')")));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        assert_eq!(
+            result.issues.len(),
+            2 * scenes.iter().filter(|(_, _, expected)| *expected).count(),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn holder_first_name_suppresses_generic_written_disclosure() {
         let (_tmp, svc, project_id, _mara, _bran, _location, _fact) = fixture().await;
         let cassian = make_character(&svc, &project_id, "Cassian Reed").await;
