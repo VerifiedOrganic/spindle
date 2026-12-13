@@ -1942,6 +1942,53 @@ mod competing_receipts {
     }
 
     #[tokio::test]
+    async fn commit_scene_rechecks_preparation_without_losing_an_independent_winners_receipt() {
+        use crate::sqlite::service::scene_commit::AFTER_SCENE_PREFLIGHT;
+        use tokio::sync::Notify;
+
+        let (tmp, svc, mut input, _) = keyed().await;
+        let other = SqliteSpindleService::new(Repository::with_model_router(
+            SqlitePool::open(&tmp.path().join("svc.db")).await.unwrap(),
+            tmp.path().join("data"),
+            crate::ai::ModelRouter::local_only(),
+        ));
+        let place = location(&svc, &input.project_id).await;
+        let packet = svc
+            .prepare_scene(PrepareSceneInput {
+                project_id: input.project_id.clone(),
+                location_id: Some(place.clone()),
+                book_number: Some(1),
+                chapter_number: Some(1),
+                scene_order: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        input.expected_scene_version = None;
+        input.context_revision_token = Some(packet.context_revision_token);
+        input.dependency_tokens = Some(packet.dependency_tokens);
+        input.location_id = Some(place);
+        let gate = std::sync::Arc::new((Notify::new(), Notify::new()));
+        let delayed = AFTER_SCENE_PREFLIGHT.scope(gate.clone(), svc.commit_scene(input.clone()));
+        let first = async {
+            gate.0.notified().await;
+            let saved = other.commit_scene(input).await.unwrap();
+            gate.1.notify_one();
+            saved
+        };
+        let (delayed, first) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(delayed, first)
+        })
+        .await
+        .expect("an independent connection can win before publication");
+        let delayed = delayed.unwrap();
+        assert!(!first.idempotent_replay);
+        assert!(delayed.idempotent_replay);
+        assert_eq!(first.operation_id, delayed.operation_id);
+        assert_eq!(counts(&tmp), (1, 0, 1, 1));
+    }
+
+    #[tokio::test]
     async fn stale_preflight_recovers_a_winner_committed_after_lookup() {
         let (tmp, svc, input, _) = keyed().await;
         let mut winner = None;
@@ -2204,4 +2251,93 @@ async fn commit_scene_pacing_updates_with_summary_once_and_only_on_commit() {
         .unwrap();
     assert_eq!(committed.current_progress, 0.125);
     assert_eq!(committed.budget_remaining, 0.125);
+}
+
+#[tokio::test]
+async fn commit_scene_rechecks_preparation_token_after_preflight() {
+    race_prepared_save(true, false).await;
+}
+
+#[tokio::test]
+async fn commit_scene_rechecks_preparation_dependencies_after_preflight() {
+    race_prepared_save(false, true).await;
+}
+
+async fn race_prepared_save(composite: bool, individual: bool) {
+    use crate::sqlite::service::scene_commit::AFTER_SCENE_PREFLIGHT;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "Between preflight and commit").await;
+    let location_id = location(&svc, &project.project_id).await;
+    let save = |text: &str| SaveSceneDraftInput {
+        project_id: project.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: 1,
+        full_text: text.to_owned(),
+        summary: "An argument by the canal.".into(),
+        content_rating: ContentRating::General,
+        location_id: Some(location_id.clone()),
+        ..Default::default()
+    };
+    let saved = svc
+        .save_scene_draft(save("He left the key in the lock."))
+        .await
+        .unwrap();
+    let prepare = || {
+        svc.prepare_scene(PrepareSceneInput {
+            project_id: project.project_id.clone(),
+            scene_id: Some(saved.scene_id.clone()),
+            location_id: Some(location_id.clone()),
+            intent: Some(PrepareSceneIntent::Revise),
+            ..Default::default()
+        })
+    };
+    let prepared = prepare().await.unwrap();
+    let mut attempt = base_commit(&project.project_id, "At dawn he came back for the key.");
+    attempt.scene_id = Some(saved.scene_id.clone());
+    attempt.location_id = Some(location_id.clone());
+    attempt.idempotency_key = Some("revision:lockhouse".into());
+    if composite {
+        attempt.context_revision_token = Some(prepared.context_revision_token);
+    }
+    if individual {
+        attempt.dependency_tokens = Some(prepared.dependency_tokens);
+    }
+    let gate = Arc::new((Notify::new(), Notify::new()));
+    let request = AFTER_SCENE_PREFLIGHT.scope(gate.clone(), svc.commit_scene(attempt.clone()));
+    let author_text = "She took the key and turned the lock herself.";
+    let author = async {
+        gate.0.notified().await;
+        let edited = svc.save_scene_draft(save(author_text)).await.unwrap();
+        gate.1.notify_one();
+        edited
+    };
+    let (reply, edited) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(request, author)
+    })
+    .await
+    .expect("preflight should not hold the database writer");
+    assert_eq!(edited.scene_id, saved.scene_id);
+    let after = svc.repository.get_scene(&saved.scene_id).await.unwrap();
+    assert_eq!(
+        after.full_text, author_text,
+        "an edit committed during preflight was lost"
+    );
+    let error = reply.unwrap_err();
+    assert!(error.to_string().contains("stale"), "{error:#}");
+    assert!(svc.commit_scene_replay(&attempt).await.unwrap().is_none());
+
+    // A fresh request can use the same unconsumed key, then replay exactly once.
+    let current = prepare().await.unwrap();
+    attempt.context_revision_token = Some(current.context_revision_token);
+    attempt.dependency_tokens = Some(current.dependency_tokens);
+    let accepted = svc.commit_scene(attempt.clone()).await.unwrap();
+    assert_eq!(accepted.blocking_count, 0);
+    assert!(!accepted.idempotent_replay);
+    let replay = svc.commit_scene(attempt).await.unwrap();
+    assert!(replay.idempotent_replay);
+    assert_eq!(accepted.operation_id, replay.operation_id);
 }

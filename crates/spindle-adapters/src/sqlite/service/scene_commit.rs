@@ -4,6 +4,11 @@ use crate::sqlite::repository::StoredSceneCommit;
 
 mod prose;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static AFTER_SCENE_PREFLIGHT: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+}
+
 use spindle_core::models::{
     CanonicalFactEntry, CommitSceneAppliedDeltas, CommitSceneContinuityPackage,
     CommitSceneCoverage, CommitSceneCursor, CommitSceneFollowUp, CommitSceneFollowUpKind,
@@ -587,48 +592,56 @@ impl SqliteSpindleService {
             );
         }
 
-        // Stale preparation packet: both the composite token and the individual
-        // dependency hashes are revalidated. Dependencies cover canon, style,
-        // and plan state, not just the scene's own prose hash.
         let placement = scene_placement(book_number, chapter_number, scene_order);
-        if let Some(token) = input
+        let token = input
             .context_revision_token
             .as_deref()
             .map(str::trim)
-            .filter(|token| !token.is_empty())
-        {
-            let dependencies = self
-                .compute_scene_preparation_dependencies(
-                    &input.project_id,
-                    &branch.id,
-                    &placement,
-                    existing_scene.as_ref().map(|scene| scene.id.as_str()),
-                )
-                .await?;
-            let current = super::context::composite_context_revision_token(&dependencies);
-            if current != token {
+            .filter(|token| !token.is_empty());
+        let prepared = token.is_some() || input.dependency_tokens.is_some();
+        // Check the same resolved slot on every pass. An old ID may have been
+        // moved or shadowed by a nearer scene since the first read.
+        let check_preparation = || async {
+            let mut stale = Vec::new();
+            let current = if let Some(expected) = &input.dependency_tokens {
+                let freshness: ScenePreparationFreshness = self
+                    .check_prepare_scene_freshness(
+                        &input.project_id,
+                        &branch.id,
+                        &placement,
+                        None,
+                        expected,
+                    )
+                    .await?;
+                stale = freshness.stale_components;
+                freshness.current_context_revision_token
+            } else {
+                let dependencies = self
+                    .compute_scene_preparation_dependencies(
+                        &input.project_id,
+                        &branch.id,
+                        &placement,
+                        None,
+                    )
+                    .await?;
+                super::context::composite_context_revision_token(&dependencies)
+            };
+            if token.is_some_and(|expected| expected != current) {
                 anyhow::bail!(
                     "stale context_revision_token: preparation packet no longer matches canon, \
                      style, plan, or scene text; call prepare_scene again"
                 );
             }
-        }
-        if let Some(expected) = input.dependency_tokens.clone() {
-            let freshness: ScenePreparationFreshness = self
-                .check_prepare_scene_freshness(
-                    &input.project_id,
-                    &branch.id,
-                    &placement,
-                    existing_scene.as_ref().map(|scene| scene.id.as_str()),
-                    &expected,
-                )
-                .await?;
-            if !freshness.fresh {
+            if !stale.is_empty() {
                 anyhow::bail!(
                     "stale scene preparation dependencies: {}; call prepare_scene again",
-                    freshness.stale_components.join(", ")
+                    stale.join(", ")
                 );
             }
+            Ok::<_, anyhow::Error>(())
+        };
+        if prepared {
+            check_preparation().await?;
         }
 
         // Provenance/rating gates mirror `save_scene_draft`. The receipt is
@@ -950,6 +963,12 @@ impl SqliteSpindleService {
             });
         }
 
+        #[cfg(test)]
+        if let Ok(gate) = AFTER_SCENE_PREFLIGHT.try_with(std::sync::Arc::clone) {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
+
         // Live commit. Everything below is one SQLite transaction.
         let save_input = SaveSceneDraftInput {
             project_id: input.project_id.clone(),
@@ -1000,7 +1019,7 @@ impl SqliteSpindleService {
         let coverage_owned = coverage.clone();
         let follow_ups_owned = follow_ups.clone();
 
-        let output = self
+        let publish = self
             .repository
             .with_transaction(move |tx| {
                 // Recheck after acquiring the writer, before any live-state
@@ -1174,8 +1193,21 @@ impl SqliteSpindleService {
                 tx.record_scene_commit_handoff_in_tx(&scene.id, &operation_id, run)?;
 
                 Ok(output)
-            })
-            .await?;
+            });
+
+        // Preflight can take time. Reserve the writer for the final freshness
+        // check and receipt-backed save, so an edit cannot slip between them.
+        // An enclosing application transaction already holds this reservation.
+        let pool = self.repository.pool();
+        let output = if prepared && !pool.in_application_transaction() {
+            Box::pin(pool.application_transaction(true, || async {
+                check_preparation().await?;
+                publish.await
+            }))
+            .await?
+        } else {
+            publish.await?
+        };
 
         if output.idempotent_replay {
             return Ok(output);
