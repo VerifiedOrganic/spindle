@@ -1183,7 +1183,7 @@ fn interpolate_intensity(points: &[PlanningIntensityPoint], pos: f64) -> f64 {
 struct ValidatorPromiseDef {
     planted_at: PlanningStoryPlacement,
     planned_payoff: Option<PlanningStoryPlacement>,
-    closed: bool,
+    requires_schedule: bool,
     effective: bool,
 }
 
@@ -1271,7 +1271,7 @@ fn validate_due_promise_payoffs(
     for (key, def) in &ctx.promises {
         if let Some(deadline) = &def.planned_payoff
             && def.effective
-            && !def.closed
+            && def.requires_schedule
             && deadline.has_positive_coordinates()
             && within_planning_horizon(deadline, horizon)
             && !accounted_for.contains(key)
@@ -1355,7 +1355,7 @@ impl ValidatorContext {
                     .or_insert_with(|| ValidatorPromiseDef {
                         planted_at: np.planted_at.clone(),
                         planned_payoff: np.planned_payoff.clone(),
-                        closed: false,
+                        requires_schedule: true,
                         effective: true,
                     });
             }
@@ -1581,17 +1581,24 @@ impl ValidatorContext {
             &scope.project_id,
             &scope.branch_id,
             |scoped, effective| {
+                // An undated decision cannot cancel an existing deadline.
+                // Conversely, a missing branch source cannot by itself put
+                // a deadline on this branch. Keep the record for proposal
+                // chronology and reference checks in either case.
+                let requires_schedule = scoped.promise.archived_at.is_none()
+                    && match scoped.status_at(cursor) {
+                        Some(status) => !records::promise_status_is_closed(status),
+                        None => scoped
+                            .unknown_legacy_scope_from
+                            .is_none_or(|from| from > cursor),
+                    };
                 let promise = scoped.promise;
-                let closed = promise.archived_at.is_some()
-                    || promise
-                        .status_at(cursor)
-                        .is_some_and(records::promise_status_is_closed);
                 self.promises.insert(
                     self.normalize_str(&promise.id),
                     ValidatorPromiseDef {
                         planted_at: placement(promise.planted_at),
                         planned_payoff: promise.planned_payoff.map(placement),
-                        closed,
+                        requires_schedule,
                         effective,
                     },
                 );
@@ -3372,7 +3379,7 @@ fn validate_stage_input_in_conn_excluding(
                 PlannedPromiseAction::Plant => {}
                 PlannedPromiseAction::Payoff => {
                     if let Some(def) = ctx.promises.get(&key)
-                        && !def.closed
+                        && def.requires_schedule
                         && let Some(deadline) = &def.planned_payoff
                         && deadline.has_positive_coordinates()
                         && !ev.placement.cmp_story_order(deadline).is_eq()
@@ -3471,7 +3478,7 @@ fn validate_stage_input_in_conn_excluding(
                                 "Provide a non-empty note on the defer event or set planned_payoff to a future book/chapter."
                                     .to_string(),
                         });
-                    } else if def.is_some_and(|def| !def.closed)
+                    } else if def.is_some_and(|def| def.requires_schedule)
                         && deadline.is_some_and(|p| within_planning_horizon(p, &effective_horizon))
                     {
                         findings.push(PlanningFinding {
@@ -3502,7 +3509,7 @@ fn validate_stage_input_in_conn_excluding(
                     .as_ref()
                     .is_some_and(|p| within_planning_horizon(p, &effective_horizon));
                 if def.effective
-                    && !def.closed
+                    && def.requires_schedule
                     && (plant_in_horizon || payoff_in_horizon)
                     && !scheduled_keys.contains(promise_key)
                 {

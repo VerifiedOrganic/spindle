@@ -14027,3 +14027,145 @@ async fn promise_scope_planning_honors_terminal_status_spelling() {
         "the accepted paid-off spelling is terminal: {alias:?}"
     );
 }
+
+#[tokio::test]
+async fn promise_scope_planning_unknown_history_cannot_impose_a_deadline() {
+    use serde_json::json;
+    let (_tmp, svc, session, _root, proposal, id) = planning_intent_review_fixture().await;
+    let other = svc
+        .create_narrative_promise(
+            serde_json::from_value(json!({
+                "project_id": session.scope.as_ref().unwrap().project_id,
+                "promise_type": "mystery",
+                "description": "Who forged the seal?",
+                "planted_at": {"book_number": 1, "chapter_number": 1}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .narrative_promise_id;
+
+    let mut scheduled = proposal.clone();
+    scheduled
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &other,
+            PlannedPromiseAction::Advance,
+            3,
+            1,
+            None,
+        ));
+    let mut payoff = proposal.clone();
+    payoff
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &id,
+            PlannedPromiseAction::Payoff,
+            4,
+            1,
+            None,
+        ));
+    let mut defer = proposal.clone();
+    defer
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &id,
+            PlannedPromiseAction::Defer,
+            3,
+            1,
+            Some("Wait for the ledger."),
+        ));
+    let mut out_of_order = proposal.clone();
+    out_of_order
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &id,
+            PlannedPromiseAction::Payoff,
+            4,
+            1,
+            None,
+        ));
+    out_of_order
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &id,
+            PlannedPromiseAction::Advance,
+            5,
+            1,
+            None,
+        ));
+    let orphan = json!({
+        "id": "promise_event:missing",
+        "previous_status": "planted", "status": "paid_off",
+        "at": {"book_number":1,"chapter_number":3,"scene_order":2},
+        "source_scene_id": "scene:missing",
+        "recorded_at": "2025-12-31T00:00:00Z"
+    });
+    let prior = json!({
+        "id": "promise_event:reinforced",
+        "previous_status": "planted", "status": "reinforced",
+        "at": {"book_number":1,"chapter_number":2,"scene_order":1},
+        "recorded_at": "2025-12-30T00:00:00Z"
+    });
+    let mut after_horizon = orphan.clone();
+    after_horizon["at"]["chapter_number"] = json!(6);
+    let mut undated = orphan.clone();
+    undated["at"] = json!(null);
+    let mut undated_known_source = undated.clone();
+    undated_known_source["source_scene_id"] = json!(null);
+    let mut observed = Vec::new();
+    for history in [
+        json!([prior, orphan]),
+        json!([after_horizon]),
+        json!([undated_known_source]),
+        json!([orphan]),
+        json!([undated]),
+    ] {
+        let key = id.clone();
+        svc.repository.pool().write(move |conn| {
+            conn.execute(
+                "UPDATE narrative_promise SET status = 'paid_off', status_history = ?1 WHERE id = ?2",
+                rusqlite::params![history.to_string(), key],
+            )
+        }).await.unwrap();
+        let mut flags = Vec::new();
+        for (input, code) in [
+            (&proposal, "missing_scheduled_promise_payoff"),
+            (&scheduled, "unscheduled_in_horizon_promise"),
+            (&payoff, "scheduled_promise_payoff_date_conflict"),
+            (&defer, "promise_unresolved_deadline"),
+            (&out_of_order, "promise_advance_outside_window"),
+        ] {
+            let findings = svc
+                .repository
+                .validate_planning_stage_input(input.clone(), None)
+                .await
+                .unwrap();
+            flags.push(
+                findings
+                    .iter()
+                    .any(|f| f.code == code && f.related_refs.contains(&id)),
+            );
+        }
+        observed.push(flags);
+    }
+    // A known earlier decision, a future orphan and an undated local
+    // decision cannot cancel a dated obligation. An unresolvable branch
+    // cannot impose one. Still check the proposal's own chronology.
+    assert_eq!(
+        observed,
+        [
+            vec![true; 5],
+            vec![true; 5],
+            vec![true; 5],
+            vec![false, false, false, false, true],
+            vec![false, false, false, false, true],
+        ]
+    );
+}
