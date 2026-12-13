@@ -6,7 +6,7 @@ Install `spindle-mcp`, give a book its own workspace, connect your AI client,
 and commit a first scene.
 
 If you already have a Spindle workspace, follow [Upgrade and recovery](upgrade-and-recovery.md)
-before opening it with 0.4.5.
+before opening it with 0.5.0.
 
 | You'll | With |
 |---|---|
@@ -17,7 +17,7 @@ before opening it with 0.4.5.
 | Plan a book and draft a scene | The `spindle` and `new-book` skills, `prepare_scene`, `commit_scene` |
 
 > [!NOTE]
-> The release checksum example shows 0.4.5. The command output was captured
+> The release checksum example shows 0.5.0. The command output was captured
 > with `spindle-mcp` 0.4.4. Home-directory paths are shortened to `~`, and
 > long output is trimmed with `...`.
 
@@ -60,7 +60,7 @@ cp spindle-v*-aarch64-apple-darwin/spindle-mcp ~/.local/bin/
 The checksum line should end in `OK`:
 
 ```text
-spindle-v0.4.5-aarch64-apple-darwin.tar.gz: OK
+spindle-v0.5.0-aarch64-apple-darwin.tar.gz: OK
 ```
 
 You can also download both files from the Releases page in a browser. On

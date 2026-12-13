@@ -2,12 +2,12 @@
 
 # Upgrade and recovery
 
-Use this guide to open an existing workspace with Spindle 0.4.5.
+Use this guide to open an existing workspace with Spindle 0.5.0.
 
-## Download and verify 0.4.5
+## Download and verify 0.5.0
 
 Download your platform's archive and its matching `.sha256` file from the
-[v0.4.5 release](https://github.com/VerifiedOrganic/spindle/releases/tag/v0.4.5).
+[v0.5.0 release](https://github.com/VerifiedOrganic/spindle/releases/tag/v0.5.0).
 Put both files in a new folder outside the book workspace. Keep the original
 installation available for rollback.
 
@@ -17,7 +17,7 @@ Linux, set `archive` to the exact `.tar.gz` filename you downloaded.
 ```bash
 (
   set -e
-  archive=spindle-v0.4.5-aarch64-apple-darwin.tar.gz
+  archive=spindle-v0.5.0-aarch64-apple-darwin.tar.gz
   expected=$(awk 'NR == 1 {print $1}' "$archive.sha256")
   if command -v sha256sum >/dev/null 2>&1; then
     checksum=$(sha256sum "$archive")
@@ -36,7 +36,7 @@ On Windows, run this block in PowerShell from the download folder.
 
 ```powershell
 & {
-    $archive = 'spindle-v0.4.5-x86_64-pc-windows-msvc.zip'
+    $archive = 'spindle-v0.5.0-x86_64-pc-windows-msvc.zip'
     $checksum = Get-Content -LiteralPath "$archive.sha256" -TotalCount 1 -ErrorAction Stop
     $expected = ($checksum -split '\s+')[0]
     $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash
@@ -71,7 +71,7 @@ verify that every launcher uses the exact executable path in that folder.
    [harness tracks a batch](spindle-harness-usage.md#how-a-batch-is-tracked).
 3. Keep the backup untouched. [Check the workspace paths](#check-workspace-paths)
    before opening a disposable copy with the original release. Stop that writer,
-   then check and open a fresh isolated copy with the verified 0.4.5 binary.
+   then check and open a fresh isolated copy with the verified 0.5.0 binary.
    Keep old processes stopped.
 4. Reopen the upgraded copy and compare `list_projects`, the books and branches,
    representative scene text and undo versions, canon links, and any pending
@@ -79,8 +79,31 @@ verify that every launcher uses the exact executable path in that folder.
    SQLite on the stopped copy with `sqlite-vec` loaded, expect `ok` from
    `PRAGMA integrity_check` and no rows from `PRAGMA foreign_key_check`. Resolve
    any missing data or unreadable files before switching over. Point every
-   launcher at the verified 0.4.5 executable and repeat the checks on the live
+   launcher at the verified 0.5.0 executable and repeat the checks on the live
    workspace before resuming work.
+
+## What to check after upgrading from 0.4.5
+
+The new server applies migrations V0076 through V0082 at startup. Keep the
+pre-upgrade copy and use the new server and harness together. To go back,
+follow [Rollback](#rollback) with the original copy and binaries.
+
+- Open a chapter you outlined by hand and compare its intent and ending
+  with the original. Check `prepare_scene` coverage on a representative
+  revision. Spindle can omit a cue if the source's rating or revision
+  cannot be established. Check the original scene before supplying new
+  guidance. Changing the rating alone does not clear the old text.
+- Check saved summaries, beats and review history against the actual
+  prose. Older measurements without a matching revision stay historical.
+  To record a current intensity, read the scene and include a value from
+  0 through 1 in `annotate_scene_beats`. Reread any changed chapters in
+  order before relying on a simulated reader's response.
+- Try a pre-upgrade save point on the disposable copy. Verify the restored
+  text, branch and scene versions. A rewind cannot reconstruct evidence
+  the old release never recorded.
+- A writer retry may require fresh context. Keep the existing draft until
+  the replacement saves. See the [authoring recovery steps](authoring-supervisor.md#recover-a-blocked-run)
+  and [guarded writer requests](spindle-agent-config.md#when-a-routed-writer-fetches-its-own-context).
 
 ## Check workspace paths
 

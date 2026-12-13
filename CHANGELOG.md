@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.5.0 — 2026-12-13
+
+### Before upgrading
+
+Stop writers and back up the workspace, database and matching files together.
+Startup applies migrations through V0082. Keep the old binaries and backup
+for rollback. [Rehearse the upgrade](docs/upgrade-and-recovery.md) on a copy
+and use the matching server and harness.
+
+### Drafting and revision
+
+- Carry character goals, emotional state, relationships and voice examples
+  into a scene when the source, cast, rating and story position permit.
+  Preserve authored chapter direction through scene planning. A planned
+  quiet ending can stay quiet.
+- Give the revision writer the saved prose and the selected editorial
+  feedback for that scene. Keep the original until a replacement saves.
+  If a routed writer loses its approved context, retry with a fresh
+  preparation.
+- Keep the closing scene aligned with the current chapter plan when
+  scene numbers are sparse or the drafting packet is omitted.
+- Distinguish recorded character progress from planned advances. Use the
+  planned book length for pacing when available. Scene intensity applies
+  to the prose that was actually measured.
+- Track promise decisions by branch and story position. Flag schedule
+  conflicts while respecting recorded outcomes and explicit deferrals.
+
+### Reading the book
+
+- Use [`prepare_book_review`](docs/book-review.md) in `release` or `full`
+  to inspect a draft, gaps in coverage, repeated openings and endings,
+  and the evidence for a payoff. This read-only scan makes no model calls.
+- Trace simulated reader reactions to passages, keep future planning out
+  of the reading and distinguish old feedback from a current read.
+  Choose what merits revision in the editorial queue.
+- Compare complete short works with [blinded reading packets](evals/README.md#complete-story-comparison).
+  The scorer reports disagreements and incomplete readings separately.
+
+### Existing workspaces
+
+- Preserve older save points and unknown prose revisions on rewind.
+  Keep branch-specific summary decisions during a rewrite. Historical
+  readings and measurements can require fresh evidence.
+- Improve continuity checks for payments, reported speech and the
+  distinction between a speaker and a listener.
+
 ## 0.4.5 — 2026-12-13
 
 ### Before upgrading
