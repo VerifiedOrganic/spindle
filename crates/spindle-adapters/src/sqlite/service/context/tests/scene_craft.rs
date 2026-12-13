@@ -675,6 +675,10 @@ async fn scene_craft_keeps_unrecorded_packet_emotions_open() {
     assert_eq!(packet.scene_card.pov.character_id, f.rowan);
     assert!(packet.scene_card.emotion.entry.is_empty());
     assert!(packet.scene_card.emotion.exit.is_empty());
+    let unrecorded = crate::drafting::render_scene_card_markdown(&packet.scene_card);
+    assert!(!unrecorded.contains("- Emotion shift:"));
+    assert!(!unrecorded.contains("- Entry emotion:"));
+    assert!(!unrecorded.contains("- Exit emotion:"));
     plan.pov_character_id = Some(f.inez.clone());
     f.svc.plan_chapter(plan).await.unwrap();
     let packet = f
@@ -685,6 +689,19 @@ async fn scene_craft_keeps_unrecorded_packet_emotions_open() {
         .drafting_packet_v1
         .unwrap();
     assert_eq!(packet.scene_card.emotion.entry, "hope: guarded");
+
+    let mut card = packet.scene_card;
+    let entry_only = crate::drafting::render_scene_card_markdown(&card);
+    assert!(entry_only.contains("- Entry emotion: hope: guarded"));
+    assert!(!entry_only.contains("- Emotion shift:"));
+
+    card.emotion.exit = "grief: acknowledged".into();
+    let complete = crate::drafting::render_scene_card_markdown(&card);
+    assert!(complete.contains("- Emotion shift: hope: guarded -> grief: acknowledged"));
+    card.emotion.entry.clear();
+    let exit_only = crate::drafting::render_scene_card_markdown(&card);
+    assert!(exit_only.contains("- Exit emotion: grief: acknowledged"));
+    assert!(!exit_only.contains("- Emotion shift:"));
 }
 
 #[tokio::test]
