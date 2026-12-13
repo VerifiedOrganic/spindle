@@ -657,6 +657,8 @@ Scene `phase` is `pending`, `draft_saved`, `changes_committed`, or
 | `auto_outcome` | `approved`, `blocked`, `manual` |
 | `sampled_review_status` | `pending_dual_persona_review`, `complete`, `pending_manual_review`, `incomplete` |
 | `reader_sim_engagement[].engagement` | `high`, `steady`, `dipping`, `unparsed`, `skipped` |
+| `reader_sim_engagement[].reading_status` | `read`, `partial`, `unparsed` or `skipped` for this chapter at the checkpoint. Older readings can lack coverage evidence and omit this field. |
+| `reader_sim_engagement[].decision` | `continue`, `pause` or `stop` when the reader stated a preference |
 
 ## Verify and revise
 
@@ -777,11 +779,12 @@ blocks with `auto_outcome: "manual"` and lists the scenes in
 ## Reader simulation
 
 Under an auto policy, the checkpoint also runs a cumulative reader simulation.
-A reader persona built from the project's reader contract (promise, style
-notes, and boundaries) reads each chapter in the range in order with
-`read_episode`, carrying notes forward. It reports an engagement level (`high`,
-`steady`, or `dipping`) and any craft concerns, so drift like "chapter 13
-retreads chapter 12" becomes visible.
+The reader sees the public `reader_contract.promise`. Keep that pitch
+spoiler-free. Spindle uses the pitch, genre and project type to select
+reading questions. Writer style notes and boundaries stay out of this
+request. The reader follows the chapters in order with `read_episode`,
+carrying notes forward. It can flag, for example, when two chapters ask
+the protagonist to make the same choice with the same consequences.
 
 | Detail | Behavior |
 |---|---|
@@ -792,7 +795,7 @@ retreads chapter 12" becomes visible.
 | Caching | A chapter whose source hasn't changed reuses its earlier read |
 | Rating boundary | Open questions surface as active threads in later scene context. From an explicit chapter into a lower-rated one, only `safe_open_questions`, filtered to non-explicit questions, cross over |
 | Run notes | The generation selected by `notes_artifact_path` holds `updated_through_chapter`, the current `notes`, and a `history` entry per chapter (`range`, `engagement`, `concerns_count`) |
-| Report | The checkpoint report's `reader_sim` section lists each chapter's `engagement`, `concerns` (severity `info` or `warning`), `skipped_reason`, and memory trace, plus `notes_artifact_path` |
+| Report | `reader_sim.chapters` includes engagement, concerns, any skip reason and the memory trace. When available, `decision` and `decision_reason` capture the reader's choice and explanation. Find the run notes at `reader_sim.notes_artifact_path`. |
 
 Reader simulation is advisory. A chapter the route can't serve, or
 a transport failure, is skipped with a reason naming the route and rating, and

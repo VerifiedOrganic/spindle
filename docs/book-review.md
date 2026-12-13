@@ -117,7 +117,10 @@ and still decide to stop. When available, Series shows the choice and
 reason. In a supervised run, the checkpoint report records `decision` and
 `decision_reason` in each affected chapter under `reader_sim.chapters`.
 The compact `authoring_status` summary keeps the choice and omits the
-reason. These reactions are advisory. A stop does not pause the run.
+reason. Check `reading_status` in each checkpoint's `reader_sim_engagement`
+list. A `partial` reading has gaps in that chapter. A `read` can still have
+unread earlier chapters. An absent field leaves coverage unknown.
+These reactions are advisory. A stop does not pause the run.
 
 Keep the original feedback you want to compare. A fresh reading replaces
 the cached result and can invalidate later chapters. Saved checkpoint
