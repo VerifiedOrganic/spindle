@@ -22598,12 +22598,7 @@ async fn host_review_recovery_newer_review_survives_publication_and_run_can_cont
         .await
         .unwrap();
     assert_eq!(status.is_error, Some(false), "{status:?}");
-    for expected in [
-        "commit scene changes",
-        "annotate beats",
-        "save summary",
-        "run checkpoint",
-    ] {
+    for expected in ["commit scene changes", "annotate beats", "run checkpoint"] {
         let advanced = fx
             .router
             .call_tool("authoring_execute_next", args.as_object())

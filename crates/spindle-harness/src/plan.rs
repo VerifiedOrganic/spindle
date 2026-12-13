@@ -786,12 +786,13 @@ fn reconcile_summary_state(
         let has_run_work = chapter.scenes.iter().any(scene_has_run_evidence);
         if has_run_work && !chapter.summary_saved {
             match author_review {
-                // Leave the review untouched and finish the normal pipeline.
-                // The summary step verifies and adopts this exact row.
+                // Leave the review untouched until the normal pipeline
+                // reaches the point where this summary can be selected.
                 Some(AuthorReview::Current(_))
-                    if chapter.scenes.iter().all(|scene| {
-                        scene.scene_id.is_some() && scene.phase != ScenePhase::Pending
-                    }) =>
+                    if !all_beats_annotated
+                        && chapter.scenes.iter().all(|scene| {
+                            scene.scene_id.is_some() && scene.phase != ScenePhase::Pending
+                        }) =>
                 {
                     return;
                 }

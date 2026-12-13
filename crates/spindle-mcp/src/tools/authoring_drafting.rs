@@ -642,6 +642,64 @@ impl ToolRouter {
                 });
             }
 
+            // Preserve the normal next action when all scenes have already
+            // completed their own pipeline. Guard adoption against the exact
+            // manual review before any next action consumes that state.
+            if let Some((chapter, id)) = harness_state.chapters.iter().find_map(|chapter| {
+                use spindle_harness::{plan::AuthorReview, state::ScenePhase};
+                let number = chapter.chapter_number;
+                if !chapter.summary_saved
+                    && !chapter.scenes.is_empty()
+                    && chapter
+                        .scenes
+                        .iter()
+                        .all(|scene| scene.phase == ScenePhase::BeatsAnnotated)
+                    && outcome
+                        .state
+                        .chapters
+                        .iter()
+                        .any(|live| live.chapter_number == number && live.summary_saved)
+                    && let Some(AuthorReview::Current(id)) = snapshot.author_reviews.get(&number)
+                {
+                    return Some((number, id));
+                }
+                None
+            }) {
+                let selected = harness_state
+                    .chapters
+                    .iter_mut()
+                    .find(|candidate| candidate.chapter_number == chapter)
+                    .context("reviewed chapter disappeared from the authoring run")?;
+                selected.summary_saved = true;
+                selected.recompute_status();
+                let (updated_run, updated_ch, updated_sc, updated_cp) = map_harness_to_records(
+                    &run_id,
+                    &harness_state,
+                    &run.status,
+                    Some(run.created_at),
+                );
+                if !handoff_seam_fired {
+                    handoff_seam_fired = true;
+                    before_publish().await;
+                }
+                if repo
+                    .try_publish_authoring_review(
+                        updated_run,
+                        updated_ch,
+                        updated_sc,
+                        updated_cp,
+                        run_updated_at_micros,
+                        plan_revisions,
+                        chapter,
+                        id.clone(),
+                    )
+                    .await?
+                {
+                    attempts -= 1;
+                }
+                continue;
+            }
+
             // Auto-checkpoint interception (evolution §3.3, K3). A run whose
             // checkpoint_policy is auto_advisory/auto_strict does NOT surface
             // `AwaitCheckpointReview` — instead the harness performs the checkpoint
@@ -926,61 +984,6 @@ impl ToolRouter {
             }
 
             let action_to_execute = outcome.next_action.clone();
-            if let NextAction::SaveChapterSummary { chapter_number } = &action_to_execute
-                && let Some(spindle_harness::plan::AuthorReview::Current(id)) =
-                    snapshot.author_reviews.get(chapter_number)
-            {
-                let chapter = outcome
-                    .state
-                    .chapters
-                    .iter_mut()
-                    .find(|chapter| chapter.chapter_number == *chapter_number)
-                    .context("reviewed chapter disappeared from the authoring run")?;
-                chapter.summary_saved = true;
-                chapter.recompute_status();
-                let next = reconcile_state(outcome.state.clone(), &snapshot);
-                let status = match next.next_action {
-                    NextAction::Complete => "completed",
-                    NextAction::AwaitCheckpointReview { .. } | NextAction::AwaitResearch { .. } => {
-                        "blocked"
-                    }
-                    _ => "active",
-                };
-                let (updated_run, updated_ch, updated_sc, updated_cp) =
-                    map_harness_to_records(&run_id, &outcome.state, status, Some(run.created_at));
-                if !repo
-                    .try_publish_authoring_review(
-                        updated_run,
-                        updated_ch,
-                        updated_sc,
-                        updated_cp,
-                        run_updated_at_micros,
-                        plan_revisions,
-                        *chapter_number,
-                        id.clone(),
-                    )
-                    .await?
-                {
-                    continue;
-                }
-                authoring_emit_step_events(
-                    repo,
-                    &run_id,
-                    &action_to_execute,
-                    &outcome.state,
-                    &run.status,
-                    status,
-                )
-                .await;
-                return Ok(AuthoringExecuteNextOutput {
-                    handoff_id: None,
-                    run_id,
-                    next_action: next.next_action.to_string(),
-                    executed_action: action_to_execute.to_string(),
-                    message: format!("Adopted author review {id} for chapter {chapter_number}."),
-                    status: status.to_owned(),
-                });
-            }
             if let Some((chapter, order)) = draft_action_position(&action_to_execute)
                 && let Some(scene) = find_harness_scene(&outcome.state, chapter, order)
                 && let Some(diagnostics) = scene.draft_diagnostics.as_ref()
