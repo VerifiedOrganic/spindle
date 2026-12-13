@@ -132,40 +132,55 @@ pub struct EstablishedIn {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FlexRange {
+    /// Lower end of the emotional range.
     pub low: Option<String>,
+    /// Upper end of the emotional range.
     pub high: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CharacterVoiceProfileData {
+    /// Usual manner of speaking.
     #[serde(default)]
     pub tone: Option<String>,
+    /// Characteristic word choices.
     #[serde(default)]
     pub vocabulary: Vec<String>,
+    /// Characteristic syntax and rhythm.
     #[serde(default)]
     pub sentence_structure: Vec<String>,
+    /// Recurring verbal habits.
     #[serde(default)]
     pub tics: Vec<String>,
+    /// Words this speaker avoids.
     #[serde(default)]
     pub forbidden_words: Vec<String>,
+    /// Illustrative speech samples, separate from story events.
     #[serde(default)]
     pub example_lines: Vec<String>,
+    /// Scene where this voice was established.
     #[serde(default)]
     pub established_in_scene_id: Option<String>,
+    /// Time of the last voice profile update.
     #[serde(default)]
     pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CharacterEmotionalProfileData {
+    /// Baseline emotional tendencies.
     #[serde(default)]
     pub base_emotions: BTreeMap<String, serde_json::Value>,
+    /// Feelings the character tends to conceal.
     #[serde(default)]
     pub suppressed: Vec<String>,
+    /// Circumstances that provoke a response.
     #[serde(default)]
     pub triggers: Vec<String>,
+    /// Habitual responses to pressure.
     #[serde(default)]
     pub defense_mechanisms: Vec<String>,
+    /// Typical range of emotional expression.
     pub flex_range: Option<FlexRange>,
 }
 

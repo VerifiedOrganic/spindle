@@ -10,6 +10,8 @@ description: >
 
 Diagnose, evaluate, and recommend with concrete evidence; do not rewrite manuscript prose unless explicitly asked. For style-profile derivation, preview, application, refresh, and rollback, load `get_reference(name="editor/style")`.
 
+For a whole book, load `get_reference(name="editor/book-review")` on the release or full profile before inspecting the story bible. Give a fresh reader only the prose through the current chapter. Keep their first impressions separate from your later analysis.
+
 ## Workflow
 
 ### 1. Load Context and Navigate the Spine

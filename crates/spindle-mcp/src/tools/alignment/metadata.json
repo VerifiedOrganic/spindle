@@ -237,6 +237,18 @@
     ],
     "references": [
       {
+        "name": "editor/book-review",
+        "profiles": [
+          "default",
+          "full",
+          "release"
+        ],
+        "tools": [
+          "prepare_book_review"
+        ],
+        "trigger": "Load for a first reading and developmental review of a whole book."
+      },
+      {
         "name": "editor/style",
         "profiles": [
           "default",

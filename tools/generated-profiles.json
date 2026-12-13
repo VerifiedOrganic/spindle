@@ -123,6 +123,7 @@
       "planning_decide",
       "planning_status",
       "preflight_book_export",
+      "prepare_book_review",
       "prepare_episode_release",
       "prepare_scene",
       "prepare_semantic_continuity",
@@ -190,6 +191,7 @@
       "character-creator",
       "continuity-editor",
       "editor",
+      "editor/book-review",
       "editor/style",
       "manuscript-importer",
       "new-book",
@@ -330,6 +332,7 @@
       "list_revision_markers",
       "list_skills",
       "preflight_book_export",
+      "prepare_book_review",
       "prepare_semantic_continuity",
       "pull_chapter_from_file",
       "push_chapter_to_file",
@@ -354,6 +357,7 @@
     "units": [
       "bible-librarian",
       "editor",
+      "editor/book-review",
       "spindle"
     ]
   },

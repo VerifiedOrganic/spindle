@@ -259,3 +259,150 @@ async fn export_series_bible_tool_lists_character_end_to_end() {
     assert!(out.markdown.contains("Bellwether"));
     assert!(out.word_count > 0);
 }
+
+#[tokio::test]
+async fn book_review_is_limited_to_the_editor_profiles() {
+    let mut router = router().await;
+    for profile in spindle_adapters::guidance::list_profiles() {
+        let allowed = matches!(profile.name, "release" | "full");
+        router.tool_profile = Some(profile.name.to_owned());
+        assert_eq!(
+            router
+                .list_tools()
+                .iter()
+                .any(|tool| tool.name == "prepare_book_review"),
+            allowed,
+            "{}",
+            profile.name,
+        );
+        assert_eq!(router.has_tool("prepare_book_review"), allowed);
+        if !allowed {
+            assert_eq!(
+                router
+                    .call_tool("prepare_book_review", None)
+                    .await
+                    .unwrap()
+                    .is_error,
+                Some(true),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn book_review_pages_bind_real_dispatch_to_one_revision() {
+    use serde_json::json;
+    let mut router = router().await;
+    let project = structured_json(
+        router
+            .call_tool(
+                "create_project",
+                json!({
+                    "name": "The Crossing", "project_type": "novel", "genre": "mystery",
+                    "reader_contract": {"promise": "An earned discovery."},
+                })
+                .as_object(),
+            )
+            .await
+            .unwrap(),
+    );
+    let project_id = project["project_id"].as_str().unwrap();
+    let scene = |order| {
+        json!({
+            "project_id": project_id, "book_number": 1, "chapter_number": 1,
+            "scene_order": order, "content_rating": "general", "authorship": "assistant",
+            "summary": "The ferry returned.",
+            "full_text": "Once the ferry came back across the lake, they all stood up at once to get a clearer view of who was on board.",
+        })
+    };
+    structured_json(
+        router
+            .call_tool("save_scene_draft", scene(1).as_object())
+            .await
+            .unwrap(),
+    );
+    let mut input = json!({"project_id":project_id, "book_number":1, "page_size":1});
+    router.tool_profile = Some("release".into());
+    let review = structured_json(
+        router
+            .call_tool("prepare_book_review", input.as_object())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(review["schema_version"], "spindle.book_review.v1");
+    assert_eq!(review["project_id"], project_id);
+    assert_eq!(review["book_number"], 1);
+    assert_eq!(review["coverage"]["readable_scenes"], 1);
+    assert_eq!(review["coverage"]["model_read_chapters"], 0);
+    assert_eq!(review["entries"].as_array().unwrap().len(), 1);
+    assert!(review["next_continuation"].is_object());
+    input["branch_id"] = review["branch_id"].clone();
+    input["continuation"] = review["next_continuation"].clone();
+    router.tool_profile = Some("full".into());
+    let page = structured_json(
+        router
+            .call_tool("prepare_book_review", input.as_object())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(page["source_snapshot_hash"], review["source_snapshot_hash"]);
+    assert_ne!(page["entries"], review["entries"]);
+    structured_json(
+        router
+            .call_tool("save_scene_draft", scene(2).as_object())
+            .await
+            .unwrap(),
+    );
+    let stale = router
+        .call_tool("prepare_book_review", input.as_object())
+        .await
+        .unwrap();
+    assert_eq!(stale.is_error, Some(true));
+    assert!(
+        serde_json::to_string(&stale)
+            .unwrap()
+            .contains("continuation is stale")
+    );
+}
+
+#[tokio::test]
+async fn book_review_editor_guidance_matches_discovery_and_can_be_loaded() {
+    use serde_json::json;
+    let mut router = router().await;
+    for profile in ["release", "full", "style"] {
+        router.tool_profile = Some(profile.into());
+        let skill = structured_json(
+            router
+                .call_tool("get_skill", json!({"name": "editor"}).as_object())
+                .await
+                .unwrap(),
+        );
+        assert!(
+            skill["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("editor/book-review")
+        );
+        let reference = structured_json(
+            router
+                .call_tool(
+                    "get_reference",
+                    json!({"name": "editor/book-review"}).as_object(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(reference["covered"], profile != "style", "{profile}");
+        assert_eq!(router.has_tool("prepare_book_review"), profile != "style");
+        if profile != "style" {
+            let guidance = reference["markdown"].as_str().unwrap();
+            for field in [
+                "prepare_book_review",
+                "next_continuation",
+                "source_snapshot_hash",
+            ] {
+                assert!(guidance.contains(field), "{profile} lacks {field}");
+            }
+        }
+    }
+}

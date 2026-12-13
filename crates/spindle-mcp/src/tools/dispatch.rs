@@ -902,6 +902,10 @@ impl ToolRouter {
                 self.invoke(arguments, |input| self.service.preflight_book_export(input))
                     .await
             }
+            "prepare_book_review" => {
+                self.invoke(arguments, |input| self.service.prepare_book_review(input))
+                    .await
+            }
             "compile_manuscript" => {
                 self.invoke(arguments, |input| self.service.compile_manuscript(input))
                     .await

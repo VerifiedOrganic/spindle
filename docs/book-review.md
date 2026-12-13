@@ -1,0 +1,120 @@
+[Spindle](../README.md) › [Docs](README.md) › Whole-book review
+
+# Review a complete draft
+
+Start with the question the book asks of its reader. In a mystery, when did a
+detail turn into a clue? In a family story, when did one person finally stop
+speaking for another? Decide who will read and what material they can see.
+Then collect a first impression before showing anyone the author's plan.
+
+The editor can use `prepare_book_review` on the [release or full
+profile](tool-profiles.md). It returns a read-only map of one book. It
+doesn't call a model, change a draft, approve a revision or block an export.
+
+## Ask the editor
+
+> Review book 1 on my active branch. Give a fresh reader only the manuscript,
+> one chapter at a time. Keep a record of any gaps. Collect their reactions
+> before showing them my plans. Afterwards, show me one passage to protect
+> and at most three changes worth trying. Wait for my choice before editing.
+
+If there is no separate reader, ask for an informed editorial read. Say which
+passages you read and which you only sampled. A structural scan on its own
+adds zero readings.
+
+## Get the map
+
+Load `get_skill(name="editor")` and `get_reference(name="editor/book-review")`.
+Use `set_active_project` to select the project. For the first page call
+`prepare_book_review` with the real project ID and a one-based book number.
+
+```json
+{"project_id": "project:example", "book_number": 1, "page_size": 12}
+```
+
+Omit `branch_id` for the active branch, or specify the branch you want.
+Use the **returned branch** for every later request. Keep the
+`source_snapshot_hash` and send the exact `next_continuation` back as
+`continuation`. The values below illustrate the shape.
+
+```json
+{
+  "project_id": "project:example",
+  "book_number": 1,
+  "branch_id": "bible_branch:example",
+  "continuation": {"source_snapshot_hash": "copy-the-returned-hash", "offset": 12}
+}
+```
+
+Keep going until `next_continuation` is absent. The page size can be 1–24
+entries and defaults to 12. A byte budget can shorten a page. Entries may
+split a chapter across pages. The `coverage` totals describe the whole
+snapshot and repeat on each page. Do not sum them. If a continuation is
+stale, start again without a continuation and discard the old page set.
+
+The `spindle.book_review.v1` response includes `limitations` and `entries`.
+The `kind` field tells you how to use each entry.
+
+| Entry | What to check |
+| --- | --- |
+| `chapter` | Check prose availability, saved summary and reading state separately. Summaries can be missing, stale or unverified. A saved summary cannot stand in for prose. |
+| `scene` | Check chapter and scene order, `planned`, `scene_id`, `content_rating` and `text_sha256`. Look for a missing slot, an empty scene or a nonempty stub marked unreadable. |
+| `pacing_point` | Compare the mean intensity of annotated readable scenes with the passages themselves. Sparse annotation and an intentional pause can explain a dip. |
+| `promise` | Check the planting, planned payoff and status history. Find the passage that actually delivers or deliberately defers it. Keep an unresolved ending open when that serves the book. |
+| `finding` | Inspect the `advisory_kind`, description and evidence. When `evidence_total` exceeds the returned locations, seek the other occurrences before generalizing. |
+
+`coverage.status` can be `empty`, `no_readable_prose` or `structural_scan`.
+Inspect the chapter and scene entries even when the scan finds some readable
+prose. `model_read` describes saved simulated reading evidence for this
+revision. `unknown` means coverage could not be established, `unreviewed`
+means there is no recorded read and `unavailable` means there is no readable
+scene for the chapter. None of these is a human judgment or approval.
+
+## Read without spoilers
+
+Keep the map with the coordinator. Fetch each readable scene through
+`bible://{scene_id}`, for example `bible://scene:example`. Order the scenes by
+chapter number and scene order. Compare the SHA-256 of the exact UTF-8
+`full_text` with `text_sha256`. Preserve line breaks. Evidence offsets, when
+present, count UTF-8 bytes from the start of that scene, with the end excluded.
+If the text has changed, rescan. A short excerpt is a locator.
+
+Give a fresh reader the intended audience and only the permitted prose
+through the current chapter. Keep the scan, character notes, later events,
+summaries and outline out of that conversation. Record any skipped or
+inaccessible text. Do not fill gaps from plans.
+
+At each chapter break, before revealing the next chapter, ask the reader these questions.
+
+- Would you continue, pause or stop here? Where did your attention first
+  change? A quote or a chapter and scene gives us a place to look.
+- What are you eager to find out? What could you no longer follow?
+- Whose choice changed your expectations, if anyone's?
+
+Allow uncertainty and no change in attention. After the ending ask which
+earlier moment now means something different and which promise, if any,
+still feels unpaid. Keep first impressions intact when you compare them
+with the plan.
+
+## Choose an edit
+
+Follow one character's important decision from its first setup, through
+a costly choice, to the last scene. Compare what the character wanted,
+what they withheld in dialogue and how another person responded. Read two
+speakers aloud. Listen for whether cadence or word choice distinguishes them
+without a dialogue tag. Compare the opening with the last image.
+
+For each priority give the passage, effect on the reader, strongest alternative
+interpretation, what to protect, one small experiment and a question for a
+reread. An example from an imagined ferry story might read like this.
+
+> **Chapter 4, scene 2.** At “She checked the timetable again,” I was still
+> waiting to learn what the missed ferry cost her. The repetition may be her
+> way of avoiding a call. Keep the timetable motif. Try moving her brother's
+> unanswered message ahead of the second check. On rereading, can the reader
+> tell what she fears without losing the silence between them?
+
+An editor can recommend keeping a passage intact. Let the author select the
+experiment and authorize any changes. Recheck the source before editing.
+After a change, rescan the book and reread the passage, its setup and its
+consequences. Keep superseded reactions with the version they describe.

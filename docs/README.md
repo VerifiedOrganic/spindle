@@ -35,6 +35,7 @@ find out how the story bible, canon, and authoring runs work.
 | Track, verify, and unstick a batch from the command line, or use the console | [Harness and console](spindle-harness-usage.md) |
 | Keep a research library with sources and claims | [Research library](research-subsystem.md) |
 | Learn a house style from my own Markdown prose | [Style profiles](local-markdown-style-profiles.md) |
+| Review a complete draft and choose what to revise | [Whole-book review](book-review.md) |
 | Pick a tool profile or see what each costs | [Tool profiles](tool-profiles.md) |
 | Find a tool that was renamed or removed | [Tool migration](tool-migration-r.md) |
 | Change Spindle itself | [Contributing](../CONTRIBUTING.md) |
