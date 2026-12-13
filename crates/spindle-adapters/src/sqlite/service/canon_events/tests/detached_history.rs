@@ -316,12 +316,13 @@ async fn promise_rewind_respects_a_withdrawal_without_intervening_backfill() {
     assert_seed_round_trip(true, false).await;
 }
 
-async fn assert_seed_round_trip(revoke: bool, import_absent: bool) {
-    let (_tmp, svc) = fresh_service_local().await;
-    let (project, _, _) = project_with_scene(&svc, "Ferry schedule").await;
+async fn seed_fixture(
+    svc: &SqliteSpindleService,
+) -> (CreateProjectOutput, String, String, String, String) {
+    let (project, _, _) = project_with_scene(svc, "Ferry schedule").await;
     let pid = &project.project_id;
     let owner = &project.branch_id;
-    let before = rewind_promise_save_point(&svc, &project, "Before the missing trip").await;
+    let before = rewind_promise_save_point(svc, &project, "Before the missing trip").await;
     let promise = svc
         .create_narrative_promise(CreateNarrativePromiseInput {
             project_id: pid.clone(),
@@ -339,7 +340,7 @@ async fn assert_seed_round_trip(revoke: bool, import_absent: bool) {
         .await
         .unwrap()
         .narrative_promise_id;
-    let after = rewind_promise_save_point(&svc, &project, "With the mystery").await;
+    let after = rewind_promise_save_point(svc, &project, "With the mystery").await;
     let child = svc
         .create_branch(CreateBranchInput {
             project_id: pid.clone(),
@@ -351,6 +352,14 @@ async fn assert_seed_round_trip(revoke: bool, import_absent: bool) {
         .await
         .unwrap()
         .branch_id;
+    (project, promise, before, after, child)
+}
+
+async fn assert_seed_round_trip(revoke: bool, import_absent: bool) {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise, before, after, child) = seed_fixture(&svc).await;
+    let pid = &project.project_id;
+    let owner = &project.branch_id;
     svc.backfill_project_canon(pid).await.unwrap();
     let read = |branch_id, watermark| {
         svc.canon_state_at(
@@ -411,4 +420,178 @@ async fn assert_seed_round_trip(revoke: bool, import_absent: bool) {
             .unwrap();
         assert_eq!(prior.open_threads, planted.open_threads);
     }
+}
+
+#[tokio::test]
+async fn legacy_child_journal_survives_both_rewinds_with_missing_source_scene() {
+    legacy_child_rewind(false, false).await;
+}
+
+#[tokio::test]
+async fn legacy_child_journal_retains_mapped_identity_during_separate_reimports() {
+    legacy_child_rewind(true, false).await;
+}
+
+#[tokio::test]
+async fn legacy_child_journal_does_not_assume_a_branch_from_a_changed_decision() {
+    legacy_child_rewind(false, true).await;
+}
+
+async fn legacy_child_rewind(reimport: bool, change_payload: bool) {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise, before, after, child) = seed_fixture(&svc).await;
+    let pid = &project.project_id;
+    let owner = &project.branch_id;
+    let switch = |branch: &String| SwitchBranchInput {
+        project_id: pid.clone(),
+        branch_id: branch.clone(),
+    };
+    svc.switch_branch(switch(&child)).await.unwrap();
+    let empty_child = rewind_promise_save_point(&svc, &project, "Before the source scene").await;
+    let source = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: pid.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 2,
+            full_text: "Inez lifts a loose plank and finds a discarded midnight ferry ticket."
+                .into(),
+            summary: "The lost ticket.".into(),
+            content_rating: spindle_core::models::ContentRating::General,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .scene_id;
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: promise.clone(),
+        source_scene_id: Some(source.clone()),
+        status: "reinforced".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // The released 0.4.5 writer recorded the source scene without a branch
+    // or revision. Keep every other field exactly as recorded.
+    let id = promise.clone();
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE narrative_promise SET status_history = json_remove(status_history,
+            '$[0].source_branch_id', '$[0].source_scene_revision') WHERE id = ?1",
+                    [id]
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let history = svc
+        .repository()
+        .get_narrative_promise(&promise)
+        .await
+        .unwrap()
+        .status_history;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].source_scene_id.as_deref(), Some(source.as_str()));
+    assert!(history[0].source_branch_id.is_none());
+    let with_source = rewind_promise_save_point(&svc, &project, "With the source scene").await;
+    svc.backfill_project_canon(pid).await.unwrap();
+    let read = |branch| {
+        svc.canon_state_at(
+            pid,
+            branch,
+            CanonCursorV1::unbounded(),
+            CanonTier::Ratified,
+            None,
+        )
+    };
+    let initial = read(&child).await.unwrap();
+    assert_eq!(
+        initial.open_threads[&promise].status,
+        PromiseThreadStatus::Reinforced
+    );
+    restore_promise_save_point(&svc, &project, &empty_child).await;
+    assert!(svc.repository().get_scene(&source).await.is_err());
+    if change_payload {
+        // The same ID alone cannot attribute a changed legacy decision.
+        let id = promise.clone();
+        svc.repository()
+            .pool()
+            .write(move |conn| {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE narrative_promise SET status_history = json_set(
+                status_history, '$[0].note','Different evidence') WHERE id = ?1",
+                        [id]
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    for branch in [&child, owner] {
+        let scoped = svc
+            .repository()
+            .list_narrative_promise_history_by_branch(pid, branch)
+            .await
+            .unwrap();
+        let decision = scoped
+            .iter()
+            .find(|item| item.promise.id == promise)
+            .unwrap();
+        assert_eq!(decision.unknown_legacy_scope_from.is_some(), change_payload);
+        assert_eq!(
+            decision.promise.status_history.len(),
+            usize::from(!change_payload && branch == &child)
+        );
+    }
+    if change_payload {
+        return;
+    }
+    if reimport {
+        svc.backfill_project_canon(pid).await.unwrap();
+    }
+    svc.switch_branch(switch(owner)).await.unwrap();
+    restore_promise_save_point(&svc, &project, &before).await;
+    assert!(
+        !read(&child)
+            .await
+            .unwrap()
+            .open_threads
+            .contains_key(&promise)
+    );
+    if reimport {
+        svc.backfill_project_canon(pid).await.unwrap();
+    }
+
+    svc.switch_branch(switch(&child)).await.unwrap();
+    restore_promise_save_point(&svc, &project, &with_source).await;
+    svc.switch_branch(switch(owner)).await.unwrap();
+    restore_promise_save_point(&svc, &project, &after).await;
+    svc.backfill_project_canon(pid).await.unwrap();
+    let restored = svc
+        .repository()
+        .get_narrative_promise(&promise)
+        .await
+        .unwrap()
+        .status_history;
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&history).unwrap()
+    );
+    assert_eq!(
+        read(owner).await.unwrap().open_threads[&promise].status,
+        PromiseThreadStatus::Planted
+    );
+    assert_eq!(
+        read(&child).await.unwrap().open_threads,
+        initial.open_threads
+    );
 }

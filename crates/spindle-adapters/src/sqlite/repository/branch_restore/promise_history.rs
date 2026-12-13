@@ -15,6 +15,7 @@ fn split_promise_history(
     conn: &Connection,
     project_id: &str,
     branch_id: &str,
+    promise_id: &str,
     cell: &Value,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let entries: Vec<Value> = match cell {
@@ -24,22 +25,14 @@ fn split_promise_history(
     let mut owned = Vec::new();
     let mut independent = Vec::new();
     for entry in entries {
-        let belongs_to_branch = if let Some(source_branch) = entry["source_branch_id"].as_str() {
-            source_branch == branch_id
-        } else if let Some(source_scene) = entry["source_scene_id"].as_str() {
-            let source_branch: Option<String> = conn
-                .query_row(
-                    "SELECT branch_id FROM scene WHERE project_id = ?1 AND id = ?2",
-                    [project_id, source_scene],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            source_branch
-                .as_deref()
-                .is_none_or(|source| source == branch_id)
-        } else {
-            true
-        };
+        let author = super::super::narrative::journal_author(
+            conn,
+            project_id,
+            branch_id,
+            promise_id,
+            &serde_json::from_value(entry.clone())?,
+        )?;
+        let belongs_to_branch = author.as_deref().is_none_or(|source| source == branch_id);
         if belongs_to_branch {
             owned.push(entry);
         } else {
@@ -56,7 +49,7 @@ fn detach_descendant_history(tx: &Transaction<'_>, row: &SnapshotRow) -> Result<
     let Some(history) = row.get("status_history") else {
         return Ok(());
     };
-    let (_, independent) = split_promise_history(tx, project, owner, history)?;
+    let (_, independent) = split_promise_history(tx, project, owner, promise, history)?;
     if !independent.is_empty() {
         let history = serde_json::to_string(&independent)?;
         let count = tx.execute(
@@ -154,7 +147,13 @@ pub(super) fn restore_retained(
     if saved_row.get("status_history") == Some(live_cell) {
         return Ok(());
     }
-    let (_, independent) = split_promise_history(conn, project_id, branch_id, live_cell)?;
+    let (_, independent) = split_promise_history(
+        conn,
+        project_id,
+        branch_id,
+        promise_scope(live_row)?.2,
+        live_cell,
+    )?;
     merge_independent_history(conn, project_id, branch_id, independent, saved_row)
 }
 
@@ -165,11 +164,12 @@ fn merge_independent_history(
     live_independent: Vec<Value>,
     saved_row: &mut SnapshotRow,
 ) -> Result<()> {
+    let promise_id = promise_scope(saved_row)?.2.to_owned();
     let Some(saved_cell) = saved_row.get_mut("status_history") else {
         return Ok(());
     };
     let (saved_owned, saved_independent) =
-        split_promise_history(conn, project_id, branch_id, saved_cell)?;
+        split_promise_history(conn, project_id, branch_id, &promise_id, saved_cell)?;
     if saved_independent == live_independent {
         return Ok(());
     }

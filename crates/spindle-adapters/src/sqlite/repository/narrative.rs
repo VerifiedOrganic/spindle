@@ -71,14 +71,77 @@ pub(super) fn promise_event_branch(
     promise: &NarrativePromise,
     event: &PromiseStatusEvent,
 ) -> rusqlite::Result<Option<String>> {
-    match (&event.source_branch_id, &event.source_scene_id) {
-        (Some(branch), _) => Ok(Some(branch.clone())),
-        (None, Some(scene)) => conn
-            .prepare_cached("SELECT branch_id FROM scene WHERE id = ?1 AND project_id = ?2")?
-            .query_row([scene, &promise.project_id], |row| row.get(0))
-            .optional_inner(),
-        (None, None) => Ok(Some(promise.branch_id.clone())),
+    journal_author(
+        conn,
+        &promise.project_id,
+        &promise.branch_id,
+        &promise.id,
+        event,
+    )
+}
+
+/// Use the same ownership evidence for visibility, backfill and rewind.
+/// A 0.4.5 decision can outlive its source scene during independent rewinds.
+pub(super) fn journal_author(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    owner: &str,
+    promise_id: &str,
+    event: &PromiseStatusEvent,
+) -> rusqlite::Result<Option<String>> {
+    if let Some(branch) = &event.source_branch_id {
+        return Ok(Some(branch.clone()));
     }
+    let Some(scene) = &event.source_scene_id else {
+        return Ok(Some(owner.to_owned()));
+    };
+    if let Some(branch) = conn
+        .prepare_cached("SELECT branch_id FROM scene WHERE id = ?1 AND project_id = ?2")?
+        .query_row([scene, project_id], |row| row.get(0))
+        .optional_inner()?
+    {
+        return Ok(Some(branch));
+    }
+
+    // A source map can establish who wrote this exact event. It cannot
+    // establish that a payoff's prose exists, or authorize a changed entry.
+    let key = format!("{promise_id}:journal-event:{}", event.id);
+    let mut stmt = conn.prepare_cached(
+        "SELECT mapping.branch_id, mapping.raw_snapshot
+         FROM canon_source_map AS mapping
+         WHERE mapping.project_id = ?1 AND mapping.source_table = 'narrative_promise'
+           AND mapping.legacy_primary_key = ?2 AND mapping.status = 'mapped'
+           AND EXISTS (
+               SELECT 1 FROM json_each(mapping.event_ids) AS linked
+               JOIN canon_event AS proof ON proof.id = linked.value
+               WHERE proof.project_id = mapping.project_id AND proof.branch_id = mapping.branch_id
+                 AND proof.decision_id = mapping.decision_id AND proof.subject_id = ?3
+                 AND proof.predicate = 'promise'
+           )",
+    )?;
+    let mut rows = stmt.query([project_id, &key, promise_id])?;
+    let Ok(expected) = serde_json::to_value(event) else {
+        return Ok(None);
+    };
+    let mut author = None;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(1)?;
+        let Ok((_, mapped)) = serde_json::from_str::<(u32, PromiseStatusEvent)>(&raw) else {
+            continue;
+        };
+        let Ok(original) = serde_json::to_value(&mapped) else {
+            continue;
+        };
+        if expected != original {
+            continue;
+        }
+        let branch: String = row.get(0)?;
+        if author.as_ref().is_some_and(|prior| prior != &branch) {
+            return Ok(None);
+        }
+        author = Some(branch);
+    }
+    Ok(author)
 }
 
 pub(super) fn promise_event_origin(id: &str) -> &str {
