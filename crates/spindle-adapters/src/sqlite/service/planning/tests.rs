@@ -14115,6 +14115,8 @@ async fn promise_scope_planning_unknown_history_cannot_impose_a_deadline() {
     });
     let mut after_horizon = orphan.clone();
     after_horizon["at"]["chapter_number"] = json!(6);
+    let mut after_deadline = orphan.clone();
+    after_deadline["at"]["chapter_number"] = json!(4);
     let mut undated = orphan.clone();
     undated["at"] = json!(null);
     let mut undated_known_source = undated.clone();
@@ -14124,6 +14126,7 @@ async fn promise_scope_planning_unknown_history_cannot_impose_a_deadline() {
         json!([prior, orphan]),
         json!([after_horizon]),
         json!([undated_known_source]),
+        json!([after_deadline]),
         json!([orphan]),
         json!([undated]),
     ] {
@@ -14158,14 +14161,85 @@ async fn promise_scope_planning_unknown_history_cannot_impose_a_deadline() {
     // A known earlier decision, a future orphan and an undated local
     // decision cannot cancel a dated obligation. An unresolvable branch
     // cannot impose one. Still check the proposal's own chronology.
+    // Source loss after the deadline preserves the two payoff advisories.
     assert_eq!(
         observed,
         [
             vec![true; 5],
             vec![true; 5],
             vec![true; 5],
+            vec![true, false, true, false, true],
             vec![false, false, false, false, true],
             vec![false, false, false, false, true],
         ]
+    );
+}
+
+#[tokio::test]
+async fn promise_scope_planning_later_orphan_keeps_earlier_deadline_advisories() {
+    use serde_json::json;
+
+    let cases = [
+        (6, Some(2), true),
+        (2, Some(2), false),
+        (3, Some(1), false),
+        (3, Some(2), false),
+        (3, Some(3), true),
+        (3, None, true),
+        (4, Some(2), true),
+    ];
+    let mut unexpected = Vec::new();
+    for (chapter, scene, expected) in cases {
+        let (_tmp, svc, _session, _root, mut proposal, id) = planning_intent_review_fixture().await;
+        proposal
+            .schedule
+            .promise_events
+            .push(planning_intent_review_event(
+                &id,
+                PlannedPromiseAction::Payoff,
+                5,
+                2,
+                None,
+            ));
+        // Legacy journal rows predate explicit authoring-branch IDs.
+        let history = json!([{
+            "id": "promise_event:missing",
+            "previous_status": "planted",
+            "status": "paid_off",
+            "at": {"book_number": 1, "chapter_number": chapter, "scene_order": scene},
+            "source_scene_id": "scene:missing",
+            "recorded_at": "2025-12-31T00:00:00Z"
+        }]);
+        let key = id.clone();
+        svc.repository
+            .pool()
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE narrative_promise SET status = 'paid_off', status_history = ?1 WHERE id = ?2",
+                    rusqlite::params![history.to_string(), key],
+                )
+            })
+            .await
+            .unwrap();
+
+        let staged = svc.stage_planning(proposal).await.unwrap();
+        for code in [
+            "scheduled_promise_payoff_date_conflict",
+            "missing_scheduled_promise_payoff",
+        ] {
+            let finding = staged
+                .findings
+                .iter()
+                .find(|f| f.code == code && f.related_refs.contains(&id));
+            if finding.map(|f| &f.severity)
+                != expected.then_some(&PlanningFindingSeverity::Advisory)
+            {
+                unexpected.push((chapter, scene, expected, code, finding.cloned()));
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected advisories for payoff due at 3.2 and proposed at 5.2: {unexpected:?}"
     );
 }

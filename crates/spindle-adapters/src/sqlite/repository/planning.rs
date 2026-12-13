@@ -1184,6 +1184,7 @@ struct ValidatorPromiseDef {
     planted_at: PlanningStoryPlacement,
     planned_payoff: Option<PlanningStoryPlacement>,
     requires_schedule: bool,
+    requires_payoff_schedule: bool,
     effective: bool,
 }
 
@@ -1271,7 +1272,7 @@ fn validate_due_promise_payoffs(
     for (key, def) in &ctx.promises {
         if let Some(deadline) = &def.planned_payoff
             && def.effective
-            && def.requires_schedule
+            && def.requires_payoff_schedule
             && deadline.has_positive_coordinates()
             && within_planning_horizon(deadline, horizon)
             && !accounted_for.contains(key)
@@ -1356,6 +1357,7 @@ impl ValidatorContext {
                         planted_at: np.planted_at.clone(),
                         planned_payoff: np.planned_payoff.clone(),
                         requires_schedule: true,
+                        requires_payoff_schedule: np.planned_payoff.is_some(),
                         effective: true,
                     });
             }
@@ -1565,7 +1567,7 @@ impl ValidatorContext {
             }
         }
         use crate::format::{SCENE_RADIX, story_index};
-        let cursor = story_index(
+        let horizon_end = story_index(
             horizon.book_number,
             horizon.chapter_end,
             (SCENE_RADIX - 1) as i32,
@@ -1581,17 +1583,33 @@ impl ValidatorContext {
             &scope.project_id,
             &scope.branch_id,
             |scoped, effective| {
-                // An undated decision cannot cancel an existing deadline.
-                // Conversely, a missing branch source cannot by itself put
-                // a deadline on this branch. Keep the record for proposal
-                // chronology and reference checks in either case.
-                let requires_schedule = scoped.promise.archived_at.is_none()
-                    && match scoped.status_at(cursor) {
-                        Some(status) => !records::promise_status_is_closed(status),
-                        None => scoped
-                            .unknown_legacy_scope_from
-                            .is_none_or(|from| from > cursor),
-                    };
+                let status_at_horizon = scoped.status_at(horizon_end);
+                let requires_schedule_at = |uncertainty_through| {
+                    scoped.promise.archived_at.is_none()
+                        && match status_at_horizon {
+                            Some(status) => !records::promise_status_is_closed(status),
+                            None => scoped
+                                .unknown_legacy_scope_from
+                                .is_none_or(|from| from > uncertainty_through),
+                        }
+                };
+                let requires_schedule = requires_schedule_at(horizon_end);
+                // A missing source after the payoff date cannot hide that earlier
+                // deadline. Known decisions still apply through the horizon, and
+                // an undated decision with known scope leaves the fallback intact.
+                let requires_payoff_schedule =
+                    scoped
+                        .promise
+                        .planned_payoff
+                        .as_ref()
+                        .is_some_and(|payoff| {
+                            let deadline = story_index(
+                                payoff.book_number,
+                                payoff.chapter_number,
+                                payoff.scene_order.unwrap_or((SCENE_RADIX - 1) as i32),
+                            );
+                            requires_schedule_at(deadline.min(horizon_end))
+                        });
                 let promise = scoped.promise;
                 self.promises.insert(
                     self.normalize_str(&promise.id),
@@ -1599,6 +1617,7 @@ impl ValidatorContext {
                         planted_at: placement(promise.planted_at),
                         planned_payoff: promise.planned_payoff.map(placement),
                         requires_schedule,
+                        requires_payoff_schedule,
                         effective,
                     },
                 );
@@ -3379,7 +3398,7 @@ fn validate_stage_input_in_conn_excluding(
                 PlannedPromiseAction::Plant => {}
                 PlannedPromiseAction::Payoff => {
                     if let Some(def) = ctx.promises.get(&key)
-                        && def.requires_schedule
+                        && def.requires_payoff_schedule
                         && let Some(deadline) = &def.planned_payoff
                         && deadline.has_positive_coordinates()
                         && !ev.placement.cmp_story_order(deadline).is_eq()
