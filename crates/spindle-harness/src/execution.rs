@@ -266,6 +266,7 @@ const HOST_JSON_OPENING: &str = "Write exactly one scene for Spindle and return 
 const PULL_JSON_OPENING: &str = "You are drafting fiction for a book project through Spindle. This is not real-life advice, targeting, or activity planning.";
 const PULL_JSON_GUARD_INSTRUCTION: &str =
     "Use only the guarded prepare_scene request in the scene manifest.";
+const APPROVED_CONTEXT_UNAVAILABLE: &str = "approved scene context is unavailable";
 const HOST_PROSE_OPENING: &str =
     "You are a skilled fiction novelist drafting the next scene of an ongoing serial/book.";
 
@@ -1090,7 +1091,9 @@ fn reusable_revision(
     let matches_previous_prompt = artifact.package.is_some()
         && artifact.revision_identity.as_ref() == Some(before_manuscript)
         && compute_prompt_packet_hash(&artifact.prompt) == before_manuscript.prompt_digest;
-    if artifact.revision_identity.as_ref() != Some(expected) && !matches_previous_prompt {
+    if artifact.approval_refused
+        || (artifact.revision_identity.as_ref() != Some(expected) && !matches_previous_prompt)
+    {
         ResumeAt::Regenerate
     } else if artifact.save_draft_output.is_some() {
         ResumeAt::Reconcile
@@ -2054,7 +2057,14 @@ async fn load_or_create_scene_artifact(
             && matches_owner
             && artifact.replacement_for_revision == scene.replacement_for_revision
         {
-            return Ok(artifact);
+            if !artifact.approval_refused {
+                return Ok(artifact);
+            }
+            validate_unfinished_draft_route(
+                &artifact,
+                draft_route,
+                effective_draft_mode(state, draft_route),
+            )?;
         }
         *artifact_path = ArtifactStore::scene_path_for_plan_revision(
             chapter.chapter_number,
@@ -2284,6 +2294,12 @@ fn validate_unfinished_draft_route(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedContextRefusal {
+    error: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ensure_scene_package_ready(
     state_path: &Path,
@@ -2416,6 +2432,19 @@ async fn ensure_scene_package_ready(
 
         if !artifact.truncated {
             let output = artifact.combined_output();
+            if draft_route.caller_should_send_brief
+                && parse_model_json::<ApprovedContextRefusal>(&output)
+                    .is_ok_and(|refusal| refusal.error == APPROVED_CONTEXT_UNAVAILABLE)
+            {
+                artifact.approval_refused = true;
+                artifact.last_parse_error = Some(APPROVED_CONTEXT_UNAVAILABLE.into());
+                artifact_store.save_json(artifact_path, artifact)?;
+                anyhow::bail!(
+                    "{APPROVED_CONTEXT_UNAVAILABLE} for chapter {} scene {}. Please retry for fresh context.",
+                    artifact.chapter_number,
+                    artifact.scene_order
+                );
+            }
             match parse_model_json::<GeneratedScenePackage>(&output)
                 .and_then(|package| validate_scene_package(&package, scene))
             {
@@ -4501,13 +4530,13 @@ fn build_scene_mcp_pull_prompt(
             "Required context pulls before drafting:\n",
             "- Call set_active_project with the manifest's project_id and branch_id if your MCP session is scoped elsewhere.\n",
             "- Verify that the prepare_scene input schema advertises approved_context, then call prepare_scene with prepare_scene_request exactly as provided in the scene manifest, including the approved_context object.\n",
-            "- Stop and report that the approved context is unavailable if the request is absent, the guard is unsupported, the call is refused, or the result disagrees with the manifest or its guard. Return {{\"error\": \"approved scene context is unavailable\"}}. Do not retry without the guard or use another scene or manuscript retrieval tool.\n",
+            "- Stop and report that the approved context is unavailable if the request is absent, the guard is unsupported, the call is refused, or the result disagrees with the manifest or its guard. Return {{\"error\": \"{approval_unavailable}\"}}. Do not retry without the guard or use another scene or manuscript retrieval tool.\n",
             "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. The chapter closes at the highest chapter_scene_orders value.\n",
             "- Use the prepared emotional_state, emotional_profile, goals, voice_profile, and relationships for the scene cast. Preserve the manifest's POV even if that character's details are unavailable. Check the preparation matches the manifest and only use it if its content_rating is at or below the manifest's rating.\n",
             "- Read the reader_contract and style_directive. {craft_guidance}\n",
             "- Use compact_shelf_digest, voice_samples, and scene_negatives from those packets. Full catalog: bible://references/anti-slop.\n",
             "- Soft shelves are advisory on save. Hard shelves fail-closed only when verify/revise is on. Rewrite-from-beats at most 1-2 times; do not paraphrase-humanize.\n",
-            "- Read bible://skills/scene-writer if your local skill profile has not already loaded it.\n",
+            "- Read bible://skills/scene-writer for craft and output guidance if your local skill profile has not already loaded it. Its standalone context workflow steps are superseded by the guarded request above.\n",
             "- If research_required is true or research_tags are present, call research_pack_for_scene for this exact scene and use only supported research claims.\n\n",
             "Output schema:\n",
             "{{\n",
@@ -4534,6 +4563,7 @@ fn build_scene_mcp_pull_prompt(
         ),
         opening = PULL_JSON_OPENING,
         guard_instruction = PULL_JSON_GUARD_INSTRUCTION,
+        approval_unavailable = APPROVED_CONTEXT_UNAVAILABLE,
         craft_guidance = SCENE_CRAFT_GUIDANCE,
         directives = directives,
         threads_section = threads_section,

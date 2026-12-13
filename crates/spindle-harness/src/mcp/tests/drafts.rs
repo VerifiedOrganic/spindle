@@ -35,6 +35,8 @@ pub(crate) struct DraftFixture {
     pub prepared_context: Option<Value>,
     pub advertise_guarded_prepare: bool,
     pub echo_prepare_request: bool,
+    pub current_guard_token: Option<&'static str>,
+    pub routed_reply: Option<&'static str>,
     pub finding: &'static str,
     pub persisted_plan: Option<&'static str>,
     pub configured_model: &'static str,
@@ -66,6 +68,8 @@ impl DraftFixture {
             prepared_context: None,
             advertise_guarded_prepare: true,
             echo_prepare_request: false,
+            current_guard_token: None,
+            routed_reply: None,
             finding: "Use a concrete ending.",
             persisted_plan: None,
             configured_model: "fixture-v1",
@@ -92,6 +96,16 @@ impl DraftFixture {
             .iter()
             .map(|(args, _)| args.clone())
             .collect()
+    }
+
+    fn guard_refuses(&self, prompt: &str) -> bool {
+        self.current_guard_token.is_some_and(|current_token| {
+            let manifest = prompt.split_once("Scene manifest:\n").unwrap().1;
+            let manifest: Value =
+                serde_json::from_str(manifest.split_once("\n\n").unwrap().0).unwrap();
+            manifest["prepare_scene_request"]["approved_context"]["expected_context_revision_token"]
+                != current_token
+        })
     }
 
     pub async fn connect(&self) -> McpHarnessClient {
@@ -292,14 +306,23 @@ impl ServerHandler for DraftFixture {
                 ));
             }
             "test_agent" => {
+                let prompt = args["test_prompt"].as_str().unwrap_or_default();
                 let (output, truncated) = match args["prompt_template_id"].as_str().unwrap() {
                     PROSE => ("He folded the apron ", true),
                     EXTRACT => (r#"{"summary":"He closed up."}"#, false),
+                    _ if self.guard_refuses(prompt) => {
+                        (r#"{"error":"approved scene context is unavailable"}"#, false)
+                    }
+                    _ if self.routed_reply.is_some() => (self.routed_reply.unwrap(), false),
+                    _ if self.current_guard_token.is_some() => {
+                        (r#"{"full_text":"The new plan was carried through.","summary":"She stayed."}"#, false)
+                    }
                     _ => (r#"{"full_text":"He folded the apron "#, true),
                 };
                 json!({"agent_id":"fixture","route_name":"draft",
                     "adapter_kind":if self.pull {"grok"} else {"http"},"model_name":"fixture",
-                    "health_checked":false,"truncated":truncated,"output":output})
+                    "health_checked":false,"truncated":truncated,"output":output,
+                    "generation_id":self.current_guard_token.map(|_| "model_generation:guard-test")})
             }
             "continue_generation" if self.interrupt => {
                 return Err(ErrorData::internal_error(
