@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 impl Repository {
     // =========================================================================
@@ -41,30 +42,38 @@ impl Repository {
         subjects: &[Subject],
         placement: &StoryPlacement,
     ) -> Result<Vec<SubjectSnapshot>> {
-        self.assemble_subject_snapshots_with_knowledge(
+        self.assemble_subject_snapshots_with_voice_sources(
             project_id, branch_id, subjects, placement, None,
         )
         .await
+        .map(|(snapshots, _)| snapshots)
     }
 
-    pub(crate) async fn assemble_subject_snapshots_with_knowledge(
+    /// Project subject snapshots and capture their voice bindings from the same profile rows.
+    pub(crate) async fn assemble_subject_snapshots_with_voice_sources(
         &self,
         project_id: &str,
         branch_id: &str,
         subjects: &[Subject],
         placement: &StoryPlacement,
         knowledge: Option<&[KnowledgeFact]>,
-    ) -> Result<Vec<SubjectSnapshot>> {
+    ) -> Result<(Vec<SubjectSnapshot>, BTreeMap<String, DraftingCueSource>)> {
         let mut batch = self
             .load_snapshot_batch_context(project_id, branch_id, Some(placement))
             .await?;
         if let Some(knowledge) = knowledge {
             batch.knowledge_facts = knowledge.to_vec();
         }
-        subjects
+        let snapshots = subjects
             .iter()
             .map(|subject| assemble_subject_snapshot_from_batch(&batch, subject, placement))
-            .collect()
+            .collect::<Result<_>>()?;
+        let voice_sources = batch
+            .voice_profiles
+            .into_iter()
+            .filter_map(|profile| Some((profile.character_id, profile.drafting_source?)))
+            .collect();
+        Ok((snapshots, voice_sources))
     }
 
     /// Load every table the snapshot helpers depend on in one shot. The

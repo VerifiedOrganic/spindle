@@ -3,8 +3,9 @@ use spindle_core::models::{
     CharacterEmotionalProfileData, CharacterStatePatch, CharacterVoiceProfileData, ContentRating,
     ContextFormat, CreateCharacterInput, CreateLocationInput, CreatePacingConfigInput,
     CreatePacingCurveInput, CreateProjectOutput, CreateRelationshipInput, FlexRange,
-    GetSceneContextInput, IntensityPoint, PlanChapterInput, PlanChapterSceneInput,
-    PrepareSceneInput, PrepareSceneIntent, SaveSceneDraftInput, SetCharacterVoiceProfileInput,
+    GetChapterBriefingInput, GetSceneContextInput, IntensityPoint, PlanChapterInput,
+    PlanChapterSceneInput, PrepareSceneInput, PrepareSceneIntent, SaveSceneDraftInput,
+    SetCharacterVoiceProfileInput,
 };
 use std::collections::BTreeMap;
 
@@ -229,6 +230,21 @@ impl CraftFixture {
             budget_tokens: Some(24_000),
             token_budget: None,
             max_character_count: None,
+        }
+    }
+
+    fn briefing_input(&self) -> GetChapterBriefingInput {
+        GetChapterBriefingInput {
+            project_id: self.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: Some(8),
+            character_ids: vec![self.inez.clone()],
+            location_id: Some(self.location.clone()),
+            format: Some(ContextFormat::Markdown),
+            budget_tokens: Some(24_000),
+            recent_chapter_limit: None,
+            token_budget: None,
         }
     }
 
@@ -794,6 +810,235 @@ async fn scene_craft_writer_briefing_gates_voice_profiles_for_the_requested_scen
     input.scene_order = Some(9);
     let explicit = f.svc.get_chapter_briefing(input).await.unwrap();
     assert!(explicit.briefing_markdown.contains("PRIVATE TONE"));
+}
+
+#[tokio::test]
+async fn t46_briefing_profile_payload_and_source_share_a_snapshot() {
+    use crate::sqlite::service::context::AFTER_CONTINUITY_SNAPSHOTS;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    const OLD: &str = "Private example copied before the source was replaced.";
+    const NEW: &str = "The new shaft needs another lantern.";
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source.clone()),
+            ..voice("private", OLD)
+        },
+    )
+    .await;
+    let before = f
+        .svc
+        .get_chapter_briefing(f.briefing_input())
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&before).unwrap().contains(OLD));
+
+    let gate = Arc::new((Notify::new(), Notify::new()));
+    let read = AFTER_CONTINUITY_SNAPSHOTS
+        .scope(gate.clone(), f.svc.get_chapter_briefing(f.briefing_input()));
+    let writer = async {
+        gate.0.notified().await;
+        assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+        f.set_voice(
+            &f.inez,
+            CharacterVoiceProfileData {
+                established_in_scene_id: Some(source),
+                ..voice("fresh", NEW)
+            },
+        )
+        .await;
+        gate.1.notify_one();
+    };
+    let (in_flight, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(read, writer)
+    })
+    .await
+    .expect("the writer must finish while the briefing is paused");
+    let after = f
+        .svc
+        .get_chapter_briefing(f.briefing_input())
+        .await
+        .unwrap();
+    let after = serde_json::to_string(&after).unwrap();
+    assert!(after.contains(NEW));
+    assert!(!after.contains(OLD));
+    let in_flight = serde_json::to_string(&in_flight.unwrap()).unwrap();
+    assert!(
+        !in_flight.contains(OLD),
+        "the briefing cleared the private profile with the replacement profile's binding"
+    );
+    assert!(!in_flight.contains(NEW));
+}
+
+#[tokio::test]
+async fn t46_scene_context_subjects_keep_their_own_voice_source() {
+    use crate::sqlite::service::context::BEFORE_CONTEXT_SUBJECTS;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    const OLD: &str = "The wharf curves around the lantern.";
+    const NEW: &str = "The sharpest secrets belong below deck.";
+    let f = CraftFixture::new().await;
+    let explicit = f.save_scene(2, ContentRating::Explicit).await;
+    let general = f.save_scene(4, ContentRating::General).await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(general),
+            ..voice("plain", OLD)
+        },
+    )
+    .await;
+
+    let mut input = f.context_input(8);
+    input.sections = Some(vec!["subjects".into()]);
+    let before = f.svc.get_scene_context(input.clone()).await.unwrap();
+    assert!(serde_json::to_string(&before).unwrap().contains(OLD));
+
+    let gate = Arc::new((Notify::new(), Notify::new()));
+    let read = BEFORE_CONTEXT_SUBJECTS.scope(gate.clone(), f.svc.get_scene_context(input.clone()));
+    let writer = async {
+        gate.0.notified().await;
+        f.save_scene(8, ContentRating::Explicit).await;
+        f.set_voice(
+            &f.inez,
+            CharacterVoiceProfileData {
+                established_in_scene_id: Some(explicit),
+                ..voice("private", NEW)
+            },
+        )
+        .await;
+        gate.1.notify_one();
+    };
+    let (in_flight, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(read, writer)
+    })
+    .await
+    .expect("the writer must finish while scene context is paused");
+    let after = f.svc.get_scene_context(input).await.unwrap();
+    let after = serde_json::to_string(&after).unwrap();
+    assert!(!after.contains(OLD));
+    assert!(after.contains(NEW));
+    let in_flight = serde_json::to_string(&in_flight.unwrap()).unwrap();
+    assert!(
+        in_flight.contains(OLD),
+        "scene subjects lost a valid profile because the audience and profile came from different reads"
+    );
+    assert!(!in_flight.contains(NEW));
+}
+
+#[tokio::test]
+async fn t46_authoring_briefing_keeps_inherited_plan_with_the_selected_branch() {
+    use crate::sqlite::service::context::AFTER_BRIEFING_PLAN;
+    use spindle_core::models::{AuthoringDraftPlan, CreateBranchInput, SwitchBranchInput};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let f = CraftFixture::new().await;
+    f.svc
+        .set_chapter_outline(chapter_guidance_input(&f, "End at the gangplank."))
+        .await
+        .unwrap();
+    let (parent, parent_plan) = f
+        .svc
+        .get_authoring_chapter_briefing(f.briefing_input())
+        .await
+        .unwrap();
+    assert!(matches!(
+        parent_plan,
+        AuthoringDraftPlan::ChapterPlan { .. }
+    ));
+    assert!(
+        parent
+            .chapter_plan
+            .unwrap()
+            .scenes
+            .iter()
+            .any(|scene| scene.scene_order == 3)
+    );
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "Alternate ferry crossing".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    let switch = |branch_id| {
+        f.svc.switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id,
+        })
+    };
+    switch(child.branch_id.clone()).await.unwrap();
+    f.svc
+        .set_chapter_outline(chapter_guidance_input(&f, "End at the far bank."))
+        .await
+        .unwrap();
+    let (before, before_plan) = f
+        .svc
+        .get_authoring_chapter_briefing(f.briefing_input())
+        .await
+        .unwrap();
+    assert_eq!(before_plan, parent_plan);
+    assert_eq!(before.chapter_outline.unwrap().branch_id, child.branch_id);
+
+    let gate = Arc::new((Notify::new(), Notify::new()));
+    let read = AFTER_BRIEFING_PLAN.scope(
+        gate.clone(),
+        f.svc.get_authoring_chapter_briefing(f.briefing_input()),
+    );
+    let writer = async {
+        gate.0.notified().await;
+        switch(f.project.branch_id.clone()).await.unwrap();
+        f.plan(5).await;
+        gate.1.notify_one();
+    };
+    let (in_flight, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(read, writer)
+    })
+    .await
+    .expect("the branch switch and replan must finish while the briefing is paused");
+    let (after, after_plan) = f
+        .svc
+        .get_authoring_chapter_briefing(f.briefing_input())
+        .await
+        .unwrap();
+    assert_ne!(after_plan, before_plan);
+    assert!(
+        after
+            .chapter_plan
+            .unwrap()
+            .scenes
+            .iter()
+            .any(|scene| scene.scene_order == 5)
+    );
+    assert_eq!(
+        after.chapter_outline.unwrap().branch_id,
+        f.project.branch_id
+    );
+
+    let (in_flight, in_flight_plan) = in_flight.unwrap();
+    assert_eq!(in_flight_plan, before_plan);
+    assert!(
+        in_flight
+            .chapter_plan
+            .unwrap()
+            .scenes
+            .iter()
+            .any(|scene| scene.scene_order == 3)
+    );
+    assert_eq!(
+        in_flight.chapter_outline.unwrap().branch_id,
+        child.branch_id
+    );
 }
 
 async fn review_commit_marker(f: &CraftFixture, scene_id: String, marker: &str) {

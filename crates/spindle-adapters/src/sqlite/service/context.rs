@@ -6,6 +6,9 @@ mod craft;
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static AFTER_SCENE_CONTEXT: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+    pub(super) static AFTER_BRIEFING_PLAN: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+    pub(super) static AFTER_CONTINUITY_SNAPSHOTS: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
+    pub(super) static BEFORE_CONTEXT_SUBJECTS: std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>;
 }
 
 fn writer_state_envelope_from_payload(
@@ -34,6 +37,19 @@ fn writer_state_envelope_from_payload(
 }
 
 impl SqliteSpindleService {
+    /// Keep related context reads on one WAL view, or reuse the caller's transaction.
+    async fn read_context_snapshot<T>(
+        &self,
+        read: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let pool = self.repository.pool();
+        if pool.in_read_snapshot() || pool.in_application_transaction() {
+            read.await
+        } else {
+            pool.read_snapshot(read).await
+        }
+    }
+
     /// Aggregate the writer's current state on a project/branch: cursor scene,
     /// hard constraints, subject snapshots, recent scenes, due promises,
     /// active system overlays, outlines, and recent session activity. Pure
@@ -757,6 +773,17 @@ impl SqliteSpindleService {
         spindle_core::models::GetChapterBriefingOutput,
         spindle_core::models::AuthoringDraftPlan,
     )> {
+        self.read_context_snapshot(self.get_authoring_chapter_briefing_in_snapshot(input))
+            .await
+    }
+
+    async fn get_authoring_chapter_briefing_in_snapshot(
+        &self,
+        input: spindle_core::models::GetChapterBriefingInput,
+    ) -> Result<(
+        spindle_core::models::GetChapterBriefingOutput,
+        spindle_core::models::AuthoringDraftPlan,
+    )> {
         use crate::format::{
             CHAPTER_BRIEFING_SCENE_CONTEXT_SECTIONS, DEFAULT_CHAPTER_BRIEFING_BUDGET_TOKENS,
             DEFAULT_CHAPTER_BRIEFING_RECENT_LIMIT, MAX_CHAPTER_BRIEFING_RECENT_LIMIT,
@@ -781,6 +808,7 @@ impl SqliteSpindleService {
             .unwrap_or(DEFAULT_CHAPTER_BRIEFING_BUDGET_TOKENS);
 
         self.repository.get_project(&input.project_id).await?;
+        let active_branch = self.repository.get_active_branch(&input.project_id).await?;
 
         let recent_limit = input
             .recent_chapter_limit
@@ -788,7 +816,7 @@ impl SqliteSpindleService {
             .min(MAX_CHAPTER_BRIEFING_RECENT_LIMIT);
         let recent_chapter_summaries = recent_chapter_summaries_for_briefing(
             self.repository
-                .list_chapter_summaries_by_project(&input.project_id)
+                .list_chapter_summaries_by_project_and_branch(&input.project_id, &active_branch.id)
                 .await?,
             input.book_number,
             input.chapter_number,
@@ -809,7 +837,7 @@ impl SqliteSpindleService {
 
         let chapter_plan = self
             .repository
-            .list_chapter_plans_by_project(&input.project_id)
+            .list_chapter_plans_by_project_and_branch(&input.project_id, &active_branch.id)
             .await?
             .into_iter()
             .find(|plan| {
@@ -822,7 +850,11 @@ impl SqliteSpindleService {
             .unwrap_or(spindle_core::models::AuthoringDraftPlan::RunManifest);
         let chapter_plan = chapter_plan.map(ChapterPlanBriefing::from);
 
-        let active_branch = self.repository.get_active_branch(&input.project_id).await?;
+        #[cfg(test)]
+        if let Ok(gate) = AFTER_BRIEFING_PLAN.try_with(std::sync::Arc::clone) {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
 
         // Hydrate the plan-targeted narrative threads (themes, conflicts, plot
         // lines, theme-connected motifs) at the briefing top level, mirroring
@@ -903,38 +935,42 @@ impl SqliteSpindleService {
 
         let scene_context = if missing_fields.is_empty() {
             match self
-                .get_scene_context(GetSceneContextInput {
-                    project_id: input.project_id.clone(),
-                    book_number: input.book_number,
-                    chapter_number: input.chapter_number,
-                    chapter_id: None,
-                    scene_order: resolved_scene_order.expect("checked above"),
-                    character_ids: resolved_character_ids.clone(),
-                    max_character_count: None,
-                    location_id: resolved_location_id.clone().expect("checked above"),
-                    format: Some(ContextFormat::Json),
-                    budget_tokens: Some(
-                        input
-                            .budget_tokens
-                            .or(input.token_budget)
-                            .unwrap_or(DEFAULT_CHAPTER_BRIEFING_BUDGET_TOKENS),
-                    ),
-                    token_budget: Some(
-                        input
-                            .budget_tokens
-                            .or(input.token_budget)
-                            .unwrap_or(DEFAULT_CHAPTER_BRIEFING_BUDGET_TOKENS),
-                    ),
-                    sections: Some(
-                        CHAPTER_BRIEFING_SCENE_CONTEXT_SECTIONS
-                            .iter()
-                            .map(|section| section.to_string())
-                            .collect(),
-                    ),
-                })
+                .get_scene_context_for_branch(
+                    GetSceneContextInput {
+                        project_id: input.project_id.clone(),
+                        book_number: input.book_number,
+                        chapter_number: input.chapter_number,
+                        chapter_id: None,
+                        scene_order: resolved_scene_order.expect("checked above"),
+                        character_ids: resolved_character_ids.clone(),
+                        max_character_count: None,
+                        location_id: resolved_location_id.clone().expect("checked above"),
+                        format: Some(ContextFormat::Json),
+                        budget_tokens: Some(
+                            input
+                                .budget_tokens
+                                .or(input.token_budget)
+                                .unwrap_or(DEFAULT_CHAPTER_BRIEFING_BUDGET_TOKENS),
+                        ),
+                        token_budget: Some(
+                            input
+                                .budget_tokens
+                                .or(input.token_budget)
+                                .unwrap_or(DEFAULT_CHAPTER_BRIEFING_BUDGET_TOKENS),
+                        ),
+                        sections: Some(
+                            CHAPTER_BRIEFING_SCENE_CONTEXT_SECTIONS
+                                .iter()
+                                .map(|section| section.to_string())
+                                .collect(),
+                        ),
+                    },
+                    Some(&active_branch.id),
+                    None,
+                )
                 .await
             {
-                Ok(scene_context) => Some(scene_context),
+                Ok(scene_context) => Some(scene_context.output),
                 Err(error) if is_hard_constraint_budget_error(&error) => None,
                 Err(error) => return Err(error),
             }
@@ -987,15 +1023,21 @@ impl SqliteSpindleService {
             if subjects.is_empty() {
                 Vec::new()
             } else {
-                let mut snapshots = self
+                let (mut snapshots, voice_sources) = self
                     .repository
-                    .assemble_subject_snapshots(
+                    .assemble_subject_snapshots_with_voice_sources(
                         &input.project_id,
                         &active_branch.id,
                         &subjects,
                         &placement,
+                        None,
                     )
                     .await?;
+                #[cfg(test)]
+                if let Ok(gate) = AFTER_CONTINUITY_SNAPSHOTS.try_with(std::sync::Arc::clone) {
+                    gate.0.notify_one();
+                    gate.1.notified().await;
+                }
                 if snapshots
                     .iter()
                     .any(|snapshot| snapshot.subject().table() == SubjectTable::Character)
@@ -1038,28 +1080,18 @@ impl SqliteSpindleService {
                         .await?;
                     let entry_states = scope.entry_states(&states, &lineage);
                     for snapshot in &mut snapshots {
-                        let state = snapshot.subject().id().and_then(|id| entry_states.get(id));
-                        snapshot.replace_character_state(state.map(craft::snapshot_entry_state));
-                        let present = snapshot.subject().id().is_some_and(|id| {
+                        let id = snapshot.subject().id();
+                        let state = id.and_then(|id| entry_states.get(id));
+                        let voice_source = id.and_then(|id| voice_sources.get(id));
+                        let present = id.is_some_and(|id| {
                             resolved_character_ids
                                 .iter()
                                 .any(|character_id| character_id == id)
                         });
-                        let voice_source = if present {
-                            if let Some(id) = snapshot.subject().id() {
-                                self.repository
-                                    .find_character_voice_profile(id)
-                                    .await?
-                                    .and_then(|profile| profile.drafting_source)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
+                        snapshot.replace_character_state(state.map(craft::snapshot_entry_state));
                         snapshot.filter_voice_profile(|profile| {
                             if present {
-                                scope.snapshot_voice_profile(profile, voice_source.as_ref())
+                                scope.snapshot_voice_profile(profile, voice_source)
                             } else {
                                 None
                             }
@@ -1489,7 +1521,7 @@ impl SqliteSpindleService {
         input: spindle_core::models::GetSceneContextInput,
     ) -> Result<spindle_core::models::SceneContextOutput> {
         Ok(self
-            .get_scene_context_for_branch(input, None, None)
+            .read_context_snapshot(self.get_scene_context_for_branch(input, None, None))
             .await?
             .output)
     }
@@ -2263,7 +2295,7 @@ impl SqliteSpindleService {
             .map(canonical_fact_read_model)
             .collect::<Vec<_>>();
 
-        let subjects_snapshots = if want_subjects {
+        let (mut subjects_snapshots, voice_sources) = if want_subjects {
             let mut subject_keys = std::collections::BTreeSet::new();
             let mut subjects = Vec::new();
             let mut push_subject = |subject: Subject| -> anyhow::Result<()> {
@@ -2322,8 +2354,14 @@ impl SqliteSpindleService {
                 }
             }
 
+            #[cfg(test)]
+            if let Ok(gate) = BEFORE_CONTEXT_SUBJECTS.try_with(std::sync::Arc::clone) {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+
             self.repository
-                .assemble_subject_snapshots_with_knowledge(
+                .assemble_subject_snapshots_with_voice_sources(
                     &input.project_id,
                     &active_branch.id,
                     &subjects,
@@ -2332,36 +2370,22 @@ impl SqliteSpindleService {
                 )
                 .await?
         } else {
-            Vec::new()
+            (Vec::new(), Default::default())
         };
 
         // Secret gate: strip gated secrets from every subject snapshot's
         // canonical_facts (one of the carriers §2.2 requires covering).
-        let mut subjects_snapshots = subjects_snapshots;
         for snapshot in &mut subjects_snapshots {
-            let state = snapshot.subject().id().and_then(|id| entry_states.get(id));
+            let id = snapshot.subject().id();
+            let state = id.and_then(|id| entry_states.get(id));
+            let voice_source = id.and_then(|id| voice_sources.get(id));
+            let present = id.is_some_and(|id| ids.iter().any(|cid| cid == id));
             snapshot.replace_character_state(state.map(craft::snapshot_entry_state));
-            let present = snapshot
-                .subject()
-                .id()
-                .is_some_and(|id| ids.iter().any(|cid| cid == id));
             // Present speakers carry their guidance alongside their state. A subjects-only
             // request still receives bounded, cleared guidance for its requested speakers.
-            let voice_source = if present && !want_characters {
-                if let Some(id) = snapshot.subject().id() {
-                    self.repository
-                        .find_character_voice_profile(id)
-                        .await?
-                        .and_then(|profile| profile.drafting_source)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
             snapshot.filter_voice_profile(|profile| {
                 if present && !want_characters {
-                    evidence_scope.snapshot_voice_profile(profile, voice_source.as_ref())
+                    evidence_scope.snapshot_voice_profile(profile, voice_source)
                 } else {
                     None
                 }
@@ -3460,15 +3484,10 @@ impl SqliteSpindleService {
         input: spindle_core::models::PrepareSceneInput,
     ) -> Result<spindle_core::models::PrepareSceneOutput> {
         // Guidance, excerpts and their revision tokens must describe one view.
-        // Keep an enclosing read or write transaction when a caller provides it.
-        let pool = self.repository.pool();
         let guarded = input.approved_context.is_some();
-        let prepare = self.prepare_scene_in_snapshot(input);
-        let result = if pool.in_read_snapshot() || pool.in_application_transaction() {
-            prepare.await
-        } else {
-            pool.read_snapshot(prepare).await
-        };
+        let result = self
+            .read_context_snapshot(self.prepare_scene_in_snapshot(input))
+            .await;
         if guarded {
             result.map_err(|_| {
                 anyhow::anyhow!("approved scene context is unavailable or has changed")
