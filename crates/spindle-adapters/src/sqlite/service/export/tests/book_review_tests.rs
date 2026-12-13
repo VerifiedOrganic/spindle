@@ -1,0 +1,557 @@
+use super::*;
+use serde_json::Value;
+use spindle_core::book_review::PrepareBookReviewInput;
+use spindle_core::models::{
+    AnnotateSceneBeatsInput, CreateBranchInput, SaveSummaryInput, SwitchBranchInput,
+};
+
+fn input(project: &CreateProjectOutput) -> PrepareBookReviewInput {
+    PrepareBookReviewInput {
+        project_id: project.project_id.clone(),
+        book_number: 1,
+        branch_id: None,
+        page_size: Some(24),
+        continuation: None,
+    }
+}
+
+fn item<'a>(output: &'a Value, kind: &str, chapter: i32, scene: Option<i32>) -> &'a Value {
+    output["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["kind"] == kind
+                && entry["chapter_number"] == chapter
+                && entry["scene_order"].as_i64() == scene.map(i64::from)
+        })
+        .unwrap_or_else(|| panic!("missing {kind} at {chapter}.{scene:?}: {output}"))
+}
+
+#[tokio::test]
+async fn book_review_distinguishes_structural_gaps_and_branch_positions() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Branch review").await;
+    let id = &project.project_id;
+    publication_plan(&svc, id, 1, 1, &[1, 2, 3, 4, 5]).await;
+    publication_plan(&svc, id, 1, 2, &[1]).await;
+    publication_draft(&svc, id, 1, 1, 5, PUBLICATION_SECOND_PROSE).await;
+    publication_draft(&svc, id, 1, 1, 3, PUBLICATION_PROSE).await;
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_PROSE).await;
+    publication_draft(&svc, id, 1, 1, 4, PUBLICATION_PROSE).await;
+    let project_id = id.clone();
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE scene SET full_text = '  ' WHERE project_id = ?1 AND chapter_number = 1 AND scene_order = 3",
+                [&project_id],
+            )?;
+            conn.execute(
+                "UPDATE scene SET full_text = 'placeholder' WHERE project_id = ?1 AND chapter_number = 1 AND scene_order = 4",
+                [&project_id],
+            )
+        })
+        .await
+        .unwrap();
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: id.clone(),
+            parent_branch_id: Some(project.branch_id.clone()),
+            name: "review-child".into(),
+            branch_type: "alternative".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_SECOND_PROSE).await;
+
+    let main = serde_json::to_value(
+        svc.prepare_book_review(PrepareBookReviewInput {
+            branch_id: Some(project.branch_id.clone()),
+            ..input(&project)
+        })
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let active =
+        serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
+    assert_eq!(main["branch_id"], project.branch_id);
+    assert_eq!(active["branch_id"], child.branch_id);
+    assert_ne!(main["source_snapshot_hash"], active["source_snapshot_hash"]);
+    let main_scene = item(&main, "scene", 1, Some(1));
+    let child_scene = item(&active, "scene", 1, Some(1));
+    assert_ne!(main_scene["scene_id"], child_scene["scene_id"]);
+    assert_ne!(main_scene["text_sha256"], child_scene["text_sha256"]);
+    assert_eq!(item(&main, "scene", 1, Some(2))["state"], "missing");
+    assert_eq!(item(&main, "scene", 1, Some(3))["state"], "empty");
+    assert_eq!(item(&main, "scene", 1, Some(4))["state"], "unreadable");
+    assert_eq!(item(&main, "chapter", 2, None)["state"], "no_prose");
+    assert_eq!(
+        item(&main, "chapter", 1, None)["reading_state"],
+        "unreviewed"
+    );
+    assert_eq!(main["coverage"]["readable_scenes"], 2);
+    assert_eq!(main["coverage"]["missing_slots"], 2);
+    assert_eq!(main["coverage"]["empty_scenes"], 1);
+    assert_eq!(main["coverage"]["unreadable_scenes"], 1);
+    let ordered: Vec<_> = main["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "scene" && e["chapter_number"] == 1)
+        .map(|e| e["scene_order"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ordered, [1, 2, 3, 4, 5]);
+    assert_eq!(item(&active, "scene", 1, Some(5))["state"], "missing");
+
+    let other = publication_project(&svc, "Wrong branch").await;
+    assert!(
+        svc.prepare_book_review(PrepareBookReviewInput {
+            branch_id: Some(other.branch_id),
+            ..input(&project)
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn book_review_binds_advice_to_summary_pacing_refrain_and_payoff_evidence() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Evidence review").await;
+    let id = &project.project_id;
+    let refrain = "At dawn, the bells remembered.";
+    for (chapter, intensity) in [(1, 0.88), (2, 0.31)] {
+        publication_plan(&svc, id, 1, chapter, &[1]).await;
+        let saved = svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: id.clone(),
+                book_number: 1,
+                chapter_number: chapter,
+                scene_order: 1,
+                summary: "Mara selects a route.".into(),
+                full_text: format!(
+                    "{refrain} {}",
+                    if chapter == 1 {
+                        PUBLICATION_PROSE
+                    } else {
+                        PUBLICATION_SECOND_PROSE
+                    }
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        svc.annotate_scene_beats(AnnotateSceneBeatsInput {
+            project_id: id.clone(),
+            scene_id: saved.scene_id,
+            beats: Vec::new(),
+            motif_ids: Vec::new(),
+            theme_ids: Vec::new(),
+            conflict_ids: Vec::new(),
+            intensity: Some(intensity),
+        })
+        .await
+        .unwrap();
+    }
+    publication_plan(&svc, id, 1, 6, &[1]).await;
+    svc.save_summary(SaveSummaryInput {
+        project_id: id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        summary: "An old account.".into(),
+        entity_type: None,
+        entity_id: None,
+        key_events: Vec::new(),
+        character_changes: Vec::new(),
+        relationship_shifts: Vec::new(),
+        arc_advances: Vec::new(),
+        promise_events: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let project_id = id.clone();
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+        "UPDATE chapter_summary SET updated_at = 0 WHERE project_id = ?1 AND chapter_number = 1",
+        [&project_id],
+    )
+        })
+        .await
+        .unwrap();
+
+    let placement = |book_number, chapter_number| StoryPlacement {
+        book_number,
+        chapter_number,
+        scene_order: Some(1),
+        note: None,
+    };
+    let mut promise_ids = Vec::new();
+    for (name, book, chapter) in [
+        ("The lost ledger", 1, 2),
+        ("The winter ship", 2, 1),
+        ("The brass coin", 1, 2),
+        ("The silent beacon", 1, 5),
+        ("The sealed gate", 1, 2),
+    ] {
+        let promise = svc
+            .create_narrative_promise(CreateNarrativePromiseInput {
+                project_id: id.clone(),
+                promise_type: "mystery".into(),
+                description: name.into(),
+                planted_at: placement(1, 1),
+                planned_payoff: Some(placement(book, chapter)),
+                notes: vec![],
+            })
+            .await
+            .unwrap();
+        promise_ids.push(promise.narrative_promise_id);
+    }
+    for (idx, status, note) in [
+        (
+            2,
+            "deferred",
+            Some("Leave this open for the sequel.".into()),
+        ),
+        (4, "paid_off", None),
+    ] {
+        svc.update_promise_status(UpdatePromiseStatusInput {
+            narrative_promise_id: promise_ids[idx].clone(),
+            status: status.into(),
+            at: Some(placement(1, 2)),
+            note,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    let out =
+        serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
+    assert_eq!(item(&out, "chapter", 1, None)["summary_state"], "stale");
+    assert_eq!(item(&out, "chapter", 2, None)["summary_state"], "missing");
+    assert_eq!(item(&out, "pacing_point", 1, None)["intensity"], 0.88);
+    assert_eq!(item(&out, "pacing_point", 2, None)["intensity"], 0.31);
+    let findings: Vec<_> = out["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "finding")
+        .collect();
+    let pacing = findings
+        .iter()
+        .find(|e| e["advisory_kind"] == "pacing_trajectory")
+        .unwrap();
+    assert_eq!(pacing["evidence"][0]["chapter_number"], 1);
+    assert_eq!(pacing["evidence"][1]["chapter_number"], 2);
+    let repeats = findings
+        .iter()
+        .find(|e| e["advisory_kind"] == "repeated_device")
+        .unwrap();
+    assert_eq!(repeats["evidence"][0]["chapter_number"], 1);
+    assert_eq!(repeats["evidence"][1]["chapter_number"], 2);
+    assert_eq!(repeats["evidence"][0]["excerpt"], refrain);
+    assert_ne!(
+        repeats["evidence"][0]["scene_id"],
+        repeats["evidence"][1]["scene_id"]
+    );
+    let promises: Vec<_> = findings
+        .iter()
+        .filter(|e| e["advisory_kind"] == "unresolved_promise")
+        .collect();
+    assert_eq!(promises.len(), 1);
+    assert_eq!(promises[0]["chapter_number"], 2);
+    assert!(
+        promises[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("The lost ledger")
+    );
+    assert!(
+        !promises[0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Some(")
+    );
+    assert_eq!(promises[0]["evidence"][0]["chapter_number"], 1);
+    assert_eq!(promises[0]["evidence"][1]["chapter_number"], 2);
+    assert!(findings.iter().all(|e| e["advisory"] == true));
+    for (id, state) in promise_ids
+        .iter()
+        .zip(["due", "upcoming", "deferred", "upcoming", "resolved"])
+    {
+        let row = out["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["kind"] == "promise" && entry["promise_id"] == *id)
+            .unwrap();
+        assert_eq!(row["state"], state);
+    }
+    assert_eq!(repeats["evidence"][0]["start_byte"], 0);
+    assert_eq!(repeats["evidence"][0]["end_byte"], refrain.len());
+}
+
+#[tokio::test]
+async fn book_review_pages_are_read_only_and_stop_at_a_new_source() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Paging review").await;
+    let id = &project.project_id;
+    let second = svc
+        .create_book(CreateBookInput {
+            project_id: id.clone(),
+            title: None,
+        })
+        .await
+        .unwrap();
+    let empty = serde_json::to_value(
+        svc.prepare_book_review(PrepareBookReviewInput {
+            book_number: second.book_number,
+            ..input(&project)
+        })
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(empty["coverage"]["status"], "empty");
+    assert_eq!(empty["entries"], serde_json::json!([]));
+    assert!(empty["next_continuation"].is_null());
+
+    publication_plan(&svc, id, 1, 1, &[1, 2]).await;
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_PROSE).await;
+    let mut prepared = input(&project);
+    prepared.page_size = Some(1);
+    let tables = [
+        ("project", "id"),
+        ("book", "project_id"),
+        ("chapter", "project_id"),
+        ("scene", "project_id"),
+        ("chapter_plan", "project_id"),
+        ("chapter_summary", "project_id"),
+        ("reader_memory", "project_id"),
+        ("editorial_item", "project_id"),
+    ];
+    let mut before = Vec::new();
+    for (table, column) in tables {
+        before.push(
+            svc.repository()
+                .dump_table_by_column(table, column, id)
+                .await
+                .unwrap(),
+        );
+    }
+    let first = svc.prepare_book_review(prepared.clone()).await.unwrap();
+    let first_again = svc.prepare_book_review(prepared.clone()).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&first).unwrap(),
+        serde_json::to_value(first_again).unwrap()
+    );
+    prepared.continuation = first.next_continuation;
+    let second = svc.prepare_book_review(prepared.clone()).await.unwrap();
+    assert_eq!(second.source_snapshot_hash, first.source_snapshot_hash);
+    assert_ne!(second.next_continuation, prepared.continuation);
+    for ((table, column), original) in tables.into_iter().zip(before) {
+        assert_eq!(
+            svc.repository()
+                .dump_table_by_column(table, column, id)
+                .await
+                .unwrap(),
+            original
+        );
+    }
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_SECOND_PROSE).await;
+    let error = svc.prepare_book_review(prepared).await.unwrap_err();
+    assert!(error.to_string().contains("stale") && error.to_string().contains("restart"));
+}
+
+#[tokio::test]
+async fn book_review_requires_a_current_successful_reader_receipt() {
+    use spindle_core::serial::ReadEpisodeInput;
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Reader evidence").await;
+    let id = &project.project_id;
+    for chapter in 1..=2 {
+        publication_plan(&svc, id, 1, chapter, &[1]).await;
+        publication_draft(&svc, id, 1, chapter, 1, PUBLICATION_PROSE).await;
+    }
+    let actual = svc
+        .read_episode(ReadEpisodeInput {
+            project_id: id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            branch_id: None,
+            force: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(actual.outcome.status, "read");
+    let receipt_id = actual.memory.stored_memory_id.unwrap();
+    let out =
+        serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
+    assert_eq!(
+        item(&out, "chapter", 1, None)["reading_state"],
+        "unreviewed"
+    );
+    assert_eq!(
+        item(&out, "chapter", 2, None)["reading_state"],
+        "model_read"
+    );
+    assert_eq!(
+        item(&out, "chapter", 2, None)["reader_memory_id"],
+        receipt_id
+    );
+
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_SECOND_PROSE).await;
+    let changed =
+        serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
+    assert_eq!(
+        item(&changed, "chapter", 2, None)["reading_state"],
+        "unknown"
+    );
+    assert!(item(&changed, "chapter", 2, None)["reader_memory_id"].is_null());
+    assert_eq!(changed["coverage"]["model_read_chapters"], 0);
+}
+
+#[tokio::test]
+async fn book_review_does_not_credit_a_payoff_from_another_branch() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Branch payoff review").await;
+    let id = &project.project_id;
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_PROSE).await;
+    publication_plan(&svc, id, 1, 2, &[1]).await;
+    publication_draft(&svc, id, 1, 2, 1, PUBLICATION_PROSE).await;
+    let placement = |chapter_number| StoryPlacement {
+        book_number: 1,
+        chapter_number,
+        scene_order: Some(1),
+        note: None,
+    };
+    let promise = svc
+        .create_narrative_promise(CreateNarrativePromiseInput {
+            project_id: id.clone(),
+            promise_type: "mystery".into(),
+            description: "Where the watchman went".into(),
+            planted_at: placement(1),
+            planned_payoff: Some(placement(2)),
+            notes: vec![],
+        })
+        .await
+        .unwrap();
+    let branch = svc
+        .create_branch(CreateBranchInput {
+            project_id: id.clone(),
+            parent_branch_id: Some(project.branch_id.clone()),
+            name: "alternate payoff".into(),
+            branch_type: "alternative".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: id.clone(),
+        branch_id: branch.branch_id,
+    })
+    .await
+    .unwrap();
+    let child = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            scene_order: 1,
+            full_text: PUBLICATION_SECOND_PROSE.into(),
+            summary: "The watchman explains.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: promise.narrative_promise_id,
+        status: "paid_off".into(),
+        source_scene_id: Some(child.scene_id),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    for (branch_id, expected) in [
+        (Some(project.branch_id.clone()), "unknown"),
+        (None, "resolved"),
+    ] {
+        let out = serde_json::to_value(
+            svc.prepare_book_review(PrepareBookReviewInput {
+                branch_id,
+                ..input(&project)
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let row = out["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "promise")
+            .unwrap();
+        assert_eq!(row["state"], expected);
+        assert_eq!(
+            row["evidence"].as_array().unwrap().len(),
+            if expected == "resolved" { 3 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn book_review_holds_a_chapter_level_payoff_until_the_chapter_is_drafted() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Unfinished payoff chapter").await;
+    let id = &project.project_id;
+    publication_plan(&svc, id, 1, 1, &[1, 2]).await;
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_PROSE).await;
+    let planting = StoryPlacement {
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: Some(1),
+        note: None,
+    };
+    svc.create_narrative_promise(CreateNarrativePromiseInput {
+        project_id: id.clone(),
+        promise_type: "mystery".into(),
+        description: "The cellar key".into(),
+        planted_at: planting.clone(),
+        planned_payoff: Some(StoryPlacement {
+            scene_order: None,
+            ..planting
+        }),
+        notes: vec![],
+    })
+    .await
+    .unwrap();
+
+    for (completed, expectation) in [(false, "upcoming"), (true, "due")] {
+        if completed {
+            publication_draft(&svc, id, 1, 1, 2, PUBLICATION_SECOND_PROSE).await;
+        }
+        let out =
+            serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
+        let entries = out["entries"].as_array().unwrap();
+        let promise = entries.iter().find(|row| row["kind"] == "promise").unwrap();
+        assert_eq!(promise["state"], expectation);
+        assert_eq!(
+            entries
+                .iter()
+                .any(|row| row["advisory_kind"] == "unresolved_promise"),
+            completed
+        );
+    }
+}

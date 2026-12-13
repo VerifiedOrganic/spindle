@@ -7,6 +7,8 @@ use sha2::Digest;
 use spindle_core::serial::*;
 use std::collections::BTreeMap;
 
+mod book_review_receipts;
+
 impl SqliteSpindleService {
     pub async fn get_editorial_queue(
         &self,
@@ -986,6 +988,7 @@ struct ReaderSource {
     branch_id: String,
     scene_ids: Vec<String>,
     hashes: BTreeMap<(i32, i32), String>,
+    chapter_ratings: BTreeMap<String, ((i32, i32), u8)>,
     prior: Option<ReaderMemoryRecord>,
     stale_records: usize,
     rating: String,
@@ -1021,6 +1024,7 @@ fn reader_source(
         branch_id,
         scene_ids: Vec::new(),
         hashes: BTreeMap::new(),
+        chapter_ratings: BTreeMap::new(),
         prior: None,
         stale_records: 0,
         rating: "general".into(),
@@ -1058,7 +1062,6 @@ fn reader_source(
     )? {
         chapters.entry(position?).or_default();
     }
-    let mut chapter_ratings = BTreeMap::new();
     for (position, scenes) in chapters {
         hash.update(serde_json::to_vec(&position)?);
         let mut rating = 0;
@@ -1078,7 +1081,9 @@ fn reader_source(
                 source.scene_ids.push(scene.id);
             }
         }
-        chapter_ratings.insert(format!("{}:{}", position.0, position.1), (position, rating));
+        source
+            .chapter_ratings
+            .insert(format!("{}:{}", position.0, position.1), (position, rating));
         source
             .hashes
             .insert(position, format!("{:x}", hash.clone().finalize()));
@@ -1088,7 +1093,7 @@ fn reader_source(
         input,
         &source.branch_id,
         &source.hashes,
-        &chapter_ratings,
+        &source.chapter_ratings,
         &mut source.stale_records,
     )?;
     Ok(source)
@@ -1126,27 +1131,15 @@ fn valid_reader_memory_at(
             *stale += 1;
             continue;
         };
-        // A reader can carry forward material from every chapter it read.
-        // The digest validates the source but does not cover the answer label.
-        let label = record.rating.trim().to_ascii_lowercase();
-        let rank = serial_rating_rank(&label);
-        let current = format!("{}:{}", position.0, position.1);
-        if !matches!(label.as_str(), "general" | "teen" | "mature" | "explicit")
-            || record
-                .chapters_read
-                .iter()
-                .chain(std::iter::once(&current))
-                .any(|key| {
-                    chapter_ratings
-                        .get(key)
-                        .is_none_or(|(read, minimum)| *read > position || rank < *minimum)
-                })
-            || record.id != id
-            || record.project_id != input.project_id
-            || record.branch_id != branch_id
-            || (record.book_number, record.chapter_number) != position
-            || hashes.get(&position) != Some(&record.source_hash)
-        {
+        if !reader_memory_matches(
+            &record,
+            &id,
+            position,
+            &input.project_id,
+            branch_id,
+            hashes,
+            chapter_ratings,
+        ) {
             *stale += 1;
             continue;
         }
@@ -1156,6 +1149,37 @@ fn valid_reader_memory_at(
         return Ok(Some(record));
     }
     Ok(None)
+}
+
+fn reader_memory_matches(
+    record: &ReaderMemoryRecord,
+    id: &str,
+    position: (i32, i32),
+    project_id: &str,
+    branch_id: &str,
+    hashes: &BTreeMap<(i32, i32), String>,
+    chapter_ratings: &BTreeMap<String, ((i32, i32), u8)>,
+) -> bool {
+    // A reader can carry forward material from every chapter it read.
+    // The digest validates the source but does not cover the answer label.
+    let label = record.rating.trim().to_ascii_lowercase();
+    let rank = serial_rating_rank(&label);
+    let current = format!("{}:{}", position.0, position.1);
+    matches!(label.as_str(), "general" | "teen" | "mature" | "explicit")
+        && record
+            .chapters_read
+            .iter()
+            .chain(std::iter::once(&current))
+            .all(|key| {
+                chapter_ratings
+                    .get(key)
+                    .is_some_and(|(read, minimum)| *read <= position && rank >= *minimum)
+            })
+        && record.id == id
+        && record.project_id == project_id
+        && record.branch_id == branch_id
+        && (record.book_number, record.chapter_number) == position
+        && hashes.get(&position) == Some(&record.source_hash)
 }
 
 fn latest_episode_release(

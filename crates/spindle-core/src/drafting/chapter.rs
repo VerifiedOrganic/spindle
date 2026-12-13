@@ -921,7 +921,7 @@ pub fn build_book_advisory_queue(input: &BookAdvisoryInputV1) -> BookAdvisoryQue
                 chapter_number: Some(pair[1].chapter_number),
                 scene_ids: Vec::new(),
                 description: format!(
-                    "Intensity drops from {:.2} at chapter {} to {:.2} at chapter {}.",
+                    "Recorded intensity drops from {:.2} at chapter {} to {:.2} at chapter {}. Check how the change serves this stretch of the book.",
                     pair[0].intensity,
                     pair[0].chapter_number,
                     pair[1].intensity,
@@ -942,7 +942,7 @@ pub fn build_book_advisory_queue(input: &BookAdvisoryInputV1) -> BookAdvisoryQue
                 chapter_number: None,
                 scene_ids: device.occurrences.clone(),
                 description: format!(
-                    "Opening/closing device '{}' repeats across {} chapters; consider varying it.",
+                    "Opening/closing device '{}' repeats across {} occurrences. Check whether the recurrence strengthens the intended effect.",
                     device.device,
                     device.occurrences.len()
                 ),
@@ -962,19 +962,18 @@ pub fn build_book_advisory_queue(input: &BookAdvisoryInputV1) -> BookAdvisoryQue
         let status = promise.status.to_lowercase();
         let resolved = matches!(status.as_str(), "paid_off" | "resolved" | "abandoned");
         if !resolved
-            && promise
-                .planned_payoff_chapter
-                .is_some_and(|payoff| payoff <= last_chapter)
+            && let Some(payoff) = promise.planned_payoff_chapter
+            && payoff <= last_chapter
         {
             items.push(BookAdvisoryItemV1 {
                 id: format!("book_advisory:promise:{}", promise.promise_id),
                 kind: BookAdvisoryKind::UnresolvedPromise,
                 severity: "warning".into(),
-                chapter_number: Some(promise.planted_chapter),
+                chapter_number: Some(payoff),
                 scene_ids: Vec::new(),
                 description: format!(
-                    "Promise '{}' was planned to pay off by chapter {:?} but remains {}.",
-                    promise.description, promise.planned_payoff_chapter, promise.status
+                    "The recorded payoff for '{}' falls in chapter {payoff}. Review the planned placement and the {} status together.",
+                    promise.description, promise.status
                 ),
                 source_hash: promise.source_hash.clone(),
                 advisory: true,
@@ -1284,6 +1283,18 @@ mod tests {
             }],
         });
         assert!(queue.items.iter().all(|item| item.advisory));
+        let promise = queue
+            .items
+            .iter()
+            .find(|item| item.kind == BookAdvisoryKind::UnresolvedPromise)
+            .unwrap();
+        assert_eq!(
+            promise.chapter_number,
+            Some(2),
+            "navigate to the scheduled payoff"
+        );
+        assert!(promise.description.contains("chapter 2"));
+        assert!(!promise.description.contains("Some("));
         for kind in [
             BookAdvisoryKind::ChapterSummaryGap,
             BookAdvisoryKind::PacingTrajectory,

@@ -2,6 +2,8 @@ use super::*;
 use crate::sqlite::repository::ManuscriptSnapshot;
 use std::collections::BTreeMap;
 
+mod book_review;
+
 impl SqliteSpindleService {
     /// Run the EPUB publication preflight. Missing planned slots and
     /// incomplete prose are blocking, while missing titles are warnings.

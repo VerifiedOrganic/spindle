@@ -2714,3 +2714,6 @@ async fn epub_empty_local_plan_overrides_inheritance_but_serial_requires_local_s
             .all(|issue| !issue.contains("Scene 2"))
     );
 }
+
+#[path = "tests/book_review_tests.rs"]
+mod book_review_tests;
