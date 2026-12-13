@@ -188,6 +188,92 @@ async fn revision_retries_a_pre_upgrade_validated_package_with_its_original_iden
 }
 
 #[tokio::test]
+async fn revision_rebuilds_a_pre_upgrade_package_after_a_metadata_edit() {
+    let run = Run::new(true, false);
+    let mut server = fixture(true);
+    server.refuse_save = true;
+    run.execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    let mut state = run.state();
+    let store = ArtifactStore::for_state(&run.state_path, &state);
+    let mut artifact = run.artifact();
+    let (legacy_prompt, _) = artifact
+        .prompt
+        .split_once("\n\n## Saved manuscript\n")
+        .unwrap();
+    artifact.prompt = legacy_prompt.to_owned();
+    artifact.revision_identity.as_mut().unwrap().prompt_digest =
+        compute_prompt_packet_hash(&artifact.prompt);
+    let legacy_selected = run.artifact_path();
+    store.save_json(&legacy_selected, &artifact).unwrap();
+    state.save_with_artifacts(&run.state_path, &store).unwrap();
+    let prior_operation = server.calls("save_scene_draft")[0]["save_operation"]["id"].clone();
+
+    // An independent metadata-only edit retains the incumbent bytes and rating.
+    server.source_revision = "metadata-only-edit";
+    server.refuse_save = false;
+    run.execute(true, &server.connect().await).await.unwrap();
+    let writer_calls = server.calls("test_agent");
+    assert_eq!(writer_calls.len(), 2);
+    assert!(
+        writer_calls[1]["test_prompt"]
+            .as_str()
+            .unwrap()
+            .contains(INCUMBENT)
+    );
+    let new_save = &server.calls("save_scene_draft")[1];
+    assert_ne!(new_save["save_operation"]["id"], prior_operation);
+    assert_eq!(
+        new_save["save_operation"]["source_revision"],
+        "metadata-only-edit"
+    );
+    assert_eq!(new_save["content_rating"], "mature");
+}
+
+#[tokio::test]
+async fn revision_recomposes_an_unfinished_pre_upgrade_prompt_with_the_manuscript() {
+    let run = Run::new(true, false);
+    let mut server = fixture(true);
+    server.interrupt = true;
+    let failure = run
+        .execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("fixture continuation interrupted"),
+        "{failure:#}"
+    );
+    let mut state = run.state();
+    let store = ArtifactStore::for_state(&run.state_path, &state);
+    let mut artifact = run.artifact();
+    assert!(artifact.truncated);
+    assert_eq!(artifact.completion_fragments.len(), 1);
+    assert!(artifact.package.is_none());
+    assert!(artifact.revision_save.is_none());
+    let (legacy_prompt, _) = artifact
+        .prompt
+        .split_once("\n\n## Saved manuscript\n")
+        .unwrap();
+    artifact.prompt = legacy_prompt.to_owned();
+    artifact.revision_identity.as_mut().unwrap().prompt_digest =
+        compute_prompt_packet_hash(&artifact.prompt);
+    store.save_json(&run.artifact_path(), &artifact).unwrap();
+    state.save_with_artifacts(&run.state_path, &store).unwrap();
+
+    server.interrupt = false;
+    run.execute(true, &server.connect().await).await.unwrap();
+    let continuations = server.calls("continue_generation");
+    let post_upgrade = continuations.last().unwrap()["original_prompt"]
+        .as_str()
+        .unwrap();
+    assert!(
+        post_upgrade.contains(INCUMBENT),
+        "post-upgrade continuation still used the source-less prompt, despite the old generation having no verified package"
+    );
+}
+
+#[tokio::test]
 async fn revision_rejects_a_source_from_a_different_slot() {
     let run = Run::new(true, false);
     let mut server = fixture(true);

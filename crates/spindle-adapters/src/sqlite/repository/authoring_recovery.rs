@@ -1,5 +1,7 @@
 use super::*;
-use spindle_core::models::{CommitSceneChangesOutput, HostRevisionHandoff, SelectedDraftSave};
+use spindle_core::models::{
+    CommitSceneChangesOutput, ContentRating, HostRevisionHandoff, SelectedDraftSave,
+};
 
 /// The run snapshot observed before an authoring operation dispatches work.
 #[derive(Debug, Clone)]
@@ -76,7 +78,7 @@ impl HostDraftSnapshot {
                 if replacing {
                     "stale host replacement handoff; call authoring_execute_next for the current handoff_id and send it with fresh prose"
                 } else {
-                    "stale host draft handoff; call authoring_execute_next and use its current handoff_id, or use _keep_existing_ to repair the continuity package"
+                    "stale host draft handoff. Call authoring_execute_next for the current handoff_id and recovery instructions"
                 }
             );
         }
@@ -95,14 +97,15 @@ struct SelectedDraft {
     path: Option<String>,
     save: Option<SelectedDraftSave>,
     handoff: Option<HostRevisionHandoff>,
-    legacy_revision_offer: bool,
+    requires_revision_offer: bool,
+    publishing_source_revision: Option<String>,
 }
 
 /// The manuscript observed by a keep-existing repair before it writes a new package.
 #[derive(Clone)]
 pub struct AuthoringManuscriptToKeep {
     scene_id: String,
-    revision: Option<(String, Option<String>)>,
+    source_revision: String,
     selected_path: Option<String>,
 }
 
@@ -196,15 +199,25 @@ impl AuthoringDraftWrite {
         conn: &rusqlite::Connection,
         existing: Option<&Scene>,
         full_text: &str,
+        content_rating: &ContentRating,
     ) -> Result<()> {
         let Some(expected) = &self.manuscript_to_keep else {
             return Ok(());
         };
+        let scene = existing
+            .filter(|scene| scene.id == expected.scene_id && scene.full_text == full_text)
+            .context("saved manuscript changed while keeping existing text. Reopen the run before retrying")?;
         anyhow::ensure!(
-            existing
-                .is_some_and(|scene| scene.id == expected.scene_id && scene.full_text == full_text)
-                && authoring_manuscript_revision(conn, &expected.scene_id)? == expected.revision,
-            "saved manuscript changed while keeping existing text; reopen the run before retrying"
+            scene
+                .content_rating
+                .eq_ignore_ascii_case(content_rating.as_str()),
+            "_keep_existing_ requires the saved manuscript rating ({}). Reconcile the manuscript and run ratings before retrying",
+            scene.content_rating,
+        );
+        let (_, actual_source) = super::scenes::read_draft_source_in_conn(conn, &scene.id)?;
+        anyhow::ensure!(
+            actual_source == expected.source_revision,
+            "saved manuscript changed while keeping existing text. Reopen the run before retrying"
         );
         self.target.validate_in_tx(conn)?;
         anyhow::ensure!(
@@ -225,7 +238,8 @@ impl AuthoringDraftWrite {
             path,
             save,
             handoff,
-            legacy_revision_offer,
+            requires_revision_offer,
+            publishing_source_revision,
         } = self.target.selected_draft_in_tx(conn)?;
         let Some(host) = &self.host else {
             anyhow::ensure!(
@@ -248,30 +262,49 @@ impl AuthoringDraftWrite {
             (None, Some(legacy)) => self.target.check_missing_legacy_draft(conn, legacy)?,
             _ => (),
         }
-        if self.manuscript_to_keep.is_none() {
+        let keeping = self.manuscript_to_keep.is_some();
+        let bound_source = match handoff.as_ref() {
+            Some(HostRevisionHandoff::Issued(id)) => HostDraftSnapshot::revision_handoff_source(id),
+            _ => None,
+        };
+        if let Some(manuscript) = self.manuscript_to_keep.as_ref()
+            && handoff == Some(HostRevisionHandoff::Publishing)
+        {
+            let expected_source = publishing_source_revision.as_deref().context(
+                "the interrupted host save has no verified manuscript revision. Review the current manuscript before recovering or redrafting",
+            )?;
+            verify_host_source_in_tx(
+                conn,
+                Some(&manuscript.scene_id),
+                expected_source,
+                "saved host manuscript changed after the interrupted write. Review the current manuscript before recovering or redrafting",
+            )?;
+            let (revision, owner) = authoring_manuscript_revision(conn, &manuscript.scene_id)?
+                .context("the interrupted host save has no accepted manuscript write")?;
+            let accepted_digest = revision.rsplit_once('.').map(|(_, digest)| digest);
+            let recovery_digest = self.revision.rsplit_once('.').map(|(_, digest)| digest);
+            anyhow::ensure!(
+                owner.as_deref() == Some(self.target.run_id.as_str())
+                    && accepted_digest.is_some()
+                    && accepted_digest == recovery_digest,
+                "recovery package does not match the accepted host save. Re-submit its original metadata and continuity package with _keep_existing_"
+            );
+        } else if !keeping || bound_source.is_some() || host.handoff_id.is_some() {
             host.verify_reply(
                 handoff.as_ref(),
                 self.target.replacement_for_revision.is_some(),
             )?;
-            let bound_source = match handoff.as_ref() {
-                Some(HostRevisionHandoff::Issued(id)) => {
-                    HostDraftSnapshot::revision_handoff_source(id)
-                }
-                _ => None,
-            };
             if let Some(expected_source) = bound_source {
-                let scene_id = self.target.expected_scene_id.as_deref()
-                    .context("host revision has lost its saved scene. Call authoring_execute_next for a fresh handoff")?;
-                let (_, actual_source) = super::scenes::read_draft_source_in_conn(conn, scene_id)
-                    .context("cannot read the revision source. Call authoring_execute_next for a fresh handoff")?;
-                anyhow::ensure!(
-                    actual_source == expected_source,
-                    "host revision source changed. Call authoring_execute_next for a fresh handoff and revise the current manuscript"
-                );
+                verify_host_source_in_tx(
+                    conn,
+                    self.target.expected_scene_id.as_deref(),
+                    expected_source,
+                    "host revision source changed. Call authoring_execute_next for a fresh handoff and revise the current manuscript",
+                )?;
             } else {
                 anyhow::ensure!(
-                    !legacy_revision_offer,
-                    "the older host revision handoff has no saved source identity. Call authoring_execute_next for a fresh handoff before sending revised prose"
+                    keeping || !requires_revision_offer,
+                    "host revision requires a handoff bound to the saved scene. Call authoring_execute_next before sending revised prose"
                 );
             }
         }
@@ -289,7 +322,7 @@ impl AuthoringDraftWrite {
             tx.execute(
                 "UPDATE authoring_run_scene SET draft_diagnostics = json_set(
                      json_remove(draft_diagnostics, '$.handoff_plan_revision', '$.handoff_plan', '$.handoff_draft_plan',
-                                 '$.superseded_handoff_plan_revision'),
+                                 '$.superseded_handoff_plan_revision', '$.host_publishing_source_revision'),
                      '$.host_revision_handoff', json(?1))
                  WHERE authoring_run_id = ?2 AND chapter_number = ?3 AND scene_order = ?4",
                 rusqlite::params![
@@ -320,6 +353,24 @@ impl AuthoringDraftWrite {
             rusqlite::params![scene_id, self.revision, self.target.run_id],
         )?;
         anyhow::ensure!(stamped == 1, "could not stamp the manuscript write");
+        if self.host.is_some()
+            && self.target.replacement_for_revision.is_none()
+            && self.target.selected_draft_in_tx(tx)?.handoff
+                == Some(HostRevisionHandoff::Publishing)
+        {
+            let (_, source_revision) = super::scenes::read_draft_source_in_conn(tx, scene_id)?;
+            tx.execute(
+                "UPDATE authoring_run_scene SET draft_diagnostics =
+                     json_set(draft_diagnostics, '$.host_publishing_source_revision', ?1)
+                 WHERE authoring_run_id = ?2 AND chapter_number = ?3 AND scene_order = ?4",
+                rusqlite::params![
+                    source_revision,
+                    self.target.run_id,
+                    self.target.chapter_number,
+                    self.target.scene_order
+                ],
+            )?;
+        }
         if self.target.replacement_for_revision.is_some() {
             tx.execute(
                 "DELETE FROM chapter_summary
@@ -331,6 +382,19 @@ impl AuthoringDraftWrite {
         }
         Ok(())
     }
+}
+
+fn verify_host_source_in_tx(
+    conn: &rusqlite::Connection,
+    scene_id: Option<&str>,
+    expected_source: &str,
+    message: &str,
+) -> Result<()> {
+    let scene_id = scene_id.with_context(|| message.to_owned())?;
+    let (_, actual_source) = super::scenes::read_draft_source_in_conn(conn, scene_id)
+        .with_context(|| message.to_owned())?;
+    anyhow::ensure!(actual_source == expected_source, "{message}");
+    Ok(())
 }
 
 impl AuthoringWriteTarget {
@@ -502,9 +566,8 @@ impl AuthoringWriteTarget {
         Ok(conn.query_row(
             "SELECT scene_artifact_path, draft_diagnostics -> '$.selected_draft_save',
                     draft_diagnostics -> '$.host_revision_handoff',
-                    COALESCE(phase = 'draft_saved' AND verify_status = 'findings', 0)
-                     AND (json_extract(draft_diagnostics, '$.handoff_plan') IS NOT NULL
-                          OR json_extract(draft_diagnostics, '$.handoff_plan_revision') IS NOT NULL)
+                    COALESCE(phase = 'draft_saved' AND verify_status = 'findings', 0),
+                    json_extract(draft_diagnostics, '$.host_publishing_source_revision')
              FROM authoring_run_scene
              WHERE authoring_run_id = ?1 AND chapter_number = ?2 AND scene_order = ?3",
             rusqlite::params![self.run_id, self.chapter_number, self.scene_order],
@@ -513,7 +576,8 @@ impl AuthoringWriteTarget {
                     path: row.get(0)?,
                     save: row::opt_json(row, 1)?,
                     handoff: row::opt_json(row, 2)?,
-                    legacy_revision_offer: row.get(3)?,
+                    requires_revision_offer: row.get(3)?,
+                    publishing_source_revision: row.get(4)?,
                 })
             },
         )?)
@@ -546,12 +610,11 @@ impl AuthoringWriteTarget {
             self.selected_artifact(conn)? == selected_path,
             "selected authoring scene artifact changed; reopen the run before retrying"
         );
-        let (scene_id, full_text, revision) = conn
+        let scene_id: String = conn
             .query_row(
-                "SELECT s.id, s.full_text, r.revision, r.run_id
-             FROM scene s LEFT JOIN authoring_scene_revision r ON r.scene_id = s.id
-             WHERE s.project_id = ?1 AND s.branch_id = ?2 AND s.book_number = ?3
-               AND s.chapter_number = ?4 AND s.scene_order = ?5",
+                "SELECT id FROM scene
+             WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3
+               AND chapter_number = ?4 AND scene_order = ?5",
                 rusqlite::params![
                     self.project_id,
                     self.branch_id,
@@ -559,15 +622,7 @@ impl AuthoringWriteTarget {
                     self.chapter_number,
                     self.scene_order
                 ],
-                |row| {
-                    let revision: Option<String> = row.get(2)?;
-                    let run_id = row.get(3)?;
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get(1)?,
-                        revision.map(|value| (value, run_id)),
-                    ))
-                },
+                |row| row.get(0),
             )
             .optional_inner()?
             .with_context(|| {
@@ -582,11 +637,12 @@ impl AuthoringWriteTarget {
                 .is_none_or(|id| id == &scene_id),
             "saved manuscript no longer matches the authoring scene; reopen the run before retrying"
         );
+        let (scene, source_revision) = super::scenes::read_draft_source_in_conn(conn, &scene_id)?;
         Ok((
-            full_text,
+            scene.full_text,
             AuthoringManuscriptToKeep {
                 scene_id,
-                revision,
+                source_revision,
                 selected_path,
             },
         ))

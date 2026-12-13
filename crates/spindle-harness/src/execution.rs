@@ -460,6 +460,7 @@ fn advance_saved_draft(
         handoff_draft_plan: None,
         superseded_handoff_plan_revision: None,
         host_revision_handoff,
+        host_publishing_source_revision: None,
         selected_draft_save: Some(spindle_core::models::SelectedDraftSave::Ordinary),
     });
     if let Some(attempt) = revision_attempt {
@@ -1081,13 +1082,9 @@ fn reusable_revision(
     expected: &RevisionIdentity,
     before_manuscript: &RevisionIdentity,
 ) -> ResumeAt {
-    // Keep the original prompt and identity for work already generated before
-    // the incumbent was added. Every other input, including the exact saved
-    // source revision, still has to match before continuing that attempt.
-    let has_generated_output = artifact.package.is_some()
-        || artifact.plain_text_prose.is_some()
-        || !artifact.completion_fragments.is_empty();
-    let matches_previous_prompt = has_generated_output
+    // A complete, verified package can finish the original save. Incomplete
+    // composition must start with the exact manuscript in its prompt.
+    let matches_previous_prompt = artifact.package.is_some()
         && artifact.revision_identity.as_ref() == Some(before_manuscript)
         && compute_prompt_packet_hash(&artifact.prompt) == before_manuscript.prompt_digest;
     if artifact.revision_identity.as_ref() != Some(expected) && !matches_previous_prompt {

@@ -188,6 +188,7 @@ impl CanonTransaction<'_> {
                 self.raw_tx(),
                 prior.as_ref(),
                 &input.full_text,
+                &input.content_rating,
             )?;
             authoring_draft.prepare_in_tx(self.raw_tx())?;
         }

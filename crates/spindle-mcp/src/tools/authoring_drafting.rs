@@ -72,6 +72,7 @@ fn issue_host_handoff(
     diagnostics.handoff_draft_plan = replacement_plan;
     diagnostics.superseded_handoff_plan_revision = None;
     diagnostics.host_revision_handoff = handoff_id.clone().map(HostRevisionHandoff::Issued);
+    diagnostics.host_publishing_source_revision = None;
     handoff_id
 }
 
@@ -161,6 +162,7 @@ fn finish_host_selection(scene: &mut spindle_harness::state::SceneState) {
     diagnostics.handoff_draft_plan = None;
     diagnostics.superseded_handoff_plan_revision = None;
     diagnostics.selected_draft_save = Some(SelectedDraftSave::Ordinary);
+    diagnostics.host_publishing_source_revision = None;
     if replaced || diagnostics.host_revision_handoff.is_some() {
         diagnostics.host_revision_handoff = Some(HostRevisionHandoff::Retired);
     }
@@ -909,17 +911,28 @@ impl ToolRouter {
             let action_to_execute = outcome.next_action.clone();
             if let Some((chapter, order)) = draft_action_position(&action_to_execute)
                 && let Some(scene) = find_harness_scene(&outcome.state, chapter, order)
-                && scene.draft_diagnostics.as_ref().is_some_and(|diagnostics| {
-                    diagnostics.host_revision_handoff == Some(HostRevisionHandoff::Publishing)
-                })
+                && let Some(diagnostics) = scene.draft_diagnostics.as_ref()
+                && diagnostics.host_revision_handoff == Some(HostRevisionHandoff::Publishing)
             {
                 if scene.replacement_for_revision.is_some() {
                     anyhow::bail!(
                         "the saved host replacement for scene {chapter}.{order} is awaiting publication; restore its selected draft package and call authoring_execute_next"
                     );
                 }
+                let accepted_source = diagnostics.host_publishing_source_revision.as_deref()
+                    .context("the interrupted host save has no verified manuscript revision. Review the current manuscript before recovering or redrafting")?;
+                let scene_id = scene.scene_id.as_deref().or_else(|| {
+                    snapshot.chapters.get(&chapter)
+                        .and_then(|placement| placement.scenes.get(&order))
+                        .map(|saved| saved.scene_id.as_str())
+                }).context("the interrupted host save has no scene. Review the current manuscript before recovering or redrafting")?;
+                let (_, current_source) = repo.get_scene_draft_source(scene_id).await?;
+                anyhow::ensure!(
+                    current_source == accepted_source,
+                    "saved host manuscript changed after the interrupted write. Review the current manuscript before recovering or redrafting"
+                );
                 anyhow::bail!(
-                    "the saved host draft for scene {chapter}.{order} is awaiting publication; if the save was interrupted, use authoring_save_scene_draft with _keep_existing_ and its continuity package"
+                    "the saved host draft for scene {chapter}.{order} is awaiting publication. Use authoring_save_scene_draft with _keep_existing_ and the original metadata and continuity package"
                 );
             }
             let (recovered_revision, awaiting_receipt) = match recover_accepted_revision(
@@ -1901,9 +1914,15 @@ impl ToolRouter {
                     .context("call authoring_execute_next for a fresh host replacement handoff before saving")?,
             );
         }
+        // A publication recovery submits the same metadata and continuity
+        // using the saved prose. Its run may be explicit and its offer is spent.
+        let mut recovery_input = input.clone();
+        recovery_input.run_id = Some(run_id.clone());
+        recovery_input.handoff_id = None;
+        let revision = spindle_harness::artifacts::new_manuscript_revision(&recovery_input)?;
         let mut draft_write = AuthoringDraftWrite {
             target,
-            revision: spindle_harness::artifacts::new_manuscript_revision(&input)?,
+            revision,
             staged_path: None,
             host: Some(host),
             manuscript_to_keep,
