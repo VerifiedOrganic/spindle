@@ -797,6 +797,7 @@ async fn save_revision_pacing_summary(
     arc_advances: Vec<String>,
 ) {
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: project_id.into(),
         book_number,
         chapter_number: 2,
