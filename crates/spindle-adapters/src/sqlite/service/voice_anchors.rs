@@ -11,15 +11,6 @@ const MAX_NOTE_CHARS: usize = 500;
 const MAX_POSITIVE_ANCHORS_PER_SCENE: usize = 6;
 const MAX_ANTI_EXAMPLES_PER_SCENE: usize = 4;
 
-fn content_rating_rank(rating: &ContentRating) -> u8 {
-    match rating {
-        ContentRating::General => 0,
-        ContentRating::Teen => 1,
-        ContentRating::Mature => 2,
-        ContentRating::Explicit => 3,
-    }
-}
-
 fn anchor_sha256_hex(excerpt: &str) -> String {
     format!("{:x}", Sha256::digest(excerpt.as_bytes()))
 }
@@ -225,27 +216,7 @@ impl SqliteSpindleService {
                 Some(raw) => normalize_optional_note(Some(raw))?,
                 None => existing.note.clone(),
             };
-            let previous_text = [
-                Some(existing.excerpt.trim()),
-                existing.note.as_deref().map(str::trim),
-            ];
-            let edited_text = [Some(excerpt.trim()), note.as_deref().map(str::trim)];
-            let retains_text = edited_text
-                .iter()
-                .flatten()
-                .any(|text| previous_text.contains(&Some(*text)));
-            let has_new_text = edited_text
-                .iter()
-                .flatten()
-                .any(|text| !previous_text.contains(&Some(*text)));
-            let content_rating = input
-                .content_rating
-                .filter(|rating| {
-                    !retains_text
-                        || content_rating_rank(rating)
-                            >= content_rating_rank(&existing.content_rating)
-                })
-                .unwrap_or(existing.content_rating);
+            let content_rating = input.content_rating.unwrap_or(existing.content_rating);
             let source_sha256 = anchor_sha256_hex(&excerpt);
             let pinned = input.pinned.unwrap_or(existing.pinned);
             let archived = input.archived.unwrap_or(existing.archived);
@@ -289,10 +260,7 @@ impl SqliteSpindleService {
                     created_at: existing.created_at,
                     updated_at: now,
                 };
-                let anchor = self
-                    .repository
-                    .update_voice_anchor(&updated, retains_text, has_new_text)
-                    .await?;
+                let anchor = self.repository.update_voice_anchor(&updated).await?;
                 return Ok(SaveVoiceAnchorOutput {
                     anchor,
                     created: false,
@@ -318,12 +286,7 @@ impl SqliteSpindleService {
             };
             let anchor = self
                 .repository
-                .insert_voice_anchor_with_origin(
-                    &cloned,
-                    Some(origin),
-                    retains_text.then_some(existing.id),
-                    has_new_text,
-                )
+                .insert_voice_anchor_with_origin(&cloned, Some(origin), Some(existing.id))
                 .await?;
             return Ok(SaveVoiceAnchorOutput {
                 anchor,
@@ -402,8 +365,8 @@ impl SqliteSpindleService {
             anchors.retain(|a| a.character_id.as_deref() == Some(character_id));
         }
         if let Some(max_rating) = input.max_rating.as_ref() {
-            let max_rank = content_rating_rank(max_rating);
-            anchors.retain(|a| content_rating_rank(&a.content_rating) <= max_rank);
+            let max_rank = Repository::voice_anchor_rating_rank(max_rating);
+            anchors.retain(|a| Repository::voice_anchor_rating_rank(&a.content_rating) <= max_rank);
         }
         Ok(ListVoiceAnchorsOutput { branch_id, anchors })
     }
@@ -432,8 +395,8 @@ impl SqliteSpindleService {
 
         let target_is_explicit = target_rating == Some(&ContentRating::Explicit);
         let max_allowed_rank = target_rating
-            .map(content_rating_rank)
-            .unwrap_or_else(|| content_rating_rank(&ContentRating::Mature));
+            .map(Repository::voice_anchor_rating_rank)
+            .unwrap_or_else(|| Repository::voice_anchor_rating_rank(&ContentRating::Mature));
         let present_set: HashSet<&str> = present_character_ids.iter().map(String::as_str).collect();
 
         let mut positive = Vec::new();
@@ -446,7 +409,7 @@ impl SqliteSpindleService {
             if anchor.content_rating == ContentRating::Explicit && !target_is_explicit {
                 continue;
             }
-            if content_rating_rank(&anchor.content_rating) > max_allowed_rank {
+            if Repository::voice_anchor_rating_rank(&anchor.content_rating) > max_allowed_rank {
                 continue;
             }
             if anchor.kind == VoiceAnchorKind::CharacterDialogue

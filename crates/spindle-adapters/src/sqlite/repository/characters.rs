@@ -1,12 +1,11 @@
 use super::*;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
-fn voice_text<'a>(tone: Option<&'a str>, fields: [&'a [String]; 5]) -> HashSet<&'a str> {
-    tone.into_iter()
-        .chain(fields.into_iter().flatten().map(String::as_str))
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .collect()
+fn voice_text(tone: Option<&str>, fields: [&[String]; 5]) -> BTreeSet<String> {
+    super::drafting_sources::normalized_voice_text(
+        tone.into_iter()
+            .chain(fields.into_iter().flatten().map(String::as_str)),
+    )
 }
 
 pub(super) fn write_character_voice_profile_in_conn(
@@ -44,7 +43,7 @@ pub(super) fn write_character_voice_profile_in_conn(
                 &profile.example_lines,
             ],
         );
-        if !old_text.is_disjoint(&new_text) {
+        if super::drafting_sources::retains_voice_text(&old_text, &new_text) {
             let previous_scene = previous.established_in_scene_id.as_deref();
             prior_source =
                 DraftingCueSource::from_previous(previous_scene, previous.drafting_source);

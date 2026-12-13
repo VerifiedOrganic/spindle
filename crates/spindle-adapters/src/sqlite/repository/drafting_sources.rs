@@ -1,8 +1,52 @@
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_RETAINED_VOICE_SOURCES: usize = 7;
+
+pub(super) fn normalized_voice_text<'a>(
+    text: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    text.into_iter()
+        .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+pub(super) fn retains_voice_text(previous: &BTreeSet<String>, edited: &BTreeSet<String>) -> bool {
+    fn contains_cue(longer: &str, shorter: &str) -> bool {
+        // Short phrases need a sentence boundary as evidence. A common
+        // word inside another cue does not carry the previous source.
+        let substantial_phrase = shorter.split(' ').take(3).count() == 3 && shorter.len() >= 16;
+        let word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let sentence_end = |text: &str| text.ends_with(['.', '!', '?', '。', '！', '？', '…']);
+        longer.match_indices(shorter).any(|(at, cue)| {
+            let prefix = &longer[..at];
+            let suffix = &longer[at + cue.len()..];
+            let starts_with_word = cue.chars().next().is_some_and(word_char);
+            let ends_with_word = cue.chars().next_back().is_some_and(word_char);
+            let words_separated = (!starts_with_word
+                || !prefix.chars().next_back().is_some_and(word_char))
+                && (!ends_with_word || !suffix.chars().next().is_some_and(word_char));
+            words_separated
+                && (substantial_phrase
+                    || (sentence_end(cue)
+                        && (prefix.trim_end().is_empty() || sentence_end(prefix.trim_end()))))
+        })
+    }
+
+    !previous.is_disjoint(edited)
+        || previous.iter().any(|old| {
+            edited.iter().any(|new| {
+                let (longer, shorter) = if old.len() > new.len() {
+                    (old, new)
+                } else {
+                    (new, old)
+                };
+                longer.len() > shorter.len() && contains_cue(longer, shorter)
+            })
+        })
+}
 
 /// Source revision recorded with the cue at write time. A missing revision is
 /// a legacy link, whose source rating must be checked conservatively.
@@ -38,21 +82,28 @@ impl DraftingCueSource {
         recorded.or_else(|| scene_id.map(|id| Self::new(id.to_owned(), None)))
     }
 
-    fn retain(&mut self, previous: Self) {
+    pub(super) fn retain(&mut self, previous: Self) {
         let prior = RetainedCueSource {
             scene_id: previous.scene_id,
             revision: previous.revision,
         };
-        self.retained = previous.retained;
-        if !self.retained.contains(&prior) {
-            self.retained.push(prior);
+        for source in previous.retained.into_iter().chain(std::iter::once(prior)) {
+            if (source.scene_id != self.scene_id || source.revision != self.revision)
+                && !self.retained.contains(&source)
+            {
+                self.retained.push(source);
+            }
         }
-        self.retained
-            .retain(|source| source.scene_id != self.scene_id || source.revision != self.revision);
-        self.unresolved = previous.unresolved || self.retained.len() > MAX_RETAINED_VOICE_SOURCES;
+        self.unresolved |= previous.unresolved || self.retained.len() > MAX_RETAINED_VOICE_SOURCES;
         if self.unresolved {
             self.retained.clear();
         }
+    }
+
+    pub(super) fn withheld(existing: Option<Self>, scene_id: Option<String>) -> Self {
+        let mut source = existing.unwrap_or_else(|| Self::new(scene_id.unwrap_or_default(), None));
+        source.unresolved = true;
+        source
     }
 
     pub(crate) fn all_sources_clear(
@@ -122,23 +173,32 @@ pub(super) fn voice_cue_source_json_in_conn(
     prior: Option<DraftingCueSource>,
     bind_current: bool,
 ) -> Result<Option<String>> {
-    let source = match prior {
-        Some(mut prior) if bind_current => {
+    voice_cue_source_in_conn(conn, scene_id, prior, bind_current)?
+        .map(|source| serde_json::to_string(&source))
+        .transpose()
+        .map_err(Into::into)
+}
+
+pub(super) fn voice_cue_source_in_conn(
+    conn: &rusqlite::Connection,
+    scene_id: Option<&str>,
+    prior: Option<DraftingCueSource>,
+    bind_current: bool,
+) -> Result<Option<DraftingCueSource>> {
+    match prior {
+        Some(prior) if bind_current => {
             // A partial edit can add evidence, but each retained source must
             // still clear before the mixed cue can reach a writer.
             if let Some(mut current) = drafting_cue_source_in_conn(conn, scene_id)? {
                 current.retain(prior);
-                prior = current;
+                Ok(Some(current))
+            } else {
+                Ok(Some(prior))
             }
-            Some(prior)
         }
-        Some(prior) => Some(prior),
-        None => drafting_cue_source_in_conn(conn, scene_id)?,
-    };
-    source
-        .map(|source| serde_json::to_string(&source))
-        .transpose()
-        .map_err(Into::into)
+        Some(prior) => Ok(Some(prior)),
+        None => drafting_cue_source_in_conn(conn, scene_id),
+    }
 }
 
 impl Repository {
