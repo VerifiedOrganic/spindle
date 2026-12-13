@@ -3742,19 +3742,23 @@ impl SqliteSpindleService {
         let mut expected_beats = planned_scene
             .map(|ps| ps.beat_structure.clone())
             .unwrap_or_default();
-        if expected_beats.is_empty()
-            && let Some(chapter_id) = resolved_chapter_id.as_deref()
-            && let Some(outline) = self
+        if let Some(chapter_id) = resolved_chapter_id.as_deref()
+            && let Some((outline, origin)) = self
                 .repository
-                .get_chapter_outline(chapter_id, &branch.id)
+                .get_effective_chapter_outline(chapter_id, &branch.id)
                 .await?
+            && (origin != crate::sqlite::repository::ChapterOutlineOrigin::Derived
+                || expected_beats.is_empty())
         {
-            expected_beats = outline
+            let outline_beats: Vec<_> = outline
                 .beats
                 .into_iter()
-                .filter(|beat| beat.order == scene_order)
+                .filter(|beat| beat.order == scene_order && !beat.summary.trim().is_empty())
                 .map(|beat| beat.summary)
                 .collect();
+            if !outline_beats.is_empty() {
+                expected_beats = outline_beats;
+            }
         }
 
         let chapter_synopsis = chapter_plan
@@ -4907,7 +4911,7 @@ impl SqliteSpindleService {
         });
         let chapter_outline = if let Some(ch) = chapter_record {
             self.repository
-                .get_chapter_outline(&ch.id, branch_id)
+                .get_effective_chapter_outline(&ch.id, branch_id)
                 .await?
         } else {
             None
@@ -4932,11 +4936,21 @@ impl SqliteSpindleService {
                 "target_conflict_ids": plan.target_conflict_ids,
                 "target_plot_line_ids": plan.target_plot_line_ids,
             })),
-            "chapter_outline": chapter_outline.map(|outline| serde_json::json!({
-                "format": outline.format,
-                "content": outline.content,
-                "beats": outline.beats,
-            })),
+            "chapter_outline": chapter_outline.map(|(outline, origin)| {
+                use crate::sqlite::repository::ChapterOutlineOrigin;
+
+                serde_json::json!({
+                    "branch_id": outline.branch_id,
+                    "origin": match origin {
+                        ChapterOutlineOrigin::Authored => "authored",
+                        ChapterOutlineOrigin::Derived => "derived",
+                        ChapterOutlineOrigin::Legacy => "legacy",
+                    },
+                    "format": outline.format,
+                    "content": outline.content,
+                    "beats": outline.beats,
+                })
+            }),
         });
         let plan_revision_hash = format!(
             "plan:{}",

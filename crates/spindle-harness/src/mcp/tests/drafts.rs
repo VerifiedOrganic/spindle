@@ -26,6 +26,8 @@ pub(crate) struct DraftFixture {
     pub source_rating: &'static str,
     pub source_scene_order: i32,
     pub writer_skill: &'static str,
+    pub briefing_markdown: &'static str,
+    pub prepared_context: Option<Value>,
     pub finding: &'static str,
     pub persisted_plan: Option<&'static str>,
     pub configured_model: &'static str,
@@ -51,6 +53,8 @@ impl DraftFixture {
             source_rating: "Mature",
             source_scene_order: 1,
             writer_skill: "Finish with a concrete action.",
+            briefing_markdown: "Close the shop.",
+            prepared_context: None,
             finding: "Use a concrete ending.",
             persisted_plan: None,
             configured_model: "fixture-v1",
@@ -215,12 +219,15 @@ impl ServerHandler for DraftFixture {
             }
             "get_chapter_briefing" => {
                 json!({"hard_constraints":[],"canonical_facts":[],"continuity_sheets":[],
-                "briefing_markdown":"Close the shop.","recent_chapter_summaries":[],"active_threads":[],
+                "briefing_markdown":self.briefing_markdown,"recent_chapter_summaries":[],"active_threads":[],
                 "chapter_plan":self.persisted_plan.map(|synopsis| json!({"synopsis":synopsis,"scenes":[]})),
                 "scene_seed":{"character_ids":[],"missing_fields":[],"scene_context_available":false}})
             }
             "research_pack_for_scene" => json!({"sources":[],"notes":[],"claims":[]}),
             "get_scene_context" => self.context.clone(),
+            "prepare_scene" => self.prepared_context.clone().ok_or_else(|| {
+                ErrorData::internal_error("fixture preparation unavailable", None)
+            })?,
             "test_agent" if self.refuse_extraction && args["prompt_template_id"] == EXTRACT => {
                 return Err(ErrorData::internal_error(
                     "fixture extraction unavailable",

@@ -1364,3 +1364,159 @@ async fn scene_craft_snapshot_honors_the_callers_earlier_read() {
     let current = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
     assert_eq!(prepared_tone(&current, &f.inez), Some("hesitant"));
 }
+
+const QUIET_CLOSE: &str = "Let the audit wait. End on the offer to help.";
+
+async fn set_closing_beat(f: &CraftFixture, summary: &str) {
+    use spindle_core::models::{ChapterOutlineBeat, SetChapterOutlineInput};
+
+    f.svc
+        .set_chapter_outline(SetChapterOutlineInput {
+            entity_type: None,
+            project_id: f.project.project_id.clone(),
+            entity_id: None,
+            book_number: 1,
+            chapter_number: 1,
+            format: None,
+            content: None,
+            beats: vec![ChapterOutlineBeat {
+                order: 8,
+                summary: summary.into(),
+                scene_id: None,
+                status: "planned".into(),
+            }],
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scene_handoff_later_authored_closing_beat_reaches_preparation() {
+    let f = CraftFixture::new().await;
+    f.plan(2).await;
+    let input = f.prepare_input(8);
+    let old = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert_eq!(
+        old.scene_purpose.expected_beats,
+        ["Read the disputed entry"]
+    );
+
+    set_closing_beat(&f, QUIET_CLOSE).await;
+    let freshness = f
+        .svc
+        .check_prepare_scene_freshness(
+            &old.project_id,
+            &old.branch_id,
+            &old.placement,
+            old.scene_id.as_deref(),
+            &old.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert_eq!(freshness.stale_components, ["plan"]);
+
+    let opening = f.svc.prepare_scene(f.prepare_input(2)).await.unwrap();
+    assert_eq!(
+        opening.scene_purpose.expected_beats,
+        ["Read the disputed entry"]
+    );
+    let renewed = f.svc.prepare_scene(input.clone()).await.unwrap();
+    let card = &renewed.drafting_packet_v1.as_ref().unwrap().scene_card;
+    assert!(card.chapter.is_closer);
+    assert_eq!(renewed.scene_purpose.expected_beats, [QUIET_CLOSE]);
+    let rendered = crate::drafting::render_scene_card_markdown(card);
+    assert!(rendered.contains(QUIET_CLOSE));
+    assert!(!rendered.contains("Read the disputed entry"));
+
+    let tight = f
+        .svc
+        .prepare_scene(PrepareSceneInput {
+            budget_tokens: Some(renewed.coverage.hard_constraint_tokens + 10),
+            ..input
+        })
+        .await
+        .unwrap();
+    assert!(tight.drafting_packet_v1.is_none());
+    assert!(tight.coverage.estimated_tokens <= tight.coverage.budget_tokens);
+    assert_eq!(tight.scene_purpose.expected_beats, [QUIET_CLOSE]);
+}
+
+#[tokio::test]
+async fn scene_handoff_inherited_legacy_outline_overrides_local_mirror_and_stales() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+    let f = CraftFixture::new().await;
+    f.plan(2).await;
+    set_closing_beat(&f, QUIET_CLOSE).await;
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "Ferry alternate".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.clone(),
+        })
+        .await
+        .unwrap();
+    f.plan(2).await;
+    f.svc
+        .repository
+        .pool()
+        .write(|conn| {
+            conn.execute("UPDATE chapter_outline SET origin = NULL", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let prepared = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: f.project.branch_id.clone(),
+        })
+        .await
+        .unwrap();
+    const LATER: &str = "Leave the ledger shut and share the soup.";
+    set_closing_beat(&f, LATER).await;
+    let freshness = f
+        .svc
+        .check_prepare_scene_freshness(
+            &prepared.project_id,
+            &prepared.branch_id,
+            &prepared.placement,
+            prepared.scene_id.as_deref(),
+            &prepared.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    let refreshed = f
+        .svc
+        .prepare_scene(PrepareSceneInput {
+            branch_id: Some(child.clone()),
+            ..f.prepare_input(8)
+        })
+        .await
+        .unwrap();
+    assert_eq!(prepared.branch_id, child);
+    assert_eq!(
+        (
+            prepared.scene_purpose.expected_beats,
+            freshness.stale_components,
+            refreshed.scene_purpose.expected_beats,
+        ),
+        (
+            vec![QUIET_CLOSE.to_string()],
+            vec!["plan".to_string()],
+            vec![LATER.to_string()],
+        )
+    );
+}

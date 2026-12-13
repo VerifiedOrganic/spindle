@@ -36,6 +36,10 @@ Save only manuscript prose in the draft text (no assistant prefaces, beat outlin
 
 Define the scene's purpose, what changes by the end, and the POV character's concrete goal. Outline beats (`goal`, `conflict`, `disaster`, `reaction`, `dilemma`, `decision`, `revelation`, `reversal`, `escalation`, `calm`, `transition`) with `plan_chapter` or `annotate_scene_beats`.
 
+Use `scene_purpose.expected_beats` for the active turn and `planned_purpose` for the intended reader effect. Carry the approved closing beat into the last planned scene by scene order. Let a quiet or intentionally unresolved closing beat stand.
+
+For each present speaker, read their goals and entry state beside their emotional and voice profiles. Let those cues shape how pressure changes what the character says, withholds, or risks. Draw on relationship dynamics when a choice changes what the characters owe or expect of each other. Treat examples as cadence references and leave unavailable details open. Preserve a named POV when their character context is missing.
+
 Write with clear stimulus-response causality, concrete character-specific details, distinct dialogue voices, and strict POV filtering. Ground every in-scene time jump in place, body, and mundane action (`[IN-WORLD TIME]`).
 
 ## Step 4: Content Rating and Provenance

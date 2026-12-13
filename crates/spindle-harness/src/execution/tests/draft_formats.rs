@@ -925,3 +925,274 @@ async fn legacy_cleared_prose_artifact_recovers_the_original_format() {
     );
     assert_eq!(retry.calls("test_agent")[0]["test_prompt"], artifact.prompt);
 }
+
+const OFFER_TO_HELP: &str = "Let the audit wait. End on the offer to help.";
+
+fn scene_handoff_fixture(pull: bool, scene_order: i32) -> DraftFixture {
+    use serde_json::json;
+    use spindle_core::style::StyleDirective;
+
+    let mut envelope = sample_envelope(vec![], vec![]);
+    envelope.novel.style_directive = Some(StyleDirective::assemble(
+        "Mystery",
+        "webseries",
+        "A clue can change what loyalty costs.",
+        vec![],
+        vec![],
+        vec![],
+        None,
+    ));
+    let mut response = serde_json::to_value(envelope).unwrap();
+    response["scene"]["characters"] = json!([
+        {
+            "character_id": "character:dave", "name": "Dave", "summary": "", "role": "lead",
+            "emotional_state": {"hope": "guarded"}, "goals": ["find the original log"],
+            "notes": [], "status": [],
+            "voice_profile": {
+                "tone": "measured", "sentence_structure": ["short imperatives"],
+                "forbidden_words": ["whatever"], "example_lines": ["Check the knot twice."]
+            },
+            "emotional_profile": {
+                "suppressed": ["shame"], "triggers": ["struck names"],
+                "defense_mechanisms": ["counts tools"]
+            }
+        },
+        {
+            "character_id": "character:ricky", "name": "Ricky", "summary": "", "role": "partner",
+            "emotional_state": {"regret": "barely contained"}, "goals": ["keep the ferry running"],
+            "notes": [], "status": [],
+            "voice_profile": {"tone": "ornate", "example_lines": ["A fine hour to borrow trouble."]},
+            "emotional_profile": {"suppressed": ["envy"]}
+        }
+    ]);
+    response["scene"]["relationships"] = json!([{
+        "relationship_id": "relationship:debt",
+        "source_character_id": "character:dave",
+        "target_character_id": "character:ricky",
+        "relationship_type": "former partners",
+        "trust": 6, "tension": 2, "dynamics": ["A favor still binds them."]
+    }]);
+    response["novel"]["reader_contract"] = json!({
+        "promise": "A clue can change what loyalty costs.", "style_notes": [], "boundaries": []
+    });
+    let mut legacy = response.clone();
+    legacy["voice_samples"] = json!([{
+        "speaker": "Tess", "excerpt": "UNAVAILABLE EXAMPLE", "source": "stale voice anchor"
+    }]);
+    let mut server = DraftFixture::new(pull, legacy);
+    response["reader_contract"] = response["novel"]["reader_contract"].take();
+    response["style_directive"] = response["novel"]["style_directive"].take();
+    response["novel"]["reader_contract"] = json!({"promise": ""});
+    response.as_object_mut().unwrap().extend(
+        json!({
+            "preparation_id": "prep:fixture",
+            "project_id": "project:test",
+            "branch_id": "branch:main",
+            "branch_name": "main",
+            "intent": "draft",
+            "placement": {"book_number": 1, "chapter_number": 1, "scene_order": scene_order},
+            "context_revision_token": "revision:1",
+            "dependency_tokens": {
+                "scene_text_hash": "scene-text:1", "canon_snapshot_hash": "canon:1",
+                "style_revision_hash": "style:1", "plan_revision_hash": "plan:1"
+            },
+            "writer_cursor": {},
+            "scene_purpose": {
+                "planned_purpose": "Let loyalty take the place of certainty.",
+                "scene_summary": "Dave returns the ledger.",
+                "location_id": "location:vegas-strip",
+                "character_ids": ["character:dave", "character:ricky"],
+                "pov_character_id": "character:dave",
+                "content_rating": "mature",
+                "expected_beats": [if scene_order == 8 { OFFER_TO_HELP } else { "Read the disputed entry." }]
+            },
+            "coverage": {"budget_tokens": 7000, "estimated_tokens": 900, "hard_constraint_tokens": 100},
+            "existing_prose": "WRONG MANUSCRIPT FROM PREPARATION"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    server.prepared_context = Some(response);
+    server
+}
+
+async fn scene_handoff_dispatch(
+    server: &DraftFixture,
+    decoupled: bool,
+    scene_order: i32,
+    pov_id: &str,
+) -> Result<String> {
+    let run = Run::new(false, decoupled);
+    let mut state = run.state();
+    let chapter = &mut state.chapters[0];
+    chapter.pov_character_id = Some(pov_id.into());
+    chapter.scenes[0].scene_order = 2;
+    let mut closing = chapter.scenes[0].clone();
+    closing.scene_order = 8;
+    chapter.scenes.push(closing);
+    state.save(&run.state_path)?;
+    let client = server.connect().await;
+    draft_scene(
+        &run.state_path,
+        &mut state,
+        &client,
+        &run.store,
+        1,
+        scene_order,
+        None,
+    )
+    .await
+}
+
+fn scene_handoff_prompt(server: &DraftFixture) -> String {
+    server.calls("test_agent")[0]["test_prompt"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn scene_handoff_host_json_preserves_scoped_cues_and_turn() {
+    let mut server = scene_handoff_fixture(false, 8);
+    server.briefing_markdown = "UNSCOPED BRIEFING VOICE";
+    scene_handoff_dispatch(&server, false, 8, "character:dave")
+        .await
+        .unwrap();
+    let prompt = scene_handoff_prompt(&server);
+    assert!(prompt.starts_with(HOST_JSON_OPENING));
+    assert!(prompt.contains(OFFER_TO_HELP));
+    assert!(prompt.contains("Let loyalty take the place of certainty."));
+    let context = prompt
+        .split_once("Scene context envelope:\n")
+        .unwrap()
+        .1
+        .split_once("\n\nScene-writer skill guidance:")
+        .unwrap()
+        .0;
+    let actual: serde_json::Value = serde_json::from_str(context).unwrap();
+    let dave = &actual["scene"]["characters"][0];
+    assert_eq!(dave["goals"][0], "find the original log");
+    assert_eq!(dave["emotional_profile"]["suppressed"][0], "shame");
+    assert_eq!(dave["voice_profile"]["tone"], "measured");
+    let ricky = &actual["scene"]["characters"][1];
+    assert_eq!(ricky["goals"][0], "keep the ferry running");
+    assert_eq!(ricky["emotional_profile"]["suppressed"][0], "envy");
+    assert_eq!(ricky["voice_profile"]["tone"], "ornate");
+    assert_eq!(
+        actual["scene"]["relationships"][0]["dynamics"][0],
+        "A favor still binds them."
+    );
+    assert!(prompt.contains("A clue can change what loyalty costs."));
+    assert!(!prompt.contains("UNAVAILABLE EXAMPLE"));
+    assert!(!prompt.contains("WRONG MANUSCRIPT FROM PREPARATION"));
+    assert!(!prompt.contains("UNSCOPED BRIEFING VOICE"));
+    let requests = server.calls("prepare_scene");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request["project_id"], "project:test");
+    assert_eq!(request["branch_id"], "branch:main");
+    assert_eq!(request["scene_order"], 8);
+    assert_eq!(request["location_id"], "location:vegas-strip");
+    assert_eq!(
+        request["character_ids"],
+        serde_json::json!(["character:dave", "character:ricky"])
+    );
+    assert_eq!(request["intent"], "draft");
+    assert_eq!(request["budget_tokens"], 32_000);
+    assert!(server.calls("get_scene_context").is_empty());
+}
+
+#[tokio::test]
+async fn scene_handoff_decoupled_preserves_speaker_specific_cues_and_quiet_close() {
+    let server = scene_handoff_fixture(false, 8);
+    scene_handoff_dispatch(&server, true, 8, "character:dave")
+        .await
+        .unwrap();
+    let prompt = scene_handoff_prompt(&server);
+    assert!(prompt.starts_with(HOST_PROSE_OPENING));
+    assert!(prompt.contains(OFFER_TO_HELP));
+    assert!(prompt.contains("Scene 8 (chapter closer)"));
+    assert!(!prompt.contains("Scene 8 of 2"));
+    assert!(!prompt.contains("Chapter closer hook:"));
+    for cue in [
+        "hope=guarded",
+        "find the original log",
+        "short imperatives",
+        "shame",
+        "regret=barely contained",
+        "keep the ferry running",
+        "ornate",
+        "envy",
+        "A favor still binds them.",
+        "Let loyalty take the place of certainty.",
+        "A clue can change what loyalty costs.",
+    ] {
+        assert!(prompt.contains(cue), "missing decoupled cue {cue}");
+    }
+    assert!(!prompt.contains("UNAVAILABLE EXAMPLE"));
+    assert!(!prompt.contains("WRONG MANUSCRIPT FROM PREPARATION"));
+}
+
+#[tokio::test]
+async fn scene_handoff_sparse_opening_keeps_unavailable_named_pov() {
+    let server = scene_handoff_fixture(false, 2);
+    scene_handoff_dispatch(&server, true, 2, "character:inez")
+        .await
+        .unwrap();
+    let prompt = scene_handoff_prompt(&server);
+    assert!(!prompt.contains("(chapter closer)"));
+    assert!(!prompt.contains(OFFER_TO_HELP));
+    assert!(prompt.contains("Read the disputed entry."));
+    assert!(prompt.contains("POV: character:inez"));
+    assert!(!prompt.contains("POV: Dave"));
+}
+
+#[tokio::test]
+async fn scene_handoff_pull_requests_current_scoped_cues() {
+    let server = scene_handoff_fixture(true, 8);
+    scene_handoff_dispatch(&server, true, 8, "character:dave")
+        .await
+        .unwrap();
+    let prompt = scene_handoff_prompt(&server);
+    assert!(prompt.starts_with(PULL_JSON_OPENING));
+    for required in [
+        "prepare_scene",
+        "\"branch_id\": \"branch:main\"",
+        "scene_purpose.expected_beats",
+        "emotional_profile",
+        "voice_profile",
+        "reader_contract",
+    ] {
+        assert!(
+            prompt.contains(required),
+            "missing pull instruction {required}"
+        );
+    }
+    assert!(!prompt.contains("UNAVAILABLE EXAMPLE"));
+    assert!(!prompt.contains("Check the knot twice."));
+    assert!(server.calls("prepare_scene").is_empty());
+}
+
+#[tokio::test]
+async fn scene_handoff_rejects_preparation_from_wrong_rating() {
+    let mut server = scene_handoff_fixture(false, 8);
+    server.prepared_context.as_mut().unwrap()["scene_purpose"]["content_rating"] =
+        serde_json::json!("explicit");
+    let error = scene_handoff_dispatch(&server, false, 8, "character:dave")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("rating"), "{error:#}");
+    assert!(server.calls("test_agent").is_empty());
+}
+
+#[tokio::test]
+async fn scene_handoff_recovers_when_preparation_is_unavailable() {
+    let server = fixture(false);
+    scene_handoff_dispatch(&server, false, 8, "character:dave")
+        .await
+        .unwrap();
+    assert_eq!(server.calls("prepare_scene").len(), 1);
+    assert_eq!(server.calls("get_scene_context").len(), 1);
+    assert!(scene_handoff_prompt(&server).starts_with(HOST_JSON_OPENING));
+}
