@@ -9585,7 +9585,7 @@ pub struct AuthoringStatusCheckpoint {
     pub sampled_review_count: Option<usize>,
 }
 
-/// Compact per-chapter reader-simulation engagement and decision for `authoring_status`.
+/// Compact per-chapter reader-simulation result for `authoring_status`.
 // Enums/ids only (evolution §3.6, R3). The reader's notes, reasons and concerns
 // stay in the report artifact.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -9597,6 +9597,24 @@ pub struct ReaderSimEngagementSummary {
     /// The simulated reader's stated decision, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<ReaderDecision>,
+    /// Reading status for this chapter at the checkpoint. Omitted when a parsed
+    /// result has no recorded chapter coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_status: Option<ReaderSimReadingStatus>,
+}
+
+/// Coverage and response outcome for one checkpoint chapter.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderSimReadingStatus {
+    /// Parsed response covering all known scene slots in this chapter.
+    Read,
+    /// Parsed response to available passages in a chapter with gaps.
+    Partial,
+    /// The reader response could not be parsed.
+    Unparsed,
+    /// The reader pass was skipped.
+    Skipped,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

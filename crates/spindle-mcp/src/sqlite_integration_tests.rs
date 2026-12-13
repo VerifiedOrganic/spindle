@@ -7567,14 +7567,101 @@ async fn reader_sim_checkpoint_preserves_decision_without_acting_on_it() {
     assert_eq!(
         cp["reader_sim_engagement"],
         json!([
-            {"chapter": 1, "engagement": "steady", "decision": "stop"},
-            {"chapter": 2, "engagement": "steady"}
+            {"chapter": 1, "engagement": "steady", "decision": "stop", "reading_status": "read"},
+            {"chapter": 2, "engagement": "steady", "reading_status": "read"}
         ]),
     );
     assert_eq!(
         reader.requests().len(),
         2,
         "status and cached reads must not dispatch"
+    );
+
+    auto_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_sim_checkpoint_surfaces_cached_partial_read() {
+    use serde_json::json;
+    use spindle_adapters::ai::reader_test_support::ReaderHttpFixture;
+
+    const STOP_REASON: &str = "I stopped because the toll had no apparent cost.";
+    let reader = ReaderHttpFixture::start_with_response(|_| {
+        Some(json!({
+            "engagement": "steady",
+            "notes": "The ferryman asked for a toll.",
+            "concerns": [],
+            "reactions": {"decision": "stop", "reason": STOP_REASON, "observations": []}
+        }))
+    })
+    .await;
+    let fx = reader_sim_fixture_with_reader(
+        "auto_advisory",
+        1,
+        "MOCK_READER_STOP",
+        "",
+        false,
+        &["general"],
+        None,
+        &reader,
+    )
+    .await;
+
+    let mut step = auto_execute_next(&fx).await;
+    for _ in 0..20 {
+        if step["next_action"]
+            .as_str()
+            .unwrap()
+            .starts_with("run checkpoint")
+        {
+            break;
+        }
+        step = auto_execute_next(&fx).await;
+    }
+    assert!(
+        step["next_action"]
+            .as_str()
+            .unwrap()
+            .starts_with("run checkpoint"),
+        "{step:?}"
+    );
+
+    // Leave the saved prose available, but require more words for a complete read.
+    fx.svc
+        .update_entity(spindle_core::models::UpdateEntityInput {
+            allow_rename: None,
+            entity_type: "project".into(),
+            entity_id: fx.project_id.clone(),
+            changes: json!({"min_scene_word_count": 1000}),
+        })
+        .await
+        .unwrap();
+    let args = json!({"project_id": fx.project_id, "book_number": 1, "chapter_number": 1});
+    let reading = fx
+        .router
+        .call_tool("read_episode", args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(reading["outcome"]["status"], "partial");
+    assert_eq!(reading["outcome"]["engagement"], "steady");
+    assert_eq!(reading["outcome"]["reactions"]["decision"], "stop");
+    assert_eq!(reading["memory"]["cached"], false);
+
+    let result = auto_drive_to_block_or_complete(&fx).await;
+    assert_eq!(result["status"], "completed", "{result:?}");
+    let status = auto_status(&fx).await;
+    let checkpoint = &status["checkpoint_reports"][0];
+    assert_eq!(checkpoint["auto_outcome"], "approved");
+    let report_rel = checkpoint["report_artifact_path"].as_str().unwrap();
+    let report = reader_sim_report_section(&fx, report_rel).await;
+    assert_eq!(report["chapters"][0]["memory"]["cached"], true);
+    assert_eq!(report["chapters"][0]["decision_reason"], STOP_REASON);
+    assert_eq!(reader.requests().len(), 1);
+    assert_eq!(
+        checkpoint["reader_sim_engagement"],
+        json!([{"chapter": 1, "engagement": "steady", "decision": "stop", "reading_status": "partial"}])
     );
 
     auto_shutdown(fx).await;
@@ -7686,7 +7773,7 @@ async fn reader_sim_rating_uncovered_chapter_skips_without_dispatching_prose() {
     assert!(ch.get("decision_reason").is_none());
     assert_eq!(
         cp["reader_sim_engagement"],
-        serde_json::json!([{"chapter": 1, "engagement": "skipped"}]),
+        serde_json::json!([{"chapter": 1, "engagement": "skipped", "reading_status": "skipped"}]),
     );
     let reason = ch["skipped_reason"].as_str().expect("skip reason");
     assert!(
@@ -7818,8 +7905,13 @@ async fn reader_sim_malformed_chapter_preserves_notes_and_next_chapter_runs() {
     assert!(chs[0].get("decision_reason").is_none());
     assert_eq!(
         cp["reader_sim_engagement"][0],
-        serde_json::json!({"chapter": 1, "engagement": "unparsed"}),
+        serde_json::json!({"chapter": 1, "engagement": "unparsed", "reading_status": "unparsed"}),
     );
+    assert_eq!(
+        chs[1]["memory"]["unread_prior_chapters"],
+        serde_json::json!(["1:1"])
+    );
+    assert_eq!(cp["reader_sim_engagement"][1]["reading_status"], "read");
     // Chapter 2 still ran (the loop continued past the unparsed chapter).
     assert_eq!(chs[1]["chapter"].as_i64(), Some(2));
     assert!(

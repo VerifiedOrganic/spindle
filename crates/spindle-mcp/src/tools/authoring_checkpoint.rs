@@ -1,5 +1,6 @@
 use super::*;
 use spindle_adapters::sqlite::{records::DualPersonaReview, repository::CheckpointKey};
+use spindle_core::models::{ReaderSimEngagementSummary, ReaderSimReadingStatus};
 use spindle_harness::execution::{publish_checkpoint_report, sample_checkpoint_scene_ids};
 
 pub(super) const CHECKPOINT_REVIEW_ROUNDS: usize = 2;
@@ -349,7 +350,7 @@ pub(super) fn auto_checkpoint_severity_counts(
     counts
 }
 
-/// Read per-chapter reader-sim engagement and decisions from a checkpoint
+/// Read per-chapter reader-sim coverage, engagement and decisions from a checkpoint
 /// report's `reader_sim` section (evolution §3.6, R3), for `authoring_status`.
 /// Returns an empty vec when the report is missing/unreadable or carries no
 /// reader-sim section (manual policy, or an older report) — a best-effort read
@@ -357,7 +358,7 @@ pub(super) fn auto_checkpoint_severity_counts(
 pub(super) fn read_reader_sim_engagement(
     store: &ArtifactStore,
     report_rel: &str,
-) -> Vec<spindle_core::models::ReaderSimEngagementSummary> {
+) -> Vec<ReaderSimEngagementSummary> {
     let Ok(report) = store.load_json::<CheckpointReportArtifact>(report_rel) else {
         return Vec::new();
     };
@@ -367,10 +368,30 @@ pub(super) fn read_reader_sim_engagement(
             section
                 .chapters
                 .into_iter()
-                .map(|ch| spindle_core::models::ReaderSimEngagementSummary {
-                    chapter: ch.chapter,
-                    engagement: ch.engagement,
-                    decision: ch.decision,
+                .map(|ch| {
+                    // Parsed responses depend on this chapter's coverage.
+                    // Unread earlier chapters are tracked separately in memory.
+                    let reading_status = match ch.engagement.as_str() {
+                        "skipped" => Some(ReaderSimReadingStatus::Skipped),
+                        "unparsed" => Some(ReaderSimReadingStatus::Unparsed),
+                        "high" | "steady" | "dipping" => ch
+                            .memory
+                            .and_then(|memory| memory.chapter_coverage)
+                            .map(|coverage| {
+                                if coverage.is_complete() {
+                                    ReaderSimReadingStatus::Read
+                                } else {
+                                    ReaderSimReadingStatus::Partial
+                                }
+                            }),
+                        _ => None,
+                    };
+                    ReaderSimEngagementSummary {
+                        chapter: ch.chapter,
+                        engagement: ch.engagement,
+                        decision: ch.decision,
+                        reading_status,
+                    }
                 })
                 .collect()
         })
@@ -1331,17 +1352,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reader_sim_checkpoint_status_reads_decisions_and_legacy_entries() {
+    fn reader_sim_checkpoint_status_reads_coverage_decisions_and_legacy_entries() {
         use serde_json::json;
 
         let root = tempfile::tempdir().unwrap();
         let store = ArtifactStore::new(root.path().to_path_buf());
         let path = "checkpoints/reader.json";
         assert!(read_reader_sim_engagement(&store, path).is_empty());
+        let complete_memory = json!({
+            "loaded_memory_id": null,
+            "stored_memory_id": "reader_memory:complete",
+            "source_hash": "complete-source",
+            "cached": false,
+            "stale_records_ignored": 0,
+            "unread_prior_chapters": ["1:1"],
+            "chapter_coverage": {"scene_slots": 1, "available_scenes": 1, "gaps": []}
+        });
+        let mut partial_memory = complete_memory.clone();
+        partial_memory["stored_memory_id"] = json!("reader_memory:partial");
+        partial_memory["source_hash"] = json!("partial-source");
+        partial_memory["cached"] = json!(true);
+        partial_memory["chapter_coverage"]["gaps"] =
+            json!([{"scene_order": 1, "kind": "unreadable"}]);
+        let mut legacy_memory = complete_memory.clone();
+        legacy_memory
+            .as_object_mut()
+            .unwrap()
+            .remove("chapter_coverage");
+
         let mut report = json!({
             "version": 1,
             "start_chapter": 1,
-            "end_chapter": 4,
+            "end_chapter": 8,
             "save_point": {"save_point_id": "save_point:synthetic", "branch_id": "branch:synthetic"},
             "consistency": {},
             "pacing_overview": {},
@@ -1362,7 +1404,11 @@ mod tests {
                 },
                 {"chapter": 2, "engagement": "dipping", "decision": "continue"},
                 {"chapter": 3, "engagement": "steady"},
-                {"chapter": 4, "engagement": "skipped", "skipped_reason": "Route unavailable."}
+                {"chapter": 4, "engagement": "skipped", "skipped_reason": "Route unavailable."},
+                {"chapter": 5, "engagement": "unparsed"},
+                {"chapter": 6, "engagement": "steady", "decision": "stop", "memory": partial_memory},
+                {"chapter": 7, "engagement": "steady", "decision": "stop", "memory": complete_memory},
+                {"chapter": 8, "engagement": "steady", "decision": "stop", "memory": legacy_memory}
             ],
             "notes_artifact_path": "reader-sim-notes.json"
         });
@@ -1391,7 +1437,11 @@ mod tests {
                 {"chapter": 1, "engagement": "high", "decision": "pause"},
                 {"chapter": 2, "engagement": "dipping", "decision": "continue"},
                 {"chapter": 3, "engagement": "steady"},
-                {"chapter": 4, "engagement": "skipped"}
+                {"chapter": 4, "engagement": "skipped", "reading_status": "skipped"},
+                {"chapter": 5, "engagement": "unparsed", "reading_status": "unparsed"},
+                {"chapter": 6, "engagement": "steady", "decision": "stop", "reading_status": "partial"},
+                {"chapter": 7, "engagement": "steady", "decision": "stop", "reading_status": "read"},
+                {"chapter": 8, "engagement": "steady", "decision": "stop"}
             ])
         );
         let legacy_status: spindle_core::models::ReaderSimEngagementSummary =
