@@ -303,7 +303,7 @@ impl<'a> TryFrom<&Row<'a>> for Character {
 // =============================================================================
 
 pub const CHARACTER_VOICE_PROFILE_COLUMNS: &str = "id, character_id, vocabulary, sentence_structure, tics, forbidden_words, \
-     example_lines, tone, established_in_scene_id, created_at, updated_at";
+     example_lines, tone, established_in_scene_id, created_at, updated_at, drafting_source";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterVoiceProfile {
@@ -318,6 +318,8 @@ pub struct CharacterVoiceProfile {
     pub established_in_scene_id: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) drafting_source: Option<super::repository::DraftingCueSource>,
 }
 
 impl<'a> TryFrom<&Row<'a>> for CharacterVoiceProfile {
@@ -336,6 +338,7 @@ impl<'a> TryFrom<&Row<'a>> for CharacterVoiceProfile {
             established_in_scene_id: row::opt_text(r, 8)?,
             created_at: row::time(r, 9)?,
             updated_at: row::opt_time(r, 10)?,
+            drafting_source: row::opt_json(r, 11)?,
         })
     }
 }
@@ -383,7 +386,7 @@ impl<'a> TryFrom<&Row<'a>> for CharacterEmotionalProfile {
 // =============================================================================
 
 pub const CHARACTER_STATE_COLUMNS: &str = "id, project_id, branch_id, character_id, scene_id, book_number, chapter_number, \
-     scene_order, emotional_state, goals, status, notes, source_summary, created_at, rowid";
+     scene_order, emotional_state, goals, status, notes, source_summary, created_at, rowid, drafting_source, authored_fields";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterState {
@@ -406,6 +409,10 @@ pub struct CharacterState {
     /// projection preserves the same recency ordering as the live table.
     #[serde(default)]
     pub rowid: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) drafting_source: Option<super::repository::DraftingCueSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authored_fields: Option<AuthoredCharacterStateFields>,
 }
 
 impl<'a> TryFrom<&Row<'a>> for CharacterState {
@@ -428,7 +435,31 @@ impl<'a> TryFrom<&Row<'a>> for CharacterState {
             source_summary: row::opt_text(r, 12)?,
             created_at: row::time(r, 13)?,
             rowid: r.get(14)?,
+            drafting_source: row::opt_json(r, 15)?,
+            authored_fields: row::opt_json(r, 16)?,
         })
+    }
+}
+
+/// The supplied fields of an exact patch, recorded beside its merged state.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub(crate) struct AuthoredCharacterStateFields {
+    pub emotional_state: bool,
+    pub goals: bool,
+    pub status: bool,
+    pub notes: bool,
+    pub source_summary: bool,
+}
+
+impl From<&spindle_core::models::CharacterStatePatch> for AuthoredCharacterStateFields {
+    fn from(patch: &spindle_core::models::CharacterStatePatch) -> Self {
+        Self {
+            emotional_state: !patch.emotional_state.is_empty(),
+            goals: patch.goals.is_some(),
+            status: patch.status.is_some(),
+            notes: patch.notes.is_some(),
+            source_summary: patch.source_summary.is_some(),
+        }
     }
 }
 

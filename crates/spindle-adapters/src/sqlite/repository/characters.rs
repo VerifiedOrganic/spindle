@@ -1,5 +1,55 @@
 use super::*;
 
+pub(super) fn write_character_voice_profile_in_conn(
+    conn: &rusqlite::Connection,
+    character_id: &str,
+    profile: &spindle_core::models::CharacterVoiceProfileData,
+) -> Result<()> {
+    let new_id = mint_id("character_voice_profile");
+    let drafting_source = super::drafting_sources::drafting_cue_source_json_in_conn(
+        conn,
+        profile.established_in_scene_id.as_deref(),
+    )?;
+    conn.execute(
+        "INSERT INTO character_voice_profile (id, character_id, vocabulary,
+         sentence_structure, tics, forbidden_words, example_lines, tone,
+         established_in_scene_id, created_at, updated_at, drafting_source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)
+         ON CONFLICT (character_id) DO UPDATE SET
+            vocabulary = excluded.vocabulary,
+            sentence_structure = excluded.sentence_structure,
+            tics = excluded.tics,
+            forbidden_words = excluded.forbidden_words,
+            example_lines = excluded.example_lines,
+            tone = excluded.tone,
+            established_in_scene_id = excluded.established_in_scene_id,
+            updated_at = excluded.updated_at,
+            drafting_source = CASE
+                WHEN character_voice_profile.vocabulary = excluded.vocabulary
+                 AND character_voice_profile.sentence_structure = excluded.sentence_structure
+                 AND character_voice_profile.tics = excluded.tics
+                 AND character_voice_profile.forbidden_words = excluded.forbidden_words
+                 AND character_voice_profile.example_lines = excluded.example_lines
+                 AND character_voice_profile.tone IS excluded.tone
+                 AND character_voice_profile.established_in_scene_id IS excluded.established_in_scene_id
+                THEN character_voice_profile.drafting_source ELSE excluded.drafting_source END",
+        rusqlite::params![
+            new_id,
+            character_id,
+            serde_json::to_string(&profile.vocabulary)?,
+            serde_json::to_string(&profile.sentence_structure)?,
+            serde_json::to_string(&profile.tics)?,
+            serde_json::to_string(&profile.forbidden_words)?,
+            serde_json::to_string(&profile.example_lines)?,
+            &profile.tone,
+            &profile.established_in_scene_id,
+            timestamp_to_micros(chrono::Utc::now()),
+            drafting_source,
+        ],
+    )?;
+    Ok(())
+}
+
 impl Repository {
     /// Character states persisted strictly after the supplied position on
     /// the given branch. Used by `revise_scene` to flag state markers
@@ -436,11 +486,16 @@ impl Repository {
                         &aliases_json,
                     ],
                 )?;
+                let drafting_source = super::drafting_sources::drafting_cue_source_json_in_conn(
+                    &tx,
+                    voice_established.as_deref(),
+                )
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 tx.execute(
                     "INSERT INTO character_voice_profile (id, character_id, vocabulary, \
                      sentence_structure, tics, forbidden_words, example_lines, tone, \
-                     established_in_scene_id, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                     established_in_scene_id, created_at, updated_at, drafting_source) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
                     rusqlite::params![
                         &voice_id,
                         &character_id,
@@ -452,6 +507,7 @@ impl Repository {
                         &voice_tone,
                         &voice_established,
                         now,
+                        drafting_source,
                     ],
                 )?;
                 tx.execute(
@@ -513,54 +569,20 @@ impl Repository {
         character_id: &str,
         profile: &spindle_core::models::CharacterVoiceProfileData,
     ) -> Result<CharacterVoiceProfile> {
-        let new_id = mint_id("character_voice_profile");
-        let character_id_owned = character_id.to_string();
-        let tone = profile.tone.clone();
-        let vocabulary = serde_json::to_string(&profile.vocabulary)?;
-        let sentence_structure = serde_json::to_string(&profile.sentence_structure)?;
-        let tics = serde_json::to_string(&profile.tics)?;
-        let forbidden_words = serde_json::to_string(&profile.forbidden_words)?;
-        let example_lines = serde_json::to_string(&profile.example_lines)?;
-        let established = profile.established_in_scene_id.clone();
-        let now = timestamp_to_micros(chrono::Utc::now());
-
+        let character_id = character_id.to_owned();
+        let stored_id = character_id.clone();
+        let profile = profile.clone();
         self.inner
             .pool
-            .write({
-                let character_id = character_id_owned.clone();
-                move |conn| {
-                    conn.execute(
-                        "INSERT INTO character_voice_profile (id, character_id, vocabulary, \
-                         sentence_structure, tics, forbidden_words, example_lines, tone, \
-                         established_in_scene_id, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
-                         ON CONFLICT (character_id) DO UPDATE SET \
-                            vocabulary = excluded.vocabulary, \
-                            sentence_structure = excluded.sentence_structure, \
-                            tics = excluded.tics, \
-                            forbidden_words = excluded.forbidden_words, \
-                            example_lines = excluded.example_lines, \
-                            tone = excluded.tone, \
-                            established_in_scene_id = excluded.established_in_scene_id, \
-                            updated_at = excluded.updated_at",
-                        rusqlite::params![
-                            &new_id,
-                            &character_id,
-                            &vocabulary,
-                            &sentence_structure,
-                            &tics,
-                            &forbidden_words,
-                            &example_lines,
-                            &tone,
-                            &established,
-                            now,
-                        ],
-                    )?;
-                    Ok(())
-                }
+            .write(move |conn| {
+                let tx = conn.savepoint()?;
+                write_character_voice_profile_in_conn(&tx, &stored_id, &profile)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                tx.commit()?;
+                Ok(())
             })
             .await?;
-        self.get_character_voice_profile(&character_id_owned).await
+        self.get_character_voice_profile(&character_id).await
     }
 
     pub async fn get_character_voice_profile_by_id(
@@ -736,11 +758,17 @@ impl Repository {
         self.inner
             .pool
             .write(move |conn| {
-                conn.execute(
+                let tx = conn.savepoint()?;
+                let drafting_source = super::drafting_sources::drafting_cue_source_json_in_conn(
+                    &tx,
+                    scene_id.as_deref(),
+                )
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                tx.execute(
                     "INSERT INTO character_state (id, project_id, branch_id, character_id, \
                      scene_id, book_number, chapter_number, scene_order, emotional_state, \
-                     goals, status, notes, source_summary, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     goals, status, notes, source_summary, created_at, drafting_source) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     rusqlite::params![
                         &id,
                         &project_id,
@@ -756,8 +784,10 @@ impl Repository {
                         &notes_json,
                         &source_summary,
                         now,
+                        drafting_source,
                     ],
                 )?;
+                tx.commit()?;
                 Ok(())
             })
             .await?;

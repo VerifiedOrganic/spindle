@@ -1,6 +1,27 @@
 use super::*;
 use crate::sqlite::records::SCENE_REVISION_FINGERPRINT_PREFIX;
 
+pub(super) fn scene_material_fingerprint(
+    summary: &str,
+    full_text: &str,
+    rating: &str,
+    tone: Option<&str>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"spindle-scene-revision:");
+    hasher.update(SCENE_REVISION_FINGERPRINT_PREFIX.as_bytes());
+    hasher.update([u8::from(tone.is_some())]);
+    for field in [summary, full_text, rating, tone.unwrap_or_default()] {
+        // Summary and prose can contain newlines, so every field needs a
+        // length prefix. Tagged digests cannot match legacy review rows.
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    format!("{SCENE_REVISION_FINGERPRINT_PREFIX}{:x}", hasher.finalize())
+}
+
 impl Repository {
     // =========================================================================
     // Reviews + validator findings + progression events + scene beat annotations
@@ -79,25 +100,12 @@ impl Repository {
 
     /// Stable identity over the exact fields consumed by scene review.
     pub(crate) fn scene_revision_fingerprint(scene: &Scene) -> String {
-        use sha2::{Digest, Sha256};
-
-        let tone = scene.tone.as_deref();
-        let mut hasher = Sha256::new();
-        hasher.update(b"spindle-scene-revision:");
-        hasher.update(SCENE_REVISION_FINGERPRINT_PREFIX.as_bytes());
-        hasher.update([u8::from(tone.is_some())]);
-        for field in [
-            scene.summary.as_str(),
-            scene.full_text.as_str(),
-            scene.content_rating.as_str(),
-            tone.unwrap_or_default(),
-        ] {
-            // Summary and prose can contain newlines, so every field needs a
-            // length prefix. Tagged digests cannot match legacy review rows.
-            hasher.update((field.len() as u64).to_be_bytes());
-            hasher.update(field.as_bytes());
-        }
-        format!("{SCENE_REVISION_FINGERPRINT_PREFIX}{:x}", hasher.finalize())
+        scene_material_fingerprint(
+            &scene.summary,
+            &scene.full_text,
+            &scene.content_rating,
+            scene.tone.as_deref(),
+        )
     }
 
     pub async fn get_dual_persona_review(

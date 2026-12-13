@@ -1598,3 +1598,300 @@ async fn scene_craft_final_authored_prose_outline_reaches_writer_as_chapter_inte
     let mixed = f.svc.prepare_scene(input).await.unwrap();
     assert!(!serde_json::to_string(&mixed).unwrap().contains(intent));
 }
+
+#[tokio::test]
+async fn scene_craft_final_present_dialogue_anchor_respects_source_time() {
+    use spindle_core::models::{SaveVoiceAnchorInput, VoiceAnchorKind};
+    let f = CraftFixture::new().await;
+    let prior = f.save_scene(2, ContentRating::General).await;
+    let later = f.save_scene(6, ContentRating::General).await;
+    let good = "Please tell them I checked the oarlocks.";
+    let future = "No one left the island but my sister.";
+    for (scene_id, excerpt) in [(prior, good), (later, future)] {
+        f.svc
+            .save_voice_anchor(SaveVoiceAnchorInput {
+                project_id: f.project.project_id.clone(),
+                kind: Some(VoiceAnchorKind::CharacterDialogue),
+                character_id: Some(f.inez.clone()),
+                content_rating: Some(ContentRating::General),
+                scene_id: Some(scene_id),
+                excerpt: Some(excerpt.into()),
+                pinned: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let late = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(serde_json::to_string(&late).unwrap().contains(future));
+    let early = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    let actual = serde_json::to_string(&early).unwrap();
+    assert!(actual.contains(good));
+    assert!(!actual.contains(future));
+}
+
+#[tokio::test]
+async fn scene_craft_final_explicit_general_reaffirmation_supersedes_private_source() {
+    let f = CraftFixture::new().await;
+    let earlier = f.save_scene(2, ContentRating::Explicit).await;
+    let public = f.save_scene(3, ContentRating::General).await;
+    let marker = "tell the council who falsified the figures";
+    review_commit_marker(&f, earlier, marker).await;
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(!serde_json::to_string(&before).unwrap().contains(marker));
+    use spindle_core::models::CommitCharacterStateInput;
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(public),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: Some(vec![marker.into()]),
+                status: None,
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+    let after = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let speaker = after
+        .scene
+        .characters
+        .iter()
+        .find(|c| c.character_id == f.inez)
+        .unwrap();
+    assert!(speaker.goals.iter().any(|goal| goal == marker));
+    assert_eq!(speaker.emotional_state["hope"], "guarded");
+}
+
+#[tokio::test]
+async fn scene_craft_final_rerating_source_does_not_clear_older_state_and_profile() {
+    use spindle_core::models::{SaveVoiceAnchorInput, VoiceAnchorKind};
+
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let state_marker = "PRIVATE STATE FROM DISCARDED VERSION";
+    let voice_marker = "PRIVATE VOICE FROM DISCARDED VERSION";
+    review_commit_marker(&f, source.clone(), state_marker).await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source.clone()),
+            ..voice("private", voice_marker)
+        },
+    )
+    .await;
+    let anchor_marker = "PRIVATE DIALOGUE FROM DISCARDED VERSION";
+    let anchor_input = SaveVoiceAnchorInput {
+        project_id: f.project.project_id.clone(),
+        kind: Some(VoiceAnchorKind::CharacterDialogue),
+        character_id: Some(f.inez.clone()),
+        scene_id: Some(source.clone()),
+        content_rating: Some(ContentRating::General),
+        excerpt: Some(anchor_marker.into()),
+        pinned: Some(true),
+        ..Default::default()
+    };
+    let anchor = f
+        .svc
+        .save_voice_anchor(anchor_input.clone())
+        .await
+        .unwrap()
+        .anchor;
+
+    // Simulate a source-free profile authored independently of any scene.
+    assert!(
+        serde_json::to_string(&f.svc.prepare_scene(f.prepare_input(3)).await.unwrap())
+            .unwrap()
+            .contains("A fine hour to borrow trouble.")
+    );
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let original = serde_json::to_string(&before).unwrap();
+    assert!(!original.contains(state_marker));
+    assert!(!original.contains(voice_marker));
+    assert!(!original.contains(anchor_marker));
+    let replacement = f
+        .svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 2,
+            full_text: "The lamp over the ferry gate flickered twice.".into(),
+            summary: "The lamp flickered.".into(),
+            content_rating: ContentRating::General,
+            location_id: Some(f.location.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(source, replacement.scene_id);
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source.clone()),
+            ..voice("private", voice_marker)
+        },
+    )
+    .await;
+    let retry = f.svc.save_voice_anchor(anchor_input).await.unwrap();
+    assert_eq!(retry.anchor.id, anchor.id);
+    assert!(!retry.created);
+    f.svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            anchor_id: Some(anchor.id.clone()),
+            pinned: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let after = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let revised = serde_json::to_string(&after).unwrap();
+    assert_eq!(
+        (
+            revised.contains(state_marker),
+            revised.contains(voice_marker)
+        ),
+        (false, false)
+    );
+    assert!(!revised.contains(anchor_marker));
+
+    f.save_scene(9, ContentRating::Explicit).await;
+    let mut explicit_input = f.prepare_input(9);
+    explicit_input.character_ids = vec![f.inez.clone()];
+    let explicit = f.svc.prepare_scene(explicit_input).await.unwrap();
+    let explicit_json = serde_json::to_string(&explicit).unwrap();
+    assert!(explicit_json.contains(state_marker));
+    assert!(explicit_json.contains(voice_marker));
+    assert!(explicit_json.contains(anchor_marker));
+
+    // An author can establish a new bound sample under the replacement.
+    f.svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            anchor_id: Some(anchor.id),
+            excerpt: Some("The lantern needs new oil.".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source.clone()),
+            ..voice("measured", "Six bells before the crossing.")
+        },
+    )
+    .await;
+    review_commit_marker(&f, source, "Replace the lamp before dark.").await;
+    let refreshed = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let refreshed_json = serde_json::to_string(&refreshed).unwrap();
+    for cue in [
+        "The lantern needs new oil.",
+        "Six bells before the crossing.",
+        "Replace the lamp before dark.",
+    ] {
+        assert!(refreshed_json.contains(cue));
+    }
+    for cue in [state_marker, voice_marker, anchor_marker] {
+        assert!(!refreshed_json.contains(cue));
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_revision_legacy_links_require_compatible_ratings_and_preserve_safe_sources() {
+    use spindle_core::models::{SaveVoiceAnchorInput, VoiceAnchorKind};
+
+    let f = CraftFixture::new().await;
+    let higher = f.save_scene(2, ContentRating::Explicit).await;
+    let safe = f.save_scene(1, ContentRating::General).await;
+    review_commit_marker(&f, higher.clone(), "legacy private goal").await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(higher.clone()),
+            ..voice("private", "legacy private profile")
+        },
+    )
+    .await;
+    for (id, marker) in [
+        (higher, "legacy private anchor"),
+        (safe, "legacy public anchor"),
+    ] {
+        f.svc
+            .save_voice_anchor(SaveVoiceAnchorInput {
+                project_id: f.project.project_id.clone(),
+                kind: Some(VoiceAnchorKind::CharacterDialogue),
+                character_id: Some(f.inez.clone()),
+                scene_id: Some(id),
+                excerpt: Some(marker.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    f.save_scene(2, ContentRating::General).await;
+    // Use the link-only shape V0077 creates for older records. It cannot
+    // attest which of the source scene's revisions supplied the stored value.
+    f.svc.repository().pool().write(|conn| {
+        conn.execute_batch(
+            "UPDATE character_state SET drafting_source=json_object('scene_id',scene_id), authored_fields=NULL WHERE scene_id IS NOT NULL;
+             UPDATE character_voice_profile SET drafting_source=json_object('scene_id',established_in_scene_id) WHERE established_in_scene_id IS NOT NULL;
+             UPDATE voice_anchor SET drafting_source=json_object('scene_id',scene_id) WHERE scene_id IS NOT NULL;"
+        )?;
+        Ok(())
+    }).await.unwrap();
+
+    let prepared = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let actual = serde_json::to_string(&prepared).unwrap();
+    assert!(actual.contains("legacy public anchor"));
+    assert!(actual.contains("find the original log"));
+    assert!(!actual.contains("legacy private"));
+}
+
+#[test]
+fn scene_craft_revision_migration_keeps_legacy_links_unrated_after_source_deletion() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE scene (id TEXT PRIMARY KEY, content_rating TEXT);
+         CREATE TABLE character_state (scene_id TEXT REFERENCES scene(id) ON DELETE SET NULL);
+         CREATE TABLE character_voice_profile (established_in_scene_id TEXT REFERENCES scene(id) ON DELETE SET NULL);
+         CREATE TABLE voice_anchor (scene_id TEXT REFERENCES scene(id) ON DELETE SET NULL);
+         INSERT INTO scene VALUES ('scene:legacy', 'General');
+         INSERT INTO character_state VALUES ('scene:legacy');
+         INSERT INTO character_voice_profile VALUES ('scene:legacy');
+         INSERT INTO voice_anchor VALUES ('scene:legacy'), (NULL);",
+    ).unwrap();
+    conn.execute_batch(include_str!(
+        "../../../../../migrations/V0077__drafting_cue_sources.sql"
+    ))
+    .unwrap();
+
+    let bindings = |table: &str| -> Vec<Option<serde_json::Value>> {
+        conn.prepare(&format!(
+            "SELECT drafting_source FROM {table} ORDER BY rowid"
+        ))
+        .unwrap()
+        .query_map([], |row| row.get::<_, Option<String>>(0))
+        .unwrap()
+        .map(|row| {
+            row.unwrap()
+                .map(|value| serde_json::from_str(&value).unwrap())
+        })
+        .collect()
+    };
+    let legacy = Some(serde_json::json!({"scene_id": "scene:legacy"}));
+    assert_eq!(bindings("character_state"), [legacy.clone()]);
+    assert_eq!(bindings("character_voice_profile"), [legacy.clone()]);
+    assert_eq!(bindings("voice_anchor"), [legacy.clone(), None]);
+
+    conn.execute("DELETE FROM scene", []).unwrap();
+    assert_eq!(bindings("character_voice_profile"), [legacy.clone()]);
+    assert_eq!(bindings("voice_anchor"), [legacy, None]);
+}

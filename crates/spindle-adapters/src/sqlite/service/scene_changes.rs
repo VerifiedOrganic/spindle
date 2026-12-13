@@ -385,6 +385,8 @@ impl SqliteSpindleService {
                     )?;
                     let progression_delta = serde_json::to_value(&entry.changes)?;
                     let changes = entry.changes;
+                    let authored_fields =
+                        crate::sqlite::records::AuthoredCharacterStateFields::from(&changes);
                     let merged = CharacterStatePatch {
                         emotional_state: if changes.emotional_state.is_empty() {
                             latest_state
@@ -419,16 +421,19 @@ impl SqliteSpindleService {
                             })
                             .or_else(|| Some(format!("scene update for {}", character.name))),
                     };
-                    let state = tx.append_character_state(AppendCharacterStateParams {
-                        project_id: tx_project_id.clone(),
-                        branch_id: target_branch_id.clone(),
-                        character_id: character.id.clone(),
-                        scene_id: Some(tx_scene.id.clone()),
-                        book_number: tx_scene.book_number,
-                        chapter_number: tx_scene.chapter_number,
-                        scene_order: tx_scene.scene_order,
-                        patch: merged,
-                    })?;
+                    let state = tx.append_character_state(
+                        AppendCharacterStateParams {
+                            project_id: tx_project_id.clone(),
+                            branch_id: target_branch_id.clone(),
+                            character_id: character.id.clone(),
+                            scene_id: Some(tx_scene.id.clone()),
+                            book_number: tx_scene.book_number,
+                            chapter_number: tx_scene.chapter_number,
+                            scene_order: tx_scene.scene_order,
+                            patch: merged,
+                        },
+                        authored_fields,
+                    )?;
                     let progression =
                         tx.append_progression_event(AppendProgressionEventParams {
                             project_id: tx_project_id.clone(),

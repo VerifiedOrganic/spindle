@@ -252,6 +252,10 @@ impl SqliteSpindleService {
                 );
             }
 
+            // Pinning, rating edits, and delivery retries alone must keep the
+            // recorded revision. An explicit excerpt edit can re-establish it.
+            let restated =
+                input.excerpt.is_some() && (requested.is_some() || excerpt != existing.excerpt);
             if owned_by_target_branch {
                 let updated = VoiceAnchor {
                     id: existing.id,
@@ -269,7 +273,10 @@ impl SqliteSpindleService {
                     created_at: existing.created_at,
                     updated_at: now,
                 };
-                let anchor = self.repository.update_voice_anchor(&updated).await?;
+                let anchor = self
+                    .repository
+                    .update_voice_anchor(&updated, restated)
+                    .await?;
                 return Ok(SaveVoiceAnchorOutput {
                     anchor,
                     created: false,
@@ -295,7 +302,11 @@ impl SqliteSpindleService {
             };
             let anchor = self
                 .repository
-                .insert_voice_anchor_with_origin(&cloned, Some(origin))
+                .insert_voice_anchor_with_origin(
+                    &cloned,
+                    Some(origin),
+                    (!restated).then_some(existing.id),
+                )
                 .await?;
             return Ok(SaveVoiceAnchorOutput {
                 anchor,
@@ -392,6 +403,7 @@ impl SqliteSpindleService {
         present_character_ids: &[String],
         target_rating: Option<&ContentRating>,
         has_system_overlay: bool,
+        source_cleared: impl Fn(&VoiceAnchor) -> bool,
     ) -> Result<(Vec<VoiceAnchor>, Vec<VoiceAnchor>)> {
         let all = self
             .repository
@@ -411,6 +423,9 @@ impl SqliteSpindleService {
         let mut anti = Vec::new();
 
         for anchor in all {
+            if !source_cleared(&anchor) {
+                continue;
+            }
             if anchor.content_rating == ContentRating::Explicit && !target_is_explicit {
                 continue;
             }
@@ -579,6 +594,7 @@ mod tests {
                 std::slice::from_ref(&kael_id),
                 None,
                 false,
+                |_| true,
             )
             .await
             .unwrap();
@@ -594,6 +610,7 @@ mod tests {
                 std::slice::from_ref(&kael_id),
                 Some(&ContentRating::Mature),
                 false,
+                |_| true,
             )
             .await
             .unwrap();
@@ -611,6 +628,7 @@ mod tests {
                 std::slice::from_ref(&kael_id),
                 Some(&ContentRating::Explicit),
                 false,
+                |_| true,
             )
             .await
             .unwrap();
@@ -761,6 +779,7 @@ mod tests {
                     &[],
                     Some(&ContentRating::General),
                     false,
+                    |_| true,
                 )
                 .await
                 .unwrap();
@@ -953,6 +972,7 @@ mod tests {
                     &[],
                     Some(&ContentRating::General),
                     false,
+                    |_| true,
                 )
                 .await
                 .unwrap();

@@ -379,6 +379,8 @@ impl Repository {
             status_json: String,
             notes_json: String,
             source_summary: Option<String>,
+            drafting_source: Option<String>,
+            authored_fields: String,
         }
         let states_owned: Vec<StateRow> = source_states
             .iter()
@@ -398,6 +400,12 @@ impl Repository {
                     notes_json: serde_json::to_string(&s.notes)
                         .context("serializing character_state.notes")?,
                     source_summary: s.source_summary.clone(),
+                    drafting_source: s
+                        .drafting_source
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                    authored_fields: serde_json::to_string(&s.authored_fields.unwrap_or_default())?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -558,9 +566,9 @@ impl Repository {
                         "INSERT INTO character_state (id, project_id, branch_id, \
                          character_id, scene_id, book_number, chapter_number, \
                          scene_order, emotional_state, goals, status, notes, \
-                         source_summary, created_at) \
+                         source_summary, created_at, drafting_source, authored_fields) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
-                                 ?13, ?14)",
+                                 ?13, ?14, ?15, ?16)",
                         rusqlite::params![
                             &new_id,
                             &project_id,
@@ -576,6 +584,8 @@ impl Repository {
                             &state.notes_json,
                             &state.source_summary,
                             now,
+                            state.drafting_source,
+                            state.authored_fields,
                         ],
                     )?;
                     let copied: bool = tx.query_row(
@@ -583,6 +593,7 @@ impl Repository {
                             id = ?6 AND project_id = ?7 AND scene_id IS ?8
                             AND emotional_state = ?9 AND goals = ?10 AND status = ?11
                             AND notes = ?12 AND source_summary IS ?13 AND created_at = ?14
+                            AND drafting_source IS ?15 AND authored_fields IS ?16
                          ), 0) = 1 FROM character_state
                          WHERE branch_id = ?1 AND character_id = ?2
                            AND book_number = ?3 AND chapter_number = ?4 AND scene_order = ?5",
@@ -591,6 +602,7 @@ impl Repository {
                             state.chapter_number, state.scene_order, &new_id, &project_id,
                             &state.scene_id, &state.emotional_json, &state.goals_json,
                             &state.status_json, &state.notes_json, &state.source_summary, now,
+                            state.drafting_source, state.authored_fields,
                         ],
                         |row| row.get(0),
                     )?;

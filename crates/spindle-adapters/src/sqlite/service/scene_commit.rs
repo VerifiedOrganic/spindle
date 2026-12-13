@@ -57,6 +57,7 @@ fn apply_continuity_in_tx(
         )?;
         let progression_delta = serde_json::to_value(&entry.changes)?;
         let changes: CharacterStatePatch = entry.changes.clone().into();
+        let authored_fields = crate::sqlite::records::AuthoredCharacterStateFields::from(&changes);
         let merged = CharacterStatePatch {
             emotional_state: if changes.emotional_state.is_empty() {
                 latest_state
@@ -88,16 +89,19 @@ fn apply_continuity_in_tx(
                 .source_summary
                 .or_else(|| latest_state.as_ref().and_then(|s| s.source_summary.clone())),
         };
-        let state = tx.append_character_state(AppendCharacterStateParams {
-            project_id: project_id.to_string(),
-            branch_id: branch_id.to_string(),
-            character_id: character.id.clone(),
-            scene_id: Some(scene.id.clone()),
-            book_number: scene.book_number,
-            chapter_number: scene.chapter_number,
-            scene_order: scene.scene_order,
-            patch: merged,
-        })?;
+        let state = tx.append_character_state(
+            AppendCharacterStateParams {
+                project_id: project_id.to_string(),
+                branch_id: branch_id.to_string(),
+                character_id: character.id.clone(),
+                scene_id: Some(scene.id.clone()),
+                book_number: scene.book_number,
+                chapter_number: scene.chapter_number,
+                scene_order: scene.scene_order,
+                patch: merged,
+            },
+            authored_fields,
+        )?;
         tx.append_progression_event(AppendProgressionEventParams {
             project_id: project_id.to_string(),
             branch_id: branch_id.to_string(),

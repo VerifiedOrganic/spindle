@@ -1,7 +1,9 @@
 use super::{parse_content_rating_str, truncate_chars};
 use crate::sqlite::records::{
-    CharacterEmotionalProfile, CharacterState, CharacterVoiceProfile, Scene,
+    AuthoredCharacterStateFields, CharacterEmotionalProfile, CharacterState, CharacterVoiceProfile,
+    Scene,
 };
+use crate::sqlite::repository::{DraftingCueRevision, DraftingCueSource, Repository};
 use spindle_core::models::{
     CharacterEmotionalProfileData, CharacterVoiceProfileData, ContentRating,
 };
@@ -16,6 +18,7 @@ const MAX_EXAMPLE_CHARS: usize = 180;
 
 pub(super) struct DraftingEvidenceScope<'a> {
     pub scenes: &'a [Scene],
+    pub cue_history: &'a BTreeMap<String, Vec<DraftingCueRevision>>,
     pub position: (i32, i32, i32),
     pub rating: Option<&'a ContentRating>,
 }
@@ -27,24 +30,58 @@ impl DraftingEvidenceScope<'_> {
 
     fn eligible_scene(&self, id: &str) -> Option<&Scene> {
         let scene = self.scenes.iter().find(|scene| scene.id == id)?;
-        if (scene.book_number, scene.chapter_number, scene.scene_order) > self.position {
-            return None;
-        }
+        let position = (scene.book_number, scene.chapter_number, scene.scene_order);
         let source_rating = parse_content_rating_str(&scene.content_rating)?;
-        let cleared = match source_rating {
-            ContentRating::General => true,
-            ContentRating::Teen => self
-                .rating
-                .is_some_and(|target| *target != ContentRating::General),
-            ContentRating::Mature => {
-                matches!(
-                    self.rating,
-                    Some(ContentRating::Mature | ContentRating::Explicit)
-                )
-            }
-            ContentRating::Explicit => self.rating == Some(&ContentRating::Explicit),
+        (position <= self.position && rating_clears(&source_rating, self.rating)).then_some(scene)
+    }
+
+    pub fn allows_cue(&self, link: Option<&str>, source: Option<&DraftingCueSource>) -> bool {
+        let Some(id) = link else {
+            // A relational cascade can clear a live link. The stored binding
+            // still distinguishes a deleted source from an independent cue.
+            return source.is_none();
         };
-        cleared.then_some(scene)
+        if source.is_some_and(|source| source.scene_id != id) {
+            return false;
+        }
+        let Some(scene) = self.scenes.iter().find(|scene| scene.id == id) else {
+            return false;
+        };
+        if (scene.book_number, scene.chapter_number, scene.scene_order) >= self.position {
+            return false;
+        }
+        let history = self
+            .cue_history
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let cleared = |rating: &str| {
+            parse_content_rating_str(rating)
+                .is_some_and(|rating| rating_clears(&rating, self.rating))
+        };
+        let Some(bound) = source.and_then(|source| source.revision.as_ref()) else {
+            // Old records know their scene ID but cannot establish which
+            // rating applied. All verifiable candidates must be compatible.
+            return cleared(&scene.content_rating)
+                && history.iter().all(|revision| {
+                    revision.position < self.position && cleared(&revision.rating)
+                });
+        };
+        if bound.position >= self.position || !cleared(&bound.rating) {
+            return false;
+        }
+        let live_number = history
+            .last()
+            .map_or(1, |revision| revision.number.saturating_add(1));
+        let matches_live = bound.number == live_number
+            && bound.rating == scene.content_rating
+            && bound.fingerprint == Repository::scene_revision_fingerprint(scene);
+        matches_live
+            || history.iter().any(|revision| {
+                revision.number == bound.number
+                    && revision.rating == bound.rating
+                    && revision.fingerprint == bound.fingerprint
+            })
     }
 
     fn allows_state(&self, state: &CharacterState) -> bool {
@@ -53,10 +90,15 @@ impl DraftingEvidenceScope<'_> {
             return false;
         }
         match state.scene_id.as_deref() {
-            Some(id) => self.eligible_scene(id).is_some_and(|scene| {
-                (scene.book_number, scene.chapter_number, scene.scene_order) == position
-            }),
-            None => position == (1, 1, 0),
+            Some(id) => {
+                self.allows_cue(Some(id), state.drafting_source.as_ref())
+                    && self.scenes.iter().any(|scene| {
+                        scene.id == id
+                            && (scene.book_number, scene.chapter_number, scene.scene_order)
+                                == position
+                    })
+            }
+            None => position == (1, 1, 0) && state.drafting_source.is_none(),
         }
     }
 
@@ -129,15 +171,47 @@ impl DraftingEvidenceScope<'_> {
             }
             let mut entry = state.clone();
             let prior = visible.get(id);
-            retain_eligible_field(&mut entry.emotional_state, prior, &history, |s| {
-                &s.emotional_state
-            });
-            retain_eligible_field(&mut entry.goals, prior, &history, |s| &s.goals);
-            retain_eligible_field(&mut entry.status, prior, &history, |s| &s.status);
-            retain_eligible_field(&mut entry.notes, prior, &history, |s| &s.notes);
-            retain_eligible_field(&mut entry.source_summary, prior, &history, |s| {
-                &s.source_summary
-            });
+            let authored = state.authored_fields;
+            retain_eligible_field(
+                &mut entry.emotional_state,
+                prior,
+                &history,
+                authored,
+                |s| &s.emotional_state,
+                |f| f.emotional_state,
+            );
+            retain_eligible_field(
+                &mut entry.goals,
+                prior,
+                &history,
+                authored,
+                |s| &s.goals,
+                |f| f.goals,
+            );
+            retain_eligible_field(
+                &mut entry.status,
+                prior,
+                &history,
+                authored,
+                |s| &s.status,
+                |f| f.status,
+            );
+            retain_eligible_field(
+                &mut entry.notes,
+                prior,
+                &history,
+                authored,
+                |s| &s.notes,
+                |f| f.notes,
+            );
+            retain_eligible_field(
+                &mut entry.source_summary,
+                prior,
+                &history,
+                authored,
+                |s| &s.source_summary,
+                |f| f.source_summary,
+            );
             visible.insert(*id, entry);
         }
         visible
@@ -147,31 +221,35 @@ impl DraftingEvidenceScope<'_> {
         &self,
         profile: CharacterVoiceProfile,
     ) -> Option<CharacterVoiceProfileData> {
-        self.allows(profile.established_in_scene_id.as_deref())
-            .then(|| {
-                bounded_voice_profile(CharacterVoiceProfileData {
-                    tone: profile.tone,
-                    vocabulary: profile.vocabulary,
-                    sentence_structure: profile.sentence_structure,
-                    tics: profile.tics,
-                    forbidden_words: profile.forbidden_words,
-                    example_lines: profile.example_lines,
-                    established_in_scene_id: profile.established_in_scene_id,
-                    updated_at: profile.updated_at.map(|time| time.to_rfc3339()),
-                })
+        self.allows_cue(
+            profile.established_in_scene_id.as_deref(),
+            profile.drafting_source.as_ref(),
+        )
+        .then(|| {
+            bounded_voice_profile(CharacterVoiceProfileData {
+                tone: profile.tone,
+                vocabulary: profile.vocabulary,
+                sentence_structure: profile.sentence_structure,
+                tics: profile.tics,
+                forbidden_words: profile.forbidden_words,
+                example_lines: profile.example_lines,
+                established_in_scene_id: profile.established_in_scene_id,
+                updated_at: profile.updated_at.map(|time| time.to_rfc3339()),
             })
-            .flatten()
+        })
+        .flatten()
     }
 
     pub fn snapshot_voice_profile(
         &self,
         profile: VoiceProfileSummary,
+        source: Option<&DraftingCueSource>,
     ) -> Option<VoiceProfileSummary> {
         let established = profile
             .established_in_scene_id
             .as_ref()
             .map(|id| id.to_string());
-        if !self.allows(established.as_deref()) {
+        if !self.allows_cue(established.as_deref(), source) {
             return None;
         }
         let bounded = bounded_voice_profile(CharacterVoiceProfileData {
@@ -202,13 +280,30 @@ fn retain_eligible_field<T: PartialEq + Clone + Default>(
     field: &mut T,
     eligible: Option<&CharacterState>,
     history: &[(&CharacterState, bool)],
+    authored: Option<AuthoredCharacterStateFields>,
     value: impl Fn(&CharacterState) -> &T,
+    field_was_authored: impl Fn(AuthoredCharacterStateFields) -> bool,
 ) {
-    let copied_from_withheld_state = history
+    if authored.is_some_and(&field_was_authored) {
+        return;
+    }
+    let mut has_witness = false;
+    for (source, allowed) in history
         .iter()
-        .take_while(|(state, _)| value(state) == field)
-        .any(|(_, allowed)| !allowed);
-    if copied_from_withheld_state {
+        .take_while(|(source, _)| value(source) == field)
+    {
+        if !allowed {
+            *field = eligible.map(value).cloned().unwrap_or_default();
+            return;
+        }
+        has_witness = true;
+        if source.authored_fields.is_some_and(&field_was_authored) {
+            return;
+        }
+    }
+    // A modern patch that omitted this field proves the merged snapshot
+    // alone cannot establish it. This matters if a merge discarded history.
+    if authored.is_some() && !has_witness {
         *field = eligible.map(value).cloned().unwrap_or_default();
     }
 }

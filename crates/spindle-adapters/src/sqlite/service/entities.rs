@@ -160,6 +160,7 @@ impl SqliteSpindleService {
         let scene_order = scene.as_ref().map_or(0, |scene| scene.scene_order);
         let progression_delta = serde_json::to_value(&input.changes)?;
         let changes = input.changes;
+        let authored_fields = crate::sqlite::records::AuthoredCharacterStateFields::from(&changes);
         let mirror_statuses = changes.status.clone();
         let mirror_emotional_state = changes.emotional_state.clone();
         let mirror_revision_id = match &scene_id {
@@ -239,16 +240,19 @@ impl SqliteSpindleService {
                         }),
                 };
 
-                let state = tx.append_character_state(AppendCharacterStateParams {
-                    project_id: character.project_id.clone(),
-                    branch_id: target_branch_id.clone(),
-                    character_id: character.id.clone(),
-                    scene_id: scene_id.clone(),
-                    book_number,
-                    chapter_number,
-                    scene_order,
-                    patch: merged,
-                })?;
+                let state = tx.append_character_state(
+                    AppendCharacterStateParams {
+                        project_id: character.project_id.clone(),
+                        branch_id: target_branch_id.clone(),
+                        character_id: character.id.clone(),
+                        scene_id: scene_id.clone(),
+                        book_number,
+                        chapter_number,
+                        scene_order,
+                        patch: merged,
+                    },
+                    authored_fields,
+                )?;
 
                 let progression = tx.append_progression_event(AppendProgressionEventParams {
                     project_id: character.project_id.clone(),

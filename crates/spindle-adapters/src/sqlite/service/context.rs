@@ -1013,8 +1013,13 @@ impl SqliteSpindleService {
                         .await?
                         .as_deref()
                         .and_then(parse_content_rating_str);
+                    let cue_history = self
+                        .repository
+                        .list_drafting_cue_history(&input.project_id)
+                        .await?;
                     let scope = craft::DraftingEvidenceScope {
                         scenes: &scenes,
+                        cue_history: &cue_history,
                         position: (input.book_number, input.chapter_number, scene_order),
                         rating: rating.as_ref(),
                     };
@@ -1038,9 +1043,21 @@ impl SqliteSpindleService {
                                 .iter()
                                 .any(|character_id| character_id == id)
                         });
+                        let voice_source = if present {
+                            if let Some(id) = snapshot.subject().id() {
+                                self.repository
+                                    .find_character_voice_profile(id)
+                                    .await?
+                                    .and_then(|profile| profile.drafting_source)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         snapshot.filter_voice_profile(|profile| {
                             if present {
-                                scope.snapshot_voice_profile(profile)
+                                scope.snapshot_voice_profile(profile, voice_source.as_ref())
                             } else {
                                 None
                             }
@@ -1612,8 +1629,13 @@ impl SqliteSpindleService {
         let target_rating_enum = target_rating_str
             .as_deref()
             .and_then(parse_content_rating_str);
+        let cue_history = self
+            .repository
+            .list_drafting_cue_history(&input.project_id)
+            .await?;
         let evidence_scope = craft::DraftingEvidenceScope {
             scenes: resolved_branch_scenes.as_deref().unwrap_or_default(),
+            cue_history: &cue_history,
             position: (input.book_number, input.chapter_number, input.scene_order),
             rating: target_rating_enum.as_ref(),
         };
@@ -2310,9 +2332,21 @@ impl SqliteSpindleService {
                 .is_some_and(|id| ids.iter().any(|cid| cid == id));
             // Present speakers carry their guidance alongside their state. A subjects-only
             // request still receives bounded, cleared guidance for its requested speakers.
+            let voice_source = if present && !want_characters {
+                if let Some(id) = snapshot.subject().id() {
+                    self.repository
+                        .find_character_voice_profile(id)
+                        .await?
+                        .and_then(|profile| profile.drafting_source)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             snapshot.filter_voice_profile(|profile| {
                 if present && !want_characters {
-                    evidence_scope.snapshot_voice_profile(profile)
+                    evidence_scope.snapshot_voice_profile(profile, voice_source.as_ref())
                 } else {
                     None
                 }
@@ -2900,6 +2934,10 @@ impl SqliteSpindleService {
                 style_rules,
             )
             .await;
+        let voice_sources = self
+            .repository
+            .list_voice_anchor_drafting_sources(&input.project_id)
+            .await?;
         let (positive_anchors, anti_anchors) = self
             .select_voice_anchors_for_scene(
                 &input.project_id,
@@ -2907,6 +2945,10 @@ impl SqliteSpindleService {
                 &ids,
                 target_rating_enum.as_ref(),
                 !novel_layer.system_overlays.is_empty(),
+                |anchor| {
+                    evidence_scope
+                        .allows_cue(anchor.scene_id.as_deref(), voice_sources.get(&anchor.id))
+                },
             )
             .await?;
         if !positive_anchors.is_empty() || !anti_anchors.is_empty() {
@@ -4620,8 +4662,13 @@ impl SqliteSpindleService {
             .repository
             .resolve_branch_lineage(project_id, branch_id)
             .await?;
+        let cue_history = self
+            .repository
+            .list_drafting_cue_history(project_id)
+            .await?;
         let evidence_scope = craft::DraftingEvidenceScope {
             scenes: &scenes,
+            cue_history: &cue_history,
             position: (placement.book_number, placement.chapter_number, scene_order),
             rating: stored_rating.as_ref().or(planned_rating),
         };
@@ -4677,6 +4724,7 @@ impl SqliteSpindleService {
                     "forbidden_words": profile.forbidden_words,
                     "example_lines": profile.example_lines,
                     "established_in_scene_id": profile.established_in_scene_id,
+                    "drafting_source": profile.drafting_source,
                 })),
                 "voice_source": voice_source,
                 "state": entry_states.get(character.id.as_str()).map(craft::snapshot_entry_state),
@@ -4980,7 +5028,35 @@ impl SqliteSpindleService {
             } else {
                 None
             };
+        let voice_sources = self
+            .repository
+            .list_voice_anchor_drafting_sources(project_id)
+            .await?;
+        let mut visible_voice_anchors = self
+            .repository
+            .list_voice_anchors_by_project_and_branch(project_id, branch_id, false)
+            .await?;
+        visible_voice_anchors.sort_by(|a, b| a.id.cmp(&b.id));
+        let voice_anchor_evidence: Vec<_> = visible_voice_anchors
+            .iter()
+            .map(|anchor| {
+                let source = voice_sources.get(&anchor.id);
+                (
+                    anchor,
+                    source,
+                    evidence_scope.allows_cue(anchor.scene_id.as_deref(), source),
+                    planned_rating.map(|rating| {
+                        craft::DraftingEvidenceScope {
+                            rating: Some(rating),
+                            ..evidence_scope
+                        }
+                        .allows_cue(anchor.scene_id.as_deref(), source)
+                    }),
+                )
+            })
+            .collect();
         let style_payload = serde_json::json!({
+            "voice_anchors": voice_anchor_evidence,
             "genre": project.genre,
             "project_type": project.project_type,
             "reader_contract": project.reader_contract,

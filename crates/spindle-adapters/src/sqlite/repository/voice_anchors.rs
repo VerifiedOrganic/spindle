@@ -52,15 +52,44 @@ fn parse_voice_anchor_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VoiceAnchor
     })
 }
 
+fn voice_anchor_source_for_write(
+    conn: &rusqlite::Connection,
+    anchor: &VoiceAnchor,
+    preserve_from: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(id) = preserve_from {
+        let (binding, link): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT drafting_source, scene_id FROM voice_anchor WHERE id = ?1 AND project_id = ?2",
+            rusqlite::params![id, &anchor.project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if binding.is_some() {
+            return Ok(binding);
+        }
+        return link
+            .map(|scene_id| {
+                serde_json::to_string(&DraftingCueSource {
+                    scene_id,
+                    revision: None,
+                })
+            })
+            .transpose()
+            .map_err(Into::into);
+    }
+    super::drafting_sources::drafting_cue_source_json_in_conn(conn, anchor.scene_id.as_deref())
+}
+
 impl Repository {
     pub async fn insert_voice_anchor(&self, anchor: &VoiceAnchor) -> Result<VoiceAnchor> {
-        self.insert_voice_anchor_with_origin(anchor, None).await
+        self.insert_voice_anchor_with_origin(anchor, None, None)
+            .await
     }
 
     pub(crate) async fn insert_voice_anchor_with_origin(
         &self,
         anchor: &VoiceAnchor,
         origin: Option<String>,
+        preserve_source_from: Option<String>,
     ) -> Result<VoiceAnchor> {
         let anchor = anchor.clone();
         let id = anchor.id.clone();
@@ -68,14 +97,18 @@ impl Repository {
         self.inner
             .pool
             .write(move |conn| {
+                let tx = conn.savepoint()?;
+                let drafting_source = voice_anchor_source_for_write(
+                    &tx, &anchor, preserve_source_from.as_deref(),
+                ).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 let archived_at = anchor
                     .archived
                     .then(|| timestamp_to_micros(anchor.updated_at));
-                conn.execute(
+                tx.execute(
                     "INSERT INTO voice_anchor (id, project_id, branch_id, kind, character_id, \
                      scene_id, content_rating, excerpt, note, source_sha256, pinned, archived_at, \
-                     created_at, updated_at, origin_anchor_id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                     created_at, updated_at, origin_anchor_id, drafting_source) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                     rusqlite::params![
                         &anchor.id,
                         &anchor.project_id,
@@ -92,8 +125,10 @@ impl Repository {
                         timestamp_to_micros(anchor.created_at),
                         timestamp_to_micros(anchor.updated_at),
                         origin,
+                        drafting_source,
                     ],
                 )?;
+                tx.commit()?;
                 Ok(())
             })
             .await?;
@@ -102,7 +137,11 @@ impl Repository {
             .ok_or_else(|| anyhow!("voice anchor vanished after insert: {id}"))
     }
 
-    pub async fn update_voice_anchor(&self, anchor: &VoiceAnchor) -> Result<VoiceAnchor> {
+    pub(crate) async fn update_voice_anchor(
+        &self,
+        anchor: &VoiceAnchor,
+        restated: bool,
+    ) -> Result<VoiceAnchor> {
         let anchor = anchor.clone();
         let id = anchor.id.clone();
         let project_id = anchor.project_id.clone();
@@ -110,14 +149,21 @@ impl Repository {
             .inner
             .pool
             .write(move |conn| {
+                let tx = conn.savepoint()?;
+                let drafting_source = voice_anchor_source_for_write(
+                    &tx,
+                    &anchor,
+                    (!restated).then_some(anchor.id.as_str()),
+                )
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 let archived_at = anchor
                     .archived
                     .then(|| timestamp_to_micros(anchor.updated_at));
-                let rows = conn.execute(
+                let rows = tx.execute(
                     "UPDATE voice_anchor \
                      SET kind = ?1, character_id = ?2, scene_id = ?3, content_rating = ?4, \
                          excerpt = ?5, note = ?6, source_sha256 = ?7, pinned = ?8, \
-                         archived_at = ?9, updated_at = ?10 \
+                         archived_at = ?9, updated_at = ?10, drafting_source = ?14 \
                      WHERE id = ?11 AND project_id = ?12 AND branch_id = ?13",
                     rusqlite::params![
                         anchor.kind.as_str(),
@@ -133,8 +179,10 @@ impl Repository {
                         &anchor.id,
                         &anchor.project_id,
                         &anchor.branch_id,
+                        drafting_source,
                     ],
                 )?;
+                tx.commit()?;
                 Ok(rows)
             })
             .await?;
@@ -144,6 +192,20 @@ impl Repository {
         self.get_voice_anchor(&project_id, &id)
             .await?
             .ok_or_else(|| anyhow!("voice anchor vanished after update: {id}"))
+    }
+
+    pub(crate) async fn list_voice_anchor_drafting_sources(
+        &self,
+        project_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, DraftingCueSource>> {
+        let project_id = project_id.to_owned();
+        self.inner.pool.read(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, drafting_source FROM voice_anchor WHERE project_id = ?1 AND drafting_source IS NOT NULL",
+            )?;
+            stmt.query_map([project_id], |row| Ok((row::text(row, 0)?, row::json(row, 1)?)))?
+                .collect()
+        }).await
     }
 
     pub async fn get_voice_anchor(
