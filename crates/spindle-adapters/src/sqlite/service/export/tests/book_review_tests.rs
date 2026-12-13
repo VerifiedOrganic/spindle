@@ -1617,6 +1617,166 @@ impl PayoffReviewFixture {
     }
 }
 
+async fn save_payoff_checkpoint(
+    svc: &SqliteSpindleService,
+    fixture: &PayoffReviewFixture,
+) -> String {
+    svc.create_save_point(CreateSavePointInput {
+        project_id: fixture.project.project_id.clone(),
+        name: "Recorded ledger payoff".into(),
+        description: None,
+    })
+    .await
+    .unwrap()
+    .save_point_id
+}
+
+async fn restore_payoff_checkpoint(
+    svc: &SqliteSpindleService,
+    fixture: &PayoffReviewFixture,
+    save_point_id: String,
+) {
+    use spindle_core::models::RestoreSavePointInput;
+
+    let restored = svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: fixture.project.project_id.clone(),
+            save_point_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.status, "restored");
+}
+
+#[tokio::test]
+async fn book_review_recovers_payoff_proof_after_restoring_the_saved_prose_revision() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    fixture
+        .record(&svc, 1, Some(2), Some(fixture.scene_id.clone()))
+        .await;
+    let repo = svc.repository();
+    let (original, original_draft) = repo
+        .get_scene_draft_source(&fixture.scene_id)
+        .await
+        .unwrap();
+    assert!(!original.prose_revision.is_empty());
+    let before = fixture.review(&svc).await;
+    assert_eq!(before.0["state"], "resolved");
+    assert!(before.1["text_sha256"].is_string());
+    let saved = save_payoff_checkpoint(&svc, &fixture).await;
+
+    let rewritten = PayoffReviewFixture::save_ending(
+        &svc,
+        &fixture.project,
+        PUBLICATION_PROSE,
+        "The keeper searches for the ledger.",
+    )
+    .await;
+    assert_eq!(rewritten, fixture.scene_id);
+    let changed = repo.get_scene(&fixture.scene_id).await.unwrap();
+    assert_ne!(changed.prose_revision, original.prose_revision);
+    let (review, event) = fixture.review(&svc).await;
+    assert_eq!(review["state"], "unknown");
+    assert_eq!(event["record_id"], before.1["record_id"]);
+    assert!(event["text_sha256"].is_null());
+
+    restore_payoff_checkpoint(&svc, &fixture, saved).await;
+    let (restored, restored_draft) = repo
+        .get_scene_draft_source(&fixture.scene_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&original).unwrap()
+    );
+    assert_eq!(restored.prose_revision, original.prose_revision);
+    assert_ne!(
+        restored_draft, original_draft,
+        "the draft write clock advances"
+    );
+    let (review, event) = fixture.review(&svc).await;
+    assert_eq!(review["state"], "resolved");
+    assert_eq!(event, before.1);
+}
+
+#[tokio::test]
+async fn book_review_legacy_payoff_requires_its_original_draft_receipt() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    fixture
+        .record(&svc, 1, Some(2), Some(fixture.scene_id.clone()))
+        .await;
+    let repo = svc.repository();
+    let (original, legacy_receipt) = repo
+        .get_scene_draft_source(&fixture.scene_id)
+        .await
+        .unwrap();
+    let promise_id = fixture.promise_id.clone();
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE narrative_promise
+                 SET status_history = json_set(status_history, '$[0].source_scene_revision', ?1)
+                 WHERE id = ?2",
+                rusqlite::params![legacy_receipt, promise_id],
+            )
+        })
+        .await
+        .unwrap();
+    let (before, evidence) = fixture.review(&svc).await;
+    assert_eq!(before["state"], "resolved");
+    assert!(evidence["text_sha256"].is_string());
+    let saved = save_payoff_checkpoint(&svc, &fixture).await;
+
+    PayoffReviewFixture::save_ending(&svc, &fixture.project, PUBLICATION_PROSE, "Changed.").await;
+    restore_payoff_checkpoint(&svc, &fixture, saved).await;
+    let scene = repo.get_scene(&fixture.scene_id).await.unwrap();
+    assert_eq!(scene.prose_revision, original.prose_revision);
+    let (after, event) = fixture.review(&svc).await;
+    assert_eq!(after["state"], "unknown");
+    assert_eq!(event["record_id"], evidence["record_id"]);
+    assert!(event["text_sha256"].is_null());
+}
+
+#[tokio::test]
+async fn book_review_new_payoff_can_bind_a_migrated_scene_without_an_old_prose_revision() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let repo = svc.repository();
+    let scene_id = fixture.scene_id.clone();
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE scene SET prose_revision = '' WHERE id = ?1",
+                [&scene_id],
+            )
+        })
+        .await
+        .unwrap();
+    let (before, draft_revision) = repo
+        .get_scene_draft_source(&fixture.scene_id)
+        .await
+        .unwrap();
+    assert!(before.prose_revision.is_empty());
+
+    fixture
+        .record(&svc, 1, Some(2), Some(fixture.scene_id.clone()))
+        .await;
+    let (after, current_draft) = repo
+        .get_scene_draft_source(&fixture.scene_id)
+        .await
+        .unwrap();
+    assert!(
+        !after.prose_revision.is_empty(),
+        "the new author decision can witness current prose"
+    );
+    assert_eq!(current_draft, draft_revision);
+    let (review, event) = fixture.review(&svc).await;
+    assert_eq!(review["state"], "resolved");
+    assert!(event["text_sha256"].is_string());
+}
+
 #[tokio::test]
 async fn book_review_does_not_credit_readable_replacement_as_recorded_payoff() {
     let (_tmp, svc) = fresh_service_local().await;
@@ -3040,11 +3200,27 @@ async fn promise_promotion_select_alternative_preserves_child_local_and_inherite
 
 #[tokio::test]
 async fn promise_promotion_rebinds_payoff_evidence_to_the_accepted_scene() {
-    use spindle_core::models::SelectAlternativeInput;
+    use spindle_core::canon::CanonCutoverModeV1;
+
+    for mode in [CanonCutoverModeV1::Legacy, CanonCutoverModeV1::DualWrite] {
+        assert_payoff_promotion_after_restore(mode).await;
+    }
+}
+
+async fn assert_payoff_promotion_after_restore(mode: spindle_core::canon::CanonCutoverModeV1) {
+    use spindle_core::{canon::CanonCutoverModeV1, models::SelectAlternativeInput};
 
     let (_tmp, svc) = fresh_service_local().await;
     let fixture = PayoffReviewFixture::new(&svc).await;
     let project = &fixture.project;
+    if mode == CanonCutoverModeV1::DualWrite {
+        svc.backfill_project_canon(&project.project_id)
+            .await
+            .unwrap();
+        svc.set_canon_cutover_mode(&project.project_id, mode, "restored payoff test")
+            .await
+            .unwrap();
+    }
     publication_plan(&svc, &project.project_id, 1, 1, &[1, 2, 3]).await;
     let child = promise_scope_branch(
         &svc,
@@ -3076,6 +3252,21 @@ async fn promise_promotion_rebinds_payoff_evidence_to_the_accepted_scene() {
     fixture
         .record(&svc, 1, Some(3), Some(child_scene.clone()))
         .await;
+    let saved = save_payoff_checkpoint(&svc, &fixture).await;
+    let changed = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 3,
+            full_text: PUBLICATION_PROSE.into(),
+            summary: "The keeper looks elsewhere.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed.scene_id, child_scene);
+    restore_payoff_checkpoint(&svc, &fixture, saved).await;
 
     for _ in 0..2 {
         svc.select_alternative(SelectAlternativeInput {
@@ -3120,6 +3311,24 @@ async fn promise_promotion_rebinds_payoff_evidence_to_the_accepted_scene() {
         event["text_sha256"],
         spindle_core::canon::exact_text_sha256(prose)
     );
+
+    if mode == CanonCutoverModeV1::DualWrite {
+        for (branch, scene_id) in [(&project.branch_id, &target.id), (&child, &child_scene)] {
+            let rows = svc
+                .list_canon_events_for_lineage(&project.project_id, branch)
+                .await
+                .unwrap();
+            let mut payoffs = rows.iter().filter(|event| {
+                event.branch_id == *branch
+                    && event.resolved_subject_id() == Some(fixture.promise_id.as_str())
+                    && event.predicate == "promise"
+                    && event.operation == "payoff"
+            });
+            assert_eq!(payoffs.next().unwrap().scene_id.as_ref(), Some(scene_id));
+            assert!(payoffs.next().is_none(), "promotion publishes one payoff");
+        }
+        return;
+    }
 
     for _ in 0..2 {
         svc.backfill_project_canon(&project.project_id)
@@ -3738,12 +3947,19 @@ async fn promise_canon_backfill_keeps_payoff_proof_on_the_recorded_prose() {
     use spindle_core::canon::PromiseThreadStatus;
 
     let mut observed = Vec::new();
-    for rewrite in [false, true] {
+    for (rewrite, restore) in [(false, false), (true, false), (true, true)] {
         let (_tmp, svc) = fresh_service_local().await;
         let fixture = PayoffReviewFixture::new(&svc).await;
         fixture
             .record(&svc, 1, Some(2), Some(fixture.scene_id.clone()))
             .await;
+        let saved = save_payoff_checkpoint(&svc, &fixture).await;
+        let before = svc
+            .repository()
+            .get_narrative_promise(&fixture.promise_id)
+            .await
+            .unwrap()
+            .status_history;
         if rewrite {
             let rewritten = PayoffReviewFixture::save_ending(
                 &svc, &fixture.project,
@@ -3752,12 +3968,9 @@ async fn promise_canon_backfill_keeps_payoff_proof_on_the_recorded_prose() {
             ).await;
             assert_eq!(rewritten, fixture.scene_id);
         }
-        let (review, evidence) = fixture.review(&svc).await;
-        assert_eq!(
-            review["state"],
-            if rewrite { "unknown" } else { "resolved" }
-        );
-        assert_eq!(evidence["text_sha256"].is_string(), !rewrite);
+        if restore {
+            restore_payoff_checkpoint(&svc, &fixture, saved).await;
+        }
         svc.backfill_project_canon(&fixture.project.project_id)
             .await
             .unwrap();
@@ -3771,13 +3984,23 @@ async fn promise_canon_backfill_keeps_payoff_proof_on_the_recorded_prose() {
             .iter()
             .find(|e| &e.event_id == thread.source_event_ids.last().unwrap())
             .unwrap();
-        eprintln!(
-            "rewrite={rewrite} review={} canonical_scene={:?}",
-            review["state"], closure.scene_id
+        assert!(closure.source_revision_id.starts_with(&format!(
+            "backfill:{}:journal-event:{}",
+            fixture.promise_id, before[0].id
+        )));
+        let after = svc
+            .repository()
+            .get_narrative_promise(&fixture.promise_id)
+            .await
+            .unwrap()
+            .status_history;
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(before).unwrap()
         );
         observed.push(closure.scene_id.as_ref() == Some(&fixture.scene_id));
     }
-    assert_eq!(observed, [true, false]);
+    assert_eq!(observed, [true, false, true]);
 }
 
 #[tokio::test]

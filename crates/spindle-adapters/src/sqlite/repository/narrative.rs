@@ -761,7 +761,14 @@ impl Repository {
                     }
                     let source_scene_revision = source_scene_id
                         .as_deref()
-                        .map(|id| super::scenes::read_draft_source_in_conn(&tx, id).map(|(_, revision)| revision))
+                        .map(|id| {
+                            let (scene, draft_revision) = super::scenes::read_draft_source_in_conn(&tx, id)?;
+                            if status == "paid_off" {
+                                super::scenes::record_payoff_prose_receipt(&tx, &scene)
+                            } else {
+                                Ok(draft_revision)
+                            }
+                        })
                         .transpose()?;
                     let now = chrono::Utc::now();
                     let event = PromiseStatusEvent {

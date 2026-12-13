@@ -297,12 +297,13 @@ impl Repository {
                         if source_id.is_none() && event.source_branch_id.is_none() {
                             continue;
                         }
-                        let prose = if let (Some(scene_id), Some(expected)) =
-                            (source_id, event.source_scene_revision)
+                        let prose = if let Some(scene_id) =
+                            source_id.filter(|_| event.source_scene_revision.is_some())
                         {
                             let (scene, revision) =
                                 super::scenes::read_draft_source_in_conn(conn, &scene_id)?;
-                            (revision == expected).then_some(scene.full_text)
+                            super::scenes::promise_scene_receipt_matches(&scene, &revision, &event)?
+                                .then_some(scene.full_text)
                         } else {
                             None
                         };

@@ -57,15 +57,15 @@ fn mirror_promoted_promise(
         }
     }
 
-    let scene_id = if let (Some(id), Some(recorded_revision)) =
-        (&event.source_scene_id, &event.source_scene_revision)
-    {
-        let (scene, revision) = super::scenes::read_draft_source_in_conn(tx, id)?;
-        (target_lineage.contains(&scene.branch_id) && revision == *recorded_revision)
+    let scene_id =
+        if let (Some(id), Some(_)) = (&event.source_scene_id, &event.source_scene_revision) {
+            let (scene, revision) = super::scenes::read_draft_source_in_conn(tx, id)?;
+            (target_lineage.contains(&scene.branch_id)
+                && super::scenes::promise_scene_receipt_matches(&scene, &revision, event)?)
             .then_some(id.as_str())
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     let published = mirror_promise_status_in_tx(
         tx,
         promise,
@@ -209,9 +209,14 @@ impl Repository {
                             let (target, target_revision) = super::scenes::read_draft_source_in_conn(tx, &visible_id)?;
                             require_merge_write(target.branch_id == target_branch
                                 && Repository::scene_revision_fingerprint(&target) == Repository::scene_revision_fingerprint(&source), "promise evidence scene")?;
-                            if event.source_scene_revision.as_deref() == Some(&revision) {
+                            if let Some(recorded) = event.source_scene_revision.as_deref()
+                                && super::scenes::promise_scene_receipt_matches(&source, &revision, &event)?
+                            {
+                                let target_receipt = super::scenes::rebind_promise_scene_receipt(
+                                    tx, &target, target_revision, recorded,
+                                )?;
                                 event.source_scene_id = Some(visible_id);
-                                event.source_scene_revision = Some(target_revision);
+                                event.source_scene_revision = Some(target_receipt);
                             }
                         } else if visible_id != *scene_id {
                             continue;

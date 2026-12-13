@@ -1331,7 +1331,7 @@ fn promise_journal_scene(
     branch_id: &str,
     entry: &PromiseStatusEvent,
 ) -> Result<Option<String>> {
-    let (Some(scene_id), Some(recorded_revision), Some(at)) = (
+    let (Some(scene_id), Some(_), Some(at)) = (
         &entry.source_scene_id,
         &entry.source_scene_revision,
         &entry.at,
@@ -1357,8 +1357,11 @@ fn promise_journal_scene(
     if !matches_slot {
         return Ok(None);
     }
-    let (_, revision) = super::scenes::read_draft_source_in_conn(conn, scene_id)?;
-    Ok((revision == *recorded_revision).then(|| scene_id.clone()))
+    let (scene, revision) = super::scenes::read_draft_source_in_conn(conn, scene_id)?;
+    Ok(
+        super::scenes::promise_scene_receipt_matches(&scene, &revision, entry)?
+            .then(|| scene_id.clone()),
+    )
 }
 
 pub(super) fn mirrored_promise_status_event(
