@@ -1,4 +1,13 @@
 use super::*;
+use std::collections::HashSet;
+
+fn voice_text<'a>(tone: Option<&'a str>, fields: [&'a [String]; 5]) -> HashSet<&'a str> {
+    tone.into_iter()
+        .chain(fields.into_iter().flatten().map(String::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .collect()
+}
 
 pub(super) fn write_character_voice_profile_in_conn(
     conn: &rusqlite::Connection,
@@ -6,9 +15,47 @@ pub(super) fn write_character_voice_profile_in_conn(
     profile: &spindle_core::models::CharacterVoiceProfileData,
 ) -> Result<()> {
     let new_id = mint_id("character_voice_profile");
-    let drafting_source = super::drafting_sources::drafting_cue_source_json_in_conn(
+    let scene_id = profile.established_in_scene_id.as_deref();
+    let previous = conn.query_row(
+        &format!("SELECT {CHARACTER_VOICE_PROFILE_COLUMNS} FROM character_voice_profile WHERE character_id = ?1"),
+        [character_id],
+        |row| CharacterVoiceProfile::try_from(row),
+    ).optional_inner()?;
+    let mut prior_source = None;
+    let mut bind_current = true;
+    if let Some(previous) = previous {
+        let old_text = voice_text(
+            previous.tone.as_deref(),
+            [
+                &previous.vocabulary,
+                &previous.sentence_structure,
+                &previous.tics,
+                &previous.forbidden_words,
+                &previous.example_lines,
+            ],
+        );
+        let new_text = voice_text(
+            profile.tone.as_deref(),
+            [
+                &profile.vocabulary,
+                &profile.sentence_structure,
+                &profile.tics,
+                &profile.forbidden_words,
+                &profile.example_lines,
+            ],
+        );
+        if !old_text.is_disjoint(&new_text) {
+            let previous_scene = previous.established_in_scene_id.as_deref();
+            prior_source =
+                DraftingCueSource::from_previous(previous_scene, previous.drafting_source);
+            bind_current = scene_id != previous_scene || !new_text.is_subset(&old_text);
+        }
+    }
+    let drafting_source = super::drafting_sources::voice_cue_source_json_in_conn(
         conn,
-        profile.established_in_scene_id.as_deref(),
+        scene_id,
+        prior_source,
+        bind_current,
     )?;
     conn.execute(
         "INSERT INTO character_voice_profile (id, character_id, vocabulary,
@@ -24,15 +71,7 @@ pub(super) fn write_character_voice_profile_in_conn(
             tone = excluded.tone,
             established_in_scene_id = excluded.established_in_scene_id,
             updated_at = excluded.updated_at,
-            drafting_source = CASE
-                WHEN character_voice_profile.vocabulary = excluded.vocabulary
-                 AND character_voice_profile.sentence_structure = excluded.sentence_structure
-                 AND character_voice_profile.tics = excluded.tics
-                 AND character_voice_profile.forbidden_words = excluded.forbidden_words
-                 AND character_voice_profile.example_lines = excluded.example_lines
-                 AND character_voice_profile.tone IS excluded.tone
-                 AND character_voice_profile.established_in_scene_id IS excluded.established_in_scene_id
-                THEN character_voice_profile.drafting_source ELSE excluded.drafting_source END",
+            drafting_source = excluded.drafting_source",
         rusqlite::params![
             new_id,
             character_id,

@@ -217,7 +217,6 @@ impl SqliteSpindleService {
                     scene_id.as_deref(),
                 )
                 .await?;
-            let content_rating = input.content_rating.unwrap_or(existing.content_rating);
             let excerpt = match input.excerpt.as_deref() {
                 Some(raw) => normalize_trimmed_bounded(raw, "excerpt", MAX_EXCERPT_CHARS)?,
                 None => existing.excerpt.clone(),
@@ -226,6 +225,27 @@ impl SqliteSpindleService {
                 Some(raw) => normalize_optional_note(Some(raw))?,
                 None => existing.note.clone(),
             };
+            let previous_text = [
+                Some(existing.excerpt.trim()),
+                existing.note.as_deref().map(str::trim),
+            ];
+            let edited_text = [Some(excerpt.trim()), note.as_deref().map(str::trim)];
+            let retains_text = edited_text
+                .iter()
+                .flatten()
+                .any(|text| previous_text.contains(&Some(*text)));
+            let has_new_text = edited_text
+                .iter()
+                .flatten()
+                .any(|text| !previous_text.contains(&Some(*text)));
+            let content_rating = input
+                .content_rating
+                .filter(|rating| {
+                    !retains_text
+                        || content_rating_rank(rating)
+                            >= content_rating_rank(&existing.content_rating)
+                })
+                .unwrap_or(existing.content_rating);
             let source_sha256 = anchor_sha256_hex(&excerpt);
             let pinned = input.pinned.unwrap_or(existing.pinned);
             let archived = input.archived.unwrap_or(existing.archived);
@@ -252,10 +272,6 @@ impl SqliteSpindleService {
                 );
             }
 
-            // Pinning, rating edits, and delivery retries alone must keep the
-            // recorded revision. An explicit excerpt edit can re-establish it.
-            let restated =
-                input.excerpt.is_some() && (requested.is_some() || excerpt != existing.excerpt);
             if owned_by_target_branch {
                 let updated = VoiceAnchor {
                     id: existing.id,
@@ -275,7 +291,7 @@ impl SqliteSpindleService {
                 };
                 let anchor = self
                     .repository
-                    .update_voice_anchor(&updated, restated)
+                    .update_voice_anchor(&updated, retains_text, has_new_text)
                     .await?;
                 return Ok(SaveVoiceAnchorOutput {
                     anchor,
@@ -305,7 +321,8 @@ impl SqliteSpindleService {
                 .insert_voice_anchor_with_origin(
                     &cloned,
                     Some(origin),
-                    (!restated).then_some(existing.id),
+                    retains_text.then_some(existing.id),
+                    has_new_text,
                 )
                 .await?;
             return Ok(SaveVoiceAnchorOutput {

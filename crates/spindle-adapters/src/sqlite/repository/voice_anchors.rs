@@ -56,32 +56,29 @@ fn voice_anchor_source_for_write(
     conn: &rusqlite::Connection,
     anchor: &VoiceAnchor,
     preserve_from: Option<&str>,
+    has_new_text: bool,
 ) -> Result<Option<String>> {
-    if let Some(id) = preserve_from {
-        let (binding, link): (Option<String>, Option<String>) = conn.query_row(
+    let scene_id = anchor.scene_id.as_deref();
+    let (prior, bind_current) = if let Some(id) = preserve_from {
+        let (recorded, prior_scene_id): (Option<DraftingCueSource>, Option<String>) = conn.query_row(
             "SELECT drafting_source, scene_id FROM voice_anchor WHERE id = ?1 AND project_id = ?2",
             rusqlite::params![id, &anchor.project_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row::opt_json(row, 0)?, row.get(1)?)),
         )?;
-        if binding.is_some() {
-            return Ok(binding);
-        }
-        return link
-            .map(|scene_id| {
-                serde_json::to_string(&DraftingCueSource {
-                    scene_id,
-                    revision: None,
-                })
-            })
-            .transpose()
-            .map_err(Into::into);
-    }
-    super::drafting_sources::drafting_cue_source_json_in_conn(conn, anchor.scene_id.as_deref())
+        let prior_scene_id = prior_scene_id.as_deref();
+        (
+            DraftingCueSource::from_previous(prior_scene_id, recorded),
+            scene_id != prior_scene_id || has_new_text,
+        )
+    } else {
+        (None, true)
+    };
+    super::drafting_sources::voice_cue_source_json_in_conn(conn, scene_id, prior, bind_current)
 }
 
 impl Repository {
     pub async fn insert_voice_anchor(&self, anchor: &VoiceAnchor) -> Result<VoiceAnchor> {
-        self.insert_voice_anchor_with_origin(anchor, None, None)
+        self.insert_voice_anchor_with_origin(anchor, None, None, true)
             .await
     }
 
@@ -90,6 +87,7 @@ impl Repository {
         anchor: &VoiceAnchor,
         origin: Option<String>,
         preserve_source_from: Option<String>,
+        has_new_text: bool,
     ) -> Result<VoiceAnchor> {
         let anchor = anchor.clone();
         let id = anchor.id.clone();
@@ -99,7 +97,7 @@ impl Repository {
             .write(move |conn| {
                 let tx = conn.savepoint()?;
                 let drafting_source = voice_anchor_source_for_write(
-                    &tx, &anchor, preserve_source_from.as_deref(),
+                    &tx, &anchor, preserve_source_from.as_deref(), has_new_text,
                 ).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 let archived_at = anchor
                     .archived
@@ -140,7 +138,8 @@ impl Repository {
     pub(crate) async fn update_voice_anchor(
         &self,
         anchor: &VoiceAnchor,
-        restated: bool,
+        retains_text: bool,
+        has_new_text: bool,
     ) -> Result<VoiceAnchor> {
         let anchor = anchor.clone();
         let id = anchor.id.clone();
@@ -153,7 +152,8 @@ impl Repository {
                 let drafting_source = voice_anchor_source_for_write(
                     &tx,
                     &anchor,
-                    (!restated).then_some(anchor.id.as_str()),
+                    retains_text.then_some(anchor.id.as_str()),
+                    has_new_text,
                 )
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 let archived_at = anchor

@@ -2200,3 +2200,439 @@ async fn scene_handoff_inherited_prose_uses_its_saved_rating_over_the_branch_pla
         );
     }
 }
+
+#[tokio::test]
+async fn scene_craft_voice_source_anchor_update_retry_with_id_keeps_original_rating() {
+    use spindle_core::models::{SaveVoiceAnchorInput, VoiceAnchorKind};
+
+    let f = CraftFixture::new().await;
+    let scene_id = f.save_scene(2, ContentRating::Explicit).await;
+    let marker = "PRIVATE ANCHOR FROM IDENTICAL EDIT RETRY";
+    let anchor = f
+        .svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            kind: Some(VoiceAnchorKind::CharacterDialogue),
+            character_id: Some(f.inez.clone()),
+            scene_id: Some(scene_id.clone()),
+            content_rating: Some(ContentRating::General),
+            excerpt: Some(marker.into()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .anchor;
+    let edit = SaveVoiceAnchorInput {
+        project_id: f.project.project_id.clone(),
+        anchor_id: Some(anchor.id.clone()),
+        excerpt: Some(marker.into()),
+        note: Some("Author edited this note.".into()),
+        ..Default::default()
+    };
+    let first = f.svc.save_voice_anchor(edit.clone()).await.unwrap();
+    assert!(!first.created);
+    assert_eq!(first.anchor.id, anchor.id);
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(!serde_json::to_string(&before).unwrap().contains(marker));
+    assert_eq!(f.save_scene(2, ContentRating::General).await, scene_id);
+    let rerated = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(!serde_json::to_string(&rerated).unwrap().contains(marker));
+    let retry = f.svc.save_voice_anchor(edit).await.unwrap();
+    assert_eq!(retry.anchor.id, first.anchor.id);
+    assert_eq!(retry.anchor.excerpt, first.anchor.excerpt);
+    assert_eq!(retry.anchor.note, first.anchor.note);
+    let after = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&after).unwrap().contains(marker),
+        "an identical edit retry rebound its old excerpt and released it to General preparation"
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_voice_source_voice_profile_tone_edit_keeps_original_example_rating() {
+    let f = CraftFixture::new().await;
+    let scene_id = f.save_scene(2, ContentRating::Explicit).await;
+    let marker = "PRIVATE EXAMPLE PRESERVED BY A TONE EDIT";
+    let profile = CharacterVoiceProfileData {
+        established_in_scene_id: Some(scene_id.clone()),
+        ..voice("measured", marker)
+    };
+    f.set_voice(&f.inez, profile.clone()).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, scene_id);
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(!serde_json::to_string(&before).unwrap().contains(marker));
+
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            tone: Some("brisk".into()),
+            ..profile
+        },
+    )
+    .await;
+    let after = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&after).unwrap().contains(marker),
+        "editing tone attached an unchanged Explicit example to the General scene revision"
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_voice_source_batch_partial_profile_cannot_reanchor_retained_cues() {
+    use spindle_core::models::{
+        BatchSetCharacterVoiceProfileItem, BatchSetCharacterVoiceProfilesInput,
+    };
+
+    let f = CraftFixture::new().await;
+    let private = f.save_scene(2, ContentRating::Explicit).await;
+    let public = f.save_scene(3, ContentRating::General).await;
+    let retained = "PRIVATE EXAMPLE RETAINED IN A PARTIAL BATCH";
+    let tone = "PRIVATE TONE RETAINED IN A PARTIAL BATCH";
+    let original = CharacterVoiceProfileData {
+        established_in_scene_id: Some(private),
+        example_lines: vec![retained.into(), "An older example.".into()],
+        tone: Some(tone.into()),
+        ..Default::default()
+    };
+    f.set_voice(&f.inez, original.clone()).await;
+    f.set_voice(&f.rowan, original.clone()).await;
+
+    let batch = BatchSetCharacterVoiceProfilesInput {
+        project_id: f.project.project_id.clone(),
+        branch_id: f.project.branch_id.clone(),
+        items: vec![
+            BatchSetCharacterVoiceProfileItem {
+                character_id: f.inez.clone(),
+                profile: CharacterVoiceProfileData {
+                    established_in_scene_id: Some(public.clone()),
+                    example_lines: vec!["A fresh example.".into(), format!(" {retained} ")],
+                    ..original.clone()
+                },
+            },
+            BatchSetCharacterVoiceProfileItem {
+                character_id: f.rowan.clone(),
+                profile: CharacterVoiceProfileData {
+                    established_in_scene_id: Some(public.clone()),
+                    example_lines: vec!["A different example.".into()],
+                    ..original
+                },
+            },
+        ],
+        dry_run: None,
+    };
+    for _ in 0..2 {
+        let result = f
+            .svc
+            .batch_set_character_voice_profiles(batch.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.updated, 2);
+    }
+    let public_output = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let public_json = serde_json::to_string(&public_output).unwrap();
+    let mut explicit_input = f.prepare_input(9);
+    explicit_input.scene_id = Some(f.save_scene(9, ContentRating::Explicit).await);
+    explicit_input.character_ids = vec![f.inez.clone(), f.rowan.clone()];
+    let explicit = f.svc.prepare_scene(explicit_input).await.unwrap();
+    let explicit_json = serde_json::to_string(&explicit).unwrap();
+    assert_eq!(
+        (public_json.contains(retained), public_json.contains(tone)),
+        (false, false),
+        "the batch re-anchored an unchanged example or an unchanged tone"
+    );
+    assert!(explicit_json.contains(retained));
+    assert!(explicit_json.contains(tone));
+
+    let fresh = "A wholly new sample under the new source.";
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(public),
+            ..voice("brisk", fresh)
+        },
+    )
+    .await;
+    let replaced = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let replaced_json = serde_json::to_string(&replaced).unwrap();
+    assert!(replaced_json.contains(fresh));
+    assert!(!replaced_json.contains(retained));
+}
+
+#[tokio::test]
+async fn scene_craft_voice_source_anchor_override_keeps_rating_on_retained_excerpt() {
+    use spindle_core::models::{
+        CreateBranchInput, SaveVoiceAnchorInput, SwitchBranchInput, VoiceAnchorKind,
+    };
+
+    let f = CraftFixture::new().await;
+    let prior = f.save_scene(2, ContentRating::Explicit).await;
+    let fallback = f.save_scene(3, ContentRating::General).await;
+    let marker = "PRIVATE BRANCH ANCHOR REATTACHED TO A GENERAL SCENE";
+    let parent = f
+        .svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            kind: Some(VoiceAnchorKind::CharacterDialogue),
+            character_id: Some(f.inez.clone()),
+            scene_id: Some(prior),
+            excerpt: Some(marker.into()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .anchor;
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            name: "Child voice revision".into(),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.branch_id.clone(),
+        })
+        .await
+        .unwrap();
+    let edit = SaveVoiceAnchorInput {
+        project_id: f.project.project_id.clone(),
+        anchor_id: Some(parent.id.clone()),
+        scene_id: Some(fallback),
+        excerpt: Some(format!("  {marker}  ")),
+        ..Default::default()
+    };
+    let overridden = f.svc.save_voice_anchor(edit.clone()).await.unwrap();
+    assert!(overridden.created);
+    assert_eq!(overridden.anchor.branch_id, child.branch_id);
+    let retried = f.svc.save_voice_anchor(edit).await.unwrap();
+    assert!(!retried.created);
+    assert_eq!(retried.anchor.id, overridden.anchor.id);
+
+    let mut general = f.prepare_input(8);
+    general.character_ids = vec![f.inez.clone()];
+    let mut explicit = general.clone();
+    explicit.scene_order = Some(9);
+    explicit.scene_id = Some(f.save_scene(9, ContentRating::Explicit).await);
+    let general_output = f.svc.prepare_scene(general.clone()).await.unwrap();
+    let explicit_output = f.svc.prepare_scene(explicit).await.unwrap();
+    assert!(
+        serde_json::to_string(&explicit_output)
+            .unwrap()
+            .contains(marker)
+    );
+    assert!(
+        !serde_json::to_string(&general_output)
+            .unwrap()
+            .contains(marker)
+    );
+
+    let fresh = "A freshly authored branch-local excerpt.";
+    let replaced = f
+        .svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            anchor_id: Some(parent.id),
+            excerpt: Some(fresh.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(replaced.anchor.id, overridden.anchor.id);
+    let general_output = f.svc.prepare_scene(general).await.unwrap();
+    assert!(
+        serde_json::to_string(&general_output)
+            .unwrap()
+            .contains(fresh)
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_voice_source_retained_anti_example_note_keeps_its_source() {
+    use spindle_core::models::{SaveVoiceAnchorInput, VoiceAnchorKind};
+
+    let f = CraftFixture::new().await;
+    let private = f.save_scene(2, ContentRating::Explicit).await;
+    let public = f.save_scene(3, ContentRating::General).await;
+    let secret_note = "PRIVATE NOTE RETAINED IN AN ANTI EXAMPLE";
+    let anchor = f
+        .svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            kind: Some(VoiceAnchorKind::AntiExample),
+            scene_id: Some(private),
+            excerpt: Some("Old cadence.".into()),
+            note: Some(secret_note.into()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .anchor;
+    let replacement = SaveVoiceAnchorInput {
+        project_id: f.project.project_id.clone(),
+        anchor_id: Some(anchor.id),
+        scene_id: Some(public),
+        excerpt: Some("A replacement cadence.".into()),
+        ..Default::default()
+    };
+    f.svc.save_voice_anchor(replacement.clone()).await.unwrap();
+    f.svc.save_voice_anchor(replacement).await.unwrap();
+    let result = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains(secret_note)
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_voice_source_anchor_rating_edit_needs_new_text_to_lower_clearance() {
+    use spindle_core::models::{SaveVoiceAnchorInput, VoiceAnchorKind};
+
+    let f = CraftFixture::new().await;
+    let marker = "PRIVATE MATERIAL WITH A DECLARED EXPLICIT RATING";
+    let anchor = f
+        .svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            kind: Some(VoiceAnchorKind::NarratorVoice),
+            content_rating: Some(ContentRating::Explicit),
+            excerpt: Some(marker.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .anchor;
+    let edit = SaveVoiceAnchorInput {
+        project_id: f.project.project_id.clone(),
+        anchor_id: Some(anchor.id.clone()),
+        content_rating: Some(ContentRating::General),
+        ..Default::default()
+    };
+    f.svc.save_voice_anchor(edit.clone()).await.unwrap();
+    let result = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(!serde_json::to_string(&result).unwrap().contains(marker));
+
+    let fresh = "A freshly authored independent sample.";
+    f.svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            excerpt: Some(fresh.into()),
+            ..edit
+        })
+        .await
+        .unwrap();
+    let result = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(serde_json::to_string(&result).unwrap().contains(fresh));
+}
+
+#[tokio::test]
+async fn scene_craft_voice_source_profile_cannot_clear_retained_text_by_removing_scene_link() {
+    let f = CraftFixture::new().await;
+    let private = f.save_scene(2, ContentRating::Explicit).await;
+    let retired = "PRIVATE EXAMPLE FROM A PROFILE WITH ITS LINK REMOVED";
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(private),
+            ..voice("hushed", retired)
+        },
+    )
+    .await;
+    for _ in 0..2 {
+        f.set_voice(&f.inez, voice("brisk", retired)).await;
+    }
+    let output = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(!serde_json::to_string(&output).unwrap().contains(retired));
+}
+
+#[tokio::test]
+async fn scene_craft_voice_source_many_partial_revisions_require_fresh_text_to_recover() {
+    let f = CraftFixture::new().await;
+    let retained = "An excerpt retained across many versions.";
+    for n in 0..12 {
+        let source = f
+            .svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: f.project.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 2,
+                full_text: format!("The ferry entered at bell {n}."),
+                summary: format!("Arrival after bell {n}."),
+                content_rating: ContentRating::General,
+                location_id: Some(f.location.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .scene_id;
+        f.set_voice(
+            &f.inez,
+            CharacterVoiceProfileData {
+                established_in_scene_id: Some(source),
+                ..voice(&format!("Accent from version {n}"), retained)
+            },
+        )
+        .await;
+    }
+    let over_budget = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&over_budget)
+            .unwrap()
+            .contains(retained)
+    );
+
+    let fresh = "A new independent excerpt after the old profile is retired.";
+    f.set_voice(&f.inez, voice("bright", fresh)).await;
+    let restored = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(serde_json::to_string(&restored).unwrap().contains(fresh));
+}
+
+#[tokio::test]
+async fn scene_craft_voice_source_lost_historical_witness_invalidates_preparation() {
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let marker = "PROFILE WITH A HISTORICAL WITNESS";
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source.clone()),
+            ..voice("hushed", marker)
+        },
+    )
+    .await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+    let mut target = f.prepare_input(9);
+    target.scene_id = Some(f.save_scene(9, ContentRating::Explicit).await);
+    target.character_ids = vec![f.inez.clone()];
+    let before = f.svc.prepare_scene(target.clone()).await.unwrap();
+    assert!(serde_json::to_string(&before).unwrap().contains(marker));
+
+    f.svc
+        .repository()
+        .pool()
+        .write(move |conn| conn.execute("DELETE FROM scene_version WHERE scene_id = ?1", [&source]))
+        .await
+        .unwrap();
+    let after = f.svc.prepare_scene(target).await.unwrap();
+    assert!(!serde_json::to_string(&after).unwrap().contains(marker));
+    let freshness = f
+        .svc
+        .check_prepare_scene_freshness(
+            &before.project_id,
+            &before.branch_id,
+            &before.placement,
+            before.scene_id.as_deref(),
+            &before.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert_eq!(freshness.stale_components, ["canon"]);
+}

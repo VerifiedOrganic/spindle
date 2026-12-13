@@ -41,9 +41,17 @@ impl DraftingEvidenceScope<'_> {
             // still distinguishes a deleted source from an independent cue.
             return source.is_none();
         };
-        if source.is_some_and(|source| source.scene_id != id) {
-            return false;
+        match source {
+            Some(source) => {
+                source.scene_id == id
+                    && source
+                        .all_sources_clear(|id, revision| self.allows_cue_revision(id, revision))
+            }
+            None => self.allows_cue_revision(id, None),
         }
+    }
+
+    fn allows_cue_revision(&self, id: &str, bound: Option<&DraftingCueRevision>) -> bool {
         let Some(scene) = self.scenes.iter().find(|scene| scene.id == id) else {
             return false;
         };
@@ -59,7 +67,7 @@ impl DraftingEvidenceScope<'_> {
             parse_content_rating_str(rating)
                 .is_some_and(|rating| rating_clears(&rating, self.rating))
         };
-        let Some(bound) = source.and_then(|source| source.revision.as_ref()) else {
+        let Some(bound) = bound else {
             // Old records know their scene ID but cannot establish which
             // rating applied. All verifiable candidates must be compatible.
             return cleared(&scene.content_rating)

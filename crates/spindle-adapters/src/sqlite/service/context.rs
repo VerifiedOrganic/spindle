@@ -4775,6 +4775,13 @@ impl SqliteSpindleService {
                     "example_lines": profile.example_lines,
                     "established_in_scene_id": profile.established_in_scene_id,
                     "drafting_source": profile.drafting_source,
+                    "drafting_source_cleared": evidence_scope.allows_cue(
+                        profile.established_in_scene_id.as_deref(), profile.drafting_source.as_ref()
+                    ),
+                    "planned_drafting_source_cleared": planned_rating.map(|rating| {
+                        craft::DraftingEvidenceScope { rating: Some(rating), ..evidence_scope }
+                            .allows_cue(profile.established_in_scene_id.as_deref(), profile.drafting_source.as_ref())
+                    }),
                 })),
                 "voice_source": voice_source,
                 "state": entry_states.get(character.id.as_str()).map(craft::snapshot_entry_state),
