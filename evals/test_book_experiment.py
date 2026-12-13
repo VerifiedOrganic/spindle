@@ -223,6 +223,40 @@ class BookExperimentTest(unittest.TestCase):
                 experiment.advance(self.run, {**first, "text": heading + first["text"]})
         self.assertFalse(self.server.saved)
 
+    def test_setext_headings_are_rejected_but_separate_scene_breaks_are_prose(self):
+        first = self.response(self.request)
+        for heading in ("Chapter 88\n==========\n\n", "Interlude\r\n---\r\n\r\n"):
+            with self.subTest(heading=heading), self.assertRaisesRegex(ValueError, "heading"):
+                experiment.validate_response(experiment.load(self.run),
+                                             {**first, "text": heading + first["text"]})
+        experiment.advance(self.run, {**first, "text": "The air stilled.\n\n---\n\n" + first["text"]})
+        self.assertEqual(len(self.server.saved), 1)
+
+    def test_cli_null_reply_cannot_be_mistaken_for_resume(self):
+        import contextlib
+        import io
+
+        reply = self.root / "reply.json"
+        for invalid in ("null", "[]"):
+            reply.write_text(invalid, encoding="utf-8")
+            with self.subTest(invalid=invalid), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "response"):
+                    experiment.main(["submit", str(self.run), "--reply", str(reply)])
+        self.assertFalse(self.server.saved)
+        self.assertEqual(experiment.advance(self.run), self.request)
+
+    def test_cli_rejects_two_request_ids_even_when_last_matches(self):
+        import contextlib
+        import io
+
+        reply = self.root / "reply.json"
+        payload = json.dumps(self.response(self.request))
+        reply.write_text('{"request_sha256":"previous",' + payload[1:], encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "duplicate"):
+            experiment.main(["submit", str(self.run), "--reply", str(reply)])
+        self.assertFalse(self.server.saved)
+        self.assertEqual(experiment.advance(self.run), self.request)
+
     def test_different_response_id_does_not_authorize_the_same_text(self):
         first = self.response(self.request)
         second = self.response(experiment.advance(self.run, first))

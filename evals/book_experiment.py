@@ -156,6 +156,22 @@ def completion(state):
             "receipt_sha256": fingerprint(state)}
 
 
+def decode_reply(data):
+    """Each submitted writer response must unambiguously name one request."""
+    def unique_fields(pairs):
+        obj = {}
+        for name, value in pairs:
+            if name in obj:
+                raise ValueError(f"duplicate response field: {name!r}")
+            obj[name] = value
+        return obj
+
+    reply = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(reply, dict):
+        raise ValueError("expected a JSON object for the writer response")
+    return reply
+
+
 def validate_response(state, response):
     if (not isinstance(response, dict) or response.get("writer_id") != state["writer_id"]
             or response.get("request_sha256") != state["request"]["request_sha256"]
@@ -168,7 +184,11 @@ def validate_response(state, response):
     if (not isinstance(text, str)
             or not PROTOCOL["min_words"] <= len(text.split()) <= PROTOCOL["max_words"]):
         raise ValueError("scene outside the fixed word budget")
-    if re.search(r"^[ \t]*#{1,6}(?:\s|$)", text, flags=re.MULTILINE):
+    lines = text.splitlines()
+    # A delimiter after a blank line can be an ordinary scene break.
+    if (any(re.match(r"[ \t]*#{1,6}(?:\s|$)", line) for line in lines)
+            or any(prev.strip() and re.fullmatch(r"=+|-+", line.strip())
+                   for prev, line in zip(lines, lines[1:]))):
         raise ValueError("remove the Markdown heading before submission")
     if any(row["response"]["text"].split() == text.split() for row in state["records"]):
         raise ValueError("this complete chapter was already used")
@@ -378,7 +398,7 @@ def main(argv=None):
         brief = next(b for b in briefs() if b["id"] == args.brief)
         result = start(args.run, args.binary, args.arm, brief, args.model, args.effort, args.writer_id)
     elif args.action == "submit":
-        result = advance(args.run, json.loads(args.reply.read_bytes()))
+        result = advance(args.run, decode_reply(args.reply.read_bytes()))
     elif args.action == "resume":
         result = advance(args.run)
     else:
