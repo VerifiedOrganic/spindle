@@ -223,6 +223,61 @@ class BookJudgeTest(unittest.TestCase):
                 self.save_review(self.review(folder, f"{brief}-{number}"))
         self.rejects_score("duplicate visible comparison")
 
+    def replace_retained_orders(self, books, replace_order):
+        self.pack()
+        second_output = self.root / "second-comparison"
+        write_json(self.manifest_path, {"schema_version": 1, "arms": ARMS, "books": books})
+        result = self.command("pack", self.manifest_path, second_output, "--seed", "second-order")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        second = read_json(second_output / "private" / "key.json")
+
+        def display_order(root, packet_id, assignment):
+            books = read_json(root / "readers" / packet_id / "packet.json")["books"]
+            return tuple(assignment["labels"][book["label"]] for book in books)
+
+        replacements = {
+            display_order(second_output, packet_id, assignment): (packet_id, assignment)
+            for packet_id, assignment in second["packets"].items()
+        }
+        key = read_json(self.key)
+        for packet_id, assignment in list(key["packets"].items()):
+            if assignment["brief_id"] != "brief-one":
+                continue
+            order = display_order(self.output, packet_id, assignment)
+            if replace_order(order):
+                new_id, new_assignment = replacements[order]
+                (second_output / "readers" / new_id).rename(self.output / "readers" / new_id)
+                del key["packets"][packet_id]
+                key["packets"][new_id] = new_assignment
+        write_json(self.key, key)
+
+    def test_book_judge_rejects_different_manuscripts_in_swapped_orders(self):
+        books = manifest()["books"][:3]
+        books[0]["chapters"][1]["text"] = "Ada kept the lock closed. The key fell."
+        self.replace_retained_orders(books, lambda order: order == ("stock-two", "stock-one"))
+        for number, folder in enumerate(self.pair_folders()):
+            self.save_review(self.review(folder, f"mixed-reader-{number}"))
+        self.rejects_score("mismatched manuscript")
+
+    def test_book_judge_rejects_different_manuscripts_across_matchups(self):
+        books = manifest()["books"][:3]
+        books[0]["chapters"][1]["text"] = "Ada kept the lock closed. The key fell."
+        alternate_pair = ("stock-one", "new-build")
+        self.replace_retained_orders(books, lambda order: set(order) == set(alternate_pair))
+        for number, folder in enumerate(self.pair_folders(arms=alternate_pair)):
+            self.save_review(self.review(folder, f"mixed-reader-{number}"))
+        self.rejects_score("mismatched manuscript")
+
+    def test_book_judge_rejects_different_audience_across_matchups(self):
+        books = manifest()["books"][:3]
+        for book in books:
+            book["audience"] = "Readers aged ten to twelve."
+        alternate_pair = ("stock-one", "new-build")
+        self.replace_retained_orders(books, lambda order: set(order) == set(alternate_pair))
+        for number, folder in enumerate(self.pair_folders(arms=alternate_pair)):
+            self.save_review(self.review(folder, f"mixed-reader-{number}"))
+        self.rejects_score("mismatched audience")
+
     def test_book_judge_counts_same_manuscripts_with_a_different_audience_as_distinct(self):
         data = manifest()
         for book, source in zip(data["books"][3:], data["books"][:3]):

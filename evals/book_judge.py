@@ -338,6 +338,8 @@ def verified_assignments(key_path):
     groups = {(brief, pair): [] for brief in brief_ids for pair in combinations(arms, 2)}
     assignments = {}
     comparisons = {}
+    audiences = {}
+    manuscripts = {}
     for packet_id, entry in packets.items():
         if not re.fullmatch(r"[0-9a-f]{24}", packet_id) or not isinstance(entry, dict):
             raise ValueError("invalid private packet assignment")
@@ -376,10 +378,20 @@ def verified_assignments(key_path):
             book["label"]: public_chapters(book.get("chapters"), f"packet {packet_id}")
             for book in books
         }
-        register_visible_comparison(
-            comparisons, brief_id, pair, nonblank(packet.get("audience"), f"packet {packet_id} audience"),
-            (sha256(json_bytes(chapter_list)) for chapter_list in chapters.values()),
-        )
+        audience = nonblank(packet.get("audience"), f"packet {packet_id} audience")
+        if audiences.setdefault(brief_id, audience) != audience:
+            raise ValueError(f"brief {brief_id!r} has mismatched audience in packet {packet_id}")
+        packet_digests = {}
+        for label, chapter_list in chapters.items():
+            arm = labels[label]
+            digest = sha256(json_bytes(chapter_list))
+            if manuscripts.setdefault((brief_id, arm), digest) != digest:
+                raise ValueError(
+                    f"brief {brief_id!r} has mismatched manuscript for arm {arm!r} "
+                    f"in packet {packet_id}"
+                )
+            packet_digests[arm] = digest
+        register_visible_comparison(comparisons, brief_id, pair, audience, packet_digests.values())
         group.append((order, packet_id))
         assignments[packet_id] = {
             "labels": labels,
