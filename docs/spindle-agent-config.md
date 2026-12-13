@@ -573,6 +573,27 @@ rating is unknown, only General prose can pass through. An equal or higher
 target rating allows the original prose. The drafting packet uses only cleared
 prose for its memory of earlier writing.
 
+Revising or continuing a saved scene uses its own rating. A more permissive
+plan for the same slot cannot supply its purpose, beats, or summary to a
+lower-rated revision. A chapter synopsis is shared across the plan, so every
+declared scene rating in it must fit. Check `coverage.unavailable_passes`
+for omitted guidance and keep intentional gaps intact.
+
+### When a routed writer fetches its own context
+
+The authoring harness prepares a scene before it dispatches the writer. A
+writer with MCP access receives a manifest containing `prepare_scene_request`.
+Use that exact request, including `approved_context`. It carries the preparation
+ID, context revision token and highest approved content rating. Keep the cast,
+location, budget and research query unchanged. Preparing another view of the
+same scene requires a new approval.
+
+If the guard is unavailable, refuses the request, or returns a different
+view, return `{"error":"approved scene context is unavailable"}`. Stop there.
+The next authoring attempt requests fresh context. An ordinary interruption
+with an unchanged approval can still resume its existing prompt. A standalone
+author working directly with `prepare_scene` can omit `approved_context`.
+
 ## Explicit draft origin enforcement
 
 `continue_generation` records a short-lived server-side generation receipt for

@@ -29,7 +29,7 @@ Use Scene and Sequel patterns in service of the project's genre and reader contr
 - **Teleporting / Drifting Time**: Unsignaled morning-to-night jumps or prose contradicting its own clock (`temporal_coherence` in `check_consistency`). *Fix*: Anchor scene openings to `[IN-WORLD TIME]`, render multi-hour or multi-day spans (`duration_days >= 1` on `set_scene_clock`) with grounded place + body + mundane-task transitions (avoiding bare `"Hours passed."` fades that trip `solitary_fade`), and mark deliberate rewinds with `temporal_mode: "flashback"`.
 - **Talking Heads**: Pages of ungrounded back-and-forth speech. *Fix*: Give speakers a physical task that can go wrong or reveal subtext.
 - **Info Dump**: Narrator lecturing on lore or backstory. *Fix*: Surface facts only through active conflict, discovery, or immediate stakes.
-- **Passive Protagonist**: Events happen *to* the lead (`scenes_since_active_choice >= 3`). *Fix*: Force a costly, plot-driving choice in this scene.
+- **Agency**. Several scenes without a recorded choice warrant a closer look. A refusal, a concealed decision or an unwanted consequence can reveal what the character values. Respect a planned pause.
 - **Emotional Whiplash**: Instant mood flips from grief to banter. *Fix*: Earn transitions through sequel beats.
 - **Homogeneous Voices**: Interchangeable dialogue across cast members. *Fix*: Re-read each character's voice profile and prior lines; strip dialogue tags to test whether each speaker remains identifiable.
 - **Stakes Deflation**: Stated threats fail to bite. *Fix*: Enforce `world_rules` and deliver real costs when a plan goes wrong.
@@ -39,7 +39,7 @@ Use Scene and Sequel patterns in service of the project's genre and reader contr
 - **Progression & LitRPG**: Earn every climb through tactical pressure, hard trade-offs, or real cost rather than off-screen stat inflation. Make before-and-after capability changes concrete on page, keep system prompts sharp and causally integrated with action, and never drown a scene in stacked stat-sheet walls.
 - **Sci-Fi**: Treat hardware, heat, power, latency, orbital geometry, vacuum, and cybernetic limits as dramatic fuel grounded in immediate sensory feedback rather than handwaved solutions.
 - **Explicit / NSFW Integration**: Never fade to black or retreat into clinical summaries inside explicit-rated scenes. Keep physical intimacy anchored in character voice, power dynamics, mutual vulnerability or friction, and lasting relationship or plot consequences that reverberate into the next chapter.
-- **Webseries Momentum**: Avoid deflating sleep-it-off or tomorrow wrap-up endings. Close chapters on active tension, a reversal, a discovery, or a costly choice that pulls the reader straight into the next episode (unless the contract explicitly calls for quiet resolution).
+- **Webseries momentum**. Follow the planned ending. When a chapter needs forward pull, let a change in what the reader knows or wants carry them across the break. A quiet ending can do this too.
 
 <!-- tool: annotate_scene_beats -->
 <!-- tool: check_consistency -->

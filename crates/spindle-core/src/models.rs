@@ -2127,8 +2127,8 @@ pub struct SceneContextNovelLayer {
     pub previous_scene_tail: Option<PreviousSceneTail>,
     /// Ordered prose momentum window from earlier scenes in the active chapter
     /// (or the closing scene of the immediately preceding chapter at scene 1).
-    /// Cross-rating elision replaces explicit neighbour prose with a non-explicit
-    /// summary whenever the target scene is not provably explicit.
+    /// Higher-rated scenes contribute only their stored recap, when present.
+    /// An unknown target accepts General prose only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_chapter_prose: Vec<ChapterProseExcerpt>,
 }
@@ -2144,9 +2144,9 @@ pub struct ChapterProseExcerpt {
     pub chapter_number: i32,
     /// Order index of the preceding scene within its chapter.
     pub scene_order: i32,
-    /// Actual prose excerpt, or a non-explicit scene summary when cross-rating elision applies.
+    /// Prose excerpt or the author’s stored summary when the prose exceeds the target rating.
     pub prose: String,
-    /// Reason prose was replaced with a summary when cross-rating safety rules prohibit forwarding explicit text.
+    /// Reason the stored summary stands in for higher-rated prose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elided_reason: Option<String>,
     /// True when the excerpt was trimmed from the start of the scene to stay inside the chapter prose window.
@@ -2160,22 +2160,17 @@ pub struct ChapterProseExcerpt {
 ///
 /// # Cross-rating elision
 ///
-/// A mixed-rating chapter can place an Explicit scene next to a General one.
-/// Because this context is assembled into a draft prompt that is then dispatched
-/// to the route serving the *target* scene's rating, handing over an explicit
-/// neighbour's prose verbatim would transmit explicit material to an agent that
-/// is not cleared for it — the exact leak the rating-gated dispatch chokepoint
-/// exists to prevent. So when the neighbour is explicit and the target scene is
-/// not (or its rating cannot be established), `excerpt` carries the neighbour's
-/// stored summary instead of its prose and [`Self::elided_reason`] explains the
-/// substitution. See `docs/spindle-agent-config.md` ("Mixed-rating chapters").
+/// A scene above the target rating can supply its stored summary as a
+/// recap. Keep summaries suitable for all readers because they pass through
+/// as written. No excerpt is returned for unknown source ratings or missing
+/// recaps. An unknown target accepts only General prose. See the mixed-rating
+/// examples in `docs/spindle-agent-config.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PreviousSceneTail {
     pub scene_id: String,
     pub chapter_number: i32,
     pub scene_order: i32,
-    /// The neighbour's closing prose — or, when `elided_reason` is set, its
-    /// non-explicit summary standing in for that prose.
+    /// Closing prose or, when `elided_reason` is set, the preceding scene’s stored recap.
     pub excerpt: String,
     /// Set when `excerpt` is a rating-elided substitute rather than the
     /// neighbour's actual closing prose. `None` on an ordinary hand-off, so a
@@ -2489,7 +2484,7 @@ impl<'de> Deserialize<'de> for PrepareSceneIntent {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScenePreparationApproval {
-    /// Preparation identifier for the approved project, branch, placement, and intent.
+    /// Approved preparation ID for this scene, intent, cast, location, budget and research.
     pub expected_preparation_id: String,
     /// Context revision token returned by the same approved preparation.
     pub expected_context_revision_token: String,
@@ -2595,17 +2590,22 @@ pub struct PrepareSceneCursor {
 /// Bounded free-form guidance from the effective authored chapter outline.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PrepareSceneChapterGuidance {
+    /// Chapter this guidance describes.
     pub chapter_id: String,
+    /// Branch that owns the effective outline, which may be inherited.
     pub branch_id: String,
+    /// Outline format as saved by the author.
     pub format: String,
+    /// Last update to the selected outline.
     pub updated_at: String,
+    /// Chapter-wide intent available at this scene’s rating.
     pub content: String,
 }
 
 /// Resolved scene purpose, cast, setting, beats, and active narrative threads.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PrepareScenePurpose {
-    /// Synopsis of the enclosing chapter from the chapter record or chapter plan.
+    /// Chapter synopsis cleared for this scene, or the chapter title when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_synopsis: Option<String>,
     /// Title of the target scene when persisted or planned.
@@ -6377,9 +6377,10 @@ pub struct AnnotateSceneBeatsInput {
     pub theme_ids: Vec<String>,
     #[serde(default)]
     pub conflict_ids: Vec<String>,
-    /// Realized 0.0-1.0 scene intensity, for pacing-drift detection. When None
-    /// on a re-annotation, the previously recorded value is preserved.
+    /// Realized scene intensity from 0 to 1 inclusive. Omission retains a
+    /// current measurement only for the same unchanged prose revision.
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub intensity: Option<f64>,
 }
 

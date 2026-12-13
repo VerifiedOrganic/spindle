@@ -588,3 +588,36 @@ fn skill_load_budgets() {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn writer_contract_reports_the_enforced_intensity_range_and_rewrite_behavior() {
+    let router = router().await;
+    let descriptor = router
+        .list_tools()
+        .into_iter()
+        .find(|tool| tool.name == "annotate_scene_beats")
+        .expect("annotation tool");
+    let tool = serde_json::to_value(descriptor).unwrap();
+    let intensity = &tool["inputSchema"]["properties"]["intensity"];
+    assert_eq!(intensity["minimum"].as_f64(), Some(0.0), "{intensity}");
+    assert_eq!(intensity["maximum"].as_f64(), Some(1.0), "{intensity}");
+    let description = intensity["description"].as_str().unwrap();
+    assert!(
+        description.contains("unchanged") && description.contains("prose"),
+        "{description}"
+    );
+}
+
+#[test]
+fn writer_contract_guarded_requests_override_the_ordinary_lookup_sequence() {
+    let skill = spindle_adapters::get_skill("scene-writer").unwrap();
+    let prepare = skill.markdown.split("## Step 2").next().unwrap();
+    assert!(prepare.contains("approved_context"));
+    assert!(prepare.contains("approved scene context is unavailable"));
+    assert!(prepare.contains("prepare_scene_request"));
+    assert!(
+        !skill
+            .markdown
+            .contains("must make an active, costly choice")
+    );
+}

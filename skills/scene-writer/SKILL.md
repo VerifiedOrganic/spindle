@@ -8,27 +8,29 @@ description: >
 
 # Scene Writer
 
-Deliver on **this project's declared genre and reader contract** (`promise`, `style_notes`, `boundaries`, `style` world rules, and `narrator_voice`), surfaced as **Project Style Requirements** in scene context. Genre and voice compliance outrank generic craft defaults.
+Follow the project’s **Project Style Requirements** (`promise`, `style_notes`, `boundaries`, `style` rules and `narrator_voice`). These outrank generic craft advice.
 
 ## Voice and Delivery
 
-Follow the author’s direction. Flag canon or boundary conflicts. Draft, save, and fix routine issues directly.
+Follow the author’s direction. Flag canon or boundary conflicts. In standalone work, draft, save and fix routine issues directly.
 
-Before continuing, read `novel.recent_chapter_prose`, `voice_samples`, and character voice profiles; pin exemplars/anti-examples via `save_voice_anchor` and `list_voice_anchors` (explicit anchors are rating-gated). Match cadence, distance, and dialogue without copying phrases.
+Read `novel.recent_chapter_prose`, `voice_samples` and character profiles. Use `save_voice_anchor` and `list_voice_anchors` for models and counterexamples. Match cadence and distance without copying.
 
-Save only manuscript prose. Use headings and system blocks only if the book calls for them. Verify prose and required state updates in tool results.
+Save only manuscript prose. Include headings only when the book calls for them. Check prose and state updates in tool results.
 
 ## Step 1: Prepare Context
 
-1. Call `set_active_project` once per session to set the active project and branch.
-2. Call `prepare_scene` (`intent`: `"draft"`/`"revise"`/`"continue"`, target scene/placement, cast, `budget_tokens`) to assemble `writer_cursor`, `scene_purpose`, `hard_constraints`, `style_directive`, `compact_shelf_digest`, `voice_samples`, `scene_negatives`, `novel`/`scene` context, `existing_prose`, `drafting_packet_v1`, and `coverage`.
+A scene manifest replaces the four setup steps below. Use the supplied context. If the manifest includes `prepare_scene_request`, call only `prepare_scene` with that exact request including `approved_context`. On refusal or mismatch return `{"error":"approved scene context is unavailable"}`. Never retry unguarded. Return the requested draft to the host and leave all saves to it.
+
+1. Set the project and branch with `set_active_project` once per session.
+2. Call `prepare_scene` with `intent` (`draft`, `revise`, `continue`), scene or placement, cast and `budget_tokens`. Check `scene_purpose`, `hard_constraints`, `existing_prose`, `drafting_packet_v1` and `coverage`.
 3. For details, use `get_writer_state`, `get_chapter_briefing`, `get_scene_context`, `get_character_snapshot`, `find_scenes_referencing`, `list_chapter_scenes`, or `list_book_chapters`.
 4. Before offloading to a server-side route, check `bible://config/routing` (`caller_should_send_brief`, `adapter_kind`) and load `get_reference(name="scene-writer/offloaded-generation")`.
 
 ## Step 2: Enforce Canon, Voice, and Constraints
 
 - **Project Style Requirements (`novel.style_directive`)**: Obey `reader_contract.promise`, `style_notes`, `boundaries`, `[STYLE DIRECTIVE]` world rules, and `narrator_voice` (`emotional_register`, `pacing_feel`, `comedy_density`, `interiority_ratio`, `chapter_ending_style`).
-- **Pacing & Agency (`novel.pacing_directives`, `scene.agency_check`)**: Advance `behind` or `stalled` arcs; hold `in_cooldown` or `ahead` arcs. When `scenes_since_active_choice >= 3`, the protagonist must make an active, costly choice that drives events.
+- **Pacing and agency**. Use `novel.pacing_directives` to revisit `behind` or `stalled` arcs and give `ahead` or `in_cooldown` arcs room. Let `scene.agency_check` prompt a look at choices, refusals or delays. Respect deliberate stillness.
 - **World Rules & Promises (`novel.world_rules`, `novel.narrative_promises_due`, `novel.semantic_references`)**: Never violate world rules or invent unseeded capabilities; pay off due promises when earned.
 - **Knowledge & `[SECRETS IN PLAY]` (`novel.knowledge_briefing`)**: Characters act only on what they know at this cursor. Under `[SECRETS IN PLAY]`, characters in `Present and NOT in the know` must never reference, imply, or react to the secret; under a POV-only secret, narration may hold private awareness while dialogue and outward behavior stay sealed. For an on-page reveal, set `secret_of_fact_id` on `record_knowledge` with `learned_at` so the circle expands forward without leaking backward.
 
