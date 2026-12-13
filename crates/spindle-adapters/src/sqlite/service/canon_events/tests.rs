@@ -4611,3 +4611,6 @@ async fn promise_rewind_rolls_back_the_journal_if_visibility_cannot_be_written()
 
 #[path = "tests/journal_identity.rs"]
 mod journal_identity;
+
+#[path = "tests/detached_history.rs"]
+mod detached_history;

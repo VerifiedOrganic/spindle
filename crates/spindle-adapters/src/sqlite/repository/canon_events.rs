@@ -311,25 +311,28 @@ pub(super) fn promise_mirror_journal_id(event: &CanonEventV1) -> Option<&str> {
     }
 }
 
-pub(super) fn branch_owned_promise_journal_ids(
+// The row is owned by one branch. A transition on that inherited promise
+// belongs to the branch that wrote it, including while its parent is absent.
+type JournalKeys = BTreeSet<(String, String)>;
+type BranchJournals = BTreeMap<String, JournalKeys>;
+
+pub(super) fn promise_journal_ids_by_author(
     conn: &rusqlite::Connection,
     project_id: &str,
-    branch_id: &str,
-) -> Result<BTreeSet<(String, String)>> {
+    owner: &str,
+) -> Result<BranchJournals> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise
          WHERE project_id = ?1 AND branch_id = ?2"
     ))?;
-    let mut ids = BTreeSet::new();
-    for row in stmt.query_map([project_id, branch_id], |row| {
-        NarrativePromise::try_from(row)
-    })? {
+    let mut ids = BranchJournals::new();
+    for row in stmt.query_map([project_id, owner], |row| NarrativePromise::try_from(row))? {
         let promise = row?;
         for entry in &promise.status_history {
-            if super::narrative::promise_event_branch(conn, &promise, entry)?.as_deref()
-                == Some(branch_id)
-            {
-                ids.insert((promise.id.clone(), entry.id.clone()));
+            if let Some(branch) = super::narrative::promise_event_branch(conn, &promise, entry)? {
+                ids.entry(branch)
+                    .or_default()
+                    .insert((promise.id.clone(), entry.id.clone()));
             }
         }
     }
@@ -339,13 +342,29 @@ pub(super) fn branch_owned_promise_journal_ids(
 pub(super) fn restore_promise_journal_mirrors_in_tx(
     tx: &rusqlite::Connection,
     project_id: &str,
-    branch_id: &str,
-    before: &BTreeSet<(String, String)>,
+    owner: &str,
+    before: &BranchJournals,
 ) -> Result<()> {
-    let after = branch_owned_promise_journal_ids(tx, project_id, branch_id)?;
-    if *before == after {
-        return Ok(());
+    let after = promise_journal_ids_by_author(tx, project_id, owner)?;
+    let empty = JournalKeys::new();
+    let branches = before.keys().chain(after.keys()).collect::<BTreeSet<_>>();
+    for branch in branches {
+        let old = before.get(branch).unwrap_or(&empty);
+        let new = after.get(branch).unwrap_or(&empty);
+        if old != new {
+            restore_author_journal_mirrors_in_tx(tx, project_id, branch, old, new)?;
+        }
     }
+    Ok(())
+}
+
+fn restore_author_journal_mirrors_in_tx(
+    tx: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    before: &JournalKeys,
+    after: &JournalKeys,
+) -> Result<()> {
     let events = load_raw_events_for_branches_in_conn(tx, project_id, &[branch_id.to_owned()])?;
     let mut visibility_changes: BTreeMap<bool, Vec<String>> = BTreeMap::new();
     for event in &events {

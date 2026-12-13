@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod implicit_refs;
+mod promise_history;
 mod search;
 use search::RewindSearchDocument;
 
@@ -331,7 +332,7 @@ impl Repository {
                         pre_image: &pre_image,
                     }
                     .preflight_restore_in_tx(&pre_image.branch_id, &snapshot)?;
-                    let journal_before = super::canon_events::branch_owned_promise_journal_ids(
+                    let journal_before = super::canon_events::promise_journal_ids_by_author(
                         tx,
                         &pre_image.project_id,
                         &pre_image.branch_id,
@@ -1356,7 +1357,7 @@ impl BranchRestoreTransaction<'_> {
             validate_snapshot_values(snapshot.version, &columns, &row)?;
             if let Some(previous) = live.get(&key) {
                 if table.name == "narrative_promise" {
-                    restore_owned_promise_history(
+                    promise_history::restore_retained(
                         self.conn,
                         &self.pre_image.project_id,
                         branch_id,
@@ -1385,6 +1386,9 @@ impl BranchRestoreTransaction<'_> {
                         column.name
                     );
                 }
+                if table.name == "narrative_promise" {
+                    promise_history::reattach(self.conn, &mut row)?;
+                }
                 inserted.insert(key, row);
             }
         }
@@ -1401,81 +1405,6 @@ impl BranchRestoreTransaction<'_> {
         result.plan_slots(self.conn, snapshot.version)?;
         Ok(result)
     }
-}
-
-fn restore_owned_promise_history(
-    conn: &Connection,
-    project_id: &str,
-    branch_id: &str,
-    live_row: &SnapshotRow,
-    saved_row: &mut SnapshotRow,
-) -> Result<()> {
-    let (Some(saved_cell), Some(live_cell)) = (
-        saved_row.get_mut("status_history"),
-        live_row.get("status_history"),
-    ) else {
-        return Ok(());
-    };
-    if saved_cell == live_cell {
-        return Ok(());
-    }
-
-    let split_history = |cell: &Value| -> Result<(Vec<Value>, Vec<Value>)> {
-        let entries: Vec<Value> = match cell {
-            Value::String(json) => serde_json::from_str(json)?,
-            _ => serde_json::from_value(cell.clone())?,
-        };
-        let mut owned = Vec::new();
-        let mut independent = Vec::new();
-        for entry in entries {
-            let belongs_to_branch = if let Some(source_branch) = entry["source_branch_id"].as_str()
-            {
-                source_branch == branch_id
-            } else if let Some(source_scene) = entry["source_scene_id"].as_str() {
-                let source_branch: Option<String> = conn
-                    .query_row(
-                        "SELECT branch_id FROM scene WHERE project_id = ?1 AND id = ?2",
-                        [project_id, source_scene],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                source_branch
-                    .as_deref()
-                    .is_none_or(|source| source == branch_id)
-            } else {
-                true
-            };
-            if belongs_to_branch {
-                owned.push(entry);
-            } else {
-                independent.push(entry);
-            }
-        }
-        Ok((owned, independent))
-    };
-
-    let (saved_owned, saved_independent) = split_history(saved_cell)?;
-    let (_, live_independent) = split_history(live_cell)?;
-    if saved_independent == live_independent {
-        return Ok(());
-    }
-
-    // A branch owns the retained row, but descendants can write into its
-    // journal. Preserve the existing order of live decisions on those branches.
-    let mut independent = live_independent.into_iter().peekable();
-    let mut history = Vec::new();
-    for entry in saved_owned {
-        while independent
-            .peek()
-            .is_some_and(|live| live["recorded_at"].as_str() < entry["recorded_at"].as_str())
-        {
-            history.extend(independent.next());
-        }
-        history.push(entry);
-    }
-    history.extend(independent);
-    *saved_cell = Value::String(serde_json::to_string(&history)?);
-    Ok(())
 }
 
 fn validate_snapshot_ownership(
@@ -2103,6 +2032,9 @@ impl RestorePlan {
             for (index, key) in table.parked.iter().enumerate() {
                 table.park_row(tx, key, i64::try_from(index)?)?;
             }
+        }
+        if let Some(promises) = self.table("narrative_promise") {
+            promise_history::move_detached_entries(tx, promises)?;
         }
         // Rewire surviving rows before removing their previous parents.
         for table in &self.tables {
