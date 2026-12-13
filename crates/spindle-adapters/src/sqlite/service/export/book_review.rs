@@ -247,7 +247,7 @@ impl SqliteSpindleService {
                             }
                         }
                         if let Some(annotation) = annotations.get(&scene.id)
-                            && let Some(intensity) = annotation.intensity
+                            && let Some(intensity) = annotation.current_intensity(scene)
                             && (0.0..=1.0).contains(&intensity)
                         {
                             measured.add(annotation, intensity, &reference);
@@ -490,7 +490,7 @@ impl SqliteSpindleService {
         let limitations = vec![
             "This is a structural scan. Read the manuscript to assess character change, voice, momentum, revision priorities and the ending.".into(),
             "Model-read coverage uses successful saved records for matching cumulative prose and rating. Historical records leave some reader configuration unverified. Direct simulations and human readings lack a saved receipt.".into(),
-            "Saved summaries and intensity annotations lack exact prose revision receipts. Timestamps can show an older summary, and intensity reflects only annotated readable scenes.".into(),
+            "Saved summaries lack exact prose revision receipts. Intensity reflects only readable scenes with a current measurement for the saved prose.".into(),
             "A recorded payoff or due date can lack readable evidence at its placement. Chapter-level dates require a complete known chapter spine.".into(),
             "Repetition matches literal opening or closing lines across chapters. A refrain or quiet passage may serve the book.".into(),
         ];

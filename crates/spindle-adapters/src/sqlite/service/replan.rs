@@ -141,10 +141,11 @@ impl SqliteSpindleService {
                 .get_scene_beat_annotation(&active_branch.id, &scene.id)
                 .await?
             {
+                let intensity = ann.current_intensity(scene);
                 if ann.motif_ids.is_empty()
                     && ann.theme_ids.is_empty()
                     && ann.conflict_ids.is_empty()
-                    && ann.intensity.is_none()
+                    && intensity.is_none()
                 {
                     continue;
                 }
@@ -153,7 +154,7 @@ impl SqliteSpindleService {
                     motif_ids: ann.motif_ids.clone(),
                     theme_ids: ann.theme_ids.clone(),
                     conflict_ids: ann.conflict_ids.clone(),
-                    intensity: ann.intensity,
+                    intensity,
                 });
             }
         }

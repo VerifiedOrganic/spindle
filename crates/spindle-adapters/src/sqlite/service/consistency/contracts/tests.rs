@@ -3263,26 +3263,44 @@ async fn check_consistency_flags_pacing_drift_on_sustained_sag() {
         .unwrap();
     }
 
-    let out = svc
-        .check_consistency(CheckConsistencyInput {
-            deep_scan_offset: None,
-            project_id: proj.project_id.clone(),
-            scope: ConsistencyScopeInput::full(),
-            checks: vec!["pacing_drift".to_string()],
-            severity_filter: Vec::new(),
-            deep_check: Some(false),
-            semantic_mode: None,
-            semantic_host_reports: Vec::new(),
-            subjects: Vec::new(),
-            format: None,
-            budget_tokens: None,
-        })
-        .await
-        .unwrap();
+    let input = CheckConsistencyInput {
+        deep_scan_offset: None,
+        project_id: proj.project_id.clone(),
+        scope: ConsistencyScopeInput::full(),
+        checks: vec!["pacing_drift".to_string()],
+        severity_filter: Vec::new(),
+        deep_check: Some(false),
+        semantic_mode: None,
+        semantic_host_reports: Vec::new(),
+        subjects: Vec::new(),
+        format: None,
+        budget_tokens: None,
+    };
+    let out = svc.check_consistency(input.clone()).await.unwrap();
     assert!(
         out.issues.iter().any(|i| i.check_type == "pacing_drift"),
         "pacing_drift should flag a sustained intensity sag: {:?}",
         out.issues
+    );
+    svc.save_scene_draft(SaveSceneDraftInput {
+        project_id: proj.project_id.clone(),
+        book_number: 1,
+        chapter_number: 3,
+        scene_order: 1,
+        full_text: "The scene now holds on a quiet street.".into(),
+        summary: "A new scene.".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let revised = svc.check_consistency(input).await.unwrap();
+    assert!(
+        !revised
+            .issues
+            .iter()
+            .any(|issue| issue.check_type == "pacing_drift"),
+        "The rewritten third chapter has no current intensity: {:?}",
+        revised.issues
     );
 }
 

@@ -2391,6 +2391,30 @@ async fn scene_context_feeds_forward_falling_intensity_trend() {
     );
 }
 
+#[tokio::test]
+async fn scene_context_intensity_drops_rewritten_source_from_pacing() {
+    let (_tmp, svc, project_id, character_id, location_id) = pacing_feed_forward_fixture().await;
+    for (chapter, intensity) in [(1, 0.6), (2, 0.45), (3, 0.3)] {
+        seed_annotated_chapter(&svc, &project_id, chapter, Some(intensity)).await;
+    }
+    svc.save_scene_draft(SaveSceneDraftInput {
+        project_id: project_id.clone(),
+        book_number: 1,
+        chapter_number: 2,
+        scene_order: 1,
+        full_text: "The rewritten scene slows down at the gate.".into(),
+        summary: "A new scene.".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let ctx = scene_context_for_chapter(&svc, &project_id, &character_id, &location_id, 4).await;
+    let trend = ctx.novel.realized_intensity_trend.unwrap();
+    assert!(trend.contains("0.60 → 0.30"), "{trend}");
+    assert!(!trend.contains("0.45"), "{trend}");
+}
+
 /// T-109 test 2: no prior annotations → no trend directive at all.
 #[tokio::test]
 async fn scene_context_omits_trend_when_no_prior_annotations() {

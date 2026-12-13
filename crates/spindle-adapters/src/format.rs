@@ -2340,9 +2340,8 @@ fn normalize_relevance_text(text: &str) -> String {
 // -----------------------------------------------------------------------------
 
 /// Mean realized intensity per `(book_number, chapter_number)`, computed from
-/// scene-beat annotations. Only annotations with a non-NULL intensity attached
-/// to one of `scenes` contribute; a chapter whose annotations all lack an
-/// intensity value produces no entry (it is treated as unannotated). Shared by
+/// scene-beat annotations. Only measurements for the current prose contribute.
+/// A chapter without a current measurement produces no entry. Shared by
 /// the `pacing_drift` consistency check and the `get_scene_context` realized-
 /// intensity feed-forward so the two surfaces never disagree about the same
 /// per-chapter means. Deterministic (BTreeMap keys iterate in sorted order).
@@ -2352,22 +2351,21 @@ pub(crate) fn chapter_mean_intensities(
 ) -> std::collections::BTreeMap<(i32, i32), f64> {
     use std::collections::BTreeMap;
 
-    let intensity_by_scene: BTreeMap<&str, f64> = annotations
+    let annotation_by_scene: BTreeMap<&str, &SceneBeatAnnotation> = annotations
         .iter()
-        .filter_map(|annotation| {
-            annotation
-                .intensity
-                .map(|value| (annotation.scene_id.as_str(), value))
-        })
+        .map(|annotation| (annotation.scene_id.as_str(), annotation))
         .collect();
 
     let mut chapter_intensities: BTreeMap<(i32, i32), Vec<f64>> = BTreeMap::new();
     for scene in scenes {
-        if let Some(intensity) = intensity_by_scene.get(scene.id.as_str()) {
+        if let Some(intensity) = annotation_by_scene
+            .get(scene.id.as_str())
+            .and_then(|annotation| annotation.current_intensity(scene))
+        {
             chapter_intensities
                 .entry((scene.book_number, scene.chapter_number))
                 .or_default()
-                .push(*intensity);
+                .push(intensity);
         }
     }
 

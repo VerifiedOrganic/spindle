@@ -149,6 +149,55 @@ async fn commit_scene_file_prose_receipt_matches_inline() {
 }
 
 #[tokio::test]
+async fn commit_scene_intensity_beat_update_preserves_only_current_measurement() {
+    use spindle_core::models::AnnotateSceneBeatsInput;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "Intensity receipt").await;
+    let mut commit = base_commit(&project.project_id, "Mara locks the door.");
+    let first = svc.commit_scene(commit.clone()).await.unwrap();
+    svc.annotate_scene_beats(AnnotateSceneBeatsInput {
+        project_id: project.project_id.clone(),
+        scene_id: first.scene_id.clone(),
+        beats: vec![],
+        motif_ids: vec![],
+        theme_ids: vec![],
+        conflict_ids: vec![],
+        intensity: Some(0.7),
+    })
+    .await
+    .unwrap();
+    commit.scene_id = Some(first.scene_id.clone());
+    commit.beat_annotations = vec![SceneBeatAnnotationInput {
+        beat_type: "decision".into(),
+        summary: "Mara chooses to bar the door.".into(),
+    }];
+    commit.summary = "An updated summary for the same prose.".into();
+    svc.commit_scene(commit.clone()).await.unwrap();
+    let annotation = svc
+        .repository()
+        .get_scene_beat_annotation(&project.branch_id, &first.scene_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(annotation.intensity, Some(0.7));
+
+    commit.full_text = "Mara steps through the open door and waves down her brother.".into();
+    svc.commit_scene(commit).await.unwrap();
+    let annotation = svc
+        .repository()
+        .get_scene_beat_annotation(&project.branch_id, &first.scene_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(annotation.beats.len(), 1);
+    assert_eq!(
+        annotation.intensity, None,
+        "old measurement copied onto the replacement"
+    );
+}
+
+#[tokio::test]
 async fn commit_scene_dry_run_has_zero_side_effects_and_replays_idempotently() {
     let (_tmp, svc) = fresh_service_local().await;
     let project = project(&svc, "commit-idempotency").await;

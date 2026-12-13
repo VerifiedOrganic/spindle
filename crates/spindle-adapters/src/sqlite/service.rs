@@ -773,6 +773,20 @@ fn decode_v2_branch_snapshot(
             outline.insert("origin".into(), Value::Null);
         }
     }
+    if let Some(annotations) = snapshot.rows_by_table.get_mut("scene_beat_annotation")
+        && let Some(first) = annotations.first()
+    {
+        let has_source = first.contains_key("intensity_source");
+        for annotation in annotations {
+            anyhow::ensure!(
+                annotation.contains_key("intensity_source") == has_source,
+                "scene beat annotation snapshot rows use mixed column sets"
+            );
+            if !has_source {
+                annotation.insert("intensity_source".into(), Value::Null);
+            }
+        }
+    }
     Ok(snapshot)
 }
 

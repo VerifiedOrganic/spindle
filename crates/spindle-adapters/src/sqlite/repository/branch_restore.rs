@@ -510,6 +510,21 @@ fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_,
     rows_by_table
         .iter()
         .map(|(table, rows)| {
+            if table == "scene_beat_annotation"
+                && rows
+                    .iter()
+                    .any(|row| row.get("intensity_source") == Some(&Value::Null))
+            {
+                // A missing receipt and an unknown receipt from a migrated
+                // row describe the same historical checkpoint.
+                let mut annotations = rows.clone();
+                for annotation in &mut annotations {
+                    if annotation.get("intensity_source") == Some(&Value::Null) {
+                        annotation.remove("intensity_source");
+                    }
+                }
+                return (table.as_str(), Cow::Owned(annotations));
+            }
             let digest_rows = if table == "chapter_outline"
                 && rows
                     .iter()
@@ -1072,6 +1087,12 @@ impl BranchRestoreTransaction<'_> {
                 // Provenance from a later live outline cannot describe a
                 // historical row from the legacy snapshot.
                 row.entry("origin").or_insert(Value::Null);
+            }
+            if table.name == "scene_beat_annotation"
+                && snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+            {
+                row.entry("intensity_source").or_insert(Value::Null);
             }
             validate_snapshot_ownership(
                 self.conn,

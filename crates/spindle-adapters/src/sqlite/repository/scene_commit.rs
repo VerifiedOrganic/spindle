@@ -508,49 +508,22 @@ impl CanonTransaction<'_> {
         beats: &[AnnotatedBeat],
         intensity: Option<f64>,
     ) -> Result<String> {
-        let effective_intensity = match intensity {
-            Some(value) => Some(value),
-            None => self
-                .raw_tx()
-                .query_row(
-                    "SELECT intensity FROM scene_beat_annotation \
-                     WHERE branch_id = ?1 AND scene_id = ?2 LIMIT 1",
-                    rusqlite::params![branch_id, scene_id],
-                    |r| r.get::<_, Option<f64>>(0),
-                )
-                .optional_inner()?
-                .flatten(),
-        };
-        let stored_beats: Vec<StoredAnnotatedBeat> =
-            beats.iter().cloned().map(Into::into).collect();
-        let beats_json = serde_json::to_string(&stored_beats)?;
-        let motif_json = serde_json::to_string(motif_ids)?;
-        let theme_json = serde_json::to_string(theme_ids)?;
-        let conflict_json = serde_json::to_string(conflict_ids)?;
-        let id = mint_id("scene_beat_annotation");
-        let now = timestamp_to_micros(chrono::Utc::now());
-        self.raw_tx().execute(
-            "DELETE FROM scene_beat_annotation WHERE branch_id = ?1 AND scene_id = ?2",
-            rusqlite::params![branch_id, scene_id],
-        )?;
-        self.raw_tx().execute(
-            "INSERT INTO scene_beat_annotation (id, project_id, branch_id, scene_id, \
-             beats, motif_ids, theme_ids, conflict_ids, created_at, updated_at, intensity) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
-            rusqlite::params![
-                &id,
-                project_id,
-                branch_id,
-                scene_id,
-                &beats_json,
-                &motif_json,
-                &theme_json,
-                &conflict_json,
-                now,
-                effective_intensity,
-            ],
-        )?;
-        Ok(id)
+        let scene = self.get_scene_in_tx(scene_id)?;
+        anyhow::ensure!(
+            scene.project_id == project_id,
+            "scene does not belong to the requested project"
+        );
+        Ok(super::plans::write_scene_beat_annotation_in_conn(
+            self.raw_tx(),
+            branch_id,
+            &scene,
+            motif_ids,
+            theme_ids,
+            conflict_ids,
+            beats,
+            intensity,
+        )?
+        .id)
     }
 
     /// Upsert a chapter summary and re-derive its book digest inside the

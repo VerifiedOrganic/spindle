@@ -1949,7 +1949,10 @@ impl SqliteSpindleService {
             if !books_with_curves.is_empty() {
                 let annotations = self
                     .repository
-                    .list_scene_beat_annotations_by_project(&project_id)
+                    .list_scene_beat_annotations_by_project_and_branch(
+                        &project_id,
+                        &active_branch.id,
+                    )
                     .await?;
                 // Shared per-chapter mean-intensity computation, also driving the
                 // realized-intensity feed-forward in `get_scene_context`.

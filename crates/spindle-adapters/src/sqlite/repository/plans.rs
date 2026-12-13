@@ -3,7 +3,83 @@ use crate::format::{
     ChapterArcAdvances, evidenced_arc_chapters, evidenced_pacing_tracker,
     next_pending_arc_milestone,
 };
+use crate::sqlite::records::SceneIntensitySource;
 use std::collections::{BTreeMap, BTreeSet};
+
+fn read_scene_beat_annotation_in_conn(
+    conn: &rusqlite::Connection,
+    branch_id: &str,
+    scene_id: &str,
+) -> rusqlite::Result<Option<SceneBeatAnnotation>> {
+    let sql = format!(
+        "SELECT {SCENE_BEAT_ANNOTATION_COLUMNS} FROM scene_beat_annotation \
+         WHERE branch_id = ?1 AND scene_id = ?2"
+    );
+    conn.prepare_cached(&sql)?
+        .query_row([branch_id, scene_id], |row| {
+            SceneBeatAnnotation::try_from(row)
+        })
+        .optional_inner()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_scene_beat_annotation_in_conn(
+    conn: &rusqlite::Connection,
+    branch_id: &str,
+    scene: &Scene,
+    motif_ids: &[String],
+    theme_ids: &[String],
+    conflict_ids: &[String],
+    beats: &[AnnotatedBeat],
+    intensity: Option<f64>,
+) -> Result<SceneBeatAnnotation> {
+    // Inherit an omitted value and its receipt together, after the scene write
+    // in a composite commit has had a chance to supersede that receipt.
+    let (intensity, intensity_source) = if let Some(value) = intensity {
+        (Some(value), Some(SceneIntensitySource::for_scene(scene)))
+    } else if let Some(previous) = read_scene_beat_annotation_in_conn(conn, branch_id, &scene.id)?
+        && let Some(value) = previous.current_intensity(scene)
+    {
+        (Some(value), previous.intensity_source)
+    } else {
+        (None, None)
+    };
+    let intensity_source_json = intensity_source
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let stored_beats: Vec<StoredAnnotatedBeat> = beats.iter().cloned().map(Into::into).collect();
+    let beats_json = serde_json::to_string(&stored_beats)?;
+    let motif_json = serde_json::to_string(motif_ids)?;
+    let theme_json = serde_json::to_string(theme_ids)?;
+    let conflict_json = serde_json::to_string(conflict_ids)?;
+    let id = mint_id("scene_beat_annotation");
+    let now = timestamp_to_micros(chrono::Utc::now());
+    conn.execute(
+        "DELETE FROM scene_beat_annotation WHERE branch_id = ?1 AND scene_id = ?2",
+        rusqlite::params![branch_id, &scene.id],
+    )?;
+    conn.execute(
+        "INSERT INTO scene_beat_annotation (id, project_id, branch_id, scene_id, \
+         beats, motif_ids, theme_ids, conflict_ids, created_at, updated_at, intensity, intensity_source) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)",
+        rusqlite::params![
+            &id,
+            &scene.project_id,
+            branch_id,
+            &scene.id,
+            &beats_json,
+            &motif_json,
+            &theme_json,
+            &conflict_json,
+            now,
+            intensity,
+            intensity_source_json,
+        ],
+    )?;
+    read_scene_beat_annotation_in_conn(conn, branch_id, &scene.id)?
+        .context("scene_beat_annotation vanished after upsert")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChapterOutlineOrigin {
@@ -358,63 +434,32 @@ impl Repository {
         beats: Vec<AnnotatedBeat>,
         intensity: Option<f64>,
     ) -> Result<SceneBeatAnnotation> {
-        // Preserve a previously recorded intensity when this re-annotation omits
-        // it (annotate is DELETE-then-INSERT, so a bare None would erase it).
-        let effective_intensity = match intensity {
-            Some(value) => Some(value),
-            None => self
-                .get_scene_beat_annotation(branch_id, scene_id)
-                .await?
-                .and_then(|annotation| annotation.intensity),
-        };
-        let stored_beats: Vec<StoredAnnotatedBeat> = beats.into_iter().map(Into::into).collect();
-        let beats_json = serde_json::to_string(&stored_beats)?;
-        let motif_json = serde_json::to_string(&motif_ids)?;
-        let theme_json = serde_json::to_string(&theme_ids)?;
-        let conflict_json = serde_json::to_string(&conflict_ids)?;
-        let id = mint_id("scene_beat_annotation");
-        let now = timestamp_to_micros(chrono::Utc::now());
-        let project_id_owned = project_id.to_string();
-        let branch_id_owned = branch_id.to_string();
-        let scene_id_owned = scene_id.to_string();
-
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        let scene_id = scene_id.to_owned();
         self.inner
             .pool
-            .write({
-                let branch_id = branch_id_owned.clone();
-                let scene_id = scene_id_owned.clone();
-                move |conn| {
-                    let tx = conn.savepoint()?;
-                    tx.execute(
-                        "DELETE FROM scene_beat_annotation \
-                         WHERE branch_id = ?1 AND scene_id = ?2",
-                        rusqlite::params![&branch_id, &scene_id],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO scene_beat_annotation (id, project_id, branch_id, scene_id, \
-                         beats, motif_ids, theme_ids, conflict_ids, created_at, updated_at, intensity) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
-                        rusqlite::params![
-                            &id,
-                            &project_id_owned,
-                            &branch_id,
-                            &scene_id,
-                            &beats_json,
-                            &motif_json,
-                            &theme_json,
-                            &conflict_json,
-                            now,
-                            effective_intensity,
-                        ],
-                    )?;
-                    tx.commit()?;
-                    Ok(())
-                }
+            .write(move |conn| {
+                let tx = conn.savepoint()?;
+                let sql =
+                    format!("SELECT {SCENE_COLUMNS} FROM scene WHERE id = ?1 AND project_id = ?2");
+                let scene =
+                    tx.query_row(&sql, [&scene_id, &project_id], |row| Scene::try_from(row))?;
+                let annotation = write_scene_beat_annotation_in_conn(
+                    &tx,
+                    &branch_id,
+                    &scene,
+                    &motif_ids,
+                    &theme_ids,
+                    &conflict_ids,
+                    &beats,
+                    intensity,
+                )
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                tx.commit()?;
+                Ok(annotation)
             })
-            .await?;
-        self.get_scene_beat_annotation(branch_id, scene_id)
-            .await?
-            .ok_or_else(|| anyhow!("scene_beat_annotation vanished after upsert"))
+            .await
     }
 
     pub async fn get_scene_beat_annotation(
@@ -422,21 +467,11 @@ impl Repository {
         branch_id: &str,
         scene_id: &str,
     ) -> Result<Option<SceneBeatAnnotation>> {
-        let branch_id = branch_id.to_string();
-        let scene_id = scene_id.to_string();
+        let branch_id = branch_id.to_owned();
+        let scene_id = scene_id.to_owned();
         self.inner
             .pool
-            .read(move |conn| {
-                let sql = format!(
-                    "SELECT {SCENE_BEAT_ANNOTATION_COLUMNS} FROM scene_beat_annotation \
-                     WHERE branch_id = ?1 AND scene_id = ?2 LIMIT 1"
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                stmt.query_row(rusqlite::params![&branch_id, &scene_id], |r| {
-                    SceneBeatAnnotation::try_from(r)
-                })
-                .optional_inner()
-            })
+            .read(move |conn| read_scene_beat_annotation_in_conn(conn, &branch_id, &scene_id))
             .await
     }
 

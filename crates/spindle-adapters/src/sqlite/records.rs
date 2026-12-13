@@ -1546,7 +1546,7 @@ impl<'a> TryFrom<&Row<'a>> for ChapterOutline {
 }
 
 pub const SCENE_BEAT_ANNOTATION_COLUMNS: &str = "id, project_id, branch_id, scene_id, beats, motif_ids, theme_ids, conflict_ids, \
-     created_at, updated_at, intensity";
+     created_at, updated_at, intensity, intensity_source";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneBeatAnnotation {
@@ -1560,8 +1560,41 @@ pub struct SceneBeatAnnotation {
     pub conflict_ids: Vec<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
-    /// Author-recorded 0.0-1.0 realized scene intensity (V0019); None when unset.
+    /// Recorded intensity, including historical rows with unknown or superseded prose.
     pub intensity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) intensity_source: Option<SceneIntensitySource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SceneIntensitySource {
+    // A child can annotate prose physically owned by its ancestor.
+    scene_branch_id: String,
+    text_sha256: String,
+    superseded: bool,
+}
+
+impl SceneIntensitySource {
+    pub(crate) fn for_scene(scene: &Scene) -> Self {
+        Self {
+            scene_branch_id: scene.branch_id.clone(),
+            text_sha256: super::import::sha256_hex(scene.full_text.as_bytes()),
+            superseded: false,
+        }
+    }
+}
+
+impl SceneBeatAnnotation {
+    pub(crate) fn current_intensity(&self, scene: &Scene) -> Option<f64> {
+        let value = self.intensity?;
+        let source = self.intensity_source.as_ref()?;
+        (!source.superseded
+            && self.scene_id == scene.id
+            && self.project_id == scene.project_id
+            && source.scene_branch_id == scene.branch_id
+            && source.text_sha256 == super::import::sha256_hex(scene.full_text.as_bytes()))
+        .then_some(value)
+    }
 }
 
 impl<'a> TryFrom<&Row<'a>> for SceneBeatAnnotation {
@@ -1579,6 +1612,7 @@ impl<'a> TryFrom<&Row<'a>> for SceneBeatAnnotation {
             created_at: row::time(r, 8)?,
             updated_at: row::time(r, 9)?,
             intensity: row::opt_real(r, 10)?,
+            intensity_source: row::opt_json(r, 11)?,
         })
     }
 }
