@@ -740,21 +740,17 @@ impl Repository {
                     }
                 }
 
-                let mut inherited_fields = BTreeMap::new();
-                if !replaced_state_slots.is_empty() {
-                    for state in &states_owned {
-                        let fields = super::drafting_sources::collect_inherited_state_fields(tx, state, |donor| {
-                            donor.branch_id == target_branch_id
-                                && replaced_state_slots.contains(&(
-                                    &donor.character_id,
-                                    (donor.book_number, donor.chapter_number, donor.scene_order),
-                                ))
-                        })?;
-                        if !fields.is_empty() {
-                            inherited_fields.insert(&state.id, fields);
-                        }
-                    }
-                }
+                let mut inherited_fields = if replaced_state_slots.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    super::drafting_sources::collect_inherited_state_fields(tx, &states_owned, |donor| {
+                        donor.branch_id == target_branch_id
+                            && replaced_state_slots.contains(&(
+                                &donor.character_id,
+                                (donor.book_number, donor.chapter_number, donor.scene_order),
+                            ))
+                    })?
+                };
 
                 // Existing target slots keep their identity, location and origin.
                 // New slots have their own identity and retain the source location.
@@ -868,7 +864,7 @@ impl Repository {
                         source = Some(rehomed);
                     }
                     source = DraftingCueSource::with_merged_state_fields(
-                        source, state, inherited_fields.remove(&state.id).unwrap_or_default(),
+                        source, state, inherited_fields.remove(state.id.as_str()).unwrap_or_default(),
                     );
                     if let Some(history) = target_history {
                         source = DraftingCueSource::with_replaced_state_history(source, scene_id, history);

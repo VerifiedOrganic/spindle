@@ -499,11 +499,6 @@ impl InheritedStateField {
     pub(crate) fn clears(&self, position: StatePosition, clears: impl Fn(&str) -> bool) -> bool {
         self.latest_position < position && self.rating.as_deref().is_some_and(clears)
     }
-
-    fn include(&mut self, rating: Option<String>, position: StatePosition) {
-        self.rating = stricter_state_rating(self.rating.take(), rating);
-        self.latest_position = self.latest_position.max(position);
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -888,7 +883,8 @@ fn constrain_to_prior_replay_evidence(
     state: &CharacterState,
     lineage: &[String],
     field: ObservedStateField,
-    proof: &mut InheritedStateField,
+    fingerprint: &str,
+    evidence: &mut DonorEvidence,
 ) -> Result<()> {
     let Some(scene_id) = state.scene_id.as_deref() else {
         return Ok(());
@@ -906,7 +902,7 @@ fn constrain_to_prior_replay_evidence(
     ))?;
     let mut first = ReplayEvidence {
         order,
-        rating: proof.rating.clone(),
+        rating: evidence.rating.clone(),
         dependency_position: None,
     };
     for branch_id in lineage {
@@ -926,13 +922,13 @@ fn constrain_to_prior_replay_evidence(
             let source = prior.drafting_source.as_ref();
             if let Some(evidence) = source
                 .and_then(|source| source.state_replay_history.as_deref())
-                .and_then(|history| history.first_replay_evidence(state, field, &proof.fingerprint))
+                .and_then(|history| history.first_replay_evidence(state, field, fingerprint))
             {
                 first.keep_first(evidence);
             }
             let prior_order = DraftingCueSource::state_write_order(&prior);
             let inherited =
-                source.and_then(|source| source.inherited_state_field(field, &proof.fingerprint));
+                source.and_then(|source| source.inherited_state_field(field, fingerprint));
             if prior_order < order
                 && prior.scene_id.as_deref() == Some(scene_id)
                 && origin.is_none_or(|id| {
@@ -945,7 +941,7 @@ fn constrain_to_prior_replay_evidence(
                     || prior
                         .authored_fields
                         .is_none_or(|fields| field.authored(fields)))
-                && field.state_fingerprint(&prior)? == proof.fingerprint
+                && field.state_fingerprint(&prior)? == fingerprint
             {
                 let mut rating =
                     character_state_source_rating_in_conn(conn, scene_id, position, source)?;
@@ -960,22 +956,104 @@ fn constrain_to_prior_replay_evidence(
             }
         }
     }
-    proof.include(first.rating, first.dependency_position.unwrap_or(position));
+    evidence.include(first.rating, first.dependency_position.unwrap_or(position));
     Ok(())
 }
 
-/// Keep the exact inherited fields whose donors are about to be discarded.
-/// Raw snapshots stay in continuity only where the merge normally keeps them.
-pub(super) fn collect_inherited_state_fields(
+// Cache physical donor cutoffs inside one project, character and resolved
+// lineage. Original write order still governs replay evidence, separately.
+type DonorCursor = (StateWriteOrder, StatePosition, usize);
+const MAX_DONOR_CACHE_FIELDS: usize = 4096;
+const MAX_DONOR_PATH_STEPS: usize = 64;
+
+#[derive(Clone)]
+struct DonorEvidence {
+    rating: Option<String>,
+    latest_position: StatePosition,
+    replaced: bool,
+    needs_donor: bool,
+}
+
+impl DonorEvidence {
+    fn include(&mut self, rating: Option<String>, position: StatePosition) {
+        self.rating = stricter_state_rating(self.rating.take(), rating);
+        self.latest_position = self.latest_position.max(position);
+    }
+
+    // An empty tail means traversal ended without another matching donor.
+    // The last matching donor decides whether evidence was still missing.
+    fn append(prefix: Option<Self>, tail: Option<Self>) -> Option<Self> {
+        match (prefix, tail) {
+            (Some(mut prefix), Some(tail)) => {
+                prefix.include(tail.rating, tail.latest_position);
+                prefix.replaced |= tail.replaced;
+                prefix.needs_donor = tail.needs_donor;
+                Some(prefix)
+            }
+            (prefix, tail) => prefix.or(tail),
+        }
+    }
+}
+
+type DonorCache = BTreeMap<(DonorCursor, ObservedStateField), (String, Option<DonorEvidence>)>;
+
+struct PendingDonorField {
+    fingerprint: String,
+    steps: Vec<(DonorCursor, Option<DonorEvidence>)>,
+    uncached_tail: Option<DonorEvidence>,
+}
+
+impl PendingDonorField {
+    fn push(&mut self, cursor: DonorCursor, evidence: Option<DonorEvidence>) {
+        if self.steps.len() < MAX_DONOR_PATH_STEPS {
+            self.steps.push((cursor, evidence));
+        } else {
+            // Visit the entire chain while limiting how many intermediate
+            // cutoffs are retained for memoization.
+            self.uncached_tail = DonorEvidence::append(self.uncached_tail.take(), evidence);
+        }
+    }
+
+    fn finish(
+        self,
+        cache: &mut DonorCache,
+        field: ObservedStateField,
+        cached_tail: Option<DonorEvidence>,
+        state: &CharacterState,
+        accepted: &mut BTreeMap<ObservedStateField, InheritedStateField>,
+    ) {
+        let mut tail = DonorEvidence::append(self.uncached_tail, cached_tail);
+        for (cursor, evidence) in self.steps.into_iter().rev() {
+            tail = DonorEvidence::append(evidence, tail);
+            cache.insert((cursor, field), (self.fingerprint.clone(), tail.clone()));
+            if cache.len() > MAX_DONOR_CACHE_FIELDS {
+                cache.pop_first();
+            }
+        }
+        if let Some(evidence) = tail.filter(|evidence| evidence.replaced) {
+            accepted.insert(
+                field,
+                InheritedStateField {
+                    fingerprint: self.fingerprint,
+                    rating: if evidence.needs_donor {
+                        None
+                    } else {
+                        evidence.rating
+                    },
+                    latest_position: state_position(state).max(evidence.latest_position),
+                },
+            );
+        }
+    }
+}
+
+fn inherited_state_fields(
     conn: &rusqlite::Connection,
     state: &CharacterState,
-    will_replace: impl Fn(&CharacterState) -> bool,
+    lineage: &mut Option<Vec<String>>,
+    cache: &mut DonorCache,
+    will_replace: &impl Fn(&CharacterState) -> bool,
 ) -> Result<BTreeMap<ObservedStateField, InheritedStateField>> {
-    struct Pending {
-        proof: InheritedStateField,
-        lost_donor: bool,
-        needs_donor: bool,
-    }
     let mut pending = BTreeMap::new();
     let mut accepted = BTreeMap::new();
     for field in ObservedStateField::ALL {
@@ -995,21 +1073,25 @@ pub(super) fn collect_inherited_state_fields(
         }
         pending.insert(
             field,
-            Pending {
-                proof: InheritedStateField {
-                    fingerprint,
-                    rating: Some("general".into()),
-                    latest_position: state_position(state),
-                },
-                lost_donor: false,
-                needs_donor: false,
+            PendingDonorField {
+                fingerprint,
+                steps: Vec::new(),
+                uncached_tail: None,
             },
         );
     }
+
     if pending.is_empty() {
         return Ok(accepted);
     }
-    let lineage = resolve_branch_lineage_in_conn(conn, Some(&state.project_id), &state.branch_id)?;
+    let lineage = match lineage {
+        Some(lineage) => lineage,
+        None => lineage.insert(resolve_branch_lineage_in_conn(
+            conn,
+            Some(&state.project_id),
+            &state.branch_id,
+        )?),
+    };
     let mut current = state;
     let mut donor;
     while !pending.is_empty() {
@@ -1017,7 +1099,32 @@ pub(super) fn collect_inherited_state_fields(
             .iter()
             .position(|branch| branch == &current.branch_id)
             .context("character state donor left the source lineage")?;
+        let cursor = (
+            (current.created_at.timestamp_micros(), current.rowid),
+            state_position(current),
+            start,
+        );
+        for (field, trace) in std::mem::take(&mut pending) {
+            // Use only proofs for this exact field value. Matching a cached
+            // cutoff alone says nothing about which donor supplied the value.
+            if let Some((_, tail)) = cache
+                .get(&(cursor, field))
+                .filter(|(fingerprint, _)| fingerprint == &trace.fingerprint)
+            {
+                trace.finish(cache, field, tail.clone(), state, &mut accepted);
+            } else {
+                pending.insert(field, trace);
+            }
+        }
+
+        if pending.is_empty() {
+            break;
+        }
         let Some(next) = state_donor_in_conn(conn, current, &lineage[start..])? else {
+            for (field, mut trace) in std::mem::take(&mut pending) {
+                trace.push(cursor, None);
+                trace.finish(cache, field, None, state, &mut accepted);
+            }
             break;
         };
         let position = state_position(&next);
@@ -1032,58 +1139,87 @@ pub(super) fn collect_inherited_state_fields(
         };
         let replaced = will_replace(&next);
         for (field, mut trace) in std::mem::take(&mut pending) {
-            if field.state_fingerprint(&next)? == trace.proof.fingerprint {
-                trace.lost_donor |= replaced;
-                trace.proof.include(rating.clone(), position);
-                if let Some(proof) = next.drafting_source.as_ref().and_then(|source| {
-                    source.inherited_state_field(field, &trace.proof.fingerprint)
-                }) {
-                    trace
-                        .proof
-                        .include(proof.rating.clone(), proof.latest_position);
-                    trace.needs_donor = false;
-                } else {
-                    trace.needs_donor = next
-                        .authored_fields
-                        .is_some_and(|fields| !field.authored(fields));
-                    if !trace.needs_donor {
-                        let owner = lineage
-                            .iter()
-                            .position(|branch| branch == &next.branch_id)
-                            .context("character state author left the source lineage")?;
-                        constrain_to_prior_replay_evidence(
-                            conn,
-                            &next,
-                            &lineage[owner..],
-                            field,
-                            &mut trace.proof,
-                        )?;
-                    }
-                    if next.authored_fields.is_none() || trace.needs_donor {
-                        pending.insert(field, trace);
-                        continue;
-                    }
-                }
+            if field.state_fingerprint(&next)? != trace.fingerprint {
+                trace.push(cursor, None);
+                trace.finish(cache, field, None, state, &mut accepted);
+                continue;
             }
-            if trace.lost_donor {
-                if trace.needs_donor {
-                    trace.proof.rating = None;
+
+            let mut evidence = DonorEvidence {
+                rating: Some("general".into()),
+                latest_position: position,
+                replaced,
+                needs_donor: false,
+            };
+            evidence.include(rating.clone(), position);
+            let inherited = next
+                .drafting_source
+                .as_ref()
+                .and_then(|source| source.inherited_state_field(field, &trace.fingerprint));
+            let follow_donor = if let Some(proof) = inherited {
+                evidence.include(proof.rating.clone(), proof.latest_position);
+                false
+            } else {
+                evidence.needs_donor = next
+                    .authored_fields
+                    .is_some_and(|fields| !field.authored(fields));
+                if !evidence.needs_donor {
+                    let owner = lineage
+                        .iter()
+                        .position(|branch| branch == &next.branch_id)
+                        .context("character state author left the source lineage")?;
+                    constrain_to_prior_replay_evidence(
+                        conn,
+                        &next,
+                        &lineage[owner..],
+                        field,
+                        &trace.fingerprint,
+                        &mut evidence,
+                    )?;
                 }
-                accepted.insert(field, trace.proof);
+                next.authored_fields.is_none() || evidence.needs_donor
+            };
+            trace.push(cursor, Some(evidence));
+            if follow_donor {
+                pending.insert(field, trace);
+            } else {
+                trace.finish(cache, field, None, state, &mut accepted);
             }
         }
         donor = next;
         current = &donor;
     }
-    for (field, mut trace) in pending {
-        if trace.lost_donor {
-            if trace.needs_donor {
-                trace.proof.rating = None;
+    Ok(accepted)
+}
+
+/// Keep the exact inherited fields whose donors are about to be discarded.
+/// The memo only holds folded evidence from this transaction's pre-merge rows.
+pub(super) fn collect_inherited_state_fields<'a>(
+    conn: &rusqlite::Connection,
+    states: &'a [CharacterState],
+    will_replace: impl Fn(&CharacterState) -> bool,
+) -> Result<BTreeMap<&'a str, BTreeMap<ObservedStateField, InheritedStateField>>> {
+    fn scope(state: &CharacterState) -> (&str, &str, &str) {
+        (&state.project_id, &state.character_id, &state.branch_id)
+    }
+
+    let mut ordered: Vec<_> = states.iter().collect();
+    // A donor always has an earlier physical write order. Only the evidence
+    // pass uses this order. The caller keeps its original write order.
+    ordered.sort_unstable_by_key(|state| (scope(state), state.created_at, state.rowid));
+    let mut inherited = BTreeMap::new();
+    for group in ordered.chunk_by(|left, right| scope(left) == scope(right)) {
+        let mut lineage = None;
+        let mut cache = DonorCache::new();
+        for state in group {
+            let fields =
+                inherited_state_fields(conn, state, &mut lineage, &mut cache, &will_replace)?;
+            if !fields.is_empty() {
+                inherited.insert(state.id.as_str(), fields);
             }
-            accepted.insert(field, trace.proof);
         }
     }
-    Ok(accepted)
+    Ok(inherited)
 }
 
 /// Collect the first observations of each exact authored value before

@@ -1,3 +1,5 @@
+#[path = "scene_craft/merge_state_scaling.rs"]
+mod merge_state_scaling;
 #[path = "scene_craft/voice_retained_edits.rs"]
 mod voice_retained_edits;
 
