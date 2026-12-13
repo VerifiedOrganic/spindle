@@ -787,14 +787,16 @@ function isCurrentEditorialSelection(view) {
   return current && current.editorialSelection === view.editorialSelection && isCurrent(current);
 }
 
-function editorialBasis({item, current_source_hash}) {
+function editorialBasis({item, current_source_hash, reader_observation_current}) {
   return {itemId:item.id, projectId:item.project_id, branchId:item.branch_id,
-    book:item.book_number, chapter:item.chapter_number, revision:item.revision, sourceHash:current_source_hash};
+    book:item.book_number, chapter:item.chapter_number, revision:item.revision, sourceHash:current_source_hash,
+    readerMemoryId:item.reader_memory_id, observationCurrent:reader_observation_current};
 }
 
 function sameEditorialBasis(a, b) {
   return a.itemId === b.itemId && a.projectId === b.projectId && a.branchId === b.branchId &&
-    a.book === b.book && a.chapter === b.chapter && a.revision === b.revision && a.sourceHash === b.sourceHash;
+    a.book === b.book && a.chapter === b.chapter && a.revision === b.revision && a.sourceHash === b.sourceHash &&
+    a.readerMemoryId === b.readerMemoryId && a.observationCurrent === b.observationCurrent;
 }
 
 async function renderEditorial(offset = editorialOffset) {
@@ -834,8 +836,11 @@ async function renderEditorial(offset = editorialOffset) {
     box.innerHTML += data.items.map((v, i) => `<article class="work-item">
       <h3>Book ${v.item.book_number}, chapter ${v.item.chapter_number} ${pill(v.item.status)}</h3>
       <p>${esc(v.item.description)}</p>
-      ${v.source_changed ? '<p class="note">The source has changed since this concern was raised. Read the current chapter before deciding.</p>' : ''}
-      <details id="editorial-history-${i}"><summary>Chapter evidence and decision history</summary><p class="muted">This is a chapter-level concern; scene references identify what was read.</p><p>${esc(v.item.scene_ids.join(", "))}</p>
+      ${v.reader_observation_current === false ? '<p class="note">This reaction needs a current reading. Reread from the earliest changed or unread chapter and select a new reaction to revise.</p>' :
+        v.source_changed ? '<p class="note">The source has changed since this concern was raised. Read the current chapter before deciding.</p>' : ''}
+      <details id="editorial-history-${i}"><summary>Evidence and decision history</summary>
+      ${v.item.reader_observation?.evidence ? `<p>Scene ${number(v.item.reader_observation.scene_order)} · ${esc(v.item.reader_observation.evidence.scene_id)}</p>` :
+        `<p class="muted">Chapter concern. These scene references identify what the reader saw.</p><p>${esc(v.item.scene_ids.join(", "))}</p>`}
       <ol>${v.item.decisions.map(d => `<li>${esc(d.status)} — ${esc(d.note)} <span class="muted">${esc(d.recorded_at)}</span></li>`).join("")}</ol></details>
       <button id="editorial-inspect-${i}" data-inspect="${i}">Read current chapter</button><div id="editorial-prose-${i}"></div>
       <p id="editorial-review-${i}" class="note" hidden>The concern or chapter changed since this draft was written. Review the decision history and read the current chapter before confirming your updated review.</p>
@@ -855,11 +860,14 @@ async function renderEditorial(offset = editorialOffset) {
       if (draft) { note.value = draft.note; status.value = draft.status; }
       const inspect = $("editorial-inspect-"+i), confirm = $("editorial-confirm-"+i), warning = $("editorial-review-"+i);
       const needsReview = () => !sameEditorialBasis(form.basis, basis);
+      const obsoleteAcceptance = () => v.reader_observation_current === false && status.value === "accepted";
+      const updateSave = () => { save.disabled = needsReview() || obsoleteAcceptance(); };
+      status.onchange = updateSave;
       let previewBasis;
       confirm.hidden = true;
       confirm.disabled = true;
       warning.hidden = !needsReview();
-      save.disabled = needsReview();
+      updateSave();
       if (needsReview()) $("editorial-history-"+i).open = true;
       inspect.onclick = () => perform(inspect, view, async () => {
         previewBasis = undefined;
@@ -879,8 +887,11 @@ async function renderEditorial(offset = editorialOffset) {
           prose.innerHTML = '<p class="note">The review basis has changed. Refresh the queue and read the chapter again.</p>';
           return;
         }
+        const quote = match?.chapter_preview?.observation_quote;
+        const evidence = observed.observationCurrent === true && typeof quote === "string"
+          ? `<p>Supporting passage</p><blockquote>${esc(quote)}</blockquote>` : "";
         prose.innerHTML = markdown === null ? '<p class="note">The source chapter has been removed.</p>' :
-          `<div class="preview-prose"><div class="md">${renderMarkdown(markdown)}</div></div>`;
+          `<div class="preview-prose">${evidence}<div class="md">${renderMarkdown(markdown)}</div></div>`;
         previewBasis = observed;
         confirm.hidden = !needsReview();
         confirm.disabled = confirm.hidden;
@@ -891,11 +902,11 @@ async function renderEditorial(offset = editorialOffset) {
         confirm.hidden = true;
         confirm.disabled = true;
         warning.hidden = true;
-        save.disabled = false;
-        save.focus();
+        updateSave();
+        if (!save.disabled) save.focus();
       };
       save.onclick = () => perform(save, view, async () => {
-        if (needsReview()) return;
+        if (needsReview() || obsoleteAcceptance()) return;
         const submittedBasis = form.basis;
         const args = {project_id:pid, item_id:v.item.id, expected_revision:submittedBasis.revision, reviewed_source_hash:submittedBasis.sourceHash, status:status.value, note:note.value};
         const result = await callTool("decide_editorial_item", args, view, isCurrentEditorialSelection);

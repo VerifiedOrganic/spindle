@@ -842,8 +842,9 @@ impl SqliteSpindleService {
             self.editorial_threads(
                 &input.project_id,
                 &active_branch.id,
-                input.book_number,
-                input.chapter_number,
+                (input.book_number, input.chapter_number),
+                None,
+                None,
             )
             .await?,
         );
@@ -2360,17 +2361,17 @@ impl SqliteSpindleService {
             Vec::new()
         };
 
-        active_threads.extend(
-            self.editorial_threads(
-                &input.project_id,
-                &active_branch.id,
-                input.book_number,
-                input.chapter_number,
-            )
-            .await?,
-        );
-
         if input.wants_novel_section("active_threads") {
+            active_threads.extend(
+                self.editorial_threads(
+                    &input.project_id,
+                    &active_branch.id,
+                    (input.book_number, input.chapter_number),
+                    Some(input.scene_order),
+                    target_rating_enum.as_ref().map(|rating| rating.as_str()),
+                )
+                .await?,
+            );
             active_threads.extend(
                 self.reader_question_threads(
                     &input.project_id,
@@ -4435,6 +4436,11 @@ impl SqliteSpindleService {
         if current_dependencies.plan_revision_hash != expected_dependencies.plan_revision_hash {
             stale_components.push("plan".to_string());
         }
+        if current_dependencies.editorial_revision_hash
+            != expected_dependencies.editorial_revision_hash
+        {
+            stale_components.push("editorial".to_string());
+        }
 
         Ok(spindle_core::models::ScenePreparationFreshness {
             fresh: stale_components.is_empty(),
@@ -4519,6 +4525,36 @@ impl SqliteSpindleService {
                     .find(|scene| scene.scene_order == scene_order)
             })
             .and_then(|scene| scene.content_rating.as_ref());
+        let editorial_position = (placement.book_number, placement.chapter_number);
+        let revision_rating = stored_rating.as_ref().or(planned_rating);
+        let editorial_threads = self
+            .editorial_threads(
+                project_id,
+                branch_id,
+                editorial_position,
+                Some(scene_order),
+                revision_rating.map(|rating| rating.as_str()),
+            )
+            .await?;
+        let mut plan_editorial_threads = Vec::new();
+        if let Some(rating) = planned_rating.filter(|rating| Some(*rating) != revision_rating) {
+            plan_editorial_threads = self
+                .editorial_threads(
+                    project_id,
+                    branch_id,
+                    editorial_position,
+                    Some(scene_order),
+                    Some(rating.as_str()),
+                )
+                .await?;
+        }
+        let editorial_revision_hash =
+            if editorial_threads.is_empty() && plan_editorial_threads.is_empty() {
+                None
+            } else {
+                let payload = serde_json::to_vec(&(editorial_threads, plan_editorial_threads))?;
+                Some(format!("editorial:{}", generation_sha256_hex(&payload)))
+            };
         let states = self
             .repository
             .list_character_state_history_for_branch(project_id, branch_id)
@@ -4962,6 +4998,7 @@ impl SqliteSpindleService {
             canon_snapshot_hash,
             style_revision_hash,
             plan_revision_hash,
+            editorial_revision_hash,
         })
     }
 }
@@ -5723,10 +5760,29 @@ fn build_drafting_packet_v1_for_prepare_scene(
             if statement.is_empty() && name.is_empty() {
                 return None;
             }
+            let (source, text) = if thread.kind == "editorial" {
+                let source = PacketSource {
+                    branch_id: branch_id.to_string(),
+                    source_id: thread.id.clone(),
+                    revision_hash: dependencies.editorial_revision_hash.clone()?,
+                };
+                let text = if let Some(instruction) = &thread.next_expectation {
+                    format!("Author's selected revision: {instruction}\nAdvisory reader reaction: {statement}")
+                } else {
+                    format!("Author's chapter revision note: {statement}")
+                };
+                source_versions.push(source.clone());
+                (source, truncate_chars(&text, 700))
+            } else {
+                (
+                    plan_source.clone(),
+                    truncate_chars(&format!("[{}] {}: {}", thread.kind, name, statement), 200),
+                )
+            };
             Some(PacketItem {
-                source: plan_source.clone(),
+                source,
                 proposition_id: format!("thread:{idx}:{}", thread.id),
-                text: truncate_chars(&format!("[{}] {}: {}", thread.kind, name, statement), 200),
+                text,
                 relevance: 850,
                 recency: 100,
             })

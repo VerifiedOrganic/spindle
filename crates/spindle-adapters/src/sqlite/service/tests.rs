@@ -1875,6 +1875,8 @@ mod consistency_temporal;
 mod context;
 #[path = "drafting/tests.rs"]
 mod drafting;
+#[path = "tests/editorial_reading.rs"]
+mod editorial_reading;
 mod embedding_generations;
 #[path = "entity_updates/tests.rs"]
 mod entity_updates;

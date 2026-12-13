@@ -44,3 +44,31 @@ change when the evidence is weak. Let the author select any revision. After a
 change, rescan and reread the affected passages and their consequences.
 
 <!-- tool: prepare_book_review -->
+
+## Carry a selected change into revision
+
+Use the workflow-authoring or full profile for the reader and decision tools.
+For a simulated read, call `read_episode` on the chosen project and branch
+through the affected chapter in order. Review `get_editorial_queue`, then
+request the item as `preview_item_id`. Match the item's scene ID, prose digest
+and quote to the passage. Treat reactions as advisory and use only one with
+`reader_observation_current: true` for a passage revision.
+
+When the author selects an experiment, call `decide_editorial_item` with the
+item ID, current `expected_revision`, the queue's `current_source_hash` as
+`reviewed_source_hash`, and `status: "accepted"`. Record what to preserve,
+what should change and the success check in the note. An accepted chapter
+note applies within its own chapter. An accepted reaction applies to the
+scene and passage revision it identifies.
+
+Use `prepare_scene` with `intent: "revise"` on the same branch and scene.
+Compare the candidate with the incumbent and check it against what the author
+asked to preserve. Keep the current text if the evidence is incomplete, the
+candidate fails or approval is missing. When the author approves the change,
+send the current preparation dependencies and expected scene version to
+`commit_scene`.
+
+After a change, rescan and reread the passage and its consequences. Start
+the simulated reread at the earliest changed or unread chapter, then reread
+through the target. Use the current reading to check the edit before marking
+the earlier item resolved. A new reaction requires a new author decision.

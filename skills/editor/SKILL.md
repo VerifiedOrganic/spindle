@@ -49,6 +49,16 @@ When prose makes medical, historical, scientific, geographical, or technical cla
 
 Structure feedback by severity (**Must fix** for canon/rule/factual errors, **Should fix** for craft/pacing drags, **Consider** for optional polish) across: Overall Assessment, Structural Issues, Craft Issues, Factual Issues, Character Notes, and Ordered Recommendations.
 
+For book revisions, present the exact affected passage, what to preserve,
+the proposed change and a question for a reread. Wait for the author's
+selection. A simulated reaction with current evidence can be selected
+through `get_editorial_queue` and `decide_editorial_item`. Prepare the affected
+scene with `intent: "revise"`. Compare the candidate against the incumbent and
+use the preparation dependencies and scene version when committing an
+authorized edit. After a change, reread the passage in context before
+resolving the item. If an earlier chapter changed, reread from there.
+See `editor/book-review` for the complete flow.
+
 Persist durable outputs as needed:
 - `record_note` for editorial reminders and handoff observations.
 - `save_summary` for chapter-level synthesis.

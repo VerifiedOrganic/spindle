@@ -2537,6 +2537,9 @@ pub struct ScenePreparationDependencies {
     pub style_revision_hash: String,
     /// Content hash of the chapter plan and outline covering this placement.
     pub plan_revision_hash: String,
+    /// Digest of current author-approved editorial guidance eligible at this placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editorial_revision_hash: Option<String>,
 }
 
 /// Freshness evaluation comparing a prepared scene packet against current project state.
@@ -2548,7 +2551,7 @@ pub struct ScenePreparationFreshness {
     pub current_context_revision_token: String,
     /// Current dependency hashes for scene text, canon, style, and plan.
     pub current_dependencies: ScenePreparationDependencies,
-    /// Names of dependency components that changed (`scene_text`, `canon`, `style`, `plan`).
+    /// Names of dependency components that changed (`scene_text`, `canon`, `style`, `plan`, `editorial`).
     #[serde(default)]
     pub stale_components: Vec<String>,
 }

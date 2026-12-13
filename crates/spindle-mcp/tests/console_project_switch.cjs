@@ -982,3 +982,53 @@ test('Threads discards hidden results and keeps the latest project resources', a
   assert.match(ui.element('threads-out').innerHTML, /Current B thread/);
   assert.doesNotMatch(ui.element('threads-out').innerHTML, /Ignore A error/);
 });
+
+test('Editorial shows obsolete reader evidence while blocking another acceptance', async () => {
+  const ui = makeConsole();
+  await settle();
+  ui.switchPane('editorial');
+  await settle();
+  const page = editorial('reader-reaction');
+  const row = page.items[0];
+  row.item.reader_observation = {
+    scene_order: 2,
+    evidence: {scene_id: 'scene:exact', text_sha256: 'digest', start_byte: 0, end_byte: 18}
+  };
+  row.reader_observation_current = false;
+  ui.request('get_editorial_queue').resolve(page);
+  await settle();
+
+  const box = ui.element('editorial-out');
+  const save = box.querySelector('[data-editorial]');
+  assert.match(box.innerHTML, /Scene 2/);
+  assert.match(box.innerHTML, /scene:exact/);
+  assert.match(box.innerHTML, /Reread.*select a new reaction/);
+  assert.equal(save.disabled, true, 'a rendered historic reaction is not approvable');
+  ui.select('editorial-status-0', 'dismissed');
+  assert.equal(save.disabled, false, 'historical items still support dismissal');
+});
+
+test('Editorial reveals the supporting quote only in the corresponding chapter preview', async () => {
+  const ui = makeConsole();
+  await settle();
+  ui.switchPane('editorial');
+  await settle();
+  const page = editorial('reader-reaction');
+  const row = page.items[0];
+  row.item.reader_observation = {
+    scene_order: 2,
+    evidence: {scene_id: 'scene:exact', text_sha256: 'digest', start_byte: 0, end_byte: 18}
+  };
+  row.reader_observation_current = true;
+  ui.request('get_editorial_queue').resolve(page);
+  await settle();
+  const box = ui.element('editorial-out');
+  assert.doesNotMatch(box.innerHTML, /The &lt;third&gt; knock/);
+  box.querySelector('[data-inspect]').click();
+  await settle();
+  ui.request('get_editorial_queue').resolve(editorialPage({
+    ...row, chapter_preview: {markdown: 'Chapter text', observation_quote: 'The <third> knock.'},
+  }));
+  await settle();
+  assert.match(ui.element('editorial-prose-0').innerHTML, /The &lt;third&gt; knock\./);
+});

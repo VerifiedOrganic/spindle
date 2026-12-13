@@ -114,7 +114,30 @@ reread. An example from an imagined ferry story might read like this.
 > unanswered message ahead of the second check. On rereading, can the reader
 > tell what she fears without losing the silence between them?
 
-An editor can recommend keeping a passage intact. Let the author select the
-experiment and authorize any changes. Recheck the source before editing.
-After a change, rescan the book and reread the passage, its setup and its
-consequences. Keep superseded reactions with the version they describe.
+An editor can recommend keeping a passage intact. A recommendation stays open
+until the author chooses an experiment and authorizes the revision.
+
+1. **Select the passage.** On the workflow-authoring or full profile, use
+   `read_episode` in chapter order for a simulated reread. Inspect
+   `get_editorial_queue` on that project and branch. A passage reaction carries
+   a scene ID, prose digest and byte range from its reading. Request
+   `preview_item_id` to see the current chapter and the supporting quote.
+   Use reactions marked `reader_observation_current: true`.
+2. **Record the author's intent.** When the author selects a reaction, call
+   `decide_editorial_item` with `status: "accepted"`, the item ID, its current
+   `expected_revision` and `reviewed_source_hash` from the queue. Put what to
+   preserve, what to change and how to check the change in the decision note.
+   The selected reaction reaches the affected scene. An accepted chapter
+   concern contributes the author's note within that chapter.
+3. **Prepare and check the edit.** Call `prepare_scene` with `intent: "revise"`
+   and the selected scene and branch. Compare the proposed prose with the
+   incumbent for the protected elements and run the applicable consistency
+   checks. Retain the incumbent if the evidence or approval is missing, or
+   the candidate fails. After approval, pass the preparation dependencies
+   and scene version to `commit_scene`. If the basis changed, prepare again
+   and reassess the candidate against the current text.
+4. **Reread the result.** Rescan the book and reread the passage, its setup
+   and its consequences. If earlier chapters changed, rebuild the reader's
+   memory from the earliest changed or unread chapter through the passage.
+   Compare the new reaction with the old one before resolving the item.
+   Any new reaction has its own selection and decision history.

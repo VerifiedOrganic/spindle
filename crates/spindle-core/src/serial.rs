@@ -35,6 +35,33 @@ pub struct EditorialItem {
     pub status: EditorialStatus,
     pub revision: u32,
     pub decisions: Vec<EditorialDecision>,
+    /// Passage locator for a reader reaction. Its reader_memory_id identifies the reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_observation: Option<EditorialReaderObservation>,
+}
+
+/// Identifies an observation without exposing manuscript text in the queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EditorialReaderObservation {
+    /// Reaction category reported by the simulated reader.
+    pub kind: crate::models::ReaderObservationKind,
+    /// Position of the exact scene in its chapter.
+    pub scene_order: i32,
+    /// Evidence tying this observation to one passage revision.
+    pub evidence: EditorialSceneEvidence,
+}
+
+/// Passage identity and UTF-8 byte range within the exact saved scene.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EditorialSceneEvidence {
+    /// Stable identifier of the affected scene.
+    pub scene_id: String,
+    /// SHA-256 of the scene prose read by the simulator.
+    pub text_sha256: String,
+    /// First byte of the passage, inclusive.
+    pub start_byte: usize,
+    /// Ending byte boundary of the passage, exclusive.
+    pub end_byte: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -43,6 +70,9 @@ pub struct EditorialItemView {
     /// None means the source chapter no longer exists.
     pub current_source_hash: Option<String>,
     pub source_changed: bool,
+    /// Whether this reaction still matches the exact verified reading and passage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_observation_current: Option<bool>,
     /// Chapter preview from the same snapshot as this item and its hash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chapter_preview: Option<EditorialChapterPreview>,
@@ -52,6 +82,9 @@ pub struct EditorialItemView {
 pub struct EditorialChapterPreview {
     /// Null if the source chapter was removed.
     pub markdown: Option<String>,
+    /// Exact supporting quote from the current reading, available only in the preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_quote: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
