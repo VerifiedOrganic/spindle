@@ -2891,3 +2891,156 @@ async fn promise_promotion_backfill_keeps_a_child_correction_local_to_its_lineag
         }
     }
 }
+
+async fn dual_write_promise_alternative(
+    svc: &SqliteSpindleService,
+    fixture: &PayoffReviewFixture,
+    status: &str,
+) -> String {
+    use spindle_core::canon::CanonCutoverModeV1;
+
+    let project = &fixture.project;
+    let child = promise_scope_branch(
+        svc,
+        &project.project_id,
+        &project.branch_id,
+        "Mirrored alternative",
+    )
+    .await;
+    svc.backfill_project_canon(&project.project_id)
+        .await
+        .unwrap();
+    svc.set_canon_cutover_mode(
+        &project.project_id,
+        CanonCutoverModeV1::DualWrite,
+        "test mirrored promotion",
+    )
+    .await
+    .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: status.into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: Some(2),
+            note: None,
+        }),
+        note: Some("The ledger decision is accepted in this version.".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    child
+}
+
+#[tokio::test]
+async fn promise_promotion_immediately_mirrors_ratified_updates_and_rolls_back_on_failed_selection()
+{
+    use spindle_core::{canon::PromiseThreadStatus, models::SelectAlternativeInput};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let child = dual_write_promise_alternative(&svc, &fixture, "reinforced").await;
+    let input = SelectAlternativeInput {
+        project_id: project.project_id.clone(),
+        branch_id: child.clone(),
+    };
+    svc.repository().pool().write(|conn| conn.execute_batch(
+        "CREATE TRIGGER refuse_promise_promotion BEFORE UPDATE OF active_branch_id ON project BEGIN SELECT RAISE(IGNORE); END",
+    )).await.unwrap();
+    assert!(svc.select_alternative(input.clone()).await.is_err());
+    assert_eq!(
+        ratified_promise(&svc, &fixture, &project.branch_id)
+            .await
+            .status,
+        PromiseThreadStatus::Planted
+    );
+    svc.repository()
+        .pool()
+        .write(|conn| conn.execute_batch("DROP TRIGGER refuse_promise_promotion"))
+        .await
+        .unwrap();
+
+    svc.select_alternative(input.clone()).await.unwrap();
+    let target = ratified_promise(&svc, &fixture, &project.branch_id).await;
+    assert_eq!(target.status, PromiseThreadStatus::Reinforced);
+    assert_eq!(target.transitions.len(), 2);
+    assert_eq!(
+        ratified_promise(&svc, &fixture, &child)
+            .await
+            .transitions
+            .len(),
+        2
+    );
+    svc.select_alternative(input).await.unwrap();
+    svc.backfill_project_canon(&project.project_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        ratified_promise(&svc, &fixture, &project.branch_id).await,
+        target
+    );
+}
+
+#[tokio::test]
+async fn promise_promotion_mirrors_a_staged_closure_without_ratifying_it() {
+    use spindle_core::{
+        canon::{CanonCursorV1, CanonTier, PromiseThreadStatus},
+        models::MergeBranchInput,
+    };
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let child = dual_write_promise_alternative(&svc, &fixture, "abandoned").await;
+    let merged = svc
+        .merge_branch(MergeBranchInput {
+            project_id: project.project_id.clone(),
+            source_branch_id: child,
+            target_branch_id: Some(project.branch_id.clone()),
+            merge_type: "fast_forward".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!merged.has_conflicts);
+    let provisional = async || {
+        svc.canon_state_at(
+            &project.project_id,
+            &project.branch_id,
+            CanonCursorV1::unbounded(),
+            CanonTier::Provisional,
+            None,
+        )
+        .await
+        .unwrap()
+        .open_threads[&fixture.promise_id]
+            .clone()
+    };
+    let before = provisional().await;
+    assert_eq!(before.status, PromiseThreadStatus::Abandoned);
+    assert_eq!(before.transitions.len(), 2);
+    assert_eq!(
+        ratified_promise(&svc, &fixture, &project.branch_id)
+            .await
+            .status,
+        PromiseThreadStatus::Planted
+    );
+    svc.backfill_project_canon(&project.project_id)
+        .await
+        .unwrap();
+    assert_eq!(provisional().await, before);
+    assert_eq!(
+        ratified_promise(&svc, &fixture, &project.branch_id)
+            .await
+            .status,
+        PromiseThreadStatus::Planted
+    );
+}

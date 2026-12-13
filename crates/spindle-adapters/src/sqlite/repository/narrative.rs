@@ -1,4 +1,7 @@
-use super::canon_policy::{legacy_claim, legacy_snapshot_claim, mirror_legacy_claims_in_tx};
+use super::canon_policy::{
+    PromiseMirrorCorrection, legacy_claim, legacy_snapshot_claim,
+    mirror_legacy_claims_with_promise_predecessor,
+};
 use super::*;
 use crate::sqlite::records::canonical_promise_status;
 use spindle_core::canon::*;
@@ -144,6 +147,68 @@ pub(super) fn scope_promise_history(
         promise,
         unknown_legacy_scope_from,
     })
+}
+
+pub(super) fn mirror_promise_status_in_tx(
+    tx: &rusqlite::Connection,
+    promise: &NarrativePromise,
+    event: &PromiseStatusEvent,
+    scene_id: Option<&str>,
+    correction: PromiseMirrorCorrection,
+) -> Result<Option<RecordCanonPolicyOutputV1>> {
+    let branch_id = event
+        .source_branch_id
+        .as_deref()
+        .context("promise journal authoring branch missing")?;
+    let status = canonical_promise_status(&event.status);
+    let operation = match status.trim().to_ascii_lowercase().as_str() {
+        "plant" | "planted" => PromiseOperation::Plant,
+        "paid_off" => PromiseOperation::Payoff,
+        "abandoned" => PromiseOperation::Abandon,
+        _ => PromiseOperation::Reinforce,
+    };
+    let revision_id = format!("legacy:{}", event.id);
+    let placement = event.at.clone().unwrap_or(StoryPlacement {
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: None,
+        note: None,
+    });
+    let claim = legacy_claim(
+        &promise.project_id,
+        branch_id,
+        &revision_id,
+        scene_id,
+        &placement,
+        resolved_entity(&promise.id),
+        ClaimAssertion::Promise {
+            operation,
+            thread: resolved_entity(&promise.id),
+        },
+        None,
+        1,
+    );
+    let snapshot = legacy_snapshot_claim(
+        &promise.project_id,
+        branch_id,
+        &revision_id,
+        scene_id,
+        &placement,
+        &promise.id,
+        "legacy.narrative_promise".to_string(),
+        promise,
+        None,
+        0,
+    )?;
+    mirror_legacy_claims_with_promise_predecessor(
+        tx,
+        &promise.project_id,
+        branch_id,
+        &revision_id,
+        scene_id,
+        vec![snapshot, claim],
+        correction,
+    )
 }
 
 impl Repository {
@@ -710,57 +775,7 @@ impl Repository {
                             rusqlite::params![serde_json::to_string(&promise.status_history)?, &promise.id],
                         )?;
                     }
-                    let operation = match status.trim().to_ascii_lowercase().as_str() {
-                        "plant" | "planted" => PromiseOperation::Plant,
-                        "paid_off" => PromiseOperation::Payoff,
-                        "abandoned" => PromiseOperation::Abandon,
-                        _ => PromiseOperation::Reinforce,
-                    };
-                    let revision_id = format!("legacy:{}", event.id);
-                    let placement = at.unwrap_or(StoryPlacement {
-                        book_number: 1,
-                        chapter_number: 1,
-                        scene_order: None,
-                        note: None,
-                    });
-                    let claim = legacy_claim(
-                        &promise.project_id,
-                        &source_branch_id,
-                        &revision_id,
-                        source_scene_id.as_deref(),
-                        &placement,
-                        ClaimEntity::Resolved {
-                            id: promise.id.clone(),
-                        },
-                        ClaimAssertion::Promise {
-                            operation,
-                            thread: ClaimEntity::Resolved {
-                                id: promise.id.clone(),
-                            },
-                        },
-                        None,
-                        1,
-                    );
-                    let snapshot_claim = legacy_snapshot_claim(
-                        &promise.project_id,
-                        &source_branch_id,
-                        &revision_id,
-                        source_scene_id.as_deref(),
-                        &placement,
-                        &promise.id,
-                        "legacy.narrative_promise".to_string(),
-                        &scoped,
-                        None,
-                        0,
-                    )?;
-                    mirror_legacy_claims_in_tx(
-                        &tx,
-                        &promise.project_id,
-                        &source_branch_id,
-                        &revision_id,
-                        source_scene_id.as_deref(),
-                        vec![snapshot_claim, claim],
-                    )?;
+                    mirror_promise_status_in_tx(&tx, &scoped, &event, source_scene_id.as_deref(), PromiseMirrorCorrection::InferFromScene)?;
                     tx.commit()?;
                     Ok(scoped.status)
                 })())

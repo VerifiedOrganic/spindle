@@ -17,6 +17,113 @@ pub(super) fn require_merge_write(succeeded: bool, table: &str) -> rusqlite::Res
     Ok(())
 }
 
+fn mirror_promoted_promise(
+    tx: &rusqlite::Connection,
+    promise: &NarrativePromise,
+    target_lineage: &[String],
+    source_branch: &str,
+    source_journal_id: &str,
+    event: &spindle_core::models::PromiseStatusEvent,
+) -> Result<()> {
+    use super::canon_backfill::{
+        load_source_map_entry_in_tx, mirrored_promise_status_event, promise_ancestor_copy_mask,
+        promise_promotion_mask_revision,
+    };
+    use super::canon_policy::PromiseMirrorCorrection;
+    use super::narrative::mirror_promise_status_in_tx;
+    use spindle_core::canon::*;
+
+    let project_id = &promise.project_id;
+    let source_lineage = resolve_branch_lineage_in_conn(tx, Some(project_id), source_branch)?;
+    let mut predecessor = None;
+    if let Some(prior) = &event.replaces_event_id {
+        for branch in target_lineage {
+            predecessor =
+                mirrored_promise_status_event(tx, project_id, branch, &promise.id, prior)?;
+            if predecessor.is_some() {
+                break;
+            }
+        }
+        if predecessor.is_none() {
+            predecessor = load_source_map_entry_in_tx(
+                tx,
+                project_id,
+                "narrative_promise",
+                &format!("{}:journal-event:{prior}", promise.id),
+                CANON_BACKFILL_MIGRATION_VERSION_V1,
+            )?
+            .filter(|entry| target_lineage.contains(&entry.branch_id))
+            .and_then(|entry| entry.event_ids.into_iter().next());
+        }
+    }
+
+    let scene_id = if let (Some(id), Some(recorded_revision)) =
+        (&event.source_scene_id, &event.source_scene_revision)
+    {
+        let (scene, revision) = super::scenes::read_draft_source_in_conn(tx, id)?;
+        (target_lineage.contains(&scene.branch_id) && revision == *recorded_revision)
+            .then_some(id.as_str())
+    } else {
+        None
+    };
+    let published = mirror_promise_status_in_tx(
+        tx,
+        promise,
+        event,
+        scene_id,
+        PromiseMirrorCorrection::Journal(predecessor),
+    )?;
+    let target_branch = &target_lineage[0];
+    if let Some(published) = published
+        && source_lineage.contains(target_branch)
+        && (mirrored_promise_status_event(
+            tx,
+            project_id,
+            source_branch,
+            &promise.id,
+            source_journal_id,
+        )?
+        .is_some()
+            || load_source_map_entry_in_tx(
+                tx,
+                project_id,
+                "narrative_promise",
+                &format!("{}:journal-event:{source_journal_id}", promise.id),
+                CANON_BACKFILL_MIGRATION_VERSION_V1,
+            )?
+            .is_some())
+    {
+        if let Some(ancestor) = published
+            .decisions
+            .iter()
+            .flat_map(|decision| &decision.events)
+            .find(|event| event.predicate == "promise")
+        {
+            super::canon_events::append_canon_decision_in_tx(
+                tx,
+                AppendCanonDecisionInputV1 {
+                    project_id: project_id.clone(),
+                    branch_id: source_branch.to_owned(),
+                    resolve_active_descendant_branch: false,
+                    tier: CanonTier::Ratified,
+                    action: CanonPolicyAction::Ratify,
+                    actor: "system:branch_merge".into(),
+                    policy_version: CANON_POLICY_VERSION_V1.into(),
+                    source_revision_id: promise_promotion_mask_revision(&event.id),
+                    target_scene_id: None,
+                    replace_prior_scene_revisions: false,
+                    previous_decision_id: None,
+                    confidence_inputs: Vec::new(),
+                    reason: "keep the branch's own promise decision and manuscript evidence".into(),
+                    events: vec![promise_ancestor_copy_mask(&promise.id, &ancestor.event_id)],
+                },
+                timestamp_to_micros(chrono::Utc::now()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl Repository {
     /// Promote only the source branch's accepted decisions on effective promises.
     pub(crate) async fn promote_promise_events(
@@ -38,6 +145,7 @@ impl Repository {
         self.with_transaction(move |unit| {
             let tx = unit.raw_tx();
             let lineage = resolve_branch_lineage_in_conn(tx, Some(&project_id), &target_branch)?;
+            let mirror = super::canon_cutover::canon_cutover_mode_in_conn(tx, &project_id)?.mirrors_writes();
             let mut select = tx.prepare_cached(&format!(
                 "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise WHERE id = ?1 AND project_id = ?2"
             ))?;
@@ -112,10 +220,14 @@ impl Repository {
                         }
                     }
 
-                    event.id = format!("{origin}@promoted:{target_branch}");
+                    let source_journal_id = std::mem::replace(&mut event.id, format!("{origin}@promoted:{target_branch}"));
                     event.source_branch_id = Some(target_branch.clone());
                     target_events.insert(origin, (0, event.id.clone()));
-                    promise.status_history.push(event);
+                    promise.status_history.push(event.clone());
+                    if mirror {
+                        let scoped = super::narrative::scope_promise_history(tx, &lineage, promise.clone())?.promise;
+                        mirror_promoted_promise(tx, &scoped, &lineage, &source_branch, &source_journal_id, &event)?;
+                    }
                 }
                 if promise.status_history.len() == original_len {
                     continue;

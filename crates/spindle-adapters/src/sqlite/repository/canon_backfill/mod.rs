@@ -1232,6 +1232,30 @@ fn promise_journal_position(entry: &PromiseStatusEvent) -> Option<CanonPositionV
     .ok()
 }
 
+pub(super) fn mirrored_promise_status_event(
+    tx: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    promise_id: &str,
+    journal_id: &str,
+) -> Result<Option<String>> {
+    let revision = format!("legacy:{journal_id}");
+    Ok(tx
+        .query_row(
+            "SELECT id FROM canon_event WHERE project_id = ?1 AND branch_id = ?2
+         AND subject_id = ?3 AND predicate = 'promise'
+         AND (source_revision_id = ?4 OR instr(source_revision_id, ?4 || '#supersedes:') = 1)
+         ORDER BY append_seq DESC LIMIT 1",
+            rusqlite::params![project_id, branch_id, promise_id, revision],
+            |row| row.get(0),
+        )
+        .optional_inner()?)
+}
+
+pub(super) fn promise_promotion_mask_revision(journal_id: &str) -> String {
+    format!("promise-promotion-mask:{journal_id}")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn backfill_promise_journal(
     tx: &rusqlite::Connection,
@@ -1249,18 +1273,9 @@ fn backfill_promise_journal(
     let natural_key = format!("{}|{}", np.promise_type, np.description);
     let lineage = resolve_branch_lineage_in_conn(tx, Some(project_id), branch_id)?;
     for (index, entry) in &journal.entries {
-        let mirrored_revision = format!("legacy:{}", entry.id);
-        let mirrored_id: Option<String> = tx
-            .query_row(
-                "SELECT id FROM canon_event WHERE project_id = ?1 AND branch_id = ?2
-             AND subject_id = ?3 AND predicate = 'promise'
-             AND (source_revision_id = ?4 OR instr(source_revision_id, ?4 || '#supersedes:') = 1)
-             ORDER BY append_seq DESC LIMIT 1",
-                rusqlite::params![project_id, branch_id, &np.id, mirrored_revision],
-                |row| row.get(0),
-            )
-            .optional_inner()?;
-        if let Some(event_id) = mirrored_id {
+        if let Some(event_id) =
+            mirrored_promise_status_event(tx, project_id, branch_id, &np.id, &entry.id)?
+        {
             // Includes provisional mirrors. Backfill is not a new author decision.
             promise_events.insert(journal.event_key(&entry.id), event_id);
             continue;
@@ -1388,10 +1403,19 @@ fn backfill_promise_journal(
             &natural_key,
         );
         let mut drafts = vec![draft];
-        drafts.extend(journal.ancestor_copies.iter().filter_map(|id| {
-            let ancestor = promise_events.get(&journal.event_key(id))?;
-            Some(promise_ancestor_copy_mask(&np.id, ancestor))
-        }));
+        for id in &journal.ancestor_copies {
+            if let Some(ancestor) = promise_events.get(&journal.event_key(id)) {
+                let already_masked: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM canon_decision WHERE project_id = ?1 AND branch_id = ?2
+                     AND source_revision_id = ?3)",
+                    rusqlite::params![project_id, branch_id, promise_promotion_mask_revision(id)],
+                    |row| row.get(0),
+                )?;
+                if !already_masked {
+                    drafts.push(promise_ancestor_copy_mask(&np.id, ancestor));
+                }
+            }
+        }
         emit_backfill_events_and_source_map_in_tx(
             tx,
             project_id,

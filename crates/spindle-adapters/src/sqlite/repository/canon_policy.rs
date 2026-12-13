@@ -355,6 +355,11 @@ pub(crate) fn legacy_snapshot_claim<T: serde::Serialize>(
     ))
 }
 
+pub(super) enum PromiseMirrorCorrection {
+    InferFromScene,
+    Journal(Option<String>),
+}
+
 /// Mirror authoritative legacy writes into canon inside the same transaction.
 /// Enabled only in dual-write/shadow-read/canon-read modes. Ordinary writes are
 /// authored (`ManualAuthor`) and may ratify; v1 high-impact classes stay
@@ -366,6 +371,28 @@ pub(crate) fn mirror_legacy_claims_in_tx(
     source_revision_id: &str,
     target_scene_id: Option<&str>,
     claims: Vec<ClaimV1>,
+) -> Result<Option<RecordCanonPolicyOutputV1>> {
+    mirror_legacy_claims_with_promise_predecessor(
+        conn,
+        project_id,
+        branch_id,
+        source_revision_id,
+        target_scene_id,
+        claims,
+        PromiseMirrorCorrection::InferFromScene,
+    )
+}
+
+/// With an explicit journal link, the correction targets that precise event.
+/// A promoted decision with no link leaves all other decisions in history.
+pub(super) fn mirror_legacy_claims_with_promise_predecessor(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    source_revision_id: &str,
+    target_scene_id: Option<&str>,
+    claims: Vec<ClaimV1>,
+    promise_correction: PromiseMirrorCorrection,
 ) -> Result<Option<RecordCanonPolicyOutputV1>> {
     if !canon_cutover_mode_in_conn(conn, project_id)?.mirrors_writes() {
         return Ok(None);
@@ -445,7 +472,11 @@ pub(crate) fn mirror_legacy_claims_in_tx(
                 .max_by_key(|event| event.append_seq)
         });
         let mut supersedes_event_id = None;
-        if let Some(prior) = prior {
+        if matches!(claim.proposed.assertion, ClaimAssertion::Promise { .. })
+            && let PromiseMirrorCorrection::Journal(predecessor) = &promise_correction
+        {
+            supersedes_event_id.clone_from(predecessor);
+        } else if let Some(prior) = prior {
             // An exact retry is already reflected in canon; skip it. A changed
             // (or reverted) value must not deduplicate against an older
             // decision, so bind this mirror to the event it replaces.
