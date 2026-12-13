@@ -7,10 +7,11 @@
 //! configured the report says `Degraded` explicitly instead of treating the
 //! missing lane as a clean scan.
 
-use crate::character_mentions::CharacterMentionResolver;
+use crate::character_mentions::{CharacterMentionResolver, normalize_name_spacing};
 use crate::models::TextByteRange;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -609,24 +610,48 @@ fn affirmative_proposition(text: &str, exact_phrase: Option<&str>) -> bool {
         )
 }
 
+#[derive(Clone, Copy)]
+enum DialogueAttribution {
+    NamedOrPronoun,
+    FoldedPronounOnly,
+}
+
 fn affirmative_dialogue_spans(
     text: &str,
     aliases: &[String],
     resolve_pronoun: impl Fn(&str) -> bool,
     exact_phrase: Option<&str>,
+    attribution: DialogueAttribution,
 ) -> Vec<TextByteRange> {
-    let mut spans = Vec::new();
-    for utterance in
-        crate::voice::directly_attributed_dialogue_ranges(text, aliases, resolve_pronoun)
-    {
-        // An affirmative line can still occur inside an unasserted speech act.
-        let outer_prefix = text[..utterance.start]
-            .rsplit(['.', '!', '?', ';', '\n'])
-            .next()
-            .unwrap_or("");
-        if !affirmative_claim(outer_prefix) {
-            continue;
+    // A named introduction belongs to the speech act even when a wrap
+    // separates it from the opening quotation mark.
+    let assert_intro = |quote_start, colon_intro: Option<&str>| {
+        let frame = match colon_intro {
+            Some(intro) => intro.rsplit(['.', '!', '?', ';']).next(),
+            None => text[..quote_start]
+                .rsplit(['.', '!', '?', ';', '\n'])
+                .next(),
+        };
+        affirmative_claim(frame.unwrap_or(""))
+    };
+    let utterances = match attribution {
+        DialogueAttribution::NamedOrPronoun => crate::voice::directly_attributed_dialogue_ranges(
+            text,
+            aliases,
+            resolve_pronoun,
+            assert_intro,
+        ),
+        DialogueAttribution::FoldedPronounOnly => {
+            crate::voice::drift::pronoun_attributed_dialogue_ranges(
+                text,
+                aliases,
+                resolve_pronoun,
+                assert_intro,
+            )
         }
+    };
+    let mut spans = Vec::new();
+    for utterance in utterances {
         let dialogue = &text[utterance.start..utterance.end];
         for range in sentence_spans(dialogue) {
             if affirmative_proposition(&dialogue[range.start..range.end], exact_phrase) {
@@ -646,9 +671,117 @@ pub fn secret_dialogue_assertion(
     aliases: &[String],
     value: &str,
 ) -> Option<TextByteRange> {
-    affirmative_dialogue_spans(text, aliases, |_| false, None)
+    secret_dialogue_assertion_inner(
+        text,
+        aliases,
+        value,
+        |_| false,
+        DialogueAttribution::NamedOrPronoun,
+    )
+}
+
+/// Locate the value in dialogue by the cast member, including a postposed
+/// pronoun tag when the immediately preceding sentence establishes the speaker.
+pub fn secret_dialogue_assertion_with_resolver(
+    text: &str,
+    resolver: &CharacterMentionResolver,
+    character_id: &str,
+    value: &str,
+) -> Option<TextByteRange> {
+    resolved_secret_dialogue_assertion(
+        text,
+        resolver,
+        character_id,
+        value,
+        DialogueAttribution::NamedOrPronoun,
+    )
+}
+
+/// Locate the value only in dialogue whose pronoun tag resolves through
+/// a whitespace-folded name in that quote's adjacent antecedent.
+pub fn secret_dialogue_assertion_with_folded_antecedent(
+    text: &str,
+    resolver: &CharacterMentionResolver,
+    character_id: &str,
+    value: &str,
+) -> Option<TextByteRange> {
+    resolved_secret_dialogue_assertion(
+        text,
+        resolver,
+        character_id,
+        value,
+        DialogueAttribution::FoldedPronounOnly,
+    )
+}
+
+fn resolved_secret_dialogue_assertion(
+    text: &str,
+    resolver: &CharacterMentionResolver,
+    character_id: &str,
+    value: &str,
+    attribution: DialogueAttribution,
+) -> Option<TextByteRange> {
+    let aliases = resolver.aliases_for(character_id);
+    let resolve_pronoun = |previous: &str| {
+        local_dialogue_antecedent(previous, aliases, character_id, resolver, attribution)
+    };
+    secret_dialogue_assertion_inner(text, aliases, value, resolve_pronoun, attribution)
+}
+
+fn secret_dialogue_assertion_inner(
+    text: &str,
+    aliases: &[String],
+    value: &str,
+    resolve_pronoun: impl Fn(&str) -> bool,
+    attribution: DialogueAttribution,
+) -> Option<TextByteRange> {
+    affirmative_dialogue_spans(text, aliases, resolve_pronoun, None, attribution)
         .into_iter()
         .find(|range| contains_phrase(&text[range.start..range.end], value))
+}
+
+/// Cast IDs with a whitespace-folded name in the same bounded antecedent
+/// window used for dialogue attribution. Each matching quote still needs its
+/// own pronoun tag and antecedent.
+pub fn folded_dialogue_speaker_candidates(
+    text: &str,
+    resolver: &CharacterMentionResolver,
+) -> BTreeSet<String> {
+    let mut candidates = BTreeSet::new();
+    crate::voice::drift::visit_dialogue_antecedents(text, |previous| {
+        let folded = normalize_name_spacing(previous);
+        if folded != previous.trim()
+            && let Some(character_id) = resolver.sole_named_character(&folded)
+        {
+            candidates.insert(character_id);
+        }
+    });
+    candidates
+}
+
+fn local_dialogue_antecedent(
+    previous: &str,
+    aliases: &[String],
+    character_id: &str,
+    resolver: &CharacterMentionResolver,
+    attribution: DialogueAttribution,
+) -> bool {
+    // The adjacent sentence is already bounded, and its offsets are used
+    // only to compare name spans inside the same normalized text.
+    let folded = normalize_name_spacing(previous);
+    if matches!(attribution, DialogueAttribution::FoldedPronounOnly)
+        && (folded == previous.trim() || resolver.mentions(previous, character_id))
+    {
+        return false;
+    }
+    explicit_subject_tail(&folded, aliases, false).is_some_and(|tail| {
+        // A possessor and a coordinate subject do not uniquely establish the speaker.
+        tail.starts_with(char::is_whitespace)
+            && tail
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| !matches!(word.to_ascii_lowercase().as_str(), "and" | "or"))
+    }) && resolver.sole_named_character(&folded).as_deref() == Some(character_id)
 }
 
 fn is_dialogue(text: &str, range: TextByteRange) -> bool {
@@ -2958,7 +3091,7 @@ pub fn detect_knowledge_paraphrase_leak(
     scene: &SceneValidationInputV1<'_>,
     fact: &KnowledgeValidationFactV1,
 ) -> Option<ClaimValidationFindingV1> {
-    detect_knowledge_reference_inner(scene, fact, None, None)
+    detect_knowledge_reference_inner(scene, fact, None, None, DialogueAttribution::NamedOrPronoun)
 }
 
 /// Give an exact reference and a paraphrase the same actor and polarity checks.
@@ -2968,7 +3101,29 @@ pub fn detect_knowledge_reference(
     exact_phrase: &str,
     resolver: &CharacterMentionResolver,
 ) -> Option<ClaimValidationFindingV1> {
-    detect_knowledge_reference_inner(scene, fact, Some(exact_phrase), Some(resolver))
+    detect_knowledge_reference_inner(
+        scene,
+        fact,
+        Some(exact_phrase),
+        Some(resolver),
+        DialogueAttribution::NamedOrPronoun,
+    )
+}
+
+/// Check dialogue when the speaker is present only in a folded antecedent.
+pub fn detect_knowledge_dialogue_reference(
+    scene: &SceneValidationInputV1<'_>,
+    fact: &KnowledgeValidationFactV1,
+    exact_phrase: &str,
+    resolver: &CharacterMentionResolver,
+) -> Option<ClaimValidationFindingV1> {
+    detect_knowledge_reference_inner(
+        scene,
+        fact,
+        Some(exact_phrase),
+        Some(resolver),
+        DialogueAttribution::FoldedPronounOnly,
+    )
 }
 
 fn detect_knowledge_reference_inner(
@@ -2976,6 +3131,7 @@ fn detect_knowledge_reference_inner(
     fact: &KnowledgeValidationFactV1,
     exact_phrase: Option<&str>,
     resolver: Option<&CharacterMentionResolver>,
+    attribution: DialogueAttribution,
 ) -> Option<ClaimValidationFindingV1> {
     let mut excluded_names = fact.character_names.clone();
     excluded_names.extend(fact.character_aliases.iter().cloned());
@@ -3040,76 +3196,84 @@ fn detect_knowledge_reference_inner(
             content_matches(&lower)
         })
     };
-    let narration = sentence_spans(scene.text).into_iter().filter_map(|range| {
-        let sentence = &scene.text[range.start..range.end];
-        if sentence.contains(['"', '“', '”']) || is_dialogue(scene.text, range) {
-            return None;
-        }
-        let (body, source_relative) = asserted_narration_body(sentence, exact_phrase)?;
-        let body_start = range.start + sentence.len() - body.len();
-        let clauses = knowledge_clauses(body, resolver, exact_phrase);
-        for (index, clause_range) in clauses.iter().enumerate() {
-            let clause = &body[clause_range.clone()];
-            let span = TextByteRange {
-                start: body_start + clause_range.start,
-                end: body_start + clause_range.end,
-            };
-            if source_relative.is_some_and(|relative| source_qualifies_clause(relative, clause))
-                || !affirmative_proposition(before_dependent_contrast(clause), exact_phrase)
-            {
-                continue;
-            }
-            if let Some(tail) = explicit_subject_tail(clause, aliases, fact.first_person_subject)
-                && let Some(exact) = matching_narrated_predicate(tail)
-            {
-                return Some((span, exact));
-            }
-            if let Some(previous) = index.checked_sub(1).and_then(|i| clauses.get(i))
-                && let Some(cast) = resolver
-                && let Some(proposition) = overheard_proposition(
-                    clause,
-                    &body[previous.clone()],
-                    cast,
-                    fact,
-                    aliases,
-                    source_relative,
-                )
-                && let Some(exact) = content_matches(&proposition.to_ascii_lowercase())
-            {
-                return Some((span, exact));
-            }
-        }
-        None
-    });
-    let resolve_pronoun = |previous: &str| {
-        explicit_subject_tail(previous, aliases, false).is_some()
-            && resolver
-                .and_then(|cast| cast.single_mentioned_character(previous))
-                .as_deref()
-                == Some(fact.character_id.as_str())
-    };
-    let dialogue = affirmative_dialogue_spans(scene.text, aliases, resolve_pronoun, exact_phrase)
+    let narration = matches!(attribution, DialogueAttribution::NamedOrPronoun)
+        .then(|| sentence_spans(scene.text))
         .into_iter()
+        .flatten()
         .filter_map(|range| {
-            let sentence = scene.text[range.start..range.end].to_ascii_lowercase();
-            let exact = content_matches(&sentence)?;
-            let phrase = sentence.trim_matches(|ch: char| !ch.is_alphanumeric());
-            // Merely naming a noun phrase copied from the fact does not
-            // establish that the speaker knows the rest of the proposition.
-            if !exact
-                && contains_phrase(&fact.fact, phrase)
-                && !tokens(phrase).iter().any(|word| {
-                    word.ends_with("ed")
-                        || matches!(
-                            word.as_str(),
-                            "am" | "is" | "are" | "was" | "were" | "has" | "have" | "had"
-                        )
-                })
-            {
+            let sentence = &scene.text[range.start..range.end];
+            if sentence.contains(['"', '“', '”']) || is_dialogue(scene.text, range) {
                 return None;
             }
-            Some((range, exact))
+            let (body, source_relative) = asserted_narration_body(sentence, exact_phrase)?;
+            let body_start = range.start + sentence.len() - body.len();
+            let clauses = knowledge_clauses(body, resolver, exact_phrase);
+            for (index, clause_range) in clauses.iter().enumerate() {
+                let clause = &body[clause_range.clone()];
+                let span = TextByteRange {
+                    start: body_start + clause_range.start,
+                    end: body_start + clause_range.end,
+                };
+                if source_relative.is_some_and(|relative| source_qualifies_clause(relative, clause))
+                    || !affirmative_proposition(before_dependent_contrast(clause), exact_phrase)
+                {
+                    continue;
+                }
+                if let Some(tail) =
+                    explicit_subject_tail(clause, aliases, fact.first_person_subject)
+                    && let Some(exact) = matching_narrated_predicate(tail)
+                {
+                    return Some((span, exact));
+                }
+                if let Some(previous) = index.checked_sub(1).and_then(|i| clauses.get(i))
+                    && let Some(cast) = resolver
+                    && let Some(proposition) = overheard_proposition(
+                        clause,
+                        &body[previous.clone()],
+                        cast,
+                        fact,
+                        aliases,
+                        source_relative,
+                    )
+                    && let Some(exact) = content_matches(&proposition.to_ascii_lowercase())
+                {
+                    return Some((span, exact));
+                }
+            }
+            None
         });
+    let resolve_pronoun = |previous: &str| {
+        resolver.is_some_and(|cast| {
+            local_dialogue_antecedent(previous, aliases, &fact.character_id, cast, attribution)
+        })
+    };
+    let utterances = affirmative_dialogue_spans(
+        scene.text,
+        aliases,
+        resolve_pronoun,
+        exact_phrase,
+        attribution,
+    );
+    let dialogue = utterances.into_iter().filter_map(|range| {
+        let sentence = scene.text[range.start..range.end].to_ascii_lowercase();
+        let exact = content_matches(&sentence)?;
+        let phrase = sentence.trim_matches(|ch: char| !ch.is_alphanumeric());
+        // Merely naming a noun phrase copied from the fact does not
+        // establish that the speaker knows the rest of the proposition.
+        if !exact
+            && contains_phrase(&fact.fact, phrase)
+            && !tokens(phrase).iter().any(|word| {
+                word.ends_with("ed")
+                    || matches!(
+                        word.as_str(),
+                        "am" | "is" | "are" | "was" | "were" | "has" | "have" | "had"
+                    )
+            })
+        {
+            return None;
+        }
+        Some((range, exact))
+    });
     let (range, exact) = narration
         .chain(dialogue)
         .min_by_key(|(range, _)| range.start)?;

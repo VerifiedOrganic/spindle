@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.5 — 2026-12-12
+## 0.4.5 — 2026-12-13
 
 ### Before upgrading
 

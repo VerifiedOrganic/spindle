@@ -3,7 +3,7 @@
   "scorer_version": "localized-v2",
   "baseline_revision": "e596c7733e19788a9172570cb5a74979f9edd024",
   "baseline_binary_sha256": "23848520f4a7e796c17392cf2350dd641b20eb41f8f4548f90a0c93844f6e946",
-  "candidate_binary_sha256": "85de983d16adcbba36854500de6a4592cbc23cb10ba35c287c90027ec6ae2b2e",
+  "candidate_binary_sha256": "458aab5710781e5f2088776ac22703e69826b3c364a451f6eee9c54569b78691",
   "strict_comparison_passed": false,
   "strict_comparison_exit_code": 1,
   "corpora": {

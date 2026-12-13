@@ -2723,3 +2723,1011 @@ fn scar_absence_sight_clearance_and_side_swap_are_contradictions() {
         "a ten-finger whole-character loss must not wrap or miss"
     );
 }
+
+fn recipient_dialogue_cast() -> CharacterMentionResolver {
+    use crate::character_mentions::CharacterMentionRecord;
+
+    CharacterMentionResolver::new(&[
+        CharacterMentionRecord {
+            id: "character:ines".into(),
+            name: "Inés Vidal".into(),
+            aliases: vec!["Scout".into()],
+        },
+        CharacterMentionRecord {
+            id: "character:celia".into(),
+            name: "Celia Barr".into(),
+            aliases: vec![],
+        },
+        CharacterMentionRecord {
+            id: "character:nora".into(),
+            name: "Nora Pike".into(),
+            aliases: vec![],
+        },
+    ])
+}
+
+#[test]
+fn secret_dialogue_with_named_recipient_credits_the_named_speaker() {
+    let cast = recipient_dialogue_cast();
+    let prose = "“The signal is silver acorn,” Inés quietly told Celia.";
+    let range =
+        secret_dialogue_assertion(prose, cast.aliases_for("character:ines"), "silver acorn")
+            .expect("the named speaker disclosed the value");
+    assert_eq!(
+        &prose[range.start..range.end],
+        "The signal is silver acorn,"
+    );
+    assert_eq!(
+        secret_dialogue_assertion(prose, cast.aliases_for("character:celia"), "silver acorn"),
+        None,
+        "the reporting verb's recipient did not speak"
+    );
+
+    let verb_before_name = "“The signal is silver acorn,” told Celia.";
+    assert_eq!(
+        secret_dialogue_assertion(
+            verb_before_name,
+            cast.aliases_for("character:celia"),
+            "silver acorn",
+        ),
+        None,
+        "a transitive reporting verb cannot identify its recipient as the speaker"
+    );
+}
+
+#[test]
+fn knowledge_dialogue_with_named_recipient_uses_the_local_pronoun_antecedent() {
+    let cast = recipient_dialogue_cast();
+    let proposition = "the signal is silver acorn";
+    let mut fact = knowledge_fact(proposition, &["Inés", "Inés Vidal"], 15);
+    fact.character_id = "character:ines".into();
+    let prose = "“Close the shutters,” Celia said. Inés drew closer. “The signal is silver acorn,” she told Celia.";
+    let finding = detect_knowledge_reference(&scene(prose), &fact, proposition, &cast)
+        .expect("the immediately preceding subject owns the pronoun");
+    let range = finding.byte_range.expect("dialogue evidence range");
+    assert_eq!(
+        &prose[range.start..range.end],
+        "The signal is silver acorn,"
+    );
+    assert_eq!(
+        finding.entity_ids,
+        ["knowledge_fact:1", "character:ines", "scene:1"]
+    );
+}
+
+#[test]
+fn knowledge_dialogue_with_named_recipient_preserves_qualification() {
+    let cast = recipient_dialogue_cast();
+    let proposition = "the signal is silver acorn";
+    let mut fact = knowledge_fact(proposition, &["Inés"], 15);
+    fact.character_id = "character:ines".into();
+
+    for prose in [
+        "Inés drew closer. “The signal is silver acorn,” she might tell Celia.",
+        "Inés drew closer. “The signal is silver acorn,” she told Celia if the bell rang.",
+        "Inés drew closer. “The signal is silver acorn,” she supposedly told Celia.",
+        "Inés drew closer. “The signal is silver acorn,” she told Celia, perhaps.",
+        "Inés drew closer. “Is the signal silver acorn?” she asked Celia.",
+    ] {
+        assert!(
+            detect_knowledge_reference(&scene(prose), &fact, proposition, &cast).is_none(),
+            "{prose}"
+        );
+    }
+}
+
+#[test]
+fn secret_dialogue_with_named_recipient_uses_the_cast_and_local_subject() {
+    let cast = recipient_dialogue_cast();
+    let value = "silver acorn";
+    for (prose, quote) in [
+        (
+            "Inés took a breath. “Use silver acorn at dusk,” she reminded Celia Barr.",
+            "Use silver acorn at dusk,",
+        ),
+        (
+            "\"Can we go?\" Nora called. At the door, Scout raised a hand. \"The signal is silver acorn,\" she told Celia.",
+            "The signal is silver acorn,",
+        ),
+        (
+            "Inés pushed back her chair. “The signal is silver acorn,” she informed Celia.",
+            "The signal is silver acorn,",
+        ),
+    ] {
+        let range = secret_dialogue_assertion_with_resolver(prose, &cast, "character:ines", value)
+            .unwrap_or_else(|| panic!("missing disclosure by Inés: {prose}"));
+        assert_eq!(&prose[range.start..range.end], quote);
+        for other in ["character:celia", "character:nora"] {
+            assert_eq!(
+                secret_dialogue_assertion_with_resolver(prose, &cast, other, value),
+                None,
+                "attributed {prose} to {other}"
+            );
+        }
+    }
+}
+
+#[test]
+fn secret_dialogue_with_named_recipient_requires_an_unambiguous_subject() {
+    let cast = recipient_dialogue_cast();
+    let value = "silver acorn";
+    for prose in [
+        "Celia shut the shutters. “The signal is silver acorn,” she told Inés.",
+        "Inés and Nora shut the shutters. “The signal is silver acorn,” she told Celia.",
+        "Inés and a companion shut the shutters. “The signal is silver acorn,” she told Celia.",
+        "The chill unsettled Inés. “The signal is silver acorn,” she told Celia.",
+        "Inés’s sister pulled up a chair. “The signal is silver acorn,” she told Celia.",
+        "Rain pattered on the sill. “The signal is silver acorn,” she told Celia.",
+        "Inés drew closer. Nora put down the glass. “The signal is silver acorn,” she told Celia.",
+        "Inés drew closer. Rain pattered on the sill. “The signal is silver acorn,” she told Celia.",
+        "Inés drew closer. “The signal is silver acorn,” she told Celia if the bell rang.",
+        "Inés drew closer. “The signal is silver acorn,” she would have told Celia.",
+        "Inés drew closer. “Is the signal silver acorn?” she asked Celia.",
+    ] {
+        assert_eq!(
+            secret_dialogue_assertion_with_resolver(prose, &cast, "character:ines", value),
+            None,
+            "{prose}"
+        );
+    }
+
+    // A bounded quote window can start at a name that was actually an object.
+    let lead = "Inés to wait by the door.";
+    let clipped = format!(
+        "The rain forced {lead}{}“The signal is silver acorn,” she told Celia.",
+        " ".repeat(140 - lead.len())
+    );
+    assert_eq!(
+        secret_dialogue_assertion_with_resolver(&clipped, &cast, "character:ines", value),
+        None
+    );
+}
+
+#[test]
+fn secret_dialogue_with_named_recipient_cannot_use_that_recipient_as_antecedent() {
+    let prose = "Inés put down her cup. “The signal is silver acorn,” she told Inés.";
+    assert_eq!(
+        secret_dialogue_assertion_with_resolver(
+            prose,
+            &recipient_dialogue_cast(),
+            "character:ines",
+            "silver acorn",
+        ),
+        None,
+        "the unnamed speaker addresses Inés"
+    );
+}
+
+#[test]
+fn secret_dialogue_with_named_recipient_cannot_use_a_wrapped_object_as_antecedent() {
+    let prose =
+        "The rain forced\nInés to wait by the door. “The signal is silver acorn,” she told Celia.";
+    assert_eq!(
+        secret_dialogue_assertion_with_resolver(
+            prose,
+            &recipient_dialogue_cast(),
+            "character:ines",
+            "silver acorn",
+        ),
+        None,
+        "the line break does not make the object a subject"
+    );
+}
+
+#[test]
+fn secret_dialogue_with_named_recipient_rejects_an_interrogative_tag() {
+    let prose = "Inés put down her cup. “The signal is silver acorn,” she told Celia?";
+    assert_eq!(
+        secret_dialogue_assertion_with_resolver(
+            prose,
+            &recipient_dialogue_cast(),
+            "character:ines",
+            "silver acorn",
+        ),
+        None,
+        "the narration questions whether the line was spoken"
+    );
+}
+
+fn assert_recipient_dialogue_checks(
+    prose: &str,
+    cast: &CharacterMentionResolver,
+    expected: Option<&str>,
+) {
+    let value = "silver acorn";
+    let mut fact = knowledge_fact(value, &["Inés Vidal"], 15);
+    fact.character_id = "character:ines".into();
+    fact.character_aliases = cast.aliases_for(&fact.character_id).to_vec();
+
+    let disclosure =
+        secret_dialogue_assertion_with_resolver(prose, cast, &fact.character_id, value);
+    let timing = detect_knowledge_reference(&scene(prose), &fact, value, cast)
+        .map(|finding| finding.byte_range.expect("anchored timing finding"));
+    let snippets =
+        [disclosure, timing].map(|range| range.map(|range| &prose[range.start..range.end]));
+    assert_eq!(snippets, [expected; 2], "{prose:?}");
+}
+
+#[test]
+fn dialogue_with_named_recipient_keeps_a_condition_across_soft_wraps() {
+    let cast = recipient_dialogue_cast();
+    let report = "Inés checked the hinges. “The signal is silver acorn,” she told Celia";
+    for line_break in [" ", "\n", "\r\n"] {
+        let conditional = format!("{report}{line_break}if the door was locked.");
+        assert_recipient_dialogue_checks(&conditional, &cast, None);
+    }
+    let separate = format!("{report}.\nIf the door was locked, the others would wait.");
+    assert_recipient_dialogue_checks(&separate, &cast, Some("The signal is silver acorn,"));
+}
+
+#[test]
+fn dialogue_with_named_recipient_distinguishes_paragraphs_from_wrapped_objects() {
+    let cast = recipient_dialogue_cast();
+    for separator in ["\n\n", "\r\n  \r\n"] {
+        let prose = format!(
+            "Second watch{separator}Inés checked the hinges. “The signal is silver acorn,” she said to Celia."
+        );
+        assert_recipient_dialogue_checks(&prose, &cast, Some("The signal is silver acorn,"));
+    }
+    assert_recipient_dialogue_checks(
+        "The wind forced\nInés to wait. “The signal is silver acorn,” she told Celia.",
+        &cast,
+        None,
+    );
+}
+
+#[test]
+fn dialogue_with_named_recipient_treats_a_standalone_shared_alias_as_a_possible_antecedent() {
+    use crate::character_mentions::CharacterMentionRecord;
+
+    let cast = CharacterMentionResolver::new(&[
+        CharacterMentionRecord {
+            id: "character:ines".into(),
+            name: "Inés Vidal".into(),
+            aliases: vec!["Lark".into()],
+        },
+        CharacterMentionRecord {
+            id: "character:celia".into(),
+            name: "Celia Barr".into(),
+            aliases: vec![],
+        },
+        CharacterMentionRecord {
+            id: "character:nora".into(),
+            name: "Nora Vidal".into(),
+            aliases: vec!["Lark".into()],
+        },
+    ]);
+    assert_recipient_dialogue_checks(
+        "Inés Vidal checked the hinges. “The signal is silver acorn,” she told Celia.",
+        &cast,
+        Some("The signal is silver acorn,"),
+    );
+    assert_recipient_dialogue_checks(
+        "Inés touched Nora’s shoulder. “The signal is silver acorn,” she told Celia.",
+        &cast,
+        None,
+    );
+    assert_recipient_dialogue_checks(
+        "Inés Vidal touched Lark’s shoulder. “The signal is silver acorn,” she told Celia.",
+        &cast,
+        None,
+    );
+}
+
+#[test]
+fn dialogue_with_named_recipient_keeps_a_hedge_after_manner() {
+    let cast = recipient_dialogue_cast();
+    let report = "Inés checked the hinges. “The signal is silver acorn,” she told Celia";
+    for suffix in [
+        ", apparently.",
+        " quietly, apparently.",
+        " softly and calmly, maybe.",
+        " quietly if the door was locked.",
+        " quietly?",
+    ] {
+        assert_recipient_dialogue_checks(&format!("{report}{suffix}"), &cast, None);
+    }
+    assert_recipient_dialogue_checks(
+        &format!("{report} quietly."),
+        &cast,
+        Some("The signal is silver acorn,"),
+    );
+    for suffix in [
+        ". Apparently the others had left.",
+        " quietly, which apparently startled the others.",
+    ] {
+        assert_recipient_dialogue_checks(
+            &format!("{report}{suffix}"),
+            &cast,
+            Some("The signal is silver acorn,"),
+        );
+    }
+}
+
+#[test]
+fn dialogue_with_named_recipient_keeps_a_fictional_reporting_frame() {
+    let cast = recipient_dialogue_cast();
+    let report = "Inés checked the hinges. “The signal is silver acorn,” she told Celia";
+    for suffix in [" in a dream.", " in a flashback.", " in flashback."] {
+        assert_recipient_dialogue_checks(&format!("{report}{suffix}"), &cast, None);
+    }
+    assert_recipient_dialogue_checks(
+        &format!("{report} in a whisper."),
+        &cast,
+        Some("The signal is silver acorn,"),
+    );
+}
+
+#[test]
+fn dialogue_with_named_recipient_rejects_the_antecedent_under_normalized_whitespace() {
+    let cast = recipient_dialogue_cast();
+    let report = "Inés checked the hinges. “The signal is silver acorn,” she told";
+    for recipient in ["Inés Vidal", "Inés  Vidal", "Inés\tVidal"] {
+        assert_recipient_dialogue_checks(&format!("{report} {recipient}."), &cast, None);
+    }
+    assert_recipient_dialogue_checks(
+        &format!("{report} Celia  Barr."),
+        &cast,
+        Some("The signal is silver acorn,"),
+    );
+}
+
+fn folded_dialogue_cast(shared_forename: bool) -> CharacterMentionResolver {
+    use crate::character_mentions::CharacterMentionRecord;
+
+    CharacterMentionResolver::new(&[
+        CharacterMentionRecord {
+            id: "character:ines".into(),
+            name: "Inés Vidal".into(),
+            aliases: vec![],
+        },
+        CharacterMentionRecord {
+            id: "character:celia".into(),
+            name: "Celia Barr".into(),
+            aliases: vec![],
+        },
+        CharacterMentionRecord {
+            id: "character:nora".into(),
+            name: "Nora Vidal".into(),
+            aliases: vec!["Night Lark".into()],
+        },
+        CharacterMentionRecord {
+            id: "character:meris".into(),
+            name: "Meris Wynn".into(),
+            aliases: std::iter::once("Night Lark")
+                .chain(shared_forename.then_some("Inés"))
+                .map(str::to_owned)
+                .collect(),
+        },
+    ])
+}
+
+#[test]
+fn dialogue_with_named_recipient_matches_the_whole_folded_recipient() {
+    let cast = folded_dialogue_cast(true);
+    let report = "Inés Vidal checked the hinges. “The signal is silver acorn,” she told";
+    for separator in [" ", "  ", "\t", "\n", "\r\n", "\u{a0}", "\u{202f}"] {
+        assert_recipient_dialogue_checks(&format!("{report} Inés{separator}Vidal."), &cast, None);
+        for (first, last) in [("Celia", "Barr"), ("Nora", "Vidal")] {
+            assert_recipient_dialogue_checks(
+                &format!("{report} {first}{separator}{last}."),
+                &cast,
+                Some("The signal is silver acorn,"),
+            );
+        }
+    }
+}
+
+#[test]
+fn dialogue_with_named_recipient_stops_recipient_matching_at_hard_breaks() {
+    let cast = folded_dialogue_cast(true);
+    let report = "Inés Vidal checked the hinges. “The signal is silver acorn,” she told";
+    for separator in ["\n\n", "\r\n \r\n", "\n\u{a0}\n", "\u{2029}"] {
+        assert_recipient_dialogue_checks(
+            &format!("{report} Inés{separator}Vidal crossed the bridge."),
+            &cast,
+            Some("The signal is silver acorn,"),
+        );
+        assert_recipient_dialogue_checks(
+            &format!("{report}{separator}Celia Barr crossed the bridge."),
+            &cast,
+            None,
+        );
+    }
+}
+
+#[test]
+fn dialogue_with_named_recipient_counts_folded_shared_aliases_as_ambiguity() {
+    let cast = folded_dialogue_cast(false);
+    for separator in [" ", "  ", "\t", "\n", "\r\n", "\u{a0}", "\u{202f}"] {
+        let prose = format!(
+            "Inés looked toward Night{separator}Lark. “The signal is silver acorn,” she said to Celia."
+        );
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+    assert_recipient_dialogue_checks(
+        "Night Lark waited outside.\n\nInés checked the hinges. “The signal is silver acorn,” she said to Celia.",
+        &cast,
+        Some("The signal is silver acorn,"),
+    );
+}
+
+#[test]
+fn dialogue_with_named_recipient_resolves_the_folded_full_name_of_the_subject() {
+    let cast = folded_dialogue_cast(false);
+    for separator in [" ", "  ", "\t", "\n", "\r\n", "\u{a0}", "\u{202f}"] {
+        let prose = format!(
+            "Inés{separator}Vidal checked the hinges. “The signal is silver acorn,” she said to Celia."
+        );
+        assert_recipient_dialogue_checks(&prose, &cast, Some("The signal is silver acorn,"));
+    }
+}
+
+#[test]
+fn dialogue_with_named_recipient_preserves_hard_unicode_line_boundaries() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn,";
+    let report = format!("Inés Vidal checked the hinges. “{quote}” she told");
+    for separator in ["\u{2028}\u{2028}", "\r\r", "\u{85}\u{85}"] {
+        assert_recipient_dialogue_checks(
+            &format!("{report} Scout{separator}Celia crossed the bridge."),
+            &cast,
+            None,
+        );
+        assert_recipient_dialogue_checks(
+            &format!("{report}{separator}Celia crossed the bridge."),
+            &cast,
+            None,
+        );
+        assert_recipient_dialogue_checks(
+            &format!("Nora crossed the bridge{separator}{report} Celia."),
+            &cast,
+            Some(quote),
+        );
+    }
+    assert_recipient_dialogue_checks(&format!("{report} Celia\u{2028}Barr."), &cast, Some(quote));
+}
+
+#[test]
+fn dialogue_with_named_recipient_does_not_join_a_tag_across_paragraphs() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn,";
+    for separator in ["\n\n", "\u{2028}\u{2028}"] {
+        for tag in [
+            format!("”{separator}she told Celia."),
+            format!("” she{separator}told Celia."),
+        ] {
+            assert_recipient_dialogue_checks(
+                &format!("Inés Vidal checked the hinges. “{quote}{tag}"),
+                &cast,
+                None,
+            );
+        }
+    }
+    assert_recipient_dialogue_checks(
+        &format!("Inés Vidal checked the hinges. “{quote}”\nshe\ntold Celia."),
+        &cast,
+        Some(quote),
+    );
+}
+
+#[test]
+fn dialogue_with_named_recipient_preserves_a_capitalized_wrapped_condition() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn,";
+    let report = format!("Inés Vidal checked the hinges. “{quote}” she told Celia");
+    for word in ["if", "IF"] {
+        assert_recipient_dialogue_checks(&format!("{report}\n{word} the bell rang."), &cast, None);
+    }
+    assert_recipient_dialogue_checks(
+        &format!("{report}.\nIF the bell rang, the others would leave."),
+        &cast,
+        Some(quote),
+    );
+}
+
+#[test]
+fn dialogue_with_named_recipient_preserves_a_capitalized_wrapped_hedge() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn,";
+    let report = format!("Inés Vidal checked the hinges. “{quote}” she told Celia");
+    for word in ["apparently", "Apparently"] {
+        assert_recipient_dialogue_checks(
+            &format!("{report}\n{word}, which nobody believed."),
+            &cast,
+            None,
+        );
+    }
+    assert_recipient_dialogue_checks(
+        &format!("{report}.\nApparently the others had already left."),
+        &cast,
+        Some(quote),
+    );
+}
+
+#[test]
+fn dialogue_attribution_named_colon_introduces_a_displayed_quote() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for separator in [
+        " ",
+        "\n",
+        "\n\n",
+        "\r\n\r\n",
+        "\u{2029}",
+        "\u{2028}\u{2028}",
+        "\u{85}\u{85}",
+    ] {
+        for tag in ["Inés Vidal said", "Inés Vidal told Celia Barr"] {
+            assert_recipient_dialogue_checks(
+                &format!("{tag}:{separator}“{quote}”"),
+                &cast,
+                Some(quote),
+            );
+        }
+    }
+    for prose in [
+        format!("Inés Vidal said the quay was closed.\n\n“{quote}”"),
+        format!("Inés Vidal said\n\n: “{quote}”"),
+        format!("Inés Vidal checked the hinges.\n\n“{quote}” she told Celia."),
+        "Inés Vidal said: “Is the signal silver acorn?”".to_owned(),
+    ] {
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_preserves_the_introducing_claim_across_wraps() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for separator in [
+        " ",
+        "\n",
+        "\r\n",
+        "\n\n",
+        "\r\n \r\n",
+        "\r\r",
+        "\u{2029}",
+        "\u{2028}\u{2028}",
+        "\u{85}\u{85}",
+    ] {
+        for tag in ["Inés Vidal said", "Inés Vidal told Celia Barr"] {
+            let report = format!("{tag}:{separator}“{quote}”");
+            for (frame, expected) in [
+                ("Perhaps ", None),
+                ("Celia wondered whether ", None),
+                ("If ", None),
+                ("In a flashback, ", None),
+                ("Perhaps the tide would rise. ", Some(quote)),
+                ("", Some(quote)),
+            ] {
+                assert_recipient_dialogue_checks(&format!("{frame}{report}"), &cast, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_keeps_the_reporting_frame_local_to_its_quote() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for (prose, expected) in [
+        (
+            format!("Celia said, \"Perhaps we should wait.\" Inés Vidal told Celia:\n\n“{quote}”"),
+            Some(quote),
+        ),
+        (
+            format!("Celia said, \"Wait here.\" Maybe Inés Vidal told Celia:\r\n“{quote}”"),
+            None,
+        ),
+        (
+            format!("Inés Vidal told Celia:\n\n“{quote}”\n\nWas it a ruse?"),
+            Some(quote),
+        ),
+        (
+            format!("Perhaps the tide would rise\n\nInés Vidal told Celia:\n\n“{quote}”"),
+            Some(quote),
+        ),
+        (
+            format!("Inés Vidal tightened the rope.\n\n“{quote}” she told Celia."),
+            None,
+        ),
+    ] {
+        assert_recipient_dialogue_checks(&prose, &cast, expected);
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_carries_qualification_across_embedded_quotes() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for (opening, closing) in [("\"", "\""), ("“", "”")] {
+        let frames = [
+            format!("If Nora whispered {opening}Come in!{closing}, "),
+            format!("Perhaps, after reading the sign {opening}East gate{closing}, "),
+            format!("Nora wondered whether, after hearing {opening}Ready?{closing} twice, "),
+            format!("In a dream, after Celia asked {opening}Ready?{closing} and waved, "),
+            format!("If Nora read {opening}Come in\n\nBefore noon.{closing} twice, "),
+        ];
+        for frame in frames {
+            for tag in ["Inés Vidal said", "Inés Vidal told Celia Barr"] {
+                for separator in [" ", "\n\n"] {
+                    let prose = format!("{frame}{tag}:{separator}{opening}{quote}{closing}");
+                    assert_recipient_dialogue_checks(&prose, &cast, None);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_respects_narrator_boundaries_around_earlier_quotes() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for frame in [
+        "After Nora whispered “Come in!”, ",
+        "Nora said “Perhaps later” and ",
+        "Perhaps Nora whispered \"Come in\". ",
+        "Perhaps Nora said: “Come in!” ",
+        "Perhaps Nora whispered “Come in”\u{2029}",
+    ] {
+        let prose = format!("{frame}Inés Vidal told Celia:\r\n\r\n\"{quote}\"");
+        assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_resets_after_a_finished_or_interrupted_earlier_quote() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for ending in ["...", "…", "—"] {
+        for (open, close) in [("\"", "\""), ("“", "”")] {
+            for separator in [" ", "\n\n"] {
+                let report = format!("Inés Vidal told Celia:{separator}“{quote}”");
+                let independent =
+                    format!("Perhaps Nora said: {open}I heard{ending}{close} {report}");
+                assert_recipient_dialogue_checks(&independent, &cast, Some(quote));
+                let embedded = format!("If Nora whispered {open}I heard{ending}{close}, {report}");
+                assert_recipient_dialogue_checks(&embedded, &cast, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_keeps_a_quoted_fragment_in_its_relative_clause() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia: “{quote}”");
+    for (open, close) in [("\"", "\""), ("“", "”")] {
+        for ending in ["…", "—", "...", "?", "!"] {
+            let fragment = format!("{open}I heard{ending}{close}");
+            for relative in ["Nora Pike remembered", "that Nora Pike remembered"] {
+                let condition =
+                    format!("If the fragment {fragment} {relative} was genuine, {report}");
+                assert_recipient_dialogue_checks(&condition, &cast, None);
+            }
+            let affirmative = format!(
+                "After the fragment {fragment} Nora Pike remembered proved genuine, {report}"
+            );
+            assert_recipient_dialogue_checks(&affirmative, &cast, Some(quote));
+            for prior in [
+                "Perhaps Nora said:",
+                "Perhaps Nora said softly,",
+                "Perhaps Nora told Celia",
+            ] {
+                let independent = format!("{prior} {fragment} {report}");
+                assert_recipient_dialogue_checks(&independent, &cast, Some(quote));
+            }
+        }
+    }
+    let multiple_fragments = format!(
+        "If the fragments \"Listen, please.\" and “I heard…” Nora Pike remembered were genuine, {report}"
+    );
+    assert_recipient_dialogue_checks(&multiple_fragments, &cast, None);
+}
+
+#[test]
+fn dialogue_attribution_colon_starts_a_new_report_after_a_completed_frame() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for prior in [
+        "Perhaps the sign read “Keep out!” ",
+        "Perhaps Nora hesitated. “Keep out!” ",
+        "If Nora reached the door, she said “Keep out!” ",
+        "If the fragment “Keep out!” Nora remembered was genuine\u{2029}",
+    ] {
+        let prose = format!("{prior}Inés Vidal told Celia: “{quote}”");
+        assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_restarts_after_a_complete_wish_or_condition() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for prior in [
+        "If only the sign had read “Private property.” ",
+        "If only Nora had shouted \"Wait!\" ",
+        "If only Nora had said: “Wait…”\n",
+        "If only Nora had said: \"You could just—\" ",
+        "If anyone asks—say “No!” ",
+        "If they ask say \"No!\" ",
+        "If Nora saw her she always shouted “Wait!” ",
+        "Celia said \"I saw a guard.\" If only Nora had shouted “Wait!” ",
+        "If only the sign had read “Private property.” Celia said: \"Head back.\" ",
+    ] {
+        for tag in ["Inés Vidal told Celia", "Scout said"] {
+            let prose = format!("{prior}{tag}: “{quote}”");
+            assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
+        }
+    }
+    for prior in [
+        "If the sign “Private property.” Nora painted belonged here, ",
+        "If only the sign had read \"Private property.\", ",
+        "If the signs “Private property.” and \"Go away…\" Nora painted belonged here, ",
+    ] {
+        let prose = format!("{prior}Inés Vidal told Celia: “{quote}”");
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_keeps_the_speaker_in_a_temporal_condition() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn,";
+    for ending in ["!", "?", ".", "…", "—", ""] {
+        for (prefix, report) in [
+            (
+                format!("on hearing “The gate is open{ending}” "),
+                format!("Inés Vidal told Celia: “{quote}”"),
+            ),
+            (
+                format!("after reading the sign \"Keep out{ending}\"\r\n"),
+                format!("Scout said:\n\n“{quote}”"),
+            ),
+        ] {
+            let conditional = format!("If {prefix}{report} we will need a new signal.");
+            assert_recipient_dialogue_checks(&conditional, &cast, None);
+            let affirmative = format!("{prefix}{report} Celia wrote it down.");
+            assert_recipient_dialogue_checks(&affirmative, &cast, Some(quote));
+        }
+    }
+    let report = format!("Inés Vidal said: “{quote}”");
+    let coordinated = format!(
+        "If after hearing “Wait!” and reading \"Keep out!\" {report} we will need a new signal."
+    );
+    assert_recipient_dialogue_checks(&coordinated, &cast, None);
+    for completed in [
+        "If only Celia had heard “Wait!” ",
+        "If after hearing “Wait!” Celia saw the signal, Nora shouted \"Keep out!\" ",
+        "If after hearing “Wait!” Celia saw the signal, she stayed here. ",
+        "If after hearing “Wait!”\u{2029}",
+    ] {
+        assert_recipient_dialogue_checks(&format!("{completed}{report}"), &cast, Some(quote));
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_keeps_coordinated_speech_in_the_temporal_condition() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn";
+    let report = format!("Inés Vidal told Celia: “{quote}”");
+    for consequence in [
+        " and then left, we will need a new signal.",
+        ", then we will need a new signal.",
+    ] {
+        let prose = format!("If on hearing “Wait!” {report}{consequence}");
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+    for prefix in ["On hearing “Wait!” ", "If only Celia had shouted “Wait!” "] {
+        let prose = format!("{prefix}{report} and then left.");
+        assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_keeps_modified_temporal_introductions_open() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn,";
+    let report = format!("Inés Vidal said: “{quote}”");
+    for prior in [
+        "immediately after hearing “Wait!” ",
+        "on unexpectedly hearing “Wait!” ",
+        "after hearing “Wait!” and after reading \"Keep out!\" ",
+        "after hearing from Celia that you had just said “Wait!” ",
+    ] {
+        let hypothetical = format!("If {prior}{report} we will need a new signal.");
+        assert_recipient_dialogue_checks(&hypothetical, &cast, None);
+        let actual = format!("{prior}{report} and Celia wrote it down.");
+        assert_recipient_dialogue_checks(&actual, &cast, Some(quote));
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_restarts_after_a_completed_temporal_condition() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia: “{quote}”");
+    for prior in [
+        "If after hearing the alarm you spot the guard just yell “Halt!” ",
+        "If after seeing the beacon Celia spots the boat then shout \"Ready?\" ",
+    ] {
+        assert_recipient_dialogue_checks(&format!("{prior}{report}"), &cast, Some(quote));
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_restarts_after_a_temporal_condition_with_an_imperative() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for prior in [
+        "If after hearing the alarm you spot the guard—yell “Halt!” ",
+        "If after spotting the patrol you get separated: call \"Over here!\"\n",
+        "If after hearing the alarm you spot the guard yell “Halt!” ",
+    ] {
+        for report in [
+            format!("Inés Vidal told Celia: “{quote}”"),
+            format!("Scout said:\n\n\"{quote}\""),
+        ] {
+            assert_recipient_dialogue_checks(&format!("{prior}{report}"), &cast, Some(quote));
+        }
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_restarts_after_a_temporal_condition_with_a_finite_consequence() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia: “{quote}”");
+    for separator in ["—", " then "] {
+        let prose = format!(
+            "If after seeing the guard you hear the whistle{separator}Nora will shout “Come over!” {report}"
+        );
+        assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_restarts_after_a_marked_consequence_without_a_determined_object() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia: “{quote}”");
+    for prior in [
+        "If after checking the shutters you smell smoke—shout “Fire!” ",
+        "If after reading the watch’s notes you hesitate—call “Help!” ",
+    ] {
+        assert_recipient_dialogue_checks(&format!("{prior}{report}"), &cast, Some(quote));
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_keeps_a_quoted_complement_in_a_temporal_adjunct() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn";
+    let report = format!("Inés Vidal told Celia: “{quote}”");
+    for adjunct in [
+        "on hearing the alarm—\"Halt!\"",
+        "after reading the notice: \"Stop!\"",
+        "after seeing the guard yell “Halt!”",
+        "after hearing that you had just said “Wait!”",
+        "after hearing from Nora you had just said “Wait!”",
+        "after hearing from Nora you shouted then whispered “Wait!”",
+    ] {
+        let prose = format!("If {adjunct} {report} and then left, we will need a new signal.");
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_keeps_a_restrictive_relative_inside_a_temporal_adjunct() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn";
+    let report = format!("Inés Vidal told Celia: “{quote}”");
+    for degree in ["most", "least"] {
+        let prose = format!(
+            "If after seeing the guard you trust the {degree} yell “Stop!” {report} and withdrew, we will need a new signal."
+        );
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+}
+
+#[test]
+fn dialogue_attribution_colon_does_not_lend_the_next_tag_to_a_complete_quote() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for prose in [
+        format!(
+            "Maybe Inés Vidal told Celia:\n\n“{quote}” Inés Vidal said:\r\n\"Close the gate.\""
+        ),
+        format!("Celia Barr said:\n\n\"{quote}\" Inés Vidal told Celia:\r\n“Close the gate.”"),
+    ] {
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+    assert_recipient_dialogue_checks(
+        &format!(
+            "“{quote}” Inés Vidal said:\n\nThe other guards exchanged looks. \"Close the gate.\""
+        ),
+        &cast,
+        Some(quote),
+    );
+    let quoted_clause = "The signal is silver acorn,";
+    assert_recipient_dialogue_checks(
+        &format!("“{quoted_clause}” Inés Vidal said: \"Close the gate.\""),
+        &cast,
+        Some(quoted_clause),
+    );
+}
+
+#[test]
+fn dialogue_attribution_colon_reads_the_whole_introducing_claim() {
+    let cast = recipient_dialogue_cast();
+    let frame = concat!(
+        "Perhaps, after the collectors and their assistants finished marking the tally ",
+        "for every crate the old company stored in the warehouse beside the wharf that evening, "
+    );
+    for separator in [" ", "\r\n", "\n\n"] {
+        let prose =
+            format!("{frame}Inés Vidal told Celia:{separator}“The signal is silver acorn.”");
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+}
+
+#[test]
+fn dialogue_attribution_folded_antecedent_licenses_only_its_quote() {
+    use crate::character_mentions::CharacterMentionRecord;
+
+    let cast = CharacterMentionResolver::new(&[
+        CharacterMentionRecord {
+            id: "character:ines".into(),
+            name: "Inés Vidal".into(),
+            aliases: vec!["The Lookout".into()],
+        },
+        CharacterMentionRecord {
+            id: "character:nora".into(),
+            name: "Nora Vidal".into(),
+            aliases: vec![],
+        },
+        CharacterMentionRecord {
+            id: "character:meris".into(),
+            name: "Meris Wynn".into(),
+            aliases: vec!["Inés".into()],
+        },
+    ]);
+    let mut fact = knowledge_fact("silver acorn", &["Inés Vidal"], 15);
+    fact.character_id = "character:ines".into();
+    fact.character_aliases = cast.aliases_for(&fact.character_id).to_vec();
+    let quote = "The signal is silver acorn,";
+    for (prose, expected) in [
+        (
+            format!(
+                "Inés\nVidal checked the hinges. “I am tired,” she told Celia. Nora, the lookout, raised a hand. “{quote}” the lookout said."
+            ),
+            None,
+        ),
+        (
+            format!(
+                "Inés\nVidal checked the hinges. “Low tide.” Nora, the lookout, raised a hand. “{quote}” the lookout said."
+            ),
+            None,
+        ),
+        (
+            format!(
+                "“{quote}” the lookout said. Inés\nVidal checked the hinges. “{quote}” she told Celia."
+            ),
+            Some(1),
+        ),
+    ] {
+        let expected = expected.map(|index| {
+            let start = prose.match_indices(quote).nth(index).unwrap().0;
+            TextByteRange {
+                start,
+                end: start + quote.len(),
+            }
+        });
+        let actual =
+            detect_knowledge_dialogue_reference(&scene(&prose), &fact, "silver acorn", &cast)
+                .map(|finding| finding.byte_range.expect("anchored timing finding"));
+        assert_eq!(actual, expected, "{prose:?}");
+    }
+}

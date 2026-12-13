@@ -2215,7 +2215,7 @@ impl SqliteSpindleService {
 /// named subject followed by an action is evidence; mentions alone are not.
 /// Common base verbs used to recognize third-person finite forms (`counts`,
 /// `sees`, `meets`) without requiring every inflected form in the main list.
-const ACTION_STEMS: &[&str] = &[
+pub(super) const ACTION_STEMS: &[&str] = &[
     "count",
     "meet",
     "see",
@@ -2348,7 +2348,7 @@ const IRREGULAR_FINITE_VERBS: &[&str] = &[
     "wound",
 ];
 
-fn is_finite_action_verb(verb: &str) -> bool {
+pub(super) fn is_finite_action_verb(verb: &str) -> bool {
     if NARRATIVE_ACTIONS.contains(&verb)
         || looks_like_narrative_verb(verb)
         || IRREGULAR_FINITE_VERBS.contains(&verb)
