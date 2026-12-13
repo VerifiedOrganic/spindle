@@ -3447,7 +3447,9 @@ async fn build_scene_prompt(
             // plan placement. Its default false flag carries no classification.
             let chapter_placement = prepared.drafting_packet_v1.as_ref().and_then(|packet| {
                 let chapter = &packet.scene_card.chapter;
-                chapter.planned_scene_count.map(|count| (count, chapter.is_closer))
+                chapter
+                    .planned_scene_count
+                    .map(|count| (count, chapter.is_closer))
             });
             let unavailable_chapter_guidance = prepared
                 .coverage
@@ -4428,7 +4430,9 @@ fn assemble_host_scene_prompt(
     .map(|block| format!("{block}\n\n"))
     .unwrap_or_default();
     let prepared_purpose = planning.prepared_purpose;
-    let is_closer = planning.chapter_placement(chapter, scene.scene_order).is_closer;
+    let is_closer = planning
+        .chapter_placement(chapter, scene.scene_order)
+        .is_closer;
     let closing_direction = chapter_closing_guidance(is_closer);
     let chapter_guidance = planning.render_chapter_guidance();
     let mut manifest = serde_json::json!({

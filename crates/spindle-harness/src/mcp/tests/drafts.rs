@@ -312,13 +312,15 @@ impl ServerHandler for DraftFixture {
                 let (output, truncated) = match args["prompt_template_id"].as_str().unwrap() {
                     PROSE => ("He folded the apron ", true),
                     EXTRACT => (r#"{"summary":"He closed up."}"#, false),
-                    _ if self.guard_refuses(prompt) => {
-                        (r#"{"error":"approved scene context is unavailable"}"#, false)
-                    }
+                    _ if self.guard_refuses(prompt) => (
+                        r#"{"error":"approved scene context is unavailable"}"#,
+                        false,
+                    ),
                     _ if self.routed_reply.is_some() => (self.routed_reply.unwrap(), false),
-                    _ if self.current_guard_token.is_some() => {
-                        (r#"{"full_text":"The new plan was carried through.","summary":"She stayed."}"#, false)
-                    }
+                    _ if self.current_guard_token.is_some() => (
+                        r#"{"full_text":"The new plan was carried through.","summary":"She stayed."}"#,
+                        false,
+                    ),
                     _ => (r#"{"full_text":"He folded the apron "#, true),
                 };
                 json!({"agent_id":"fixture","route_name":"draft",

@@ -1789,23 +1789,31 @@ async fn scene_handoff_guarded_pull_refuses_pre_upgrade_continuation() {
     assert!(resumed.calls("save_scene_draft").is_empty());
 }
 
-
 #[tokio::test]
 async fn guarded_writer_refusal_reprepares_on_next_execution() {
     let run = Run::new(false, false);
     let mut outdated = scene_handoff_fixture(true, 1);
     outdated.current_guard_token = Some("revision:2");
-    let error = run.execute(false, &outdated.connect().await).await.unwrap_err();
+    let error = run
+        .execute(false, &outdated.connect().await)
+        .await
+        .unwrap_err();
     assert_eq!(outdated.calls("prepare_scene").len(), 1);
     assert_eq!(outdated.calls("test_agent").len(), 1);
     assert!(outdated.calls("continue_generation").is_empty());
     assert!(outdated.calls("save_scene_draft").is_empty());
     let refused = run.artifact();
-    assert_eq!(refused.generation_id.as_deref(), Some("model_generation:guard-test"));
+    assert_eq!(
+        refused.generation_id.as_deref(),
+        Some("model_generation:guard-test")
+    );
     assert!(refused.package.is_none());
     assert_eq!(run.state().chapters[0].scenes[0].phase, ScenePhase::Pending);
     let refused_prompt = scene_handoff_prompt(&outdated);
-    assert_eq!(scene_handoff_manifest(&refused_prompt)["context_revision_token"], "revision:1");
+    assert_eq!(
+        scene_handoff_manifest(&refused_prompt)["context_revision_token"],
+        "revision:1"
+    );
 
     let unavailable = DraftFixture::new(true, serde_json::Value::Null);
     let result = run.execute(false, &unavailable.connect().await).await;
@@ -1822,15 +1830,24 @@ async fn guarded_writer_refusal_reprepares_on_next_execution() {
     prepared["dependency_tokens"]["plan_revision_hash"] = serde_json::json!("plan:2");
     current.current_guard_token = Some("revision:2");
     let retry = run.execute(false, &current.connect().await).await;
-    assert!(retry.is_ok(), "retry did not obtain a fresh approval: {retry:#?}");
+    assert!(
+        retry.is_ok(),
+        "retry did not obtain a fresh approval: {retry:#?}"
+    );
     assert_eq!(current.calls("prepare_scene").len(), 1);
     assert_eq!(current.calls("test_agent").len(), 1);
     assert!(current.calls("continue_generation").is_empty());
     assert_eq!(current.calls("save_scene_draft").len(), 1);
     let refreshed_prompt = scene_handoff_prompt(&current);
-    assert_eq!(scene_handoff_manifest(&refreshed_prompt)["context_revision_token"], "revision:2");
+    assert_eq!(
+        scene_handoff_manifest(&refreshed_prompt)["context_revision_token"],
+        "revision:2"
+    );
     assert_ne!(refused_prompt, refreshed_prompt);
-    assert!(error.to_string().contains("retry for fresh context"), "{error:#}");
+    assert!(
+        error.to_string().contains("retry for fresh context"),
+        "{error:#}"
+    );
 }
 
 #[tokio::test]
@@ -1838,7 +1855,10 @@ async fn guarded_writer_revision_recovers_after_transient_refusal() {
     let run = Run::new(true, false);
     let mut refused = fixture(true);
     refused.current_guard_token = Some("revision:2");
-    let error = run.execute(true, &refused.connect().await).await.unwrap_err();
+    let error = run
+        .execute(true, &refused.connect().await)
+        .await
+        .unwrap_err();
     assert!(refused.calls("save_scene_draft").is_empty());
 
     let current = fixture(true);
@@ -1846,16 +1866,26 @@ async fn guarded_writer_revision_recovers_after_transient_refusal() {
     assert_eq!(current.calls("prepare_scene").len(), 1);
     assert_eq!(current.calls("test_agent").len(), 1);
     assert_eq!(current.calls("save_scene_draft").len(), 1);
-    assert!(error.to_string().contains("retry for fresh context"), "{error:#}");
+    assert!(
+        error.to_string().contains("retry for fresh context"),
+        "{error:#}"
+    );
 }
 
 #[tokio::test]
 async fn guarded_writer_invalid_reply_preserves_approval_for_retry() {
     let run = Run::new(false, false);
     let mut initial = scene_handoff_fixture(true, 1);
-    initial.routed_reply = Some(r#"{"error":"approved scene context is unavailable","extra":true}"#);
-    let error = run.execute(false, &initial.connect().await).await.unwrap_err();
-    assert!(error.to_string().contains("not valid scene JSON"), "{error:#}");
+    initial.routed_reply =
+        Some(r#"{"error":"approved scene context is unavailable","extra":true}"#);
+    let error = run
+        .execute(false, &initial.connect().await)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("not valid scene JSON"),
+        "{error:#}"
+    );
     let prompt = scene_handoff_prompt(&initial);
     assert_eq!(run.artifact().prompt, prompt);
     assert!(run.artifact().completion_fragments.is_empty());
@@ -1873,7 +1903,10 @@ async fn guarded_writer_interrupted_reply_continues_with_exact_approval() {
     let run = Run::new(false, false);
     let mut initial = scene_handoff_fixture(true, 1);
     initial.interrupt = true;
-    let error = run.execute(false, &initial.connect().await).await.unwrap_err();
+    let error = run
+        .execute(false, &initial.connect().await)
+        .await
+        .unwrap_err();
     assert!(format!("{error:#}").contains("fixture continuation interrupted"));
     let prompt = run.artifact().prompt;
 
@@ -1881,7 +1914,10 @@ async fn guarded_writer_interrupted_reply_continues_with_exact_approval() {
     run.execute(false, &retry.connect().await).await.unwrap();
     assert!(retry.calls("prepare_scene").is_empty());
     assert!(retry.calls("test_agent").is_empty());
-    assert_eq!(retry.calls("continue_generation")[0]["original_prompt"], prompt);
+    assert_eq!(
+        retry.calls("continue_generation")[0]["original_prompt"],
+        prompt
+    );
     assert_eq!(retry.calls("save_scene_draft").len(), 1);
 }
 
@@ -1893,13 +1929,13 @@ async fn guarded_writer_instruction_supersedes_standalone_workflow() {
         .unwrap();
     let prompt = scene_handoff_prompt(&server);
     assert!(prompt.contains("bible://skills/scene-writer"));
-    assert!(prompt.contains("workflow steps are superseded by the guarded request"), "{prompt}");
+    assert!(
+        prompt.contains("workflow steps are superseded by the guarded request"),
+        "{prompt}"
+    );
 }
 
-
-fn handoff_native_packet(
-    placement: Option<(u32, bool)>,
-) -> serde_json::Value {
+fn handoff_native_packet(placement: Option<(u32, bool)>) -> serde_json::Value {
     use serde_json::json;
     let source =
         json!({"branch_id":"branch:main","source_id":"plan:1:1:8","revision_hash":"plan:2"});
@@ -1991,7 +2027,10 @@ async fn prepared_closing_placement_keeps_legacy_fallback_when_unavailable() {
             let prompt = scene_handoff_prompt(&server);
             assert!(prompt.contains("At the chapter close, follow ending directions"));
             if pull {
-                assert_eq!(scene_handoff_manifest(&prompt)["chapter_scene_orders"], serde_json::json!([2, 8]));
+                assert_eq!(
+                    scene_handoff_manifest(&prompt)["chapter_scene_orders"],
+                    serde_json::json!([2, 8])
+                );
             }
         }
     }
