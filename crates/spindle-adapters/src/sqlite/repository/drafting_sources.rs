@@ -181,6 +181,7 @@ impl ObservedStateField {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct StateObservation {
+    written_at: i64,
     rowid: i64,
     scene_id: String,
     authored_scene_id: String,
@@ -189,11 +190,17 @@ struct StateObservation {
     rating: Option<String>,
 }
 
+impl StateObservation {
+    fn order(&self) -> (i64, i64) {
+        (self.written_at, self.rowid)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StateReplayHistory {
     observations: Vec<StateObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    truncated_at: Option<i64>,
+    truncated_at: Option<(i64, i64)>,
 }
 
 impl StateReplayHistory {
@@ -208,13 +215,14 @@ impl StateReplayHistory {
                 && existing.field == observation.field
                 && existing.fingerprint == observation.fingerprint
         }) {
-            if observation.rowid < existing.rowid {
+            if observation.order() < existing.order() {
                 *existing = observation;
             }
         } else if self.observations.len() == MAX_STATE_OBSERVATIONS {
+            let order = observation.order();
             self.truncated_at = Some(
                 self.truncated_at
-                    .map_or(observation.rowid, |rowid| rowid.min(observation.rowid)),
+                    .map_or(order, |previous| previous.min(order)),
             );
         } else {
             self.observations.push(observation);
@@ -238,8 +246,11 @@ impl StateReplayHistory {
         field: ObservedStateField,
         fingerprint: &str,
         clears: impl Fn(&str) -> bool,
-    ) -> Option<(i64, bool)> {
+    ) -> Option<((i64, i64), bool)> {
         let scene_id = state.scene_id.as_deref()?;
+        // Save points restore the persisted time, but reinserted rows can
+        // acquire new SQLite rowids. Use rowids only to break time ties.
+        let state_order = (state.created_at.timestamp_micros(), state.rowid);
         let authored_scene_id = state
             .drafting_source
             .as_ref()
@@ -247,7 +258,7 @@ impl StateReplayHistory {
         self.observations
             .iter()
             .filter(|observation| {
-                observation.rowid <= state.rowid
+                observation.order() <= state_order
                     && observation.scene_id == scene_id
                     && authored_scene_id.is_none_or(|id| observation.authored_scene_id == id)
                     && observation.field == field
@@ -255,14 +266,14 @@ impl StateReplayHistory {
             })
             .map(|observation| {
                 (
-                    observation.rowid,
+                    observation.order(),
                     observation.rating.as_deref().is_some_and(&clears),
                 )
             })
             .chain(
                 self.truncated_at
-                    .filter(|rowid| *rowid <= state.rowid)
-                    .map(|rowid| (rowid, false)),
+                    .filter(|order| *order <= state_order)
+                    .map(|order| (order, false)),
             )
             .min()
     }
@@ -296,8 +307,8 @@ pub(crate) struct DraftingCueSource {
     // remains independent of observations native to that target identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) authored_state_scene_id: Option<String>,
-    #[serde(default, skip_serializing_if = "StateReplayHistory::is_empty")]
-    pub(crate) state_replay_history: StateReplayHistory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) state_replay_history: Option<Box<StateReplayHistory>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,7 +327,7 @@ impl DraftingCueSource {
             unresolved: false,
             merged_state_rating: None,
             authored_state_scene_id: None,
-            state_replay_history: StateReplayHistory::default(),
+            state_replay_history: None,
         }
     }
 
@@ -330,8 +341,10 @@ impl DraftingCueSource {
         }
         let mut source =
             source.unwrap_or_else(|| Self::new(scene_id.unwrap_or_default().into(), None));
-        history.extend(&source.state_replay_history);
-        source.state_replay_history = history;
+        if let Some(source_history) = source.state_replay_history.as_deref() {
+            history.extend(source_history);
+        }
+        source.state_replay_history = Some(Box::new(history));
         Some(source)
     }
 
@@ -520,9 +533,10 @@ pub(super) fn rehome_character_state_source_in_conn(
                     .and_then(|prior| prior.authored_state_scene_id.clone())
                     .unwrap_or_else(|| source_id.to_owned()),
             );
-            if let Some(prior) = prior {
-                source.state_replay_history = prior.state_replay_history.clone();
-                source.state_replay_history.rehome(source_id, target_id);
+            source.state_replay_history =
+                prior.and_then(|prior| prior.state_replay_history.clone());
+            if let Some(history) = source.state_replay_history.as_deref_mut() {
+                history.rehome(source_id, target_id);
             }
             source
         }))
@@ -539,8 +553,10 @@ pub(super) fn collect_replaced_state_history(
     for state in states {
         let state = state?;
         let source = state.drafting_source.as_ref();
-        if let Some(source) = source {
-            history.extend(&source.state_replay_history);
+        if let Some(source_history) =
+            source.and_then(|source| source.state_replay_history.as_deref())
+        {
+            history.extend(source_history);
         }
         let Some(scene_id) = state.scene_id.as_deref() else {
             continue;
@@ -556,6 +572,7 @@ pub(super) fn collect_replaced_state_history(
                 .is_none_or(|fields| field.authored(fields))
             {
                 history.push(StateObservation {
+                    written_at: state.created_at.timestamp_micros(),
                     rowid: state.rowid,
                     scene_id: scene_id.to_owned(),
                     authored_scene_id: authored_scene_id.to_owned(),

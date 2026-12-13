@@ -358,8 +358,8 @@ impl StateHistory<'_, '_> {
             .as_ref()
             .and_then(|source| source.authored_state_scene_id.as_deref());
         let fingerprint = std::cell::OnceCell::new();
-        // The metadata can be carried by a newer ancestor snapshot. Order it
-        // by when the observation was written, rather than its carrier's row.
+        // A newer ancestor can carry earlier observations. Use their write
+        // order even when the snapshots have been moved or restored.
         self.revisions[&key]
             .iter()
             .copied()
@@ -368,8 +368,7 @@ impl StateHistory<'_, '_> {
                 let archived = prior
                     .drafting_source
                     .as_ref()
-                    .map(|source| &source.state_replay_history)
-                    .filter(|history| !history.is_empty())
+                    .and_then(|source| source.state_replay_history.as_deref())
                     .and_then(|history| {
                         let fingerprint = fingerprint
                             .get_or_init(|| ObservedStateField::fingerprint(value(state)));
@@ -380,7 +379,9 @@ impl StateHistory<'_, '_> {
                                         .is_some_and(|rating| rating_clears(&rating, self.rating))
                                 })
                             }
-                            Err(_) => Some((state.rowid, false)),
+                            Err(_) => {
+                                Some(((state.created_at.timestamp_micros(), state.rowid), false))
+                            }
                         }
                     });
                 let live = (include_live
@@ -398,7 +399,12 @@ impl StateHistory<'_, '_> {
                         .authored_fields
                         .is_none_or(|fields| field.authored(fields))
                     && value(prior) == value(state))
-                .then(|| (prior.rowid, self.eligible.contains(prior.id.as_str())));
+                .then(|| {
+                    (
+                        (prior.created_at.timestamp_micros(), prior.rowid),
+                        self.eligible.contains(prior.id.as_str()),
+                    )
+                });
                 archived.into_iter().chain(live)
             })
             .min()

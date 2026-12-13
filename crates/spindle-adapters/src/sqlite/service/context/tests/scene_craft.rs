@@ -4712,7 +4712,7 @@ async fn t54_merge_branch(f: &CraftFixture, branch: String, applied_scenes: usiz
 }
 
 async fn t54_merge_state(f: &CraftFixture, marker: &str, rating: ContentRating) {
-    let child = t54_child_branch(f, "Independent public continuity").await;
+    let child = t54_child_branch(f, &format!("Continuity for {marker}")).await;
     t54_switch_branch(f, &child).await;
     let source = f.save_scene(2, rating).await;
     let scenes = f
@@ -4828,6 +4828,84 @@ async fn t54_clean_merge_keeps_observations_newer_than_the_incoming_state() {
     let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
     let state = serde_json::to_string(&general.scene.characters).unwrap();
     assert!(state.contains(public) && !state.contains(restricted));
+}
+
+#[tokio::test]
+async fn t54_clean_merge_keeps_target_replay_history_through_two_replacements() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::Explicit).await;
+    let restricted = "Inez owes the captain a hidden favor.";
+    review_commit_marker(&f, target.clone(), restricted).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+
+    t54_merge_state(&f, "Inez folds the first receipt.", ContentRating::General).await;
+    let accepted = "Inez folds the second receipt.";
+    t54_merge_state(&f, accepted, ContentRating::General).await;
+
+    review_commit_marker(&f, target, restricted).await;
+    let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let state = serde_json::to_string(&general.scene.characters).unwrap();
+    assert!(state.contains(accepted) && !state.contains(restricted));
+}
+
+#[tokio::test]
+async fn t54_clean_merge_replay_history_survives_restoring_a_saved_state() {
+    use spindle_core::models::{CreateSavePointInput, RestoreSavePointInput};
+
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::General).await;
+    let checkpoint = |name: &str| CreateSavePointInput {
+        project_id: f.project.project_id.clone(),
+        name: name.into(),
+        description: None,
+    };
+    let initial = f
+        .svc
+        .create_save_point(checkpoint("Before the state merge"))
+        .await
+        .unwrap();
+
+    let child = t54_child_branch(&f, "Public state to accept").await;
+    t54_switch_branch(&f, &child).await;
+    let source = f.save_scene(2, ContentRating::General).await;
+    let public = "Inez folds the pier receipt.";
+    review_commit_marker(&f, source, public).await;
+
+    t54_switch_branch(&f, &f.project.branch_id).await;
+    assert_eq!(f.save_scene(2, ContentRating::Explicit).await, target);
+    for marker in ["Hidden motive.", "Hidden instruction.", "Hidden location."] {
+        review_commit_marker(&f, target.clone(), marker).await;
+    }
+    let restricted = "Inez owes the captain a hidden favor.";
+    review_commit_marker(&f, target.clone(), restricted).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+    t54_merge_branch(&f, child, 1).await;
+    let merged = f
+        .svc
+        .create_save_point(checkpoint("Accepted state"))
+        .await
+        .unwrap();
+
+    for save_point_id in [initial.save_point_id, merged.save_point_id] {
+        f.svc
+            .restore_save_point(RestoreSavePointInput {
+                project_id: f.project.project_id.clone(),
+                save_point_id,
+            })
+            .await
+            .unwrap();
+    }
+    let restored = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let state = serde_json::to_string(&restored.scene.characters).unwrap();
+    assert!(state.contains(public) && !state.contains(restricted));
+
+    review_commit_marker(&f, target, restricted).await;
+    let replay = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let state = serde_json::to_string(&replay.scene.characters).unwrap();
+    assert_eq!(
+        (state.contains(restricted), state.contains(public)),
+        (false, true)
+    );
 }
 
 #[tokio::test]
