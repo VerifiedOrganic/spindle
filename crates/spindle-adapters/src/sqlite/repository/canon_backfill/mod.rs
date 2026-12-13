@@ -373,6 +373,22 @@ fn load_promise_journals(
             if promise.archived_at.is_some() {
                 continue;
             }
+            let prefix = promise_journal_event_key(&promise.id, "");
+            let live_ids: BTreeSet<&str> = promise
+                .status_history
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect();
+            let absent_orders: Vec<_> = source_maps
+                .range(prefix.clone()..)
+                .map_while(|(key, (_, raw))| key.strip_prefix(&prefix).map(|id| (id, raw)))
+                .filter(|(id, _)| !live_ids.contains(id))
+                .filter_map(|(id, raw)| {
+                    let (order, event) =
+                        serde_json::from_str::<(u32, PromiseStatusEvent)>(raw).ok()?;
+                    (event.id == id).then_some((event.recorded_at, order))
+                })
+                .collect();
             let mut grouped: BTreeMap<String, Vec<PromiseJournalEntry>> = BTreeMap::new();
             let mut last_order = 0u32;
             for (index, event) in promise.status_history.iter().enumerate() {
@@ -394,10 +410,17 @@ fn load_promise_journals(
                     {
                         (order, raw.clone())
                     } else {
-                        // Gaps left by a rewind cannot move a fresh decision
-                        // ahead of its surviving predecessors at the same placement.
+                        // A later restore can bring back earlier decisions.
+                        // Leave their slots, as well as live predecessors', ahead of this one.
+                        let prior_absent_order = absent_orders
+                            .iter()
+                            .filter(|(recorded_at, _)| recorded_at <= &event.recorded_at)
+                            .map(|(_, order)| *order)
+                            .max()
+                            .unwrap_or_default();
                         let order = u32::try_from(index + 1)?.max(
                             last_order
+                                .max(prior_absent_order)
                                 .checked_add(1)
                                 .context("promise journal order overflow")?,
                         );

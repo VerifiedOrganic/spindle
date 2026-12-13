@@ -345,3 +345,43 @@ async fn backfill_replaces_a_mapping_when_the_stored_legacy_decision_changes() {
     .await;
     assert_eq!(historical.open_threads[&promise], *old_thread);
 }
+
+#[tokio::test]
+async fn restored_parent_decisions_precede_a_child_decision_made_during_the_rewind() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) = legacy_promise(&svc, "Journal order across forward restore").await;
+    let earlier = rewind_promise_save_point(&svc, &project, "Before parent decisions").await;
+    let child = branch(&svc, &project, "Child").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 4, None).await;
+    record_rewind_promise_status(&svc, &promise, "abandoned", 4, None).await;
+    let later = rewind_promise_save_point(&svc, &project, "After parent decisions").await;
+    backfill(&svc, &project).await;
+    let before = ratified(&svc, &project, &child, None).await;
+    let prior = &before.open_threads[&promise].transitions;
+    assert_eq!(
+        before.open_threads[&promise].status,
+        PromiseThreadStatus::Abandoned
+    );
+
+    restore_promise_save_point(&svc, &project, &earlier).await;
+    switch(&svc, &project, &child).await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 4, None).await;
+    switch(&svc, &project, &project.branch_id).await;
+    backfill(&svc, &project).await;
+    let during = ratified(&svc, &project, &child, None).await;
+    let child_decision = during.open_threads[&promise].transitions.last().unwrap();
+    assert_eq!(child_decision.operation, PromiseOperation::Reinforce);
+
+    restore_promise_save_point(&svc, &project, &later).await;
+    backfill(&svc, &project).await;
+    let restored = ratified(&svc, &project, &child, None).await;
+    let thread = &restored.open_threads[&promise];
+    assert_eq!(thread.status, PromiseThreadStatus::Reinforced);
+    assert_eq!(&thread.transitions[..prior.len()], prior);
+    assert_eq!(thread.transitions.last(), Some(child_decision));
+    let historical = ratified(&svc, &project, &child, Some(during.decision_watermark)).await;
+    assert_eq!(
+        historical.open_threads[&promise],
+        during.open_threads[&promise]
+    );
+}
