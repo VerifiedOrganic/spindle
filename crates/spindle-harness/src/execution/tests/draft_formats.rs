@@ -1271,3 +1271,148 @@ async fn scene_handoff_pull_uses_prepared_reader_question_for_lower_rated_run() 
     assert!(prompt.contains("Who closed the north gate?"));
     assert!(server.calls("get_scene_context").is_empty());
 }
+
+#[tokio::test]
+async fn scene_handoff_quiet_close_overrides_generic_project_hook() {
+    for (pull, decoupled) in [(false, false), (false, true), (true, false)] {
+        let mut server = scene_handoff_fixture(pull, 8);
+        let prepared = server.prepared_context.as_mut().unwrap();
+        prepared["style_directive"]["style_notes"] = serde_json::json!([
+            "Always end chapters with a cliffhanger.",
+            "Favor concrete gestures."
+        ]);
+        scene_handoff_dispatch(&server, decoupled, 8, "character:dave")
+            .await
+            .unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        if !pull {
+            assert!(prompt.contains(OFFER_TO_HELP));
+            assert!(prompt.contains("Always end chapters with a cliffhanger."));
+            assert!(prompt.contains("Favor concrete gestures."));
+        }
+        assert!(prompt.contains("scene-specific closing direction takes precedence"));
+        assert!(!prompt.contains("Chapter closer hook:"));
+        assert!(
+            !prompt.contains("a quiet/reflective/grief beat instead of a hook, it has failed"),
+            "the writer's style block condemns its authored quiet closing beat"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scene_handoff_host_json_knows_sparse_chapter_closing_position() {
+    let opening = scene_handoff_fixture(false, 2);
+    let closing = scene_handoff_fixture(false, 8);
+    for (server, order) in [(&opening, 2), (&closing, 8)] {
+        scene_handoff_dispatch(server, false, order, "character:dave")
+            .await
+            .unwrap();
+    }
+    let opening = scene_handoff_prompt(&opening);
+    let closing = scene_handoff_prompt(&closing);
+    assert!(opening.contains("Read the disputed entry."));
+    assert!(closing.contains(OFFER_TO_HELP));
+    assert_eq!(scene_handoff_manifest(&opening)["is_chapter_closer"], false);
+    assert_eq!(scene_handoff_manifest(&closing)["is_chapter_closer"], true);
+
+    let mut legacy = fixture(false);
+    legacy.source_scene_order = 8;
+    scene_handoff_dispatch(&legacy, false, 8, "character:dave")
+        .await
+        .unwrap();
+    let legacy = scene_handoff_prompt(&legacy);
+    assert_eq!(scene_handoff_manifest(&legacy)["is_chapter_closer"], true);
+    assert!(scene_handoff_manifest(&legacy)["prepared_turn"].is_null());
+}
+
+fn scene_handoff_manifest(prompt: &str) -> serde_json::Value {
+    let (_, manifest) = prompt.split_once("Scene manifest:\n").unwrap();
+    serde_json::from_str(manifest.split_once("\n\n").unwrap().0).unwrap()
+}
+
+#[tokio::test]
+async fn scene_handoff_prose_only_outline_guides_writers_separately_from_turn() {
+    use serde_json::json;
+    const GUIDANCE: &str = "Let their shared work earn the reconciliation.";
+    for (pull, decoupled) in [(false, false), (false, true), (true, false)] {
+        let mut server = scene_handoff_fixture(pull, 8);
+        server.prepared_context.as_mut().unwrap()["scene_purpose"]["chapter_guidance"] = json!({
+            "chapter_id": "chapter:gate", "branch_id": "branch:ancestor",
+            "format": "markdown", "updated_at": "2026-12-13T00:00:00Z",
+            "content": format!("{GUIDANCE} {} SECRET PAST THE GUIDANCE LIMIT", "é".repeat(720))
+        });
+        scene_handoff_dispatch(&server, decoupled, 8, "character:dave")
+            .await
+            .unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        let (_, chapter) = prompt.split_once("## Chapter guidance\n").unwrap();
+        assert!(chapter.starts_with(GUIDANCE));
+        assert_eq!(prompt.matches(GUIDANCE).count(), 1);
+        assert!(!prompt.contains("SECRET PAST THE GUIDANCE LIMIT"));
+        if !pull && !decoupled {
+            let manifest = scene_handoff_manifest(&prompt);
+            assert_eq!(
+                manifest["prepared_turn"]["expected_beats"][0],
+                OFFER_TO_HELP
+            );
+        }
+        if decoupled {
+            assert!(prompt.contains(&format!("Planned closing turn: {OFFER_TO_HELP}")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn scene_handoff_reports_when_chapter_guidance_is_unavailable() {
+    for (pull, decoupled) in [(false, false), (false, true), (true, false)] {
+        let mut server = scene_handoff_fixture(pull, 2);
+        server.prepared_context.as_mut().unwrap()["coverage"]["unavailable_passes"] = serde_json::json!([{"pass": "chapter_guidance", "reason": "Not cleared for this rating."}]);
+        scene_handoff_dispatch(&server, decoupled, 2, "character:dave")
+            .await
+            .unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        let (_, chapter) = prompt.split_once("## Chapter guidance\n").unwrap();
+        assert!(chapter.starts_with("Not cleared for this rating."));
+    }
+}
+
+#[tokio::test]
+async fn scene_handoff_keeps_generic_closer_hook_without_a_prepared_turn() {
+    let mut server = scene_handoff_fixture(false, 8);
+    let prepared = server.prepared_context.as_mut().unwrap();
+    prepared["style_directive"]["style_notes"] =
+        serde_json::json!(["Always end chapters with a cliffhanger."]);
+    prepared["scene_purpose"]["expected_beats"] = serde_json::json!([]);
+    scene_handoff_dispatch(&server, true, 8, "character:dave")
+        .await
+        .unwrap();
+    let prompt = scene_handoff_prompt(&server);
+    assert!(prompt.contains("Chapter closer hook:"));
+    assert!(prompt.contains("a quiet/reflective/grief beat instead of a hook, it has failed"));
+}
+
+#[tokio::test]
+async fn scene_handoff_pull_fallback_skips_unscoped_linked_beats() {
+    let mut server = fixture(true);
+    server.source_scene_order = 2;
+    server.briefing_outline = Some(serde_json::json!({
+        "chapter_id": "chapter:gate", "branch_id": "branch:main", "format": "markdown",
+        "content": "", "updated_at": "2026-12-13T00:00:00Z",
+        "beats": [{
+            "order": 2, "scene_id": "scene:explicit",
+            "summary": "CLOSER WORDING ABOVE RUN RATING", "status": "planned"
+        }, {
+            "order": 2, "scene_id": "scene:future",
+            "summary": "CLOSER WORDING LINKED TO A FUTURE SCENE", "status": "planned"
+        }]
+    }));
+    scene_handoff_dispatch(&server, false, 2, "character:dave")
+        .await
+        .unwrap();
+    let prompt = scene_handoff_prompt(&server);
+    assert!(!prompt.contains("CLOSER WORDING"));
+    assert!(!prompt.contains("get_chapter_briefing"));
+    assert!(prompt.contains("No chapter guidance was supplied for this scene."));
+    assert!(prompt.contains("get_scene_context"));
+    assert_eq!(server.calls("get_scene_context").len(), 1);
+}

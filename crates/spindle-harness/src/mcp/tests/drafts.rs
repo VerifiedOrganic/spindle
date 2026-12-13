@@ -27,6 +27,7 @@ pub(crate) struct DraftFixture {
     pub source_scene_order: i32,
     pub writer_skill: &'static str,
     pub briefing_markdown: &'static str,
+    pub briefing_outline: Option<Value>,
     pub briefing_facts: Vec<Value>,
     pub prepared_context: Option<Value>,
     pub finding: &'static str,
@@ -55,6 +56,7 @@ impl DraftFixture {
             source_scene_order: 1,
             writer_skill: "Finish with a concrete action.",
             briefing_markdown: "Close the shop.",
+            briefing_outline: None,
             briefing_facts: Vec::new(),
             prepared_context: None,
             finding: "Use a concrete ending.",
@@ -222,6 +224,7 @@ impl ServerHandler for DraftFixture {
             "get_chapter_briefing" => {
                 json!({"hard_constraints":[],"canonical_facts":self.briefing_facts,"continuity_sheets":[],
                 "briefing_markdown":self.briefing_markdown,"recent_chapter_summaries":[],"active_threads":[],
+                "chapter_outline":self.briefing_outline,
                 "chapter_plan":self.persisted_plan.map(|synopsis| json!({"synopsis":synopsis,"scenes":[]})),
                 "scene_seed":{"character_ids":[],"missing_fields":[],"scene_context_available":false}})
             }

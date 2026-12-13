@@ -3165,6 +3165,61 @@ struct ScenePromptInput<'a> {
     intent: spindle_core::models::PrepareSceneIntent,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ScenePromptPlanning<'a> {
+    chapter_plan: Option<&'a spindle_core::models::ChapterPlanBriefing>,
+    prepared_purpose: Option<&'a spindle_core::models::PrepareScenePurpose>,
+    unavailable_chapter_guidance: Option<&'a str>,
+}
+
+impl ScenePromptPlanning<'_> {
+    fn scene_orders(&self, chapter: &ChapterState) -> Vec<i32> {
+        self.chapter_plan
+            .filter(|plan| !plan.scenes.is_empty())
+            .map_or_else(
+                || {
+                    chapter
+                        .scenes
+                        .iter()
+                        .map(|scene| scene.scene_order)
+                        .collect()
+                },
+                |plan| plan.scenes.iter().map(|scene| scene.scene_order).collect(),
+            )
+    }
+
+    fn closing_direction(&self, is_closer: bool) -> &'static str {
+        if is_closer
+            && self.prepared_purpose.is_some_and(|purpose| {
+                purpose
+                    .expected_beats
+                    .iter()
+                    .any(|beat| !beat.trim().is_empty())
+                    || purpose
+                        .chapter_guidance
+                        .as_ref()
+                        .is_some_and(|guidance| !guidance.content.trim().is_empty())
+            })
+        {
+            "For this chapter ending, the scene-specific closing direction takes precedence over general ending preferences. Apply the chapter guidance where it specifies the ending.\n\n"
+        } else {
+            ""
+        }
+    }
+
+    fn render_chapter_guidance(&self) -> String {
+        let content = self
+            .prepared_purpose
+            .and_then(|purpose| purpose.chapter_guidance.as_ref())
+            .map(|guidance| guidance.content.trim())
+            .filter(|content| !content.is_empty())
+            .or(self.unavailable_chapter_guidance)
+            .unwrap_or("No chapter guidance was supplied for this scene.");
+        let content = truncate_on_char_boundary(content, 640);
+        format!("## Chapter guidance\n{content}\n\n")
+    }
+}
+
 async fn build_scene_prompt(
     client: &McpHarnessClient,
     state: &HarnessState,
@@ -3197,7 +3252,7 @@ async fn build_scene_prompt(
             },
         )
         .await;
-    let (scene_context, prepared_purpose) = match prepared {
+    let (scene_context, prepared_purpose, unavailable_chapter_guidance) = match prepared {
         Ok(mut prepared) => {
             anyhow::ensure!(
                 prepared.project_id == state.project_id
@@ -3231,6 +3286,12 @@ async fn build_scene_prompt(
                     next_expectation: None,
                 });
             }
+            let unavailable_chapter_guidance = prepared
+                .coverage
+                .unavailable_passes
+                .iter()
+                .find(|pass| pass.pass == "chapter_guidance")
+                .map(|pass| pass.reason.clone());
             (
                 Ok(crate::mcp::SceneContextEnvelope {
                     hard_constraints: prepared.hard_constraints,
@@ -3248,6 +3309,7 @@ async fn build_scene_prompt(
                     scene_negatives: prepared.scene_negatives,
                 }),
                 Some(prepared.scene_purpose),
+                unavailable_chapter_guidance,
             )
         }
         Err(error) => {
@@ -3281,8 +3343,13 @@ async fn build_scene_prompt(
                 source == verify_legacy_scene_source(client, state, chapter, scene).await?,
                 "legacy scene source changed while loading context"
             );
-            (context, None)
+            (context, None, None)
         }
+    };
+    let planning = ScenePromptPlanning {
+        chapter_plan: briefing.chapter_plan.as_ref(),
+        prepared_purpose: prepared_purpose.as_ref(),
+        unavailable_chapter_guidance: unavailable_chapter_guidance.as_deref(),
     };
     if draft_route.caller_should_send_brief {
         // The writer pulls its full canon. Give it the prepared thread cues
@@ -3295,6 +3362,7 @@ async fn build_scene_prompt(
             Some(pack),
             &active_threads,
             &promises_due,
+            planning,
         )?;
         return Ok(BuiltScenePrompt {
             prompt,
@@ -3366,8 +3434,7 @@ async fn build_scene_prompt(
             chapter,
             scene,
             &scene_context,
-            briefing.chapter_plan.as_ref(),
-            prepared_purpose.as_ref(),
+            planning,
             &research_section,
         )?;
         return Ok(BuiltScenePrompt {
@@ -3390,7 +3457,7 @@ async fn build_scene_prompt(
         &scene_context,
         &scene_writer_skill,
         research_section,
-        prepared_purpose.as_ref(),
+        planning,
     )?;
     Ok(BuiltScenePrompt {
         prompt,
@@ -3494,8 +3561,7 @@ fn assemble_decoupled_prose_prompt(
     chapter: &crate::state::ChapterState,
     scene: &crate::state::SceneState,
     scene_context: &crate::mcp::SceneContextEnvelope,
-    chapter_plan: Option<&spindle_core::models::ChapterPlanBriefing>,
-    prepared_purpose: Option<&spindle_core::models::PrepareScenePurpose>,
+    planning: ScenePromptPlanning<'_>,
     research_section: &str,
 ) -> Result<String> {
     use std::fmt::Write;
@@ -3506,23 +3572,16 @@ fn assemble_decoupled_prose_prompt(
          Write deep inside the POV character's sensory reality and voice, honoring every hard constraint, knowledge boundary, and content rating.\n\n",
     );
 
-    let planned_scene = chapter_plan.and_then(|plan| {
+    let prepared_purpose = planning.prepared_purpose;
+    let planned_scene = planning.chapter_plan.and_then(|plan| {
         plan.scenes
             .iter()
             .find(|s| s.scene_order == scene.scene_order)
     });
-    let plan = chapter_plan.filter(|plan| !plan.scenes.is_empty());
-    let (total_scenes, last_order) = match plan {
-        Some(plan) => (
-            plan.scenes.len(),
-            plan.scenes.iter().map(|s| s.scene_order).max(),
-        ),
-        None => (
-            chapter.scenes.len(),
-            chapter.scenes.iter().map(|s| s.scene_order).max(),
-        ),
-    };
-    let is_closer = last_order == Some(scene.scene_order);
+    let orders = planning.scene_orders(chapter);
+    let total_scenes = orders.len();
+    let is_closer = orders.into_iter().max() == Some(scene.scene_order);
+    let closing_direction = planning.closing_direction(is_closer);
 
     let pov_id = chapter
         .pov_character_id
@@ -3790,6 +3849,7 @@ fn assemble_decoupled_prose_prompt(
         }
     }
     if is_closer
+        && closing_direction.is_empty()
         && expected_beats.is_empty()
         && scene_context
             .novel
@@ -3819,12 +3879,14 @@ fn assemble_decoupled_prose_prompt(
     );
     out.push('\n');
 
+    out.push_str(&planning.render_chapter_guidance());
+    out.push_str(closing_direction);
     out.push_str("## PROJECT STYLE & VOICE CONTRACT\n");
     if let Some(style_md) = scene_context
         .novel
         .style_directive
         .as_ref()
-        .and_then(|d| d.render_markdown())
+        .and_then(|directive| directive.render_scene_markdown(!closing_direction.is_empty()))
     {
         out.push_str(style_md.trim());
         out.push_str("\n\n");
@@ -4158,7 +4220,7 @@ fn assemble_host_scene_prompt(
     scene_context: &crate::mcp::SceneContextEnvelope,
     scene_writer_skill: &str,
     research_section: String,
-    prepared_purpose: Option<&spindle_core::models::PrepareScenePurpose>,
+    planning: ScenePromptPlanning<'_>,
 ) -> Result<String> {
     let active_directives = crate::operator::active_directives_for_chapter(
         &state.editorial_directives,
@@ -4171,6 +4233,10 @@ fn assemble_host_scene_prompt(
     )
     .map(|block| format!("{block}\n\n"))
     .unwrap_or_default();
+    let prepared_purpose = planning.prepared_purpose;
+    let is_closer = planning.scene_orders(chapter).into_iter().max() == Some(scene.scene_order);
+    let closing_direction = planning.closing_direction(is_closer);
+    let chapter_guidance = planning.render_chapter_guidance();
     let prepared_turn = prepared_purpose.map(|purpose| {
         serde_json::json!({
             "scene_summary": purpose.scene_summary,
@@ -4186,6 +4252,7 @@ fn assemble_host_scene_prompt(
             prepared_purpose.and_then(|purpose| purpose.pov_character_id.as_ref())
         }),
         "prepared_turn": prepared_turn,
+        "is_chapter_closer": is_closer,
         "scene_order": scene.scene_order,
         "character_ids": scene.character_ids,
         "location_id": scene.location_id,
@@ -4253,6 +4320,8 @@ fn assemble_host_scene_prompt(
             "Editorial directives:\n{directives}\n\n",
             "{threads_section}",
             "Scene manifest:\n{manifest_json}\n\n",
+            "{chapter_guidance}",
+            "{closing_direction}",
             "{research_section}",
             "{hard_constraints_section}",
             "Scene context envelope:\n{scene_context_json}\n\n",
@@ -4264,6 +4333,8 @@ fn assemble_host_scene_prompt(
         directives = directives,
         threads_section = threads_section,
         manifest_json = manifest_json,
+        chapter_guidance = chapter_guidance,
+        closing_direction = closing_direction,
         research_section = research_section,
         hard_constraints_section = hard_constraints_section,
         scene_context_json = scene_context_json,
@@ -4307,6 +4378,7 @@ fn build_scene_mcp_pull_prompt(
     research_pack: Option<&spindle_core::models::ResearchPackForSceneOutput>,
     active_threads: &[ActiveThreadSummary],
     promises_due: &[NarrativePromiseDueSummary],
+    planning: ScenePromptPlanning<'_>,
 ) -> Result<String> {
     let active_directives = crate::operator::active_directives_for_chapter(
         &state.editorial_directives,
@@ -4331,13 +4403,18 @@ fn build_scene_mcp_pull_prompt(
             )
         })
         .unwrap_or_else(|| "not requested".to_string());
+    let scene_orders = planning.scene_orders(chapter);
+    let is_closer = scene_orders.iter().max() == Some(&scene.scene_order);
+    let closing_direction = planning.closing_direction(is_closer);
+    let chapter_guidance = planning.render_chapter_guidance();
     let manifest_json = serde_json::to_string_pretty(&serde_json::json!({
         "project_id": state.project_id,
         "branch_id": state.active_branch_id,
         "book_number": state.book_number,
         "chapter_number": chapter.chapter_number,
         "chapter_synopsis": chapter.synopsis.clone(),
-        "chapter_scene_orders": chapter.scenes.iter().map(|scene| scene.scene_order).collect::<Vec<_>>(),
+        "chapter_scene_orders": scene_orders,
+        "is_chapter_closer": is_closer,
         "pov_character_id": chapter.pov_character_id.clone(),
         "scene_order": scene.scene_order,
         "character_ids": scene.character_ids.clone(),
@@ -4358,7 +4435,7 @@ fn build_scene_mcp_pull_prompt(
             "Required context pulls before drafting:\n",
             "- Call set_active_project with the manifest's project_id and branch_id if your MCP session is scoped elsewhere.\n",
             "- Call prepare_scene for this project, branch, book, chapter, scene_order, cast, and location with budget_tokens {budget}. Use intent revise when a saved manuscript is attached.\n",
-            "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. The chapter closes at the highest chapter_scene_orders value. If preparation is unavailable, use get_chapter_briefing and get_scene_context only after list_chapter_scenes and its matching saved scene confirm the manifest project, branch, placement, and rating. Report missing context if that scope or rating cannot be established.\n",
+            "- Use scene_purpose.expected_beats and planned_purpose for the turn and its reader effect. The chapter closes at the highest chapter_scene_orders value. If preparation is unavailable, use get_scene_context only after list_chapter_scenes and its matching saved scene confirm the manifest project, branch, placement, and rating. Report missing context if that scope or rating cannot be established.\n",
             "- Use the prepared emotional_state, emotional_profile, goals, voice_profile, and relationships for the scene cast. Preserve the manifest's POV even if that character's details are unavailable. Check the preparation matches the manifest and only use it if its content_rating is at or below the manifest's rating.\n",
             "- Read the reader_contract and style_directive. {craft_guidance}\n",
             "- Use compact_shelf_digest, voice_samples, and scene_negatives from those packets. Full catalog: bible://references/anti-slop.\n",
@@ -4384,6 +4461,8 @@ fn build_scene_mcp_pull_prompt(
             "Editorial directives:\n{directives}\n\n",
             "{threads_section}",
             "Scene manifest:\n{manifest_json}\n\n",
+            "{chapter_guidance}",
+            "{closing_direction}",
             "Research cue: required={research_required}; tags=[{research_tags}]; explicit_query={explicit_query}; preflight pack={research_counts}\n"
         ),
         opening = PULL_JSON_OPENING,
@@ -4392,6 +4471,8 @@ fn build_scene_mcp_pull_prompt(
         directives = directives,
         threads_section = threads_section,
         manifest_json = manifest_json,
+        chapter_guidance = chapter_guidance,
+        closing_direction = closing_direction,
         research_required = scene.research_required.unwrap_or(false),
         research_tags = research_tags,
         explicit_query = scene.explicit_query.as_deref().unwrap_or("none"),
@@ -5418,7 +5499,7 @@ mod tests {
             &envelope,
             "scene-writer skill text",
             String::new(),
-            None,
+            Default::default(),
         )
         .expect("host prompt assembles");
 
@@ -5509,7 +5590,7 @@ mod tests {
             &envelope,
             "scene-writer skill text",
             String::new(),
-            None,
+            Default::default(),
         )
         .expect("host prompt assembles");
 
@@ -5542,9 +5623,16 @@ mod tests {
         ];
         let promises = vec![promise("Ricky's debt comes due", "due")];
 
-        let prompt =
-            build_scene_mcp_pull_prompt(&state, &chapter, &scene, None, &active_threads, &promises)
-                .expect("pull prompt assembles");
+        let prompt = build_scene_mcp_pull_prompt(
+            &state,
+            &chapter,
+            &scene,
+            None,
+            &active_threads,
+            &promises,
+            Default::default(),
+        )
+        .expect("pull prompt assembles");
 
         assert!(prompt.contains("## Threads to advance"));
         assert!(prompt.contains("Sunk Cost"));
@@ -5572,11 +5660,19 @@ mod tests {
             &envelope,
             "scene-writer skill text",
             String::new(),
-            None,
+            Default::default(),
         )
         .unwrap();
-        let pull =
-            build_scene_mcp_pull_prompt(&state, &chapter, &scene, None, &[], &watch_only).unwrap();
+        let pull = build_scene_mcp_pull_prompt(
+            &state,
+            &chapter,
+            &scene,
+            None,
+            &[],
+            &watch_only,
+            Default::default(),
+        )
+        .unwrap();
 
         assert!(!host.contains("## Threads to advance"));
         assert!(!pull.contains("## Threads to advance"));
@@ -5673,14 +5769,28 @@ mod tests {
             &envelope,
             "scene-writer",
             String::new(),
-            None,
+            Default::default(),
         )
         .unwrap();
-        let prose =
-            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, None, "")
-                .unwrap();
-        let pull =
-            build_scene_mcp_pull_prompt(&state, &chapter, &scene, None, &threads, &[]).unwrap();
+        let prose = assemble_decoupled_prose_prompt(
+            &state,
+            &chapter,
+            &scene,
+            &envelope,
+            Default::default(),
+            "",
+        )
+        .unwrap();
+        let pull = build_scene_mcp_pull_prompt(
+            &state,
+            &chapter,
+            &scene,
+            None,
+            &threads,
+            &[],
+            Default::default(),
+        )
+        .unwrap();
         for (kind, prompt) in [("JSON", host), ("decoupled prose", prose), ("pull", pull)] {
             let block = extract_threads_block(&prompt).expect("threads block");
             assert!(
@@ -5736,12 +5846,19 @@ mod tests {
             &envelope,
             "scene-writer skill text",
             String::new(),
-            None,
+            Default::default(),
         )
         .unwrap();
-        let pull =
-            build_scene_mcp_pull_prompt(&state, &chapter, &scene, None, &active_threads, &promises)
-                .unwrap();
+        let pull = build_scene_mcp_pull_prompt(
+            &state,
+            &chapter,
+            &scene,
+            None,
+            &active_threads,
+            &promises,
+            Default::default(),
+        )
+        .unwrap();
 
         let host_block = extract_threads_block(&host).expect("host block present");
         let pull_block = extract_threads_block(&pull).expect("pull block present");
@@ -5817,7 +5934,16 @@ mod tests {
             revision_directives: None,
         };
 
-        let prompt = build_scene_mcp_pull_prompt(&state, &chapter, &scene, None, &[], &[]).unwrap();
+        let prompt = build_scene_mcp_pull_prompt(
+            &state,
+            &chapter,
+            &scene,
+            None,
+            &[],
+            &[],
+            Default::default(),
+        )
+        .unwrap();
 
         assert!(
             prompt.len() < 6_000,
@@ -5826,7 +5952,8 @@ mod tests {
         );
         assert!(prompt.contains("fiction for a book project"));
         assert!(prompt.contains("\"project_id\": \"project:test\""));
-        assert!(prompt.contains("get_chapter_briefing"));
+        assert!(prompt.contains("prepare_scene"));
+        assert!(!prompt.contains("get_chapter_briefing"));
         assert!(prompt.contains("get_scene_context"));
         assert!(prompt.contains("compact_shelf_digest"));
         assert!(prompt.contains("voice_samples"));
@@ -5872,9 +5999,16 @@ mod tests {
         let state = sample_state();
         let chapter = sample_chapter();
         let scene = sample_scene();
-        let prompt =
-            build_scene_mcp_pull_prompt(&state, &chapter, &scene, None, &threads, &promises)
-                .expect("pull prompt assembles");
+        let prompt = build_scene_mcp_pull_prompt(
+            &state,
+            &chapter,
+            &scene,
+            None,
+            &threads,
+            &promises,
+            Default::default(),
+        )
+        .expect("pull prompt assembles");
         assert!(prompt.contains("## Threads to advance"));
         assert!(prompt.contains("Sunk Cost"));
         assert!(prompt.contains("Ricky's debt comes due"));
@@ -5892,9 +6026,16 @@ mod tests {
         let state = sample_state();
         let chapter = sample_chapter();
         let scene = sample_scene();
-        let prompt =
-            build_scene_mcp_pull_prompt(&state, &chapter, &scene, None, &threads, &promises)
-                .expect("pull prompt still assembles after a failed fetch");
+        let prompt = build_scene_mcp_pull_prompt(
+            &state,
+            &chapter,
+            &scene,
+            None,
+            &threads,
+            &promises,
+            Default::default(),
+        )
+        .expect("pull prompt still assembles after a failed fetch");
         assert!(!prompt.contains("## Threads to advance"));
     }
 
@@ -5935,7 +6076,7 @@ mod tests {
             &envelope,
             "scene-writer skill text",
             String::new(),
-            None,
+            Default::default(),
         )
         .expect("host prompt assembles");
 
@@ -5988,7 +6129,7 @@ mod tests {
             &envelope,
             skill_marker,
             String::new(),
-            None,
+            Default::default(),
         )
         .expect("host prompt assembles");
 
@@ -6171,8 +6312,10 @@ mod tests {
             &chapter,
             &scene,
             &envelope,
-            Some(&plan),
-            None,
+            ScenePromptPlanning {
+                chapter_plan: Some(&plan),
+                ..Default::default()
+            },
             "",
         )
         .expect("decoupled prose prompt assembles");
@@ -6211,9 +6354,15 @@ mod tests {
                 truncated: false,
             });
 
-        let prompt =
-            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, None, "")
-                .expect("prompt assembles");
+        let prompt = assemble_decoupled_prose_prompt(
+            &state,
+            &chapter,
+            &scene,
+            &envelope,
+            Default::default(),
+            "",
+        )
+        .expect("prompt assembles");
 
         assert!(prompt.contains("[prose withheld — previous scene is explicit]"));
         assert!(prompt.contains("Summary: Dave and Mara closed the penthouse deal."));
@@ -6435,18 +6584,30 @@ mod tests {
                 warnings: Vec::new(),
             });
 
-        let ch1_s1 =
-            assemble_decoupled_prose_prompt(&state, &chapter1, &scene1, &envelope, None, None, "")
-                .expect("1.1 prompt builds");
+        let ch1_s1 = assemble_decoupled_prose_prompt(
+            &state,
+            &chapter1,
+            &scene1,
+            &envelope,
+            Default::default(),
+            "",
+        )
+        .expect("1.1 prompt builds");
         assert!(ch1_s1.contains("green soap ground into bench stitching"));
         assert!(!ch1_s1.contains("vary your opening image"));
         assert!(ch1_s1.contains("- Pacing: Dave [overdue] (next: Break lock)"));
 
         let mut chapter2 = sample_chapter();
         chapter2.chapter_number = 2;
-        let ch2_s1 =
-            assemble_decoupled_prose_prompt(&state, &chapter2, &scene1, &envelope, None, None, "")
-                .expect("2.1 prompt builds");
+        let ch2_s1 = assemble_decoupled_prose_prompt(
+            &state,
+            &chapter2,
+            &scene1,
+            &envelope,
+            Default::default(),
+            "",
+        )
+        .expect("2.1 prompt builds");
         assert!(ch2_s1.contains("vary your opening image and sensory lead"));
     }
 
@@ -6560,9 +6721,15 @@ mod tests {
             dynamics: vec!["owed blood debt".to_string()],
         });
 
-        let prompt =
-            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, None, "")
-                .expect("decoupled prompt builds");
+        let prompt = assemble_decoupled_prose_prompt(
+            &state,
+            &chapter,
+            &scene,
+            &envelope,
+            Default::default(),
+            "",
+        )
+        .expect("decoupled prompt builds");
         assert!(prompt.contains("- POV drive: Secure the cipher key before lockdown"));
         assert!(prompt.contains("- POV entry emotion: focus=razor-sharp"));
         assert!(prompt.contains("Dave vs Ricky (owed blood debt, tension 9)"));
@@ -6586,9 +6753,15 @@ mod tests {
                 ..Default::default()
             }),
         ));
-        let quiet_prompt =
-            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, None, "")
-                .expect("quiet prompt builds");
+        let quiet_prompt = assemble_decoupled_prose_prompt(
+            &state,
+            &chapter,
+            &scene,
+            &envelope,
+            Default::default(),
+            "",
+        )
+        .expect("quiet prompt builds");
         assert!(!quiet_prompt.contains("Explicit chemistry anchor"));
         assert!(!quiet_prompt.contains("Chapter closer hook:"));
     }
@@ -6793,7 +6966,12 @@ mod tests {
                 narrator,
             ));
             let prompt = assemble_decoupled_prose_prompt(
-                &state, &chapter, &scene, &envelope, None, None, "",
+                &state,
+                &chapter,
+                &scene,
+                &envelope,
+                Default::default(),
+                "",
             )
             .unwrap();
             for (surface, found, expected) in [
@@ -7548,9 +7726,15 @@ mod tests {
             truncated: false,
         });
 
-        let prompt =
-            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, None, "")
-                .expect("anti-repetition prompt builds");
+        let prompt = assemble_decoupled_prose_prompt(
+            &state,
+            &chapter,
+            &scene,
+            &envelope,
+            Default::default(),
+            "",
+        )
+        .expect("anti-repetition prompt builds");
         assert!(prompt.contains("## AVOID REPEATING (RECENT PROSE MEMORY)"));
         assert!(prompt.contains("- Recent opening (vary entry):"));
         assert!(prompt.contains("- Recent ending (vary exit):"));
@@ -7569,9 +7753,15 @@ mod tests {
                 elided_reason: Some("previous scene is explicit".to_string()),
                 truncated: false,
             });
-        let elided_prompt =
-            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &elided_env, None, None, "")
-                .expect("elided prompt builds");
+        let elided_prompt = assemble_decoupled_prose_prompt(
+            &state,
+            &chapter,
+            &scene,
+            &elided_env,
+            Default::default(),
+            "",
+        )
+        .expect("elided prompt builds");
         assert!(!elided_prompt.contains("## AVOID REPEATING"));
         assert!(
             elided_prompt.contains("Summary: EXPLICIT_SUMMARY_ONLY should not populate memory.")
@@ -7614,9 +7804,15 @@ mod tests {
             elided_reason: Some("previous scene is explicit".to_string()),
         });
 
-        let prompt =
-            assemble_decoupled_prose_prompt(&state, &ch2, &ch2_sc1, &envelope, None, None, "")
-                .expect("transition prompt builds");
+        let prompt = assemble_decoupled_prose_prompt(
+            &state,
+            &ch2,
+            &ch2_sc1,
+            &envelope,
+            Default::default(),
+            "",
+        )
+        .expect("transition prompt builds");
 
         let style_pos = prompt
             .find("## PROJECT STYLE & VOICE CONTRACT")
@@ -7677,8 +7873,9 @@ mod tests {
                 truncated: false,
             });
 
-        let prompt = assemble_decoupled_prose_prompt(&state, &ch4, &sc4, &envelope, None, None, "")
-            .expect("ch4 prompt builds");
+        let prompt =
+            assemble_decoupled_prose_prompt(&state, &ch4, &sc4, &envelope, Default::default(), "")
+                .expect("ch4 prompt builds");
         assert!(prompt.contains("Keep ledger weights exact."));
         assert!(prompt.contains("Fen enters Ch 4 with zero cells."));
         assert!(!prompt.contains("Hold three-cell balance in Ch 2."));

@@ -357,6 +357,11 @@ impl StyleDirective {
     /// top of scene context and into the standards section. Returns `None` when
     /// the directive is empty.
     pub fn render_markdown(&self) -> Option<String> {
+        self.render_scene_markdown(false)
+    }
+
+    /// Render requirements for a writer whose brief may carry a specific closing direction.
+    pub fn render_scene_markdown(&self, has_prepared_closing: bool) -> Option<String> {
         if self.is_empty() {
             return None;
         }
@@ -434,7 +439,7 @@ impl StyleDirective {
                     .to_string(),
             );
         }
-        if intent.wants_hook_endings {
+        if intent.wants_hook_endings && !has_prepared_closing {
             lines.push(
                 "If a chapter-ending scene closes on a quiet/reflective/grief beat instead of a \
                  hook, it has failed regardless of how \"emotionally resonant\" the ending is."
@@ -447,11 +452,13 @@ impl StyleDirective {
                     .to_string(),
             );
         }
+        let needs_serial_hook =
+            intent.is_webseries && !intent.declines_hooks && !has_prepared_closing;
         if intent.wants_progression
             || intent.wants_litrpg
             || intent.wants_scifi
             || intent.wants_explicit_nsfw
-            || (intent.is_webseries && !intent.declines_hooks)
+            || needs_serial_hook
         {
             lines.push("\n**Genre Craft Mandates:**".to_string());
             if intent.wants_progression {
@@ -478,7 +485,7 @@ impl StyleDirective {
                         .to_string(),
                 );
             }
-            if intent.is_webseries && !intent.declines_hooks {
+            if needs_serial_hook {
                 lines.push(
                     "- Sustain chapter-to-chapter forward pull; avoid deflating sleep-it-off or tomorrow wrap-up endings."
                         .to_string(),
