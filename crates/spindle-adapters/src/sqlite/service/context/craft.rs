@@ -466,7 +466,7 @@ pub(super) fn cleared_chapter_guidance(
     })
 }
 
-fn rating_clears(source: &ContentRating, target: Option<&ContentRating>) -> bool {
+pub(super) fn rating_clears(source: &ContentRating, target: Option<&ContentRating>) -> bool {
     match source {
         ContentRating::General => true,
         ContentRating::Teen => target.is_some_and(|rating| *rating != ContentRating::General),

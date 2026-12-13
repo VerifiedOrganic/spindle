@@ -3795,10 +3795,27 @@ impl SqliteSpindleService {
             use crate::sqlite::repository::ChapterOutlineOrigin;
 
             if origin != ChapterOutlineOrigin::Derived || expected_beats.is_empty() {
+                // A scene link binds the beat to the visible manuscript scene,
+                // even when its authoring order differs from the saved placement.
+                let cleared_scene_id = target_scene
+                    .as_ref()
+                    .and_then(|target| scenes.iter().find(|scene| scene.id == target.id))
+                    .filter(|scene| {
+                        parse_content_rating_str(&scene.content_rating).is_some_and(|rating| {
+                            craft::rating_clears(&rating, Some(&content_rating))
+                        })
+                    })
+                    .map(|scene| scene.id.as_str());
                 let outline_beats: Vec<_> = outline
                     .beats
                     .iter()
-                    .filter(|beat| beat.order == scene_order && !beat.summary.trim().is_empty())
+                    .filter(|beat| {
+                        !beat.summary.trim().is_empty()
+                            && match beat.scene_id.as_deref() {
+                                Some(id) => cleared_scene_id == Some(id),
+                                None => beat.order == scene_order,
+                            }
+                    })
                     .map(|beat| beat.summary.clone())
                     .collect();
                 if !outline_beats.is_empty() {

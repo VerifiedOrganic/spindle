@@ -1367,9 +1367,21 @@ async fn scene_craft_snapshot_honors_the_callers_earlier_read() {
 
 const QUIET_CLOSE: &str = "Let the audit wait. End on the offer to help.";
 
-async fn set_closing_beat(f: &CraftFixture, summary: &str) {
-    use spindle_core::models::{ChapterOutlineBeat, SetChapterOutlineInput};
+fn outline_beat(
+    order: i32,
+    scene_id: Option<String>,
+    summary: &str,
+) -> spindle_core::models::ChapterOutlineBeat {
+    spindle_core::models::ChapterOutlineBeat {
+        order,
+        summary: summary.into(),
+        scene_id,
+        status: "planned".into(),
+    }
+}
 
+async fn set_outline_beats(f: &CraftFixture, beats: Vec<spindle_core::models::ChapterOutlineBeat>) {
+    use spindle_core::models::SetChapterOutlineInput;
     f.svc
         .set_chapter_outline(SetChapterOutlineInput {
             entity_type: None,
@@ -1379,15 +1391,14 @@ async fn set_closing_beat(f: &CraftFixture, summary: &str) {
             chapter_number: 1,
             format: None,
             content: None,
-            beats: vec![ChapterOutlineBeat {
-                order: 8,
-                summary: summary.into(),
-                scene_id: None,
-                status: "planned".into(),
-            }],
+            beats,
         })
         .await
         .unwrap();
+}
+
+async fn set_closing_beat(f: &CraftFixture, summary: &str) {
+    set_outline_beats(f, vec![outline_beat(8, None, summary)]).await;
 }
 
 #[tokio::test]
@@ -1894,4 +1905,210 @@ fn scene_craft_revision_migration_keeps_legacy_links_unrated_after_source_deleti
     conn.execute("DELETE FROM scene", []).unwrap();
     assert_eq!(bindings("character_voice_profile"), [legacy.clone()]);
     assert_eq!(bindings("voice_anchor"), [legacy, None]);
+}
+
+#[tokio::test]
+async fn scene_handoff_linked_outline_beat_follows_its_saved_scene_on_sparse_plan() {
+    use spindle_core::models::{CreateBookInput, CreateChapterInput};
+
+    const LINKED: &str = "Rowan leaves the second key beside the grate.";
+    const UNLINKED: &str = "Inez closes the ferry office.";
+    const MISSING: &str = "Beat linked to a missing scene.";
+    const OTHER_BOOK: &str = "A second book turns on a different key.";
+
+    let f = CraftFixture::new().await;
+    f.plan(2).await;
+    let closing_scene = f.save_scene(8, ContentRating::General).await;
+    let other_book = f
+        .svc
+        .create_book(CreateBookInput {
+            project_id: f.project.project_id.clone(),
+            title: None,
+        })
+        .await
+        .unwrap();
+    f.svc
+        .create_chapter(CreateChapterInput {
+            project_id: f.project.project_id.clone(),
+            book_number: Some(other_book.book_number),
+            book_id: None,
+            chapter_number: Some(1),
+            title: None,
+        })
+        .await
+        .unwrap();
+    let other_book = f
+        .svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: f.project.project_id.clone(),
+            book_number: other_book.book_number,
+            chapter_number: 1,
+            scene_order: 8,
+            full_text: "The ferry broke loose from the mooring.".into(),
+            summary: "The ferry broke loose.".into(),
+            content_rating: ContentRating::General,
+            location_id: Some(f.location.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    set_outline_beats(
+        &f,
+        vec![
+            outline_beat(2, Some(closing_scene.clone()), LINKED),
+            outline_beat(8, None, UNLINKED),
+            outline_beat(8, Some("scene:missing".into()), MISSING),
+            outline_beat(8, Some(other_book.scene_id), OTHER_BOOK),
+        ],
+    )
+    .await;
+
+    let opening = f.svc.prepare_scene(f.prepare_input(2)).await.unwrap();
+    let closing = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert_eq!(closing.scene_id.as_deref(), Some(closing_scene.as_str()));
+    assert_eq!(
+        opening.scene_purpose.expected_beats,
+        ["Read the disputed entry"]
+    );
+    assert_eq!(closing.scene_purpose.expected_beats, [LINKED, UNLINKED]);
+    let card = &closing.drafting_packet_v1.unwrap().scene_card;
+    assert!(card.chapter.is_closer);
+    assert_eq!(card.required_beats, [LINKED, UNLINKED]);
+    assert_eq!(card.turn, UNLINKED);
+}
+
+#[tokio::test]
+async fn scene_handoff_linked_outline_beat_requires_the_saved_rating() {
+    const LINKED: &str = "Save the words on the cellar door for the closer.";
+    let f = CraftFixture::new().await;
+    f.plan(2).await;
+    let input = f.prepare_input(8);
+    let scene_id = f.save_scene(8, ContentRating::General).await;
+    set_outline_beats(&f, vec![outline_beat(8, Some(scene_id.clone()), LINKED)]).await;
+    let before = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert_eq!(before.scene_purpose.expected_beats, [LINKED]);
+
+    let mut drafted_beats = Vec::new();
+    for rating in [ContentRating::Mature, ContentRating::Explicit] {
+        let saved = f.save_scene(8, rating.clone()).await;
+        assert_eq!(saved, scene_id);
+        let cleared = f
+            .svc
+            .prepare_scene(PrepareSceneInput {
+                intent: Some(PrepareSceneIntent::Revise),
+                scene_id: Some(saved),
+                ..input.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared.scene_purpose.content_rating, rating);
+        assert!(cleared.existing_prose.is_some());
+        assert_eq!(cleared.scene_purpose.expected_beats, [LINKED]);
+        assert_eq!(cleared.drafting_packet_v1.unwrap().scene_card.turn, LINKED);
+
+        let lower = f.svc.prepare_scene(input.clone()).await.unwrap();
+        assert_eq!(lower.scene_purpose.content_rating, ContentRating::General);
+        assert!(lower.existing_prose.is_none());
+        let card = &lower.drafting_packet_v1.unwrap().scene_card;
+        drafted_beats.push((
+            lower.scene_purpose.expected_beats,
+            card.required_beats.clone(),
+        ));
+    }
+    let fallback = vec!["Read the disputed entry".to_string()];
+    assert_eq!(
+        drafted_beats,
+        [
+            (fallback.clone(), fallback.clone()),
+            (fallback.clone(), fallback)
+        ]
+    );
+
+    let freshness = f
+        .svc
+        .check_prepare_scene_freshness(
+            &before.project_id,
+            &before.branch_id,
+            &before.placement,
+            before.scene_id.as_deref(),
+            &before.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert!(
+        freshness
+            .stale_components
+            .iter()
+            .any(|part| part == "scene_text")
+    );
+}
+
+#[tokio::test]
+async fn scene_handoff_linked_outline_beat_requires_the_visible_branch_scene() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+
+    const LINKED: &str = "The ferryman leaves the parent-branch key.";
+    let f = CraftFixture::new().await;
+    f.plan(2).await;
+    let parent_scene = f.save_scene(8, ContentRating::General).await;
+    set_outline_beats(
+        &f,
+        vec![outline_beat(8, Some(parent_scene.clone()), LINKED)],
+    )
+    .await;
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "Alternate mooring".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    let input = PrepareSceneInput {
+        branch_id: Some(child.clone()),
+        ..f.prepare_input(8)
+    };
+    let inherited = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert_eq!(inherited.scene_id.as_deref(), Some(parent_scene.as_str()));
+    assert_eq!(inherited.scene_purpose.expected_beats, [LINKED]);
+
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child,
+        })
+        .await
+        .unwrap();
+    let child_scene = f.save_scene(8, ContentRating::General).await;
+    assert_ne!(child_scene, parent_scene);
+    let replaced = f.svc.prepare_scene(input).await.unwrap();
+    assert_eq!(replaced.scene_id.as_deref(), Some(child_scene.as_str()));
+    assert_eq!(
+        replaced.scene_purpose.content_rating,
+        ContentRating::General
+    );
+    assert!(!serde_json::to_string(&replaced).unwrap().contains(LINKED));
+
+    let freshness = f
+        .svc
+        .check_prepare_scene_freshness(
+            &inherited.project_id,
+            &inherited.branch_id,
+            &inherited.placement,
+            inherited.scene_id.as_deref(),
+            &inherited.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert!(!freshness.fresh);
+    assert!(
+        freshness
+            .stale_components
+            .iter()
+            .any(|part| part == "scene_text")
+    );
 }
