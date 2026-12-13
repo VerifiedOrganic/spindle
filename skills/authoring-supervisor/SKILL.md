@@ -90,7 +90,7 @@ When `authoring_status` reports `next_action: "await_checkpoint_review"` (or whe
   - After fixing a blocked scene or run-level reconcile issue, advance or reset the scene with `authoring_resolve_block` (`target_phase`: `"draft_saved"`, `"changes_committed"`, `"beats_annotated"`, or `"redraft"`). Never use `authoring_resolve_block` to skip checkpoint review.
   - Call `authoring_cancel_run` to pause a run cleanly.
 - **Reader simulation & editorial queue (`read_episode`, `get_editorial_queue`, `decide_editorial_item`)**:
-  - Run `read_episode` in chapter order. Treat model feedback as advice. Check coverage before interpreting a reaction.
+  - Run `read_episode` in order on the selected branch with a text-only HTTP reader. Check coverage. Skipped reads add no evidence. Treat model feedback as advice.
   - Inspect `get_editorial_queue` on the same branch. Request the item as `preview_item_id`. For a passage reaction, require `reader_observation_current: true` and match the scene and quote to the manuscript.
   - When the author selects a revision, call `decide_editorial_item` with the project ID and `status: "accepted"`. Copy `item.id` to `item_id`, `item.revision` to `expected_revision` and `current_source_hash` to `reviewed_source_hash` from the same preview. Use `note` for what to preserve, what to change and how to check it. Review a changed preview again before deciding.
   - Prepare the affected scene for revision. After an edit, reread from the earliest changed or missing chapter through the target before resolving the item. A new reaction needs a new decision.

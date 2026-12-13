@@ -76,6 +76,9 @@ pub(super) fn tool_supports_session_branch_default(name: &str) -> bool {
         name,
         "get_writer_state"
             | "prepare_scene"
+            | "prepare_book_review"
+            | "read_episode"
+            | "get_editorial_queue"
             | "get_entity"
             | "find_entity"
             | "get_character_snapshot"
@@ -152,7 +155,7 @@ impl ToolRouter {
             .and_then(Value::as_str)
             .map(str::to_string);
         if tool_supports_session_branch_default(name)
-            && !resolved.contains_key("branch_id")
+            && resolved.get("branch_id").is_none_or(Value::is_null)
             && resolved_project_id.as_deref() == session.active_project_id.as_deref()
             && let Some(branch_id) = session.active_branch_id
         {

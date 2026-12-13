@@ -14,7 +14,7 @@ pub struct PrepareBookReviewInput {
     pub project_id: String,
     /// One-based book number.
     pub book_number: i32,
-    /// Defaults to the project's active branch.
+    /// Session branch, then project default.
     #[serde(default)]
     pub branch_id: Option<String>,
     /// Maximum number of entries on the page. A byte budget can reduce it.

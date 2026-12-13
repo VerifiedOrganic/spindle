@@ -140,6 +140,7 @@ pub(super) fn tool_requires_session_serialization(name: &str) -> bool {
             | "search_bible"
             | "find_scenes_referencing"
             | "preflight_book_export"
+            | "prepare_book_review"
             | "research_query"
             | "research_search"
             | "research_pack_for_scene"

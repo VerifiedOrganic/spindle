@@ -6,7 +6,9 @@ branch, intended audience and rating boundaries. Leave the manuscript alone.
 ## Give the reader only the story
 
 Have a coordinator call `prepare_book_review` with `project_id`, `book_number`
-and, when known, `branch_id`. Keep the returned branch and `source_snapshot_hash`.
+and, when known, `branch_id`. The default is the session branch for this
+project, then the project's active branch. Use the returned branch on later
+calls and keep the `source_snapshot_hash`.
 Pass each `next_continuation` intact as `continuation` until it is absent.
 Resolve readable scene IDs as `bible://{scene_id}` in chapter and scene order.
 Check each text against `text_sha256`. On a mismatch, branch change or stale
@@ -49,7 +51,8 @@ change, rescan and reread the affected passages and their consequences.
 
 For reader feedback, switch to workflow-authoring or full and load
 `authoring-supervisor`. Simulate the reading on the chosen project and
-branch in order. Preview the editorial item. Match its scene ID, prose
+branch in order. A skipped run gives no reaction. Use an eligible text-only
+HTTP route for the simulation. Preview the editorial item. Match its scene ID, prose
 digest and quote to the passage. Use only a reaction with
 `reader_observation_current: true` for a passage revision.
 
@@ -64,10 +67,13 @@ reaction applies to the scene and passage revision it identifies.
 Follow `scene-writer` with `intent: "revise"` on the same branch and scene.
 Compare the candidate with the incumbent and check it against what the author
 asked to preserve. Keep the current text if the evidence is incomplete, the
-candidate fails or approval is missing. For an approved edit use the current
-preparation dependencies and expected scene version when committing.
+candidate fails or approval is missing. Read the full current scene and
+check for omitted instructions. For an approved standalone edit use the
+current preparation dependencies and expected scene version when committing.
+In a supervised run, follow the supervisor's revision handoff and save path.
 
-After a change, rescan and reread the passage and its consequences. Start
+After a change, return to release or full to rescan. Reread the passage and
+its consequences. Start
 the simulated reread at the earliest changed or unread chapter, then reread
 through the target. Use the current reading to check the edit before marking
 the earlier item resolved. A new reaction requires a new author decision.

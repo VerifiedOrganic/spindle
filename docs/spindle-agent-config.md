@@ -250,6 +250,21 @@ The `embedding` route stays local by default. Bound to an HTTP agent, it calls
 the agent's OpenAI-compatible `POST /embeddings` endpoint with the configured
 model and normalizes the vector for cosine scoring.
 
+### Reader simulation
+
+Use a rating-cleared HTTP agent for `reader_sim`. A local inference server
+with a compatible chat completions endpoint works too. If there is no
+`reader_sim` route, Spindle tries `review` under the same rules. A selected
+but ineligible reader route skips the read.
+
+The reader receives text in a single request. Built-in placeholder agents,
+CLI and Grok CLI sessions cannot provide this reading. Leave `extra_body`
+empty or restrict it to supported sampling and response format settings
+such as numeric `top_k` and `response_format = { type = "json_object" }`.
+Tools and custom provider extensions can cause a skipped read. You can keep
+an agentic reviewer and configure a separate HTTP reader. Inspect the
+[book review](book-review.md) coverage before using its reactions.
+
 ## Providers
 
 ### OpenAI-compatible HTTP
@@ -674,7 +689,6 @@ route = "reader_sim"
 agent = "venice-explicit"
 rating = "explicit"
 max_tokens = 4096
-extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }
 purpose = "explicit reader simulation"
 
 [[routing]]

@@ -32,7 +32,8 @@ Use `set_active_project` to select the project. For the first page call
 {"project_id": "project:example", "book_number": 1, "page_size": 12}
 ```
 
-Omit `branch_id` for the active branch, or specify the branch you want.
+An explicit `branch_id` takes priority. Without one, Spindle uses the branch
+selected in this session for that project, then the project's active branch.
 Use the **returned branch** for every later request. Keep the
 `source_snapshot_hash` and send the exact `next_continuation` back as
 `continuation`. The values below illustrate the shape.
@@ -96,6 +97,19 @@ earlier moment now means something different and which promise, if any,
 still feels unpaid. Keep first impressions intact when you compare them
 with the plan.
 
+### Use a simulated reader
+
+On the workflow-authoring or full profile, `read_episode` follows the same
+branch selection as the map and editorial queue. Pass the returned branch
+explicitly when switching profiles or starting another session.
+
+Configure a [text-only HTTP reader](spindle-agent-config.md#reader-simulation)
+with clearance for the material. An ineligible route can leave a reading
+skipped. Check the reported status, unread chapters and gaps before using a
+reaction. Older feedback stays available as history. Reread in order to
+establish current coverage. A `model_read` records model feedback for the
+reviewed text. It tells you nothing about a human reader's preference.
+
 ## Choose an edit
 
 Follow one character's important decision from its first setup, through
@@ -135,11 +149,18 @@ until the author chooses an experiment and authorizes the revision.
    and the selected scene and branch. Compare the proposed prose with the
    incumbent for the protected elements and run the applicable consistency
    checks. Retain the incumbent if the evidence or approval is missing, or
-   the candidate fails. After approval, pass the preparation dependencies
-   and scene version to `commit_scene`. If the basis changed, prepare again
-   and reassess the candidate against the current text.
-4. **Reread the result.** Rescan the book and reread the passage, its setup
-   and its consequences. If earlier chapters changed, rebuild the reader's
+   the candidate fails. Check for omitted notes or truncated prose. Read
+   the complete current scene before rewriting it.
+   - For a standalone edit, pass the current preparation dependencies and
+     expected scene version to `commit_scene` after approval. If the basis
+     changed, prepare again and reassess the candidate.
+   - During a [supervised run](authoring-supervisor.md), follow
+     `authoring_execute_next`. For a host revision, match the scene
+     resource's `draft_source_revision` to the offer. Edit its `full_text`
+     and use the current `handoff_id` with `authoring_save_scene_draft`.
+     This lets the run track the attempt and verify it.
+4. **Reread the result.** Return to release or full for a fresh map. Reread
+   the passage, its setup and its consequences. If earlier chapters changed, rebuild the reader's
    memory from the earliest changed or unread chapter through the passage.
    Compare the new reaction with the old one before resolving the item.
    Any new reaction has its own selection and decision history.

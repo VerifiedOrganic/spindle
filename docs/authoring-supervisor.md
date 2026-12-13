@@ -155,12 +155,13 @@ agent config, and every route is checked against each scene's rating:
 | Deep consistency check and sampled reviews | `review` | None |
 | Reader simulation | `reader_sim` | `review` |
 
-With no agent config at all, Spindle's built-in local `draft` and `review`
-routes stand in. They are deterministic local adapters, not models. They pass
-every preflight, and the review, mining, replanning, and reader passes run on
-the local `review` adapter, but a routed draft still fails with `missing
-routing rule for route 'draft'`. Configure real agents before relying on
-routed steps.
+With no agent config, Spindle's built-in local `draft` and `review` adapters
+can pass preflight. Review, mining and replanning can return deterministic
+placeholder results. A routed draft still fails with
+`missing routing rule for route 'draft'`. Reader simulation skips the
+placeholder. Configure a [text-only HTTP reader](spindle-agent-config.md#reader-simulation)
+for current model feedback. Check the reported reading coverage before
+using a reaction to choose an edit.
 
 See [Agent configuration](spindle-agent-config.md) for route syntax and
 [Per-rating routing](spindle-agent-config.md#per-rating-routing-explicit-content-offload)
