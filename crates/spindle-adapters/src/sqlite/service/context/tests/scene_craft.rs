@@ -3285,7 +3285,7 @@ async fn t49_incumbent_rating_clears_planned_guidance_before_fallbacks() {
         let prepared = f
             .svc
             .prepare_scene(PrepareSceneInput {
-                intent: Some(intent.clone()),
+                intent: Some(intent),
                 ..f.prepare_input(8)
             })
             .await
