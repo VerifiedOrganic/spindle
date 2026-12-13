@@ -653,6 +653,15 @@ pub struct WatermarkRestoreV1 {
     pub target_event_seq: i64,
 }
 
+/// A branch save point restores the presence of specific journal mirrors.
+/// Their original decisions and policy tiers remain in effect when visible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromiseJournalVisibilityV1 {
+    pub event_ids: Vec<String>,
+    pub visible: bool,
+}
+
 /// Discriminated payload stored on a `CanonEventV1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -676,6 +685,9 @@ pub enum CanonEventPayloadV1 {
     WatermarkRestore {
         restore: WatermarkRestoreV1,
     },
+    PromiseJournalVisibility {
+        visibility: PromiseJournalVisibilityV1,
+    },
 }
 
 impl CanonEventPayloadV1 {
@@ -696,7 +708,8 @@ impl CanonEventPayloadV1 {
             Self::CoverageMask { .. }
             | Self::SourceInvalidation { .. }
             | Self::SceneVisibility { .. }
-            | Self::WatermarkRestore { .. } => CanonEventFamily::StreamControl,
+            | Self::WatermarkRestore { .. }
+            | Self::PromiseJournalVisibility { .. } => CanonEventFamily::StreamControl,
         }
     }
 
@@ -777,6 +790,7 @@ impl CanonEventPayloadV1 {
             Self::SourceInvalidation { .. } => ("source_invalidation", "invalidate"),
             Self::SceneVisibility { .. } => ("scene_visibility", "visibility"),
             Self::WatermarkRestore { .. } => ("watermark_restore", "restore"),
+            Self::PromiseJournalVisibility { .. } => ("promise_journal_visibility", "visibility"),
         }
     }
 }
@@ -861,7 +875,8 @@ impl CanonEventV1 {
             CanonEventPayloadV1::CoverageMask { .. }
             | CanonEventPayloadV1::SourceInvalidation { .. }
             | CanonEventPayloadV1::SceneVisibility { .. }
-            | CanonEventPayloadV1::WatermarkRestore { .. } => None,
+            | CanonEventPayloadV1::WatermarkRestore { .. }
+            | CanonEventPayloadV1::PromiseJournalVisibility { .. } => None,
         }
     }
 }

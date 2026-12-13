@@ -898,6 +898,17 @@ fn reconcile_branch_source_maps_in_tx(
         .map(|(source_table, pk, _, _, _)| (source_table.clone(), pk.clone()))
         .collect();
 
+    let journal_restore_events = tx
+        .prepare(
+            "SELECT DISTINCT target.value FROM canon_event AS event
+             JOIN json_each(event.payload, '$.visibility.event_ids') AS target
+             WHERE event.project_id = ?1 AND event.branch_id = ?2
+               AND event.predicate = 'promise_journal_visibility'
+               AND json_extract(event.payload, '$.visibility.visible') = 0",
+        )?
+        .query_map([project_id, branch_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+
     let mut stale_tables = BTreeSet::new();
     for (source_table, pk, _status, _events_json, raw_snap) in &rows {
         let key = (source_table.clone(), pk.clone());
@@ -939,6 +950,16 @@ fn reconcile_branch_source_maps_in_tx(
         if !unchanged || cascade_store {
             if status == "mapped" {
                 let ev_ids: Vec<String> = serde_json::from_str(&events_json).unwrap_or_default();
+                // A branch rewind can restore the same journal entry later.
+                // Keep its exact mapping while visibility is controlled by
+                // that rewind, so backfill neither invalidates nor reissues it.
+                if source_table == "narrative_promise"
+                    && !current_snapshots.contains_key(&key)
+                    && !ev_ids.is_empty()
+                    && ev_ids.iter().all(|id| journal_restore_events.contains(id))
+                {
+                    continue;
+                }
                 stale_event_ids.extend(ev_ids);
             }
             stale_keys.push(key);

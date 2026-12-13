@@ -1,5 +1,6 @@
 use super::*;
 use spindle_core::canon::*;
+use spindle_core::models::RestoreSavePointInput;
 
 fn resolved(id: &str) -> ClaimEntity {
     ClaimEntity::Resolved { id: id.into() }
@@ -4133,4 +4134,414 @@ async fn dual_write_commit_scene_relationship_replaces_delta_across_reversed_pai
         .find(|row| (row.in_id == a && row.out_id == b) || (row.in_id == b && row.out_id == a))
         .expect("legacy relationship");
     assert_eq!(legacy_pair.trust, 2);
+}
+
+async fn promise_rewind_fixture(
+    svc: &SqliteSpindleService,
+    name: &str,
+) -> (CreateProjectOutput, String) {
+    let (project, _, _) = project_with_scene(svc, name).await;
+    let promise = svc
+        .create_narrative_promise(CreateNarrativePromiseInput {
+            project_id: project.project_id.clone(),
+            promise_type: "mystery".into(),
+            description: "Recover the station key".into(),
+            planted_at: StoryPlacement {
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: Some(1),
+                note: None,
+            },
+            planned_payoff: None,
+            notes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    svc.backfill_project_canon(&project.project_id)
+        .await
+        .unwrap();
+    svc.set_canon_cutover_mode(&project.project_id, CanonCutoverModeV1::DualWrite, "start")
+        .await
+        .unwrap();
+    (project, promise.narrative_promise_id)
+}
+
+async fn record_rewind_promise_status(
+    svc: &SqliteSpindleService,
+    promise_id: &str,
+    status: &str,
+    chapter_number: i32,
+    replaces_event_id: Option<String>,
+) {
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: promise_id.into(),
+        status: status.into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number,
+            scene_order: None,
+            note: None,
+        }),
+        replaces_event_id,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+}
+
+async fn rewind_promise_save_point(
+    svc: &SqliteSpindleService,
+    project: &CreateProjectOutput,
+    name: &str,
+) -> String {
+    svc.create_save_point(CreateSavePointInput {
+        project_id: project.project_id.clone(),
+        name: name.into(),
+        description: None,
+    })
+    .await
+    .unwrap()
+    .save_point_id
+}
+
+async fn restore_promise_save_point(
+    svc: &SqliteSpindleService,
+    project: &CreateProjectOutput,
+    save_point_id: &str,
+) {
+    let restored = svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: project.project_id.clone(),
+            save_point_id: save_point_id.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.status, "restored");
+}
+
+#[tokio::test]
+async fn promise_rewind_restores_a_superseded_mirror_and_keeps_audit_history() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise_id) = promise_rewind_fixture(&svc, "Promise correction").await;
+    record_rewind_promise_status(&svc, &promise_id, "reinforced", 2, None).await;
+    let saved = rewind_promise_save_point(&svc, &project, "Before correction").await;
+    let journal = svc
+        .repository()
+        .get_narrative_promise(&promise_id)
+        .await
+        .unwrap();
+    record_rewind_promise_status(
+        &svc,
+        &promise_id,
+        "abandoned",
+        3,
+        Some(journal.status_history[0].id.clone()),
+    )
+    .await;
+    let later = rewind_promise_save_point(&svc, &project, "With correction").await;
+    let original = svc
+        .list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+        .await
+        .unwrap();
+    let watermark = original
+        .iter()
+        .map(|event| event.decision_seq)
+        .max()
+        .unwrap();
+
+    for (save_point, expected, journal_status) in [
+        (&saved, PromiseThreadStatus::Reinforced, "reinforced"),
+        (&later, PromiseThreadStatus::Abandoned, "abandoned"),
+        (&saved, PromiseThreadStatus::Reinforced, "reinforced"),
+    ] {
+        restore_promise_save_point(&svc, &project, save_point).await;
+        assert_eq!(
+            svc.repository()
+                .get_narrative_promise(&promise_id)
+                .await
+                .unwrap()
+                .status,
+            journal_status
+        );
+        for after_backfill in [false, true] {
+            if after_backfill {
+                svc.backfill_project_canon(&project.project_id)
+                    .await
+                    .unwrap();
+            }
+            let effective = svc
+                .rebuild_canon_projections(
+                    &project.project_id,
+                    &project.branch_id,
+                    CanonTier::Provisional,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                effective.open_threads[&promise_id].status, expected,
+                "restored journal {journal_status}, after backfill = {after_backfill}"
+            );
+            let historical = svc
+                .canon_state_at(
+                    &project.project_id,
+                    &project.branch_id,
+                    CanonCursorV1::unbounded(),
+                    CanonTier::Provisional,
+                    Some(watermark),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                historical.open_threads[&promise_id].status,
+                PromiseThreadStatus::Abandoned
+            );
+        }
+    }
+    let trail = svc
+        .list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+        .await
+        .unwrap();
+    for event in original {
+        assert_eq!(
+            trail.iter().find(|row| row.event_id == event.event_id),
+            Some(&event)
+        );
+    }
+}
+
+#[tokio::test]
+async fn promise_rewind_allows_a_fresh_correction_with_the_same_story_placement() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise_id) = promise_rewind_fixture(&svc, "New correction after rewind").await;
+    record_rewind_promise_status(&svc, &promise_id, "reinforced", 2, None).await;
+    let saved = rewind_promise_save_point(&svc, &project, "Before correction").await;
+    let journal = svc
+        .repository()
+        .get_narrative_promise(&promise_id)
+        .await
+        .unwrap();
+    let predecessor = &journal.status_history[0].id;
+    record_rewind_promise_status(&svc, &promise_id, "abandoned", 3, Some(predecessor.clone()))
+        .await;
+    restore_promise_save_point(&svc, &project, &saved).await;
+    record_rewind_promise_status(&svc, &promise_id, "abandoned", 3, Some(predecessor.clone()))
+        .await;
+
+    let events = svc
+        .list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+        .await
+        .unwrap();
+    let abandoned: Vec<_> = events
+        .iter()
+        .filter(|event| event.predicate == "promise" && event.operation == "abandon")
+        .collect();
+    assert_eq!(
+        abandoned.len(),
+        2,
+        "both author decisions have an immutable audit event"
+    );
+    let reinforce = events
+        .iter()
+        .find(|event| event.predicate == "promise" && event.operation == "reinforce")
+        .unwrap();
+    assert_eq!(
+        abandoned[1].supersedes_event_id.as_deref(),
+        Some(reinforce.event_id.as_str())
+    );
+    let live = svc
+        .canon_state_at(
+            &project.project_id,
+            &project.branch_id,
+            CanonCursorV1::unbounded(),
+            CanonTier::Provisional,
+            None,
+        )
+        .await
+        .unwrap();
+    let thread = &live.open_threads[&promise_id];
+    assert_eq!(thread.status, PromiseThreadStatus::Abandoned);
+    assert!(thread.source_event_ids.contains(&abandoned[1].event_id));
+    assert!(!thread.source_event_ids.contains(&abandoned[0].event_id));
+}
+
+#[tokio::test]
+async fn promise_rewind_replays_a_backfilled_journal_decision_without_reissuing_it() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise_id) = promise_rewind_fixture(&svc, "Imported promise rewind").await;
+    svc.set_canon_cutover_mode(
+        &project.project_id,
+        CanonCutoverModeV1::Legacy,
+        "legacy decision",
+    )
+    .await
+    .unwrap();
+    let before = rewind_promise_save_point(&svc, &project, "Before legacy abandonment").await;
+    record_rewind_promise_status(&svc, &promise_id, "abandoned", 3, None).await;
+    let after = rewind_promise_save_point(&svc, &project, "After legacy abandonment").await;
+    svc.backfill_project_canon(&project.project_id)
+        .await
+        .unwrap();
+
+    let events = svc
+        .list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+        .await
+        .unwrap();
+    let abandonment = events
+        .iter()
+        .find(|event| event.predicate == "promise" && event.operation == "abandon")
+        .unwrap();
+    for (save, expected) in [
+        (&before, PromiseThreadStatus::Planted),
+        (&after, PromiseThreadStatus::Abandoned),
+    ] {
+        restore_promise_save_point(&svc, &project, save).await;
+        for after_backfill in [false, true] {
+            if after_backfill {
+                svc.backfill_project_canon(&project.project_id)
+                    .await
+                    .unwrap();
+            }
+            let state = svc
+                .canon_state_at(
+                    &project.project_id,
+                    &project.branch_id,
+                    CanonCursorV1::unbounded(),
+                    CanonTier::Ratified,
+                    None,
+                )
+                .await
+                .unwrap();
+            let thread = &state.open_threads[&promise_id];
+            assert_eq!(thread.status, expected, "after backfill = {after_backfill}");
+            assert_eq!(
+                thread.source_event_ids.contains(&abandonment.event_id),
+                expected == PromiseThreadStatus::Abandoned
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn promise_rewind_preserves_a_descendant_decision_on_a_retained_parent_promise() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise_id) = promise_rewind_fixture(&svc, "Inherited promise rewind").await;
+    let parent_save = rewind_promise_save_point(&svc, &project, "Before either decision").await;
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.project_id.clone(),
+            name: "Child".into(),
+            branch_type: "what_if".into(),
+            description: None,
+            parent_branch_id: Some(project.branch_id.clone()),
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    record_rewind_promise_status(&svc, &promise_id, "reinforced", 2, None).await;
+    let child_history = svc
+        .repository()
+        .get_narrative_promise(&promise_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        child_history.status_history[0].source_branch_id.as_deref(),
+        Some(child.branch_id.as_str())
+    );
+
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: project.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    record_rewind_promise_status(&svc, &promise_id, "abandoned", 3, None).await;
+    restore_promise_save_point(&svc, &project, &parent_save).await;
+    let restored = svc
+        .repository()
+        .get_narrative_promise(&promise_id)
+        .await
+        .unwrap();
+    assert_eq!(restored.status, "planted");
+    assert_eq!(restored.status_history.len(), 1);
+    assert_eq!(
+        restored.status_history[0].id,
+        child_history.status_history[0].id
+    );
+
+    for after_backfill in [false, true] {
+        if after_backfill {
+            svc.backfill_project_canon(&project.project_id)
+                .await
+                .unwrap();
+        }
+        for (branch_id, expected) in [
+            (&project.branch_id, PromiseThreadStatus::Planted),
+            (&child.branch_id, PromiseThreadStatus::Reinforced),
+        ] {
+            let state = svc
+                .canon_state_at(
+                    &project.project_id,
+                    branch_id,
+                    CanonCursorV1::unbounded(),
+                    CanonTier::Provisional,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(state.open_threads[&promise_id].status, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn promise_rewind_rolls_back_the_journal_if_visibility_cannot_be_written() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise_id) = promise_rewind_fixture(&svc, "Atomic promise rewind").await;
+    let save_point_id = rewind_promise_save_point(&svc, &project, "Before reinforcement").await;
+    record_rewind_promise_status(&svc, &promise_id, "reinforced", 2, None).await;
+    let before = svc
+        .list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+        .await
+        .unwrap();
+
+    svc.repository()
+        .pool()
+        .write(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_journal_restore BEFORE INSERT ON canon_event
+             WHEN NEW.predicate = 'promise_journal_visibility'
+             BEGIN SELECT RAISE(ABORT, 'forced journal visibility failure'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let failure = svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: project.project_id.clone(),
+            save_point_id,
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{failure:#}").contains("forced journal visibility failure"));
+    assert_eq!(
+        svc.repository()
+            .get_narrative_promise(&promise_id)
+            .await
+            .unwrap()
+            .status,
+        "reinforced"
+    );
+    assert_eq!(
+        svc.list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+            .await
+            .unwrap(),
+        before
+    );
 }

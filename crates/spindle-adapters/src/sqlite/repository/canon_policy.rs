@@ -5,7 +5,7 @@ use super::canon_backfill::mark_legacy_rows_mapped_in_conn;
 use super::canon_cutover::canon_cutover_mode_in_conn;
 use super::canon_events::{
     append_canon_policy_decision_in_tx, enum_to_sql_str, load_events_by_decision_in_conn,
-    load_events_for_branches_in_conn,
+    load_events_for_branches_in_conn, promise_mirror_journal_id,
 };
 use super::*;
 use spindle_core::canon::*;
@@ -402,6 +402,29 @@ pub(super) fn mirror_legacy_claims_with_promise_predecessor(
     }
     let lineage = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
     let events = load_events_for_branches_in_conn(conn, project_id, &lineage)?;
+    let eligible_mirrors = if source_revision_id.starts_with("legacy:promise_event:")
+        && events.iter().any(|event| {
+            matches!(
+                event.payload,
+                CanonEventPayloadV1::PromiseJournalVisibility { .. }
+            )
+        }) {
+        Some(
+            state_at(
+                branch_id,
+                &lineage,
+                &events,
+                &CanonCursorV1::unbounded(),
+                CanonTier::Provisional,
+                None,
+            )?
+            .visible_event_ids
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        )
+    } else {
+        None
+    };
     let ratified = state_at(
         branch_id,
         &lineage,
@@ -468,6 +491,10 @@ pub(super) fn mirror_legacy_claims_with_promise_predecessor(
                         && stream_shape_matches
                         && event.scene_id == claim.binding.scene_id
                         && event_semantic_stream_key(event).as_deref() == Some(stream_key)
+                        && eligible_mirrors.as_ref().is_none_or(|visible| {
+                            promise_mirror_journal_id(event).is_none()
+                                || visible.contains(&event.event_id)
+                        })
                 })
                 .max_by_key(|event| event.append_seq)
         });

@@ -81,6 +81,143 @@ fn load_raw_events_for_branches_in_conn(
     Ok(out)
 }
 
+/// Identify lifecycle assertions produced from a journal entry. Immediate
+/// mirrors can have both a typed transition and a separate legacy snapshot.
+pub(super) fn promise_mirror_journal_id(event: &CanonEventV1) -> Option<&str> {
+    let subject_id = event.resolved_subject_id()?;
+    let CanonEventPayloadV1::Assertion { assertion, .. } = &event.payload else {
+        return None;
+    };
+    let is_transition = matches!(assertion, ClaimAssertion::Promise {
+        thread: ClaimEntity::Resolved { id }, ..
+    } if id == subject_id);
+    match event.provenance {
+        CanonProvenanceKind::ManualAuthor
+            if is_transition
+                || matches!(assertion, ClaimAssertion::Attribute { key, .. } if key == "legacy.narrative_promise") =>
+        {
+            let revision = event.source_revision_id.strip_prefix("legacy:")?;
+            let journal_id = revision
+                .split_once("#supersedes:")
+                .map_or(revision, |(id, _)| id);
+            journal_id
+                .starts_with("promise_event:")
+                .then_some(journal_id)
+        }
+        CanonProvenanceKind::LegacyUnverified if is_transition => {
+            let revision = event
+                .source_revision_id
+                .strip_prefix("backfill:")?
+                .strip_prefix(subject_id)?
+                .strip_prefix(":journal-event:")?;
+            Some(revision.rsplit_once("@inc").map_or(revision, |(id, _)| id))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn branch_owned_promise_journal_ids(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+) -> Result<BTreeSet<(String, String)>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise
+         WHERE project_id = ?1 AND branch_id = ?2"
+    ))?;
+    let mut ids = BTreeSet::new();
+    for row in stmt.query_map([project_id, branch_id], |row| {
+        NarrativePromise::try_from(row)
+    })? {
+        let promise = row?;
+        for entry in &promise.status_history {
+            if super::narrative::promise_event_branch(conn, &promise, entry)?.as_deref()
+                == Some(branch_id)
+            {
+                ids.insert((promise.id.clone(), entry.id.clone()));
+            }
+        }
+    }
+    Ok(ids)
+}
+
+pub(super) fn restore_promise_journal_mirrors_in_tx(
+    tx: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    before: &BTreeSet<(String, String)>,
+) -> Result<()> {
+    let after = branch_owned_promise_journal_ids(tx, project_id, branch_id)?;
+    if *before == after {
+        return Ok(());
+    }
+    let events = load_raw_events_for_branches_in_conn(tx, project_id, &[branch_id.to_owned()])?;
+    let mut visibility_changes: BTreeMap<bool, Vec<String>> = BTreeMap::new();
+    for event in &events {
+        if let (Some(promise_id), Some(journal_id)) = (
+            event.resolved_subject_id(),
+            promise_mirror_journal_id(event),
+        ) {
+            let key = (promise_id.to_owned(), journal_id.to_owned());
+            let visible = after.contains(&key);
+            if before.contains(&key) != visible {
+                visibility_changes
+                    .entry(visible)
+                    .or_default()
+                    .push(event.event_id.clone());
+            }
+        }
+    }
+    if visibility_changes.is_empty() {
+        return Ok(());
+    }
+
+    let source_revision_id = mint_id_local("promise_journal_restore");
+    let drafts = visibility_changes
+        .into_iter()
+        .map(|(visible, event_ids)| CanonEventDraftV1 {
+            subject: ClaimEntity::Resolved {
+                id: branch_id.to_owned(),
+            },
+            payload: CanonEventPayloadV1::PromiseJournalVisibility {
+                visibility: PromiseJournalVisibilityV1 { event_ids, visible },
+            },
+            effective_position: None,
+            within_scene_order: None,
+            in_world_time: None,
+            scene_id: None,
+            source_claim_ids: Vec::new(),
+            evidence_sha256: exact_text_sha256(&source_revision_id),
+            provenance: CanonProvenanceKind::SystemRestoration,
+            supersedes_event_id: None,
+            withdraws_event_id: None,
+            legacy_record_scope: None,
+            merge_provenance: None,
+        })
+        .collect();
+    append_canon_decision_in_tx(
+        tx,
+        AppendCanonDecisionInputV1 {
+            project_id: project_id.to_owned(),
+            branch_id: branch_id.to_owned(),
+            resolve_active_descendant_branch: false,
+            action: CanonPolicyAction::BranchMask,
+            tier: CanonTier::Ratified,
+            actor: "system:branch_restore".into(),
+            policy_version: CANON_POLICY_VERSION_V1.into(),
+            source_revision_id,
+            target_scene_id: None,
+            replace_prior_scene_revisions: false,
+            previous_decision_id: None,
+            confidence_inputs: Vec::new(),
+            reason: "restore branch-owned promise journal mirror visibility".into(),
+            events: drafts,
+        },
+        timestamp_to_micros(chrono::Utc::now()),
+    )?;
+    Ok(())
+}
+
 fn load_decision_by_id_in_conn(
     conn: &rusqlite::Connection,
     decision_id: &str,
@@ -936,6 +1073,13 @@ impl Repository {
         &self,
         input: AppendCanonDecisionInputV1,
     ) -> Result<AppendCanonDecisionOutputV1> {
+        anyhow::ensure!(
+            input.events.iter().all(|event| !matches!(
+                event.payload,
+                CanonEventPayloadV1::PromiseJournalVisibility { .. }
+            )),
+            "promise journal visibility is owned by branch restore",
+        );
         let now = timestamp_to_micros(chrono::Utc::now());
         self.inner
             .pool
