@@ -4,7 +4,9 @@ use spindle_adapters::sqlite::repository::{
     AcceptedAuthoringRevision, AuthoringArtifactGuard, AuthoringDraftWrite, AuthoringWriteTarget,
     HostDraftSnapshot, LegacyDraftSelection,
 };
-use spindle_harness::execution::{RevisionRecovery, recover_accepted_revision};
+use spindle_harness::execution::{
+    RevisionRecovery, recover_accepted_revision, validate_revision_source_rating,
+};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 fn authoring_write_target(
@@ -1049,8 +1051,40 @@ impl ToolRouter {
                 scene_order,
                 attempt,
             } = &action_to_execute
-                && matches!(owner, Some(DraftOwner::Host { .. }))
+                && let Some(DraftOwner::Host {
+                    rating: scene_rating,
+                }) = owner
             {
+                let run_scene = find_harness_scene(&outcome.state, *chapter_number, *scene_order)
+                    .context("authoring scene is missing from the selected run")?;
+                let scene_id = run_scene
+                    .scene_id
+                    .as_deref()
+                    .context("host revision requires a saved manuscript scene")?;
+                let book_number = outcome.state.book_number;
+                let branch_id = &outcome.state.active_branch_id;
+                let source = repo.get_scene(scene_id).await.context(
+                    "cannot read the revision source. Reload or restore the manuscript scene",
+                )?;
+                anyhow::ensure!(
+                    source.project_id == project_id
+                        && &source.branch_id == branch_id
+                        && source.book_number == book_number
+                        && source.chapter_number == *chapter_number
+                        && source.scene_order == *scene_order,
+                    "revision source no longer belongs to the selected run slot. Reload the manuscript scene"
+                );
+                anyhow::ensure!(
+                    !source.full_text.trim().is_empty(),
+                    "revision source has no saved prose. Restore the manuscript scene"
+                );
+                let source_rating = serde_json::from_value(serde_json::Value::String(
+                    source.content_rating,
+                ))
+                .context(
+                    "revision source has an invalid content rating. Reload the manuscript scene",
+                )?;
+                validate_revision_source_rating(&source_rating, &run_scene.content_rating)?;
                 let current_plan_revision = plan_revisions.get(chapter_number).copied();
                 let handoff_plan = AuthoringHandoffPlan::from(
                     snapshot
@@ -1138,13 +1172,17 @@ impl ToolRouter {
                     message: format!(
                         "Host revision required for scene {chapter_number}.{scene_order} \
                          (revision attempt {attempt}). The saved draft tripped these scene-scoped \
-                         checks:\n{findings_block}\n\nRevise the scene to resolve each finding, then \
-                         re-save it with authoring_save_scene_draft (project_id={project_id}, \
-                         run_id={run_id}, book_number={}, chapter_number={chapter_number}, \
-                         scene_order={scene_order}) and call authoring_execute_next again. The re-save \
-                         re-verifies the revised draft; if the same findings persist the scene is \
-                         parked at the checkpoint rather than revised again.{handoff_hint}",
-                        outcome.state.book_number,
+                         checks:\n{findings_block}\n\nCall prepare_scene with intent=revise, \
+                         project_id={project_id}, branch_id={branch_id}, scene_id={scene_id}, \
+                         book_number={book_number}, chapter_number={chapter_number}, and scene_order={scene_order}. \
+                         If existing_prose is missing or listed in coverage.truncated_sections, \
+                         read the current full_text from bible://{scene_id}. If the source changes to \
+                         a different placement or a rating above {scene_rating}, reopen the run before editing. \
+                         Preserve unaffected passages and make localized changes that resolve the findings. \
+                         Re-save with authoring_save_scene_draft using the same placement, \
+                         run_id={run_id}, and content_rating={scene_rating}, then call authoring_execute_next. \
+                         The re-save queues verification. If the same findings persist, the run \
+                         parks the scene at the checkpoint.{handoff_hint}",
                     ),
                     status: run.status.clone(),
                 });

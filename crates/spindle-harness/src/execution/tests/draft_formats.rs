@@ -2,6 +2,10 @@ use super::*;
 use crate::mcp::DraftFixture;
 use std::path::PathBuf;
 
+const INCUMBENT: &str =
+    "  La campana sonó — «mañana», dijo Inés.\r\n\r\n````\r\n雪が扉を白くした。  ";
+const EDITED_INCUMBENT: &str = "La campana calló.\n雪の中、イネスは鍵を返した。";
+
 struct Run {
     state_path: PathBuf,
     store: ArtifactStore,
@@ -83,10 +87,12 @@ impl Run {
 }
 
 fn fixture(pull: bool) -> DraftFixture {
-    DraftFixture::new(
+    let mut fixture = DraftFixture::new(
         pull,
         serde_json::to_value(sample_envelope(vec![], vec![])).unwrap(),
-    )
+    );
+    fixture.source_text = Some(INCUMBENT);
+    fixture
 }
 
 async fn refused_revision_prompts(decoupled: bool, attempts: usize) -> Vec<String> {
@@ -107,6 +113,9 @@ async fn refused_revision_prompts(decoupled: bool, attempts: usize) -> Vec<Strin
     assert_eq!(server.calls("continue_generation").len(), 1);
     let saves = server.calls("save_scene_draft");
     assert_eq!(saves.len(), attempts);
+    assert_eq!(saves[0]["content_rating"], "mature");
+    assert_eq!(saves[0]["save_operation"]["source_revision"], "before-save");
+    assert!(server.accepted_saves().is_empty());
     if attempts == 2 {
         assert_eq!(
             saves[0], saves[1],
@@ -135,11 +144,94 @@ async fn pull_revision_has_one_json_contract_even_in_decoupled_runs() {
 async fn retrying_an_unsaved_revision_reuses_the_validated_package() {
     let prompts = refused_revision_prompts(false, 2).await;
     assert!(prompts[0].contains("Use a concrete ending."));
+    assert!(
+        prompts[0].contains(INCUMBENT),
+        "missing exact source on retry"
+    );
     assert_eq!(
         prompts.len(),
         1,
         "Identical revision retry dispatched again despite a validated unsaved package"
     );
+}
+
+#[tokio::test]
+async fn revision_retries_a_pre_upgrade_validated_package_with_its_original_identity() {
+    let run = Run::new(true, false);
+    let mut server = fixture(true);
+    server.refuse_save = true;
+    run.execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+
+    // Model the persisted prompt and identity used before the saved prose was
+    // appended. The prepared save bytes and operation remain unchanged.
+    let mut state = run.state();
+    let store = ArtifactStore::for_state(&run.state_path, &state);
+    let mut artifact = run.artifact();
+    if let Some((legacy_prompt, _)) = artifact.prompt.split_once("\n\n## Saved manuscript\n") {
+        artifact.prompt = legacy_prompt.to_owned();
+    }
+    artifact.revision_identity.as_mut().unwrap().prompt_digest =
+        compute_prompt_packet_hash(&artifact.prompt);
+    let original_identity = artifact.revision_identity.clone();
+    store.save_json(&run.artifact_path(), &artifact).unwrap();
+    state.save_with_artifacts(&run.state_path, &store).unwrap();
+
+    server.refuse_save = false;
+    run.execute(true, &server.connect().await).await.unwrap();
+    assert_eq!(server.calls("test_agent").len(), 1);
+    let saves = server.calls("save_scene_draft");
+    assert_eq!(saves.len(), 2);
+    assert_eq!(saves[0], saves[1]);
+    assert_eq!(run.artifact().revision_identity, original_identity);
+}
+
+#[tokio::test]
+async fn revision_rejects_a_source_from_a_different_slot() {
+    let run = Run::new(true, false);
+    let mut server = fixture(true);
+    server.source_scene_order = 2;
+    let error = run
+        .execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("no longer belongs to the selected run slot"));
+    assert!(server.calls("test_agent").is_empty());
+    assert!(server.calls("save_scene_draft").is_empty());
+    assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 0);
+}
+
+#[tokio::test]
+async fn revision_requires_saved_manuscript_text_before_writing() {
+    for source_text in [None, Some(" \n\t")] {
+        let run = Run::new(true, false);
+        let mut server = fixture(true);
+        server.source_text = source_text;
+        let error = run
+            .execute(true, &server.connect().await)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("revision source has no saved prose"));
+        assert!(server.calls("test_agent").is_empty());
+        assert!(server.calls("save_scene_draft").is_empty());
+        assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 0);
+    }
+}
+
+#[tokio::test]
+async fn revision_refuses_to_send_saved_prose_to_a_lower_rated_writer() {
+    let run = Run::new(true, false);
+    let mut server = fixture(true);
+    server.source_rating = "explicit";
+    let error = run
+        .execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("revision source rating exceeds the run scene rating"));
+    assert!(server.calls("test_agent").is_empty());
+    assert!(server.calls("save_scene_draft").is_empty());
+    assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 0);
 }
 
 #[tokio::test]
@@ -190,7 +282,10 @@ async fn revision_retries_with_changed_inputs_preserve_previous_package() {
         let old = std::fs::read(run.store.root().join(&old_path)).unwrap();
         server.refuse_save = false;
         match changed {
-            "source" => server.source_revision = "manually-edited-source",
+            "source" => {
+                server.source_revision = "manually-edited-source";
+                server.source_text = Some(EDITED_INCUMBENT);
+            }
             "prompt" => server.writer_skill = "End on a line of dialogue.",
             "findings" => server.finding = "Clarify the speaker.",
             "persisted plan" => server.persisted_plan = Some("No prior plan for the harbor"),
@@ -206,7 +301,17 @@ async fn revision_retries_with_changed_inputs_preserve_previous_package() {
         run.execute(true, &server.connect().await).await.unwrap();
         assert_eq!(server.calls("test_agent").len(), 2, "{changed}");
         let calls = server.calls("test_agent");
-        if matches!(changed, "source" | "persisted plan") {
+        if changed == "source" {
+            let old_prompt = calls[0]["test_prompt"].as_str().unwrap();
+            let new_prompt = calls[1]["test_prompt"].as_str().unwrap();
+            assert!(old_prompt.contains(INCUMBENT));
+            assert!(new_prompt.contains(EDITED_INCUMBENT));
+            assert!(!new_prompt.contains(INCUMBENT));
+            assert_eq!(
+                server.accepted_saves()[0]["save_operation"]["source_revision"],
+                "manually-edited-source"
+            );
+        } else if changed == "persisted plan" {
             assert_eq!(calls[0]["test_prompt"], calls[1]["test_prompt"]);
         } else {
             assert_ne!(
@@ -323,7 +428,11 @@ async fn route_and_run_mode_select_one_contract_through_verify() {
         for pull in [false, true] {
             for decoupled in [false, true] {
                 let run = Run::new(revision, decoupled);
-                let server = fixture(pull);
+                let mut server = fixture(pull);
+                if revision && decoupled && !pull {
+                    // A lower-rated incumbent must not lower the approved route or save.
+                    server.source_rating = "General";
+                }
                 let client = server.connect().await;
                 run.execute(revision, &client).await.unwrap();
                 let prose = decoupled && !pull;
@@ -348,9 +457,29 @@ async fn route_and_run_mode_select_one_contract_through_verify() {
                             .unwrap()
                             .contains("locked the shop.")
                     );
+                    assert!(
+                        !calls[1]["test_prompt"]
+                            .as_str()
+                            .unwrap()
+                            .contains(INCUMBENT),
+                        "extraction received the previous draft"
+                    );
+                    assert_eq!(calls[1]["rating"], "mature");
                 }
                 assert_eq!(calls[0]["prompt_template_id"], template);
                 let prompt = calls[0]["test_prompt"].as_str().unwrap();
+                assert_eq!(
+                    prompt.matches(INCUMBENT).count(),
+                    usize::from(revision),
+                    "exact incumbent occurrences for {template}, revision={revision}"
+                );
+                if revision {
+                    assert!(prompt.contains("quoted manuscript"));
+                    assert!(prompt.contains("Preserve unaffected passages"));
+                    assert!(prompt.contains("localized"));
+                    assert!(prompt.contains("\n`````\n"));
+                }
+                assert_eq!(calls[0]["rating"], "mature");
                 assert_eq!(prompt.contains("Use a concrete ending."), revision);
                 assert_eq!(prompt.contains("return JSON only"), !prose);
                 assert_eq!(prompt.contains("ONLY raw UTF-8 scene prose"), prose);
@@ -365,6 +494,7 @@ async fn route_and_run_mode_select_one_contract_through_verify() {
                 );
                 let saved = server.calls("save_scene_draft");
                 assert_eq!(saved.len(), 1);
+                assert_eq!(saved[0]["content_rating"], "mature");
                 assert_eq!(
                     saved[0]["full_text"],
                     "He folded the apron and locked the shop."

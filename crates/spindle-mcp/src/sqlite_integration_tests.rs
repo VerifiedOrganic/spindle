@@ -5623,26 +5623,53 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
         "expected host-draft pause, got {host_exec:?}"
     );
 
-    // Host saves a draft with the violating "grim" tone.
+    // The source exceeds the small preparation budget and has an identifiable ending.
+    let incumbent = "The warden kept a grim vigil. ".repeat(400) + "\nÀ minuit, 雪が降った。";
     let save_grim = serde_json::json!({
         "project_id": fx.project_id,
         "run_id": fx.run_id,
         "book_number": 1,
         "chapter_number": 1,
         "scene_order": 1,
-        "full_text": "The warden kept a grim vigil.",
+        "full_text": incumbent,
         "summary": "s",
         "content_rating": "general",
         "tone": "grim",
         "continuity_notes": ["No durable canon."]
     });
-    fx.router
+    let saved_grim = fx
+        .router
         .call_tool(
             "authoring_save_scene_draft",
             Some(save_grim.as_object().unwrap()),
         )
         .await
+        .unwrap()
+        .structured_content
         .unwrap();
+    let scene_id = saved_grim["scene_id"].as_str().unwrap();
+    let prepared = fx
+        .svc
+        .prepare_scene(spindle_core::models::PrepareSceneInput {
+            project_id: fx.project_id.clone(),
+            scene_id: Some(scene_id.into()),
+            intent: Some(spindle_core::models::PrepareSceneIntent::Revise),
+            budget_tokens: Some(800),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        prepared
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "existing_prose")
+    );
+    assert_ne!(prepared.existing_prose.as_deref(), Some(incumbent.as_str()));
+    let source = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    assert_eq!(source["full_text"], incumbent);
+    assert_eq!(source["content_rating"], ContentRating::General.as_db_str());
 
     // Verify runs host-independently and finds the tone warning.
     let verify1 = fx
@@ -5667,6 +5694,60 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
         st["chapters"][0]["scenes"][0]["verify_status"].as_str(),
         Some("findings")
     );
+
+    // An independent operator can raise the manuscript rating while the run
+    // is still approved for General. The supervisor must withhold the handoff
+    // while keeping both the saved manuscript and the approved rating intact.
+    let mut independent_edit = SaveSceneDraftInput {
+        project_id: fx.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: 1,
+        full_text: "The unshared higher-rated edit.".into(),
+        summary: "s".into(),
+        content_rating: ContentRating::Mature,
+        tone: Some("grim".into()),
+        ..Default::default()
+    };
+    for rating in [ContentRating::Mature, ContentRating::Explicit] {
+        independent_edit.content_rating = rating.clone();
+        assert_eq!(
+            fx.svc
+                .save_scene_draft(independent_edit.clone())
+                .await
+                .unwrap()
+                .scene_id,
+            scene_id
+        );
+        let denied = fx
+            .router
+            .call_tool(
+                "authoring_execute_next",
+                Some(exec_args.as_object().unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.is_error, Some(true), "{denied:?}");
+        let detail = format!("{denied:?}");
+        assert!(detail.contains("revision source rating exceeds the run scene rating"));
+        assert!(!detail.contains("bible://"));
+        assert!(!detail.contains(&independent_edit.full_text));
+        let source = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+        assert_eq!(source["full_text"], independent_edit.full_text);
+        assert_eq!(source["content_rating"], rating.as_db_str());
+        let (_, _, scenes, _) = fx
+            .svc
+            .repository()
+            .get_authoring_run(&fx.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(scenes[0].content_rating.eq_ignore_ascii_case("general"));
+        assert_eq!(scenes[0].revise_attempts, 0);
+    }
+    independent_edit.full_text = incumbent.clone();
+    independent_edit.content_rating = ContentRating::General;
+    fx.svc.save_scene_draft(independent_edit).await.unwrap();
 
     // Next execute_next is the host-revision hand-off listing the findings.
     let handoff = fx
@@ -5693,6 +5774,24 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
             .contains("tone_consistency"),
         "hand-off must list the findings, got {handoff:?}"
     );
+
+    let handoff_text = handoff["message"].as_str().unwrap();
+    assert!(
+        handoff_text.contains(&format!("bible://{scene_id}")),
+        "{handoff_text}"
+    );
+    assert!(handoff_text.contains("intent=revise"), "{handoff_text}");
+    assert!(handoff_text.contains("truncated"), "{handoff_text}");
+    assert!(handoff_text.contains("full_text"), "{handoff_text}");
+    assert!(
+        handoff_text.contains("Preserve unaffected passages"),
+        "{handoff_text}"
+    );
+    assert!(
+        handoff_text.contains("content_rating=general"),
+        "{handoff_text}"
+    );
+    assert!(!handoff_text.contains("À minuit, 雪が降った。"));
 
     // Host re-saves with a fixed "solemn" tone: resets verify_status + counts.
     let save_fixed = serde_json::json!({

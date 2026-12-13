@@ -22,6 +22,9 @@ pub(crate) struct DraftFixture {
     pub interrupt: bool,
     pub lose_save_response: bool,
     pub source_revision: &'static str,
+    pub source_text: Option<&'static str>,
+    pub source_rating: &'static str,
+    pub source_scene_order: i32,
     pub writer_skill: &'static str,
     pub finding: &'static str,
     pub persisted_plan: Option<&'static str>,
@@ -44,6 +47,9 @@ impl DraftFixture {
             interrupt: false,
             lose_save_response: false,
             source_revision: "before-save",
+            source_text: Some("Prior prose."),
+            source_rating: "Mature",
+            source_scene_order: 1,
             writer_skill: "Finish with a concrete action.",
             finding: "Use a concrete ending.",
             persisted_plan: None,
@@ -146,12 +152,18 @@ impl ServerHandler for DraftFixture {
             "bible://scene:shop" => {
                 let accepted = self.accepted.lock().unwrap();
                 let last = accepted.last();
-                json!({
+                let mut source = json!({
                     "id":"scene:shop", "project_id":"project:test", "branch_id":"branch:main",
-                    "book_number":1, "chapter_number":1, "scene_order":1,
-                    "full_text":last.map_or("Prior prose.", |(args, _)| args["full_text"].as_str().unwrap()),
+                    "book_number":1, "chapter_number":1, "scene_order":self.source_scene_order,
+                    "content_rating":last.map_or(self.source_rating, |(args, _)| args["content_rating"].as_str().unwrap()),
                     "draft_source_revision":if last.is_some() {"after-save"} else {self.source_revision},
-                })
+                });
+                if let Some(text) =
+                    last.map_or(self.source_text, |(args, _)| args["full_text"].as_str())
+                {
+                    source["full_text"] = json!(text);
+                }
+                source
             }
             uri if uri
                 .starts_with("bible://projects/project:test/draft-save-receipts/branch:main/") =>
