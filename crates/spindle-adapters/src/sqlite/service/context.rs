@@ -3503,10 +3503,10 @@ impl SqliteSpindleService {
     ) -> Result<spindle_core::models::PrepareSceneOutput> {
         use crate::format::{DEFAULT_SCENE_CONTEXT_BUDGET_TOKENS, fit_voice_samples};
         use spindle_core::models::{
-            ContextFormat, GetSceneContextInput, PrepareSceneCoverage, PrepareSceneCursor,
-            PrepareSceneEvidenceRef, PrepareSceneIntent, PrepareSceneOutput, PrepareScenePurpose,
-            PrepareSceneResearchItem, PrepareSceneUnavailablePass, ResearchSearchInput,
-            StoryPlacement,
+            ContentRating, ContextFormat, GetSceneContextInput, PrepareSceneCoverage,
+            PrepareSceneCursor, PrepareSceneEvidenceRef, PrepareSceneIntent, PrepareSceneOutput,
+            PrepareScenePurpose, PrepareSceneResearchItem, PrepareSceneUnavailablePass,
+            ResearchSearchInput, StoryPlacement,
         };
 
         let project = self.repository.get_project(&input.project_id).await?;
@@ -3826,7 +3826,14 @@ impl SqliteSpindleService {
             );
         }
 
-        let mut expected_beats = planned_scene
+        // An omitted plan rating has historically allowed ordinary guidance.
+        // Declared plan ratings must clear the effective manuscript rating.
+        let clears_planned_rating = |rating: Option<&ContentRating>| {
+            rating.is_none_or(|source| craft::rating_clears(source, Some(&content_rating)))
+        };
+        let cleared_planned_scene =
+            planned_scene.filter(|scene| clears_planned_rating(scene.content_rating.as_ref()));
+        let mut expected_beats = cleared_planned_scene
             .map(|ps| ps.beat_structure.clone())
             .unwrap_or_default();
         let mut chapter_guidance = None;
@@ -3839,7 +3846,16 @@ impl SqliteSpindleService {
         {
             use crate::sqlite::repository::ChapterOutlineOrigin;
 
-            if origin != ChapterOutlineOrigin::Derived || expected_beats.is_empty() {
+            if origin == ChapterOutlineOrigin::Derived {
+                // A derived outline mirrors plan summaries. Reuse the cleared
+                // summary so a stale or inherited mirror cannot bypass the gate.
+                if expected_beats.is_empty()
+                    && let Some(scene) = cleared_planned_scene
+                    && !scene.summary.trim().is_empty()
+                {
+                    expected_beats.push(scene.summary.clone());
+                }
+            } else {
                 // A scene link binds the beat to the visible manuscript scene,
                 // even when its authoring order differs from the saved placement.
                 let cleared_scene_id = target_scene
@@ -3879,16 +3895,23 @@ impl SqliteSpindleService {
             }
         }
 
-        let chapter_synopsis = chapter_plan
+        // The synopsis can describe any scene in the chapter plan.
+        let plan_with_synopsis = chapter_plan
             .as_ref()
-            .map(|plan| plan.synopsis.clone())
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                chapter_record
-                    .as_ref()
-                    .and_then(|ch| ch.title.clone())
-                    .filter(|s| !s.trim().is_empty())
-            });
+            .filter(|plan| !plan.synopsis.trim().is_empty());
+        let cleared_plan_synopsis = plan_with_synopsis
+            .filter(|plan| {
+                plan.scenes
+                    .iter()
+                    .all(|scene| clears_planned_rating(scene.content_rating.as_ref()))
+            })
+            .map(|plan| plan.synopsis.as_str());
+        let chapter_synopsis = cleared_plan_synopsis.map(str::to_owned).or_else(|| {
+            chapter_record
+                .as_ref()
+                .and_then(|ch| ch.title.clone())
+                .filter(|s| !s.trim().is_empty())
+        });
 
         let scene_version = if let Some(scene) = target_scene.as_ref() {
             let versions = self.repository.list_scene_versions(&scene.id).await?;
@@ -3897,7 +3920,7 @@ impl SqliteSpindleService {
             None
         };
 
-        let planned_summary = planned_scene.map(|scene| scene.summary.as_str());
+        let planned_summary = cleared_planned_scene.map(|scene| scene.summary.as_str());
         let saved_summary = target_scene
             .as_ref()
             .filter(|_| {
@@ -3920,7 +3943,7 @@ impl SqliteSpindleService {
             chapter_synopsis,
             scene_title: chapter_record.as_ref().and_then(|ch| ch.title.clone()),
             scene_summary,
-            planned_purpose: planned_scene
+            planned_purpose: cleared_planned_scene
                 .map(|scene| scene.purpose.trim())
                 .filter(|purpose| !purpose.is_empty())
                 .map(str::to_string),
@@ -3975,6 +3998,14 @@ impl SqliteSpindleService {
         }
 
         let mut unavailable_passes = scene_context_with_cov.unavailable_passes;
+        if (planned_scene.is_some() && cleared_planned_scene.is_none())
+            || (plan_with_synopsis.is_some() && cleared_plan_synopsis.is_none())
+        {
+            unavailable_passes.push(PrepareSceneUnavailablePass {
+                pass: "planned_guidance".into(),
+                reason: "Some planned guidance exceeds this scene's content rating.".into(),
+            });
+        }
         if chapter_guidance_unavailable {
             unavailable_passes.push(PrepareSceneUnavailablePass {
                 pass: "chapter_guidance".into(),

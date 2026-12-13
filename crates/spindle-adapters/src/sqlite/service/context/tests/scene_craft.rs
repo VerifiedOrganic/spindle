@@ -3186,6 +3186,238 @@ async fn t32_draft_summary_fallback_respects_the_saved_scene_rating() {
 }
 
 #[tokio::test]
+async fn t49_incumbent_rating_clears_planned_guidance_before_fallbacks() {
+    use crate::drafting::{assemble_packet, tests::VerifiedFixtureTokenizer, tests::budget};
+    use spindle_core::models::CreateChapterInput;
+
+    const TITLE: &str = "The night watch";
+    const INCUMBENT: &str = "The watchman put his coat on its hook.";
+    const PLAN_SUMMARY: &str = "The harbor doctor hid a second confession in a boot.";
+    const PLAN_PURPOSE: &str = "Make the hidden confession sound like a farewell.";
+    const PLAN_BEAT: &str = "Rip the confession from the yellow lining.";
+    const PLAN_SYNOPSIS: &str = "The night watch uncovers the harbor doctor's motive.";
+    const PRIVATE_FIELDS: [&str; 4] = [PLAN_SUMMARY, PLAN_PURPOSE, PLAN_BEAT, PLAN_SYNOPSIS];
+    let f = CraftFixture::new().await;
+    f.svc
+        .create_chapter(CreateChapterInput {
+            project_id: f.project.project_id.clone(),
+            book_number: Some(1),
+            book_id: None,
+            chapter_number: Some(1),
+            title: Some(TITLE.into()),
+        })
+        .await
+        .unwrap();
+    let earlier = f.save_scene(3, ContentRating::Mature).await;
+    let saved = f
+        .svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 8,
+            full_text: INCUMBENT.into(),
+            summary: String::new(),
+            location_id: Some(f.location.clone()),
+            content_rating: ContentRating::General,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut planned = f.planned_scene(8, PLAN_SUMMARY, PLAN_PURPOSE);
+    planned.content_rating = Some(ContentRating::Explicit);
+    planned.beat_structure = vec![PLAN_BEAT.into()];
+    f.svc
+        .plan_chapter(PlanChapterInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            pov_character_id: Some(f.inez.clone()),
+            synopsis: PLAN_SYNOPSIS.into(),
+            target_theme_ids: Vec::new(),
+            target_conflict_ids: Vec::new(),
+            target_plot_line_ids: Vec::new(),
+            scenes: vec![f.planned_scene(3, SUMMARY, PURPOSE), planned],
+        })
+        .await
+        .unwrap();
+
+    let draft = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert_eq!(draft.scene_purpose.content_rating, ContentRating::Explicit);
+    assert_eq!(
+        draft.scene_purpose.scene_summary.as_deref(),
+        Some(PLAN_SUMMARY)
+    );
+    assert_eq!(
+        draft.scene_purpose.planned_purpose.as_deref(),
+        Some(PLAN_PURPOSE)
+    );
+    assert_eq!(draft.scene_purpose.expected_beats, [PLAN_BEAT]);
+    let packet = draft.drafting_packet_v1.unwrap();
+    assert_eq!(packet.scene_card.goal, PLAN_SUMMARY);
+    assert_eq!(packet.scene_card.intended_outcome, PLAN_PURPOSE);
+    assert_eq!(packet.scene_card.required_beats, [PLAN_BEAT]);
+    assert!(
+        packet
+            .continuity
+            .story_so_far
+            .iter()
+            .any(|item| item.text == PLAN_SYNOPSIS)
+    );
+    let rendered = assemble_packet(packet, &budget(), Some(&VerifiedFixtureTokenizer)).unwrap();
+    for marker in PRIVATE_FIELDS {
+        assert!(rendered.messages.user.contains(marker), "{marker}");
+    }
+
+    let opening = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    assert_eq!(opening.scene_purpose.content_rating, ContentRating::General);
+    assert_eq!(
+        opening.scene_purpose.scene_summary.as_deref(),
+        Some(SUMMARY)
+    );
+    assert_eq!(
+        opening.scene_purpose.planned_purpose.as_deref(),
+        Some(PURPOSE)
+    );
+
+    let mut leaks = Vec::new();
+    for intent in [PrepareSceneIntent::Revise, PrepareSceneIntent::Continue] {
+        let prepared = f
+            .svc
+            .prepare_scene(PrepareSceneInput {
+                intent: Some(intent.clone()),
+                ..f.prepare_input(8)
+            })
+            .await
+            .unwrap();
+        assert_eq!(prepared.scene_id.as_deref(), Some(saved.scene_id.as_str()));
+        assert_eq!(
+            prepared.scene_purpose.content_rating,
+            ContentRating::General
+        );
+        assert_eq!(prepared.existing_prose.as_deref(), Some(INCUMBENT));
+        let output = serde_json::to_string(&prepared).unwrap();
+        let packet = prepared.drafting_packet_v1.unwrap();
+        let rendered = assemble_packet(packet, &budget(), Some(&VerifiedFixtureTokenizer)).unwrap();
+        for marker in PRIVATE_FIELDS {
+            if output.contains(marker) || rendered.messages.user.contains(marker) {
+                leaks.push((intent.as_str(), marker));
+            }
+        }
+    }
+    let context = f.svc.get_scene_context(f.context_input(8)).await.unwrap();
+    let tail = context.novel.previous_scene_tail.as_ref().unwrap();
+    assert_eq!(tail.scene_id, earlier);
+    assert_eq!(tail.excerpt, "The ferry landed.");
+    assert!(tail.elided_reason.is_some());
+    let rendered_context = crate::format::format_scene_context_markdown(
+        None,
+        &context.hard_constraints,
+        &context.novel,
+        &context.scene,
+    );
+    let context = serde_json::to_string(&context).unwrap();
+    for marker in PRIVATE_FIELDS {
+        assert!(
+            !context.contains(marker) && !rendered_context.contains(marker),
+            "{marker}"
+        );
+    }
+    assert!(
+        leaks.is_empty(),
+        "the General incumbent received plan text: {leaks:?}"
+    );
+    assert_eq!(
+        opening.scene_purpose.chapter_synopsis.as_deref(),
+        Some(TITLE)
+    );
+}
+
+#[tokio::test]
+async fn t49_inherited_incumbent_cannot_reimport_derived_plan_beats() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+
+    const SAVED_SUMMARY: &str = "The ferry landed.";
+    const PLAN_SUMMARY: &str = "The harbor doctor shows Inez the drowned watch.";
+    let f = CraftFixture::new().await;
+    let parent_scene = f.save_scene(8, ContentRating::Teen).await;
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "Alternative landing".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.branch_id,
+        })
+        .await
+        .unwrap();
+    let mut target = f.planned_scene(8, PLAN_SUMMARY, "");
+    target.content_rating = Some(ContentRating::Mature);
+    target.beat_structure.clear();
+    let mut plan = PlanChapterInput {
+        project_id: f.project.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        pov_character_id: Some(f.inez.clone()),
+        synopsis: "The ferry lands.".into(),
+        target_theme_ids: Vec::new(),
+        target_conflict_ids: Vec::new(),
+        target_plot_line_ids: Vec::new(),
+        scenes: vec![target],
+    };
+    f.svc.plan_chapter(plan.clone()).await.unwrap();
+
+    let draft = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert_eq!(draft.scene_purpose.expected_beats, [PLAN_SUMMARY]);
+    let revise_input = PrepareSceneInput {
+        intent: Some(PrepareSceneIntent::Revise),
+        ..f.prepare_input(8)
+    };
+    let revise = f.svc.prepare_scene(revise_input.clone()).await.unwrap();
+    assert_eq!(revise.scene_id.as_deref(), Some(parent_scene.as_str()));
+    assert_eq!(revise.scene_purpose.content_rating, ContentRating::Teen);
+    let leaked = serde_json::to_string(&revise)
+        .unwrap()
+        .contains(PLAN_SUMMARY);
+
+    for rating in [Some(ContentRating::Teen), None] {
+        plan.scenes[0].content_rating = rating;
+        f.svc.plan_chapter(plan.clone()).await.unwrap();
+        let allowed = f.svc.prepare_scene(revise_input.clone()).await.unwrap();
+        assert_eq!(
+            allowed.scene_purpose.scene_summary.as_deref(),
+            Some(PLAN_SUMMARY)
+        );
+        assert_eq!(allowed.scene_purpose.expected_beats, [PLAN_SUMMARY]);
+        assert_eq!(
+            allowed.drafting_packet_v1.unwrap().scene_card.goal,
+            PLAN_SUMMARY
+        );
+    }
+
+    assert!(
+        !leaked,
+        "Teen revision received the child branch's Mature plan"
+    );
+    assert_eq!(
+        revise.scene_purpose.scene_summary.as_deref(),
+        Some(SAVED_SUMMARY)
+    );
+    assert!(revise.scene_purpose.expected_beats.is_empty());
+    let packet = revise.drafting_packet_v1.unwrap();
+    assert_eq!(packet.scene_card.goal, SAVED_SUMMARY);
+    assert!(packet.scene_card.required_beats.is_empty());
+}
+
+#[tokio::test]
 async fn t32_fresh_chapter_guidance_reaches_general_draft_before_planning() {
     const GUIDANCE: &str = "Open with the harbor bell just before dawn.";
     let f = CraftFixture::new().await;
