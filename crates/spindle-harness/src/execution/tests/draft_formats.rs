@@ -1340,7 +1340,15 @@ async fn scene_handoff_approved_purpose_alone_can_direct_a_quiet_close() {
             .unwrap();
         let prompt = scene_handoff_prompt(&server);
         if pull {
-            assert!(prompt.contains("Require its context_revision_token to match the manifest"));
+            let manifest = scene_handoff_manifest(&prompt);
+            let approved = &manifest["prepare_scene_request"]["approved_context"];
+            assert_eq!(approved["expected_preparation_id"], "prep:fixture");
+            assert_eq!(approved["expected_context_revision_token"], "revision:1");
+            assert_eq!(
+                approved["expected_context_revision_token"],
+                manifest["context_revision_token"]
+            );
+            assert!(prompt.contains("Stop and report that the approved context is unavailable"));
         } else {
             assert!(prompt.contains(QUIET));
             assert!(prompt.contains("Favor concrete gestures."));
