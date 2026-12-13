@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn merge_write_error(message: impl Into<String>) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(
@@ -605,32 +605,20 @@ impl Repository {
         let scenes_owned = source_scenes.to_vec();
 
         struct StateRow {
-            character_id: String,
-            scene_id: Option<String>,
-            book_number: i32,
-            chapter_number: i32,
-            scene_order: i32,
             emotional_json: String,
             goals_json: String,
             status_json: String,
             notes_json: String,
-            source_summary: Option<String>,
-            drafting_source: Option<DraftingCueSource>,
             authored_fields: Option<String>,
         }
         // Preserve the original write order, including history copied across
         // positions, so subsequent partial patches find their original donors.
-        let mut states_in_write_order: Vec<_> = source_states.iter().collect();
-        states_in_write_order.sort_by_key(|state| state.rowid);
-        let states_owned: Vec<StateRow> = states_in_write_order
-            .into_iter()
+        let mut states_owned = source_states.to_vec();
+        states_owned.sort_by_key(|state| state.rowid);
+        let state_rows = states_owned
+            .iter()
             .map(|s| {
                 Ok(StateRow {
-                    character_id: s.character_id.clone(),
-                    scene_id: s.scene_id.clone(),
-                    book_number: s.book_number,
-                    chapter_number: s.chapter_number,
-                    scene_order: s.scene_order,
                     emotional_json: serde_json::to_string(&s.emotional_state)
                         .context("serializing character_state.emotional_state")?,
                     goals_json: serde_json::to_string(&s.goals)
@@ -639,8 +627,6 @@ impl Repository {
                         .context("serializing character_state.status")?,
                     notes_json: serde_json::to_string(&s.notes)
                         .context("serializing character_state.notes")?,
-                    source_summary: s.source_summary.clone(),
-                    drafting_source: s.drafting_source.clone(),
                     authored_fields: s
                         .authored_fields
                         .as_ref()
@@ -724,6 +710,7 @@ impl Repository {
                 // A legacy link may only know its scene's old ratings. Capture
                 // the target's observations before replacing that scene.
                 let mut replaced_state_history = BTreeMap::new();
+                let mut replaced_state_slots = BTreeSet::new();
                 let mut previous_states = tx.prepare_cached(&format!(
                     "SELECT {CHARACTER_STATE_COLUMNS} FROM character_state
                      WHERE project_id = ?1 AND branch_id = ?2 AND character_id = ?3
@@ -735,7 +722,7 @@ impl Repository {
                     if let std::collections::btree_map::Entry::Vacant(entry) =
                         replaced_state_history.entry((&state.character_id, position))
                     {
-                        let previous = previous_states.query_map(
+                        let mut previous = previous_states.query_map(
                             rusqlite::params![
                                 &project_id,
                                 &target_branch_id,
@@ -745,8 +732,27 @@ impl Repository {
                                 position.2,
                             ],
                             |row| CharacterState::try_from(row),
-                        )?;
+                        )?.peekable();
+                        if previous.peek().is_some() {
+                            replaced_state_slots.insert((&state.character_id, position));
+                        }
                         entry.insert(super::drafting_sources::collect_replaced_state_history(tx, previous)?);
+                    }
+                }
+
+                let mut inherited_fields = BTreeMap::new();
+                if !replaced_state_slots.is_empty() {
+                    for state in &states_owned {
+                        let fields = super::drafting_sources::collect_inherited_state_fields(tx, state, |donor| {
+                            donor.branch_id == target_branch_id
+                                && replaced_state_slots.contains(&(
+                                    &donor.character_id,
+                                    (donor.book_number, donor.chapter_number, donor.scene_order),
+                                ))
+                        })?;
+                        if !fields.is_empty() {
+                            inherited_fields.insert(&state.id, fields);
+                        }
                     }
                 }
 
@@ -825,7 +831,7 @@ impl Repository {
                     |row| row.get(0),
                 )?;
                 let mut state_counts = BTreeMap::new();
-                for state in &states_owned {
+                for (state, raw) in states_owned.iter().zip(&state_rows) {
                     let position = (state.book_number, state.chapter_number, state.scene_order);
                     let count = state_counts.entry((&state.character_id, position)).or_insert(0i64);
                     // The incoming snapshots replace the live slot. Keep its
@@ -861,6 +867,9 @@ impl Repository {
                         scene_id = Some(accepted);
                         source = Some(rehomed);
                     }
+                    source = DraftingCueSource::with_merged_state_fields(
+                        source, state, inherited_fields.remove(&state.id).unwrap_or_default(),
+                    );
                     if let Some(history) = target_history {
                         source = DraftingCueSource::with_replaced_state_history(source, scene_id, history);
                     }
@@ -885,14 +894,14 @@ impl Repository {
                             state.book_number,
                             state.chapter_number,
                             state.scene_order,
-                            &state.emotional_json,
-                            &state.goals_json,
-                            &state.status_json,
-                            &state.notes_json,
+                            &raw.emotional_json,
+                            &raw.goals_json,
+                            &raw.status_json,
+                            &raw.notes_json,
                             &state.source_summary,
                             now,
                             drafting_source,
-                            state.authored_fields,
+                            raw.authored_fields,
                             state_rowid,
                         ],
                     )?;
@@ -908,9 +917,9 @@ impl Repository {
                         rusqlite::params![
                             &target_branch_id, &state.character_id, state.book_number,
                             state.chapter_number, state.scene_order, &new_id, &project_id,
-                            scene_id, &state.emotional_json, &state.goals_json,
-                            &state.status_json, &state.notes_json, &state.source_summary, now,
-                            drafting_source, state.authored_fields, *count, state_rowid,
+                            scene_id, &raw.emotional_json, &raw.goals_json,
+                            &raw.status_json, &raw.notes_json, &state.source_summary, now,
+                            drafting_source, raw.authored_fields, *count, state_rowid,
                         ],
                         |row| row.get(0),
                     )?;

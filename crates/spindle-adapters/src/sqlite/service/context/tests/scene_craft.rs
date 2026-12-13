@@ -5644,3 +5644,246 @@ async fn chapter_placement_records_an_explicitly_cleared_plan_without_a_packet()
     assert!(approved.drafting_packet_v1.is_none());
     assert_eq!(approved.scene_purpose.chapter_placement, empty);
 }
+
+#[tokio::test]
+async fn t64_bounded_history_keeps_independently_authored_public_fields() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::Explicit).await;
+    for index in 0..35 {
+        review_commit_marker(
+            &f,
+            target.clone(),
+            &format!("The smuggler admitted clue {index}."),
+        )
+        .await;
+    }
+    let restricted = "Inez owes the harbor master a hidden favor.";
+    review_commit_marker(&f, target.clone(), restricted).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+    let accepted = "Inez writes a shopping list before dawn.";
+    t54_merge_state(&f, accepted, ContentRating::General).await;
+
+    let merged = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let merged_state = serde_json::to_string(&merged.scene.characters).unwrap();
+    review_commit_marker(&f, target, restricted).await;
+    let replay = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let replay_state = serde_json::to_string(&replay.scene.characters).unwrap();
+    assert!(!merged_state.contains(restricted) && !replay_state.contains(restricted));
+    assert_eq!(
+        (
+            merged_state.contains(accepted),
+            replay_state.contains(accepted)
+        ),
+        (true, true),
+    );
+}
+
+#[tokio::test]
+async fn t64_distinct_scene_merge_preserves_eligible_inherited_field() {
+    use spindle_core::models::CommitCharacterStateInput;
+
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::General).await;
+    let inherited = "Inez plans to return the receipt to its owner.";
+    review_commit_marker(&f, target.clone(), inherited).await;
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&before.scene.characters)
+            .unwrap()
+            .contains(inherited)
+    );
+
+    let child = t54_child_branch(&f, "Public child with a local scene").await;
+    t54_switch_branch(&f, &child).await;
+    let source = f.save_scene(2, ContentRating::General).await;
+    assert_ne!(target, source);
+    let authored = "Inez manages the ferry queue.";
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(source),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: None,
+                status: Some(vec![authored.into()]),
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+    t54_merge_branch(&f, child, 1).await;
+
+    // Guard that the real merge accepted the inherited goal, not just the new status.
+    let raw_states = f
+        .svc
+        .repository()
+        .list_character_states_by_project_and_branch(&f.project.project_id, &f.project.branch_id)
+        .await
+        .unwrap();
+    let accepted = raw_states
+        .iter()
+        .find(|state| state.scene_order == 2)
+        .unwrap();
+    assert!(accepted.goals.iter().any(|goal| goal == inherited));
+    assert!(accepted.status.iter().any(|status| status == authored));
+
+    let after = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let state = serde_json::to_string(&after.scene.characters).unwrap();
+    assert!(state.contains(authored));
+    assert!(state.contains(inherited));
+}
+
+#[tokio::test]
+async fn t64_same_scene_merge_keeps_earlier_public_authorship() {
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::General).await;
+    let child = t54_child_branch(&f, "Early General take").await;
+    t54_switch_branch(&f, &child).await;
+    let public = "Inez lays a rope across the empty jetty.";
+    review_commit_marker(&f, target.clone(), public).await;
+    let child_packet = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&child_packet.scene.characters)
+            .unwrap()
+            .contains(public)
+    );
+
+    t54_switch_branch(&f, &f.project.branch_id).await;
+    assert_eq!(f.save_scene(2, ContentRating::Explicit).await, target);
+    review_commit_marker(&f, target.clone(), public).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+    let parent_packet = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        !serde_json::to_string(&parent_packet.scene.characters)
+            .unwrap()
+            .contains(public)
+    );
+
+    t54_merge_branch(&f, child, 0).await;
+    let merged_packet = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert!(
+        serde_json::to_string(&merged_packet.scene.characters)
+            .unwrap()
+            .contains(public)
+    );
+}
+
+#[tokio::test]
+async fn t64_legacy_child_merge_withholds_an_inherited_restricted_field() {
+    use spindle_core::models::CommitCharacterStateInput;
+
+    let f = CraftFixture::new().await;
+    let target = f.save_scene(2, ContentRating::Explicit).await;
+    let inherited = "Inez knows where the harbor master buried the ledger.";
+    review_commit_marker(&f, target.clone(), inherited).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, target);
+
+    let child = t54_child_branch(&f, "Legacy child with a local scene").await;
+    t54_switch_branch(&f, &child).await;
+    let source = f.save_scene(2, ContentRating::General).await;
+    assert_ne!(target, source);
+    let authored = "Inez works the ticket window.";
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(source.clone()),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: None,
+                status: Some(vec![authored.into()]),
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    // Reproduce the metadata shape of a snapshot written before V0077.
+    f.svc
+        .repository()
+        .pool()
+        .write(move |conn| {
+            assert_eq!(
+            conn.execute(
+                "UPDATE character_state SET drafting_source = json_object('scene_id', scene_id),
+                   authored_fields = NULL WHERE scene_id = ?1",
+                [&source],
+            )?,
+            1
+        );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let before_state = serde_json::to_string(&before.scene.characters).unwrap();
+    assert!(before_state.contains(authored));
+    assert!(!before_state.contains(inherited));
+
+    t54_merge_branch(&f, child, 1).await;
+    let after = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let after_state = serde_json::to_string(&after.scene.characters).unwrap();
+    assert!(after_state.contains(authored));
+    assert!(!after_state.contains(inherited));
+}
+
+#[tokio::test]
+async fn t64_accepted_inherited_restriction_survives_same_slot_replays() {
+    use spindle_core::models::CommitCharacterStateInput;
+
+    let f = CraftFixture::new().await;
+    let restricted = "Inez has the sealed confession inside her coat.";
+    let donor = f.save_scene(1, ContentRating::Explicit).await;
+    review_commit_marker(&f, donor, restricted).await;
+    let target = f.save_scene(2, ContentRating::General).await;
+
+    async fn change_status(f: &CraftFixture, scene_id: String, status: &str) {
+        f.svc
+            .commit_character_state(CommitCharacterStateInput {
+                character_id: f.inez.clone(),
+                scene_id: Some(scene_id),
+                anchor: None,
+                changes: CharacterStatePatch {
+                    emotional_state: BTreeMap::new(),
+                    goals: None,
+                    status: Some(vec![status.into()]),
+                    notes: None,
+                    source_summary: None,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    change_status(&f, target.clone(), "Inez has relief at the pier.").await;
+    let child = t54_child_branch(&f, "A local edit with an earlier restricted donor").await;
+    t54_switch_branch(&f, &child).await;
+    let source = f.save_scene(2, ContentRating::General).await;
+    change_status(&f, source, "Inez counts the spare life jackets.").await;
+    t54_merge_branch(&f, child, 1).await;
+
+    let before = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let before = serde_json::to_string(&before.scene.characters).unwrap();
+    assert!(before.contains("Inez counts the spare life jackets."));
+    assert!(!before.contains(restricted));
+
+    review_commit_marker(&f, target.clone(), restricted).await;
+    let live_replay = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let live_replay = serde_json::to_string(&live_replay.scene.characters).unwrap();
+    let replacement = "Inez inspects the rope ladder after lunch.";
+    t54_merge_state(&f, replacement, ContentRating::General).await;
+    review_commit_marker(&f, target, restricted).await;
+    let archived_replay = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let archived_replay = serde_json::to_string(&archived_replay.scene.characters).unwrap();
+    assert_eq!(
+        (
+            live_replay.contains(restricted),
+            archived_replay.contains(restricted)
+        ),
+        (false, false),
+    );
+    assert!(archived_replay.contains(replacement));
+}

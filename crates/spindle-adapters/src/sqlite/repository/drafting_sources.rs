@@ -153,8 +153,16 @@ pub(super) fn retains_voice_text(previous: &BTreeSet<String>, edited: &BTreeSet<
 }
 
 const MAX_STATE_OBSERVATIONS: usize = 64;
+const MAX_STATE_OVERFLOW_SCOPES: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+type StateWriteOrder = (i64, i64);
+type StatePosition = (i32, i32, i32);
+
+fn state_position(state: &CharacterState) -> StatePosition {
+    (state.book_number, state.chapter_number, state.scene_order)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ObservedStateField {
     EmotionalState,
@@ -165,6 +173,24 @@ pub(crate) enum ObservedStateField {
 }
 
 impl ObservedStateField {
+    const ALL: [Self; 5] = [
+        Self::EmotionalState,
+        Self::Goals,
+        Self::Status,
+        Self::Notes,
+        Self::SourceSummary,
+    ];
+
+    fn state_fingerprint(self, state: &CharacterState) -> serde_json::Result<String> {
+        match self {
+            Self::EmotionalState => Self::fingerprint(&state.emotional_state),
+            Self::Goals => Self::fingerprint(&state.goals),
+            Self::Status => Self::fingerprint(&state.status),
+            Self::Notes => Self::fingerprint(&state.notes),
+            Self::SourceSummary => Self::fingerprint(&state.source_summary),
+        }
+    }
+
     pub(crate) fn authored(self, fields: AuthoredCharacterStateFields) -> bool {
         match self {
             Self::EmotionalState => fields.emotional_state,
@@ -209,6 +235,8 @@ struct StateObservation {
     field: ObservedStateField,
     fingerprint: String,
     rating: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dependency_position: Option<StatePosition>,
 }
 
 impl StateObservation {
@@ -217,16 +245,69 @@ impl StateObservation {
     }
 }
 
+struct ReplayEvidence {
+    order: StateWriteOrder,
+    rating: Option<String>,
+    dependency_position: Option<StatePosition>,
+}
+
+impl ReplayEvidence {
+    fn unknown(order: StateWriteOrder) -> Self {
+        Self {
+            order,
+            rating: None,
+            dependency_position: None,
+        }
+    }
+
+    fn keep_first(&mut self, other: Self) {
+        match self.order.cmp(&other.order) {
+            std::cmp::Ordering::Greater => *self = other,
+            std::cmp::Ordering::Equal => {
+                self.rating = stricter_state_rating(self.rating.take(), other.rating);
+                self.dependency_position = self.dependency_position.max(other.dependency_position);
+            }
+            std::cmp::Ordering::Less => (),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StateArchiveGap {
+    scene_id: String,
+    authored_scene_id: String,
+    field: ObservedStateField,
+    order: StateWriteOrder,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StateReplayHistory {
     observations: Vec<StateObservation>,
+    // Older archives have only this unscoped marker. It also covers overflow
+    // beyond the bounded set of individual scene and field gaps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    truncated_at: Option<(i64, i64)>,
+    truncated_at: Option<StateWriteOrder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gaps: Vec<StateArchiveGap>,
 }
 
 impl StateReplayHistory {
     pub(crate) fn is_empty(&self) -> bool {
-        self.observations.is_empty() && self.truncated_at.is_none()
+        self.observations.is_empty() && self.gaps.is_empty() && self.truncated_at.is_none()
+    }
+
+    fn record_gap(&mut self, gap: StateArchiveGap) {
+        if let Some(existing) = self.gaps.iter_mut().find(|existing| {
+            existing.scene_id == gap.scene_id
+                && existing.authored_scene_id == gap.authored_scene_id
+                && existing.field == gap.field
+        }) {
+            existing.order = existing.order.min(gap.order);
+        } else if self.gaps.len() == MAX_STATE_OVERFLOW_SCOPES {
+            self.truncated_at = self.truncated_at.into_iter().chain([gap.order]).min();
+        } else {
+            self.gaps.push(gap);
+        }
     }
 
     fn push(&mut self, observation: StateObservation) {
@@ -236,15 +317,25 @@ impl StateReplayHistory {
                 && existing.field == observation.field
                 && existing.fingerprint == observation.fingerprint
         }) {
-            if observation.order() < existing.order() {
-                *existing = observation;
+            match existing.order().cmp(&observation.order()) {
+                std::cmp::Ordering::Greater => *existing = observation,
+                std::cmp::Ordering::Equal => {
+                    existing.rating =
+                        stricter_state_rating(existing.rating.take(), observation.rating);
+                    existing.dependency_position = existing
+                        .dependency_position
+                        .max(observation.dependency_position);
+                }
+                std::cmp::Ordering::Less => (),
             }
         } else if self.observations.len() == MAX_STATE_OBSERVATIONS {
             let order = observation.order();
-            self.truncated_at = Some(
-                self.truncated_at
-                    .map_or(order, |previous| previous.min(order)),
-            );
+            self.record_gap(StateArchiveGap {
+                scene_id: observation.scene_id,
+                authored_scene_id: observation.authored_scene_id,
+                field: observation.field,
+                order,
+            });
         } else {
             self.observations.push(observation);
         }
@@ -254,6 +345,9 @@ impl StateReplayHistory {
         for observation in &history.observations {
             self.push(observation.clone());
         }
+        for gap in &history.gaps {
+            self.record_gap(gap.clone());
+        }
         self.truncated_at = self
             .truncated_at
             .into_iter()
@@ -261,51 +355,122 @@ impl StateReplayHistory {
             .min();
     }
 
+    fn first_replay_evidence(
+        &self,
+        state: &CharacterState,
+        field: ObservedStateField,
+        fingerprint: &str,
+    ) -> Option<ReplayEvidence> {
+        let scene_id = state.scene_id.as_deref()?;
+        let state_order = DraftingCueSource::state_write_order(state);
+        let origin = state
+            .drafting_source
+            .as_ref()
+            .and_then(|source| source.authored_state_scene_id.as_deref());
+        let matches_scope = |scene: &str, author: &str, observed_field| {
+            scene == scene_id && origin.is_none_or(|id| id == author) && observed_field == field
+        };
+        self.observations
+            .iter()
+            .filter(|observation| {
+                matches_scope(
+                    &observation.scene_id,
+                    &observation.authored_scene_id,
+                    observation.field,
+                ) && observation.fingerprint == fingerprint
+            })
+            .map(|observation| ReplayEvidence {
+                order: observation.order(),
+                rating: observation.rating.clone(),
+                dependency_position: observation.dependency_position,
+            })
+            .chain(
+                self.gaps
+                    .iter()
+                    .filter(|gap| matches_scope(&gap.scene_id, &gap.authored_scene_id, gap.field))
+                    .map(|gap| ReplayEvidence::unknown(gap.order)),
+            )
+            .chain(self.truncated_at.map(ReplayEvidence::unknown))
+            .filter(|evidence| evidence.order <= state_order)
+            .reduce(|mut first, evidence| {
+                first.keep_first(evidence);
+                first
+            })
+    }
+
     pub(crate) fn replay_clearance(
         &self,
         state: &CharacterState,
         field: ObservedStateField,
         fingerprint: &str,
+        position: StatePosition,
         clears: impl Fn(&str) -> bool,
-    ) -> Option<((i64, i64), bool)> {
-        let scene_id = state.scene_id.as_deref()?;
-        // Save points restore the persisted time, but reinserted rows can
-        // acquire new SQLite rowids. Use rowids only to break time ties.
-        let state_order = (state.created_at.timestamp_micros(), state.rowid);
-        let authored_scene_id = state
-            .drafting_source
-            .as_ref()
-            .and_then(|source| source.authored_state_scene_id.as_deref());
-        self.observations
-            .iter()
-            .filter(|observation| {
-                observation.order() <= state_order
-                    && observation.scene_id == scene_id
-                    && authored_scene_id.is_none_or(|id| observation.authored_scene_id == id)
-                    && observation.field == field
-                    && observation.fingerprint == fingerprint
+    ) -> Option<(StateWriteOrder, bool)> {
+        self.first_replay_evidence(state, field, fingerprint)
+            .map(|evidence| {
+                let clears = evidence
+                    .dependency_position
+                    .is_none_or(|source| source < position)
+                    && evidence.rating.as_deref().is_some_and(clears);
+                (evidence.order, clears)
             })
-            .map(|observation| {
-                (
-                    observation.order(),
-                    observation.rating.as_deref().is_some_and(&clears),
-                )
-            })
-            .chain(
-                self.truncated_at
-                    .filter(|order| *order <= state_order)
-                    .map(|order| (order, false)),
-            )
-            .min()
     }
 
     fn rehome(&mut self, original: &str, accepted: &str) {
-        for observation in &mut self.observations {
-            if observation.scene_id == original {
-                observation.scene_id = accepted.to_owned();
+        for scene_id in self
+            .observations
+            .iter_mut()
+            .map(|item| &mut item.scene_id)
+            .chain(self.gaps.iter_mut().map(|item| &mut item.scene_id))
+        {
+            if scene_id == original {
+                *scene_id = accepted.to_owned();
             }
         }
     }
+}
+
+fn state_rating_rank(rating: Option<&str>) -> u8 {
+    match rating.map(str::trim) {
+        Some(raw) if raw.eq_ignore_ascii_case("general") => 0,
+        Some(raw) if raw.eq_ignore_ascii_case("teen") => 1,
+        Some(raw) if raw.eq_ignore_ascii_case("mature") => 2,
+        Some(raw) if raw.eq_ignore_ascii_case("explicit") => 3,
+        _ => 4,
+    }
+}
+
+fn stricter_state_rating(left: Option<String>, right: Option<String>) -> Option<String> {
+    if state_rating_rank(left.as_deref()) >= state_rating_rank(right.as_deref()) {
+        left
+    } else {
+        right
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InheritedStateField {
+    fingerprint: String,
+    rating: Option<String>,
+    latest_position: StatePosition,
+}
+
+impl InheritedStateField {
+    pub(crate) fn clears(&self, position: StatePosition, clears: impl Fn(&str) -> bool) -> bool {
+        self.latest_position < position && self.rating.as_deref().is_some_and(clears)
+    }
+
+    fn include(&mut self, rating: Option<String>, position: StatePosition) {
+        self.rating = stricter_state_rating(self.rating.take(), rating);
+        self.latest_position = self.latest_position.max(position);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MergedStateEvidence {
+    original_write_order: StateWriteOrder,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    inherited_fields: BTreeMap<ObservedStateField, InheritedStateField>,
 }
 
 /// Source revision recorded with the cue at write time. A missing revision is
@@ -330,6 +495,8 @@ pub(crate) struct DraftingCueSource {
     pub(crate) authored_state_scene_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) state_replay_history: Option<Box<StateReplayHistory>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_state_evidence: Option<Box<MergedStateEvidence>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,7 +516,49 @@ impl DraftingCueSource {
             merged_state_rating: None,
             authored_state_scene_id: None,
             state_replay_history: None,
+            merged_state_evidence: None,
         }
+    }
+
+    pub(crate) fn state_write_order(state: &CharacterState) -> StateWriteOrder {
+        state
+            .drafting_source
+            .as_ref()
+            .and_then(|source| {
+                source
+                    .merged_state_evidence
+                    .as_ref()
+                    .map(|evidence| evidence.original_write_order)
+            })
+            .unwrap_or_else(|| (state.created_at.timestamp_micros(), state.rowid))
+    }
+
+    pub(crate) fn inherited_state_field(
+        &self,
+        field: ObservedStateField,
+        fingerprint: &str,
+    ) -> Option<&InheritedStateField> {
+        self.merged_state_evidence
+            .as_ref()?
+            .inherited_fields
+            .get(&field)
+            .filter(|proof| proof.fingerprint == fingerprint)
+    }
+
+    pub(super) fn with_merged_state_fields(
+        source: Option<Self>,
+        state: &CharacterState,
+        inherited_fields: BTreeMap<ObservedStateField, InheritedStateField>,
+    ) -> Option<Self> {
+        let mut source = Self::from_previous(state.scene_id.as_deref(), source)?;
+        let evidence = source.merged_state_evidence.get_or_insert_with(|| {
+            Box::new(MergedStateEvidence {
+                original_write_order: Self::state_write_order(state),
+                inherited_fields: BTreeMap::new(),
+            })
+        });
+        evidence.inherited_fields.extend(inherited_fields);
+        Some(source)
     }
 
     pub(super) fn with_replaced_state_history(
@@ -554,13 +763,269 @@ pub(super) fn rehome_character_state_source_in_conn(
                     .and_then(|prior| prior.authored_state_scene_id.clone())
                     .unwrap_or_else(|| source_id.to_owned()),
             );
-            source.state_replay_history =
-                prior.and_then(|prior| prior.state_replay_history.clone());
+            if let Some(prior) = prior {
+                source.state_replay_history = prior.state_replay_history.clone();
+                source.merged_state_evidence = prior.merged_state_evidence.clone();
+            }
             if let Some(history) = source.state_replay_history.as_deref_mut() {
                 history.rehome(source_id, target_id);
             }
             source
         }))
+}
+
+// Find the state the continuity writer could have read for this snapshot.
+// The writer prefers the nearest branch at equal story positions.
+fn state_donor_in_conn(
+    conn: &rusqlite::Connection,
+    state: &CharacterState,
+    lineage: &[String],
+) -> Result<Option<CharacterState>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {CHARACTER_STATE_COLUMNS} FROM character_state
+         WHERE project_id = ?1 AND character_id = ?2 AND branch_id = ?3
+           AND (created_at, rowid) < (?4, ?5)
+           AND (book_number, chapter_number, scene_order) <= (?6, ?7, ?8)
+         ORDER BY book_number DESC, chapter_number DESC, scene_order DESC, created_at DESC, rowid DESC
+         LIMIT 1"
+    ))?;
+    let cutoff = if state.scene_order == 0 {
+        0
+    } else {
+        state.scene_order.saturating_add(1)
+    };
+    let mut best = None;
+    for branch_id in lineage {
+        let donor = stmt
+            .query_row(
+                rusqlite::params![
+                    &state.project_id,
+                    &state.character_id,
+                    branch_id,
+                    state.created_at.timestamp_micros(),
+                    state.rowid,
+                    state.book_number,
+                    state.chapter_number,
+                    cutoff,
+                ],
+                |row| CharacterState::try_from(row),
+            )
+            .optional_inner()?;
+        if let Some(donor) = donor
+            && best
+                .as_ref()
+                .is_none_or(|best| state_position(&donor) > state_position(best))
+        {
+            best = Some(donor);
+        }
+    }
+    Ok(best)
+}
+
+fn constrain_to_prior_replay_evidence(
+    conn: &rusqlite::Connection,
+    state: &CharacterState,
+    lineage: &[String],
+    field: ObservedStateField,
+    proof: &mut InheritedStateField,
+) -> Result<()> {
+    let Some(scene_id) = state.scene_id.as_deref() else {
+        return Ok(());
+    };
+    let position = state_position(state);
+    let order = DraftingCueSource::state_write_order(state);
+    let origin = state
+        .drafting_source
+        .as_ref()
+        .and_then(|source| source.authored_state_scene_id.as_deref());
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {CHARACTER_STATE_COLUMNS} FROM character_state
+         WHERE project_id = ?1 AND character_id = ?2 AND branch_id = ?3
+           AND (book_number, chapter_number, scene_order) = (?4, ?5, ?6)"
+    ))?;
+    let mut first = ReplayEvidence {
+        order,
+        rating: proof.rating.clone(),
+        dependency_position: None,
+    };
+    for branch_id in lineage {
+        let rows = stmt.query_map(
+            rusqlite::params![
+                &state.project_id,
+                &state.character_id,
+                branch_id,
+                position.0,
+                position.1,
+                position.2
+            ],
+            |row| CharacterState::try_from(row),
+        )?;
+        for prior in rows {
+            let prior = prior?;
+            let source = prior.drafting_source.as_ref();
+            if let Some(evidence) = source
+                .and_then(|source| source.state_replay_history.as_deref())
+                .and_then(|history| history.first_replay_evidence(state, field, &proof.fingerprint))
+            {
+                first.keep_first(evidence);
+            }
+            let prior_order = DraftingCueSource::state_write_order(&prior);
+            let inherited =
+                source.and_then(|source| source.inherited_state_field(field, &proof.fingerprint));
+            if prior_order < order
+                && prior.scene_id.as_deref() == Some(scene_id)
+                && origin.is_none_or(|id| {
+                    source
+                        .and_then(|source| source.authored_state_scene_id.as_deref())
+                        .unwrap_or(scene_id)
+                        == id
+                })
+                && (inherited.is_some()
+                    || prior
+                        .authored_fields
+                        .is_none_or(|fields| field.authored(fields)))
+                && field.state_fingerprint(&prior)? == proof.fingerprint
+            {
+                let mut rating =
+                    character_state_source_rating_in_conn(conn, scene_id, position, source)?;
+                if let Some(inherited) = inherited {
+                    rating = stricter_state_rating(rating, inherited.rating.clone());
+                }
+                first.keep_first(ReplayEvidence {
+                    order: prior_order,
+                    rating,
+                    dependency_position: inherited.map(|inherited| inherited.latest_position),
+                });
+            }
+        }
+    }
+    proof.include(first.rating, first.dependency_position.unwrap_or(position));
+    Ok(())
+}
+
+/// Keep the exact inherited fields whose donors are about to be discarded.
+/// Raw snapshots stay in continuity only where the merge normally keeps them.
+pub(super) fn collect_inherited_state_fields(
+    conn: &rusqlite::Connection,
+    state: &CharacterState,
+    will_replace: impl Fn(&CharacterState) -> bool,
+) -> Result<BTreeMap<ObservedStateField, InheritedStateField>> {
+    struct Pending {
+        proof: InheritedStateField,
+        lost_donor: bool,
+        needs_donor: bool,
+    }
+    let mut pending = BTreeMap::new();
+    let mut accepted = BTreeMap::new();
+    for field in ObservedStateField::ALL {
+        if state
+            .authored_fields
+            .is_some_and(|fields| field.authored(fields))
+        {
+            continue;
+        }
+        let fingerprint = field.state_fingerprint(state)?;
+        if state
+            .drafting_source
+            .as_ref()
+            .is_some_and(|source| source.inherited_state_field(field, &fingerprint).is_some())
+        {
+            continue;
+        }
+        pending.insert(
+            field,
+            Pending {
+                proof: InheritedStateField {
+                    fingerprint,
+                    rating: Some("general".into()),
+                    latest_position: state_position(state),
+                },
+                lost_donor: false,
+                needs_donor: false,
+            },
+        );
+    }
+    if pending.is_empty() {
+        return Ok(accepted);
+    }
+    let lineage = resolve_branch_lineage_in_conn(conn, Some(&state.project_id), &state.branch_id)?;
+    let mut current = state;
+    let mut donor;
+    while !pending.is_empty() {
+        let start = lineage
+            .iter()
+            .position(|branch| branch == &current.branch_id)
+            .context("character state donor left the source lineage")?;
+        let Some(next) = state_donor_in_conn(conn, current, &lineage[start..])? else {
+            break;
+        };
+        let position = state_position(&next);
+        let rating = match next.scene_id.as_deref() {
+            Some(id) => character_state_source_rating_in_conn(
+                conn,
+                id,
+                position,
+                next.drafting_source.as_ref(),
+            )?,
+            None if position == (1, 1, 0) && next.drafting_source.is_none() => {
+                Some("general".into())
+            }
+            None => None,
+        };
+        let replaced = will_replace(&next);
+        for (field, mut trace) in std::mem::take(&mut pending) {
+            if field.state_fingerprint(&next)? == trace.proof.fingerprint {
+                trace.lost_donor |= replaced;
+                trace.proof.include(rating.clone(), position);
+                if let Some(proof) = next.drafting_source.as_ref().and_then(|source| {
+                    source.inherited_state_field(field, &trace.proof.fingerprint)
+                }) {
+                    trace
+                        .proof
+                        .include(proof.rating.clone(), proof.latest_position);
+                    trace.needs_donor = false;
+                } else {
+                    trace.needs_donor = next
+                        .authored_fields
+                        .is_some_and(|fields| !field.authored(fields));
+                    if !trace.needs_donor {
+                        let owner = lineage
+                            .iter()
+                            .position(|branch| branch == &next.branch_id)
+                            .context("character state author left the source lineage")?;
+                        constrain_to_prior_replay_evidence(
+                            conn,
+                            &next,
+                            &lineage[owner..],
+                            field,
+                            &mut trace.proof,
+                        )?;
+                    }
+                    if next.authored_fields.is_none() || trace.needs_donor {
+                        pending.insert(field, trace);
+                        continue;
+                    }
+                }
+            }
+            if trace.lost_donor {
+                if trace.needs_donor {
+                    trace.proof.rating = None;
+                }
+                accepted.insert(field, trace.proof);
+            }
+        }
+        donor = next;
+        current = &donor;
+    }
+    for (field, mut trace) in pending {
+        if trace.lost_donor {
+            if trace.needs_donor {
+                trace.proof.rating = None;
+            }
+            accepted.insert(field, trace.proof);
+        }
+    }
+    Ok(accepted)
 }
 
 /// Collect the first observations of each exact authored value before
@@ -587,34 +1052,33 @@ pub(super) fn collect_replaced_state_history(
             .unwrap_or(scene_id);
         let position = (state.book_number, state.chapter_number, state.scene_order);
         let rating = character_state_source_rating_in_conn(conn, scene_id, position, source)?;
-        let mut record = |field: ObservedStateField, fingerprint: String| {
-            if state
-                .authored_fields
-                .is_none_or(|fields| field.authored(fields))
+        let (written_at, rowid) = DraftingCueSource::state_write_order(&state);
+        for field in ObservedStateField::ALL {
+            let fingerprint = field.state_fingerprint(&state)?;
+            let inherited =
+                source.and_then(|source| source.inherited_state_field(field, &fingerprint));
+            if inherited.is_none()
+                && state
+                    .authored_fields
+                    .is_some_and(|fields| !field.authored(fields))
             {
-                history.push(StateObservation {
-                    written_at: state.created_at.timestamp_micros(),
-                    rowid: state.rowid,
-                    scene_id: scene_id.to_owned(),
-                    authored_scene_id: authored_scene_id.to_owned(),
-                    field,
-                    fingerprint,
-                    rating: rating.clone(),
-                });
+                continue;
             }
-        };
-        use ObservedStateField::*;
-        record(
-            EmotionalState,
-            ObservedStateField::fingerprint(&state.emotional_state)?,
-        );
-        record(Goals, ObservedStateField::fingerprint(&state.goals)?);
-        record(Status, ObservedStateField::fingerprint(&state.status)?);
-        record(Notes, ObservedStateField::fingerprint(&state.notes)?);
-        record(
-            SourceSummary,
-            ObservedStateField::fingerprint(&state.source_summary)?,
-        );
+            let rating = inherited.map_or_else(
+                || rating.clone(),
+                |proof| stricter_state_rating(rating.clone(), proof.rating.clone()),
+            );
+            history.push(StateObservation {
+                written_at,
+                rowid,
+                scene_id: scene_id.to_owned(),
+                authored_scene_id: authored_scene_id.to_owned(),
+                field,
+                fingerprint,
+                rating,
+                dependency_position: inherited.map(|proof| proof.latest_position),
+            });
+        }
     }
     Ok(history)
 }

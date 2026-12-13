@@ -165,6 +165,7 @@ impl DraftingEvidenceScope<'_> {
             revisions: revisions_by_position,
             branch_depth,
             eligible,
+            position: self.position,
             rating: self.rating,
         };
         let mut visible = BTreeMap::new();
@@ -288,11 +289,16 @@ type StatePosition<'a> = (&'a str, i32, i32, i32);
 struct StateHistory<'a, 'scope> {
     revisions: BTreeMap<StatePosition<'a>, Vec<&'a CharacterState>>,
     branch_depth: BTreeMap<&'scope str, usize>,
+    position: (i32, i32, i32),
     rating: Option<&'scope ContentRating>,
     eligible: BTreeSet<&'a str>,
 }
 
 impl StateHistory<'_, '_> {
+    fn rating_clears(&self, rating: &str) -> bool {
+        parse_content_rating_str(rating).is_some_and(|rating| rating_clears(&rating, self.rating))
+    }
+
     fn inherited_from<'a>(&'a self, mut source: &'a CharacterState) -> Vec<&'a CharacterState> {
         // A stored snapshot can inherit from a following scene if it was
         // written first, because continuity writes merge through scene_order + 1.
@@ -358,6 +364,7 @@ impl StateHistory<'_, '_> {
             .as_ref()
             .and_then(|source| source.authored_state_scene_id.as_deref());
         let fingerprint = std::cell::OnceCell::new();
+        let write_order = DraftingCueSource::state_write_order(state);
         // A newer ancestor can carry earlier observations. Use their write
         // order even when the snapshots have been moved or restored.
         self.revisions[&key]
@@ -365,27 +372,27 @@ impl StateHistory<'_, '_> {
             .copied()
             .filter(|prior| self.visible_to(prior, state))
             .flat_map(|prior| {
-                let archived = prior
-                    .drafting_source
-                    .as_ref()
+                let prior_source = prior.drafting_source.as_ref();
+                let archived = prior_source
                     .and_then(|source| source.state_replay_history.as_deref())
                     .and_then(|history| {
                         let fingerprint = fingerprint
                             .get_or_init(|| ObservedStateField::fingerprint(value(state)));
                         match fingerprint {
-                            Ok(fingerprint) => {
-                                history.replay_clearance(state, field, fingerprint, |rating| {
-                                    parse_content_rating_str(rating)
-                                        .is_some_and(|rating| rating_clears(&rating, self.rating))
-                                })
-                            }
-                            Err(_) => {
-                                Some(((state.created_at.timestamp_micros(), state.rowid), false))
-                            }
+                            Ok(fingerprint) => history.replay_clearance(
+                                state,
+                                field,
+                                fingerprint,
+                                self.position,
+                                |rating| self.rating_clears(rating),
+                            ),
+                            Err(_) => Some((write_order, false)),
                         }
                     });
+                let prior_order = DraftingCueSource::state_write_order(prior);
                 let live = (include_live
                     && prior.rowid < state.rowid
+                    && prior_order < write_order
                     && prior.scene_id.as_deref() == Some(scene_id)
                     && state_origin.is_none_or(|id| {
                         prior
@@ -395,16 +402,28 @@ impl StateHistory<'_, '_> {
                             .or(prior.scene_id.as_deref())
                             == Some(id)
                     })
-                    && prior
-                        .authored_fields
-                        .is_none_or(|fields| field.authored(fields))
                     && value(prior) == value(state))
                 .then(|| {
-                    (
-                        (prior.created_at.timestamp_micros(), prior.rowid),
-                        self.eligible.contains(prior.id.as_str()),
-                    )
-                });
+                    let inherited = prior_source.and_then(|source| {
+                        let fingerprint = fingerprint
+                            .get_or_init(|| ObservedStateField::fingerprint(value(state)))
+                            .as_ref()
+                            .ok()?;
+                        source.inherited_state_field(field, fingerprint)
+                    });
+                    (inherited.is_some()
+                        || prior
+                            .authored_fields
+                            .is_none_or(|fields| field.authored(fields)))
+                    .then(|| {
+                        let clears = self.eligible.contains(prior.id.as_str())
+                            && inherited.is_none_or(|proof| {
+                                proof.clears(self.position, |rating| self.rating_clears(rating))
+                            });
+                        (prior_order, clears)
+                    })
+                })
+                .flatten();
                 archived.into_iter().chain(live)
             })
             .min()
@@ -426,8 +445,24 @@ impl StateHistory<'_, '_> {
                 .unwrap_or(true)
         };
         let fallback = || prior.map(&value).cloned().unwrap_or_default();
+        let fingerprint = std::cell::OnceCell::new();
+        let inherited_clearance = |source: &CharacterState| {
+            let provenance = source.drafting_source.as_ref()?;
+            let fingerprint = fingerprint
+                .get_or_init(|| ObservedStateField::fingerprint(value(state)))
+                .as_ref()
+                .ok()?;
+            let proof = provenance.inherited_state_field(observed_field, fingerprint)?;
+            Some(proof.clears(self.position, |rating| self.rating_clears(rating)))
+        };
         if state.authored_fields.is_some_and(was_authored) {
             if !allows_authorship(state) {
+                *field = fallback();
+            }
+            return;
+        }
+        if let Some(clears) = inherited_clearance(state) {
+            if !clears {
                 *field = fallback();
             }
             return;
@@ -439,6 +474,12 @@ impl StateHistory<'_, '_> {
                 return;
             }
             has_witness = true;
+            if let Some(clears) = inherited_clearance(source) {
+                if !clears {
+                    *field = fallback();
+                }
+                return;
+            }
             if source.authored_fields.is_some_and(was_authored) {
                 if !allows_authorship(source) {
                     *field = fallback();
