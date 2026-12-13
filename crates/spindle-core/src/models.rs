@@ -2602,6 +2602,15 @@ pub struct PrepareSceneChapterGuidance {
     pub content: String,
 }
 
+/// Position in the effective chapter plan, independent of the optional drafting packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrepareSceneChapterPlacement {
+    /// Number of planned scenes, including sparse scene orders.
+    pub planned_scene_count: u32,
+    /// Whether this scene occupies the last planned slot.
+    pub is_closer: bool,
+}
+
 /// Resolved scene purpose, cast, setting, beats, and active narrative threads.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PrepareScenePurpose {
@@ -2620,6 +2629,9 @@ pub struct PrepareScenePurpose {
     /// Scope this guidance to the chapter. Individual scene beats remain separate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_guidance: Option<PrepareSceneChapterGuidance>,
+    /// Current chapter placement when the effective plan contains scenes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_placement: Option<PrepareSceneChapterPlacement>,
     /// Point-of-view character identifier for the scene, if assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pov_character_id: Option<String>,

@@ -3939,7 +3939,15 @@ impl SqliteSpindleService {
         }
         .map(str::to_owned);
 
+        let chapter_placement = chapter_plan.as_ref().and_then(|plan| {
+            let last_order = plan.scenes.iter().map(|scene| scene.scene_order).max()?;
+            Some(spindle_core::models::PrepareSceneChapterPlacement {
+                planned_scene_count: plan.scenes.len() as u32,
+                is_closer: scene_order == last_order,
+            })
+        });
         let mut scene_purpose = PrepareScenePurpose {
+            chapter_placement,
             chapter_synopsis,
             scene_title: chapter_record.as_ref().and_then(|ch| ch.title.clone()),
             scene_summary,
@@ -4172,7 +4180,6 @@ impl SqliteSpindleService {
             &dependency_tokens,
             &scene_purpose,
             &scene_context,
-            chapter_plan.as_ref(),
             &reader_contract,
             style_directive.as_ref(),
             &research,
@@ -5708,7 +5715,6 @@ fn build_drafting_packet_v1_for_prepare_scene(
     dependencies: &spindle_core::models::ScenePreparationDependencies,
     purpose: &spindle_core::models::PrepareScenePurpose,
     context: &spindle_core::models::SceneContextOutput,
-    chapter_plan: Option<&crate::sqlite::records::ChapterPlan>,
     reader_contract: &spindle_core::models::ReaderContract,
     style_directive: Option<&spindle_core::style::StyleDirective>,
     research: &[spindle_core::models::PrepareSceneResearchItem],
@@ -5787,12 +5793,10 @@ fn build_drafting_packet_v1_for_prepare_scene(
 
     let scene_order = placement.scene_order.unwrap_or(1).max(1);
     let scene_index = scene_order as u32;
-    let planned_scene_count = chapter_plan
-        .map(|plan| plan.scenes.len() as u32)
-        .filter(|&count| count > 0);
-    let is_closer = chapter_plan
-        .and_then(|plan| plan.scenes.iter().map(|scene| scene.scene_order).max())
-        == Some(scene_order);
+    let planned_scene_count = purpose
+        .chapter_placement
+        .map(|slot| slot.planned_scene_count);
+    let is_closer = purpose.chapter_placement.is_some_and(|slot| slot.is_closer);
 
     let char_name = |id: &str| -> String {
         context

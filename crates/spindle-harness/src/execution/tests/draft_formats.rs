@@ -2202,3 +2202,103 @@ async fn prepared_turn_scope_host_routes_reject_wrong_intent() {
         assert!(server.calls("save_scene_draft").is_empty());
     }
 }
+
+#[tokio::test]
+async fn chapter_placement_after_a_retry_supersedes_the_old_briefing_without_a_packet() {
+    use serde_json::json;
+
+    let mut stale_routes = Vec::new();
+    for (pull, decoupled, route) in [
+        (true, false, "routed MCP retry"),
+        (false, false, "host JSON"),
+        (false, true, "decoupled prose"),
+    ] {
+        let run = Run::new(true, decoupled);
+        let mut state = run.state();
+        state.chapters[0].scenes[0].content_rating = ContentRating::General;
+        state.save(&run.state_path).unwrap();
+
+        let mut server = scene_handoff_fixture(pull, 1);
+        server.source_rating = "General";
+        server.source_text = Some(INCUMBENT);
+        server.echo_prepare_request = true;
+        server.briefing_plan = Some(json!({
+            "synopsis": SCOPED_SYNOPSIS,
+            "scenes": [{"scene_order": 1, "content_rating": "explicit",
+                "summary": SCOPED_SUMMARY, "purpose": SCOPED_PURPOSE,
+                "beat_structure": [SCOPED_BEAT]}]
+        }));
+        if pull {
+            let mut old_server = server.clone();
+            old_server.current_guard_token = Some("revision:2");
+            let old = old_server.prepared_context.as_mut().unwrap();
+            old["scene_purpose"]["content_rating"] = json!("general");
+            old["drafting_packet_v1"] = handoff_native_packet(Some((1, true)));
+            let error = run
+                .execute(true, &old_server.connect().await)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("retry for fresh context"),
+                "{error:#}"
+            );
+            assert!(old_server.calls("save_scene_draft").is_empty());
+            assert!(scene_handoff_prompt(&old_server).contains("At the chapter close"));
+        }
+
+        // Same old briefing, but the effective plan has appended a scene. The
+        // fresh prep intentionally omits its packet because its POV was not loaded.
+        let prepared = server.prepared_context.as_mut().unwrap();
+        prepared["context_revision_token"] = json!("revision:2");
+        prepared["preparation_id"] = json!("prep:revised");
+        prepared["dependency_tokens"]["plan_revision_hash"] = json!("plan:2");
+        prepared["drafting_packet_v1"] = json!(null);
+        prepared["coverage"]["unavailable_passes"] = json!([
+            {"pass": "drafting_packet_v1",
+                "reason": "assigned POV character:inez has no character context for this scene"},
+            {"pass": "planned_guidance",
+                "reason": "Some planned guidance exceeds this scene's content rating."}
+        ]);
+        let purpose = prepared["scene_purpose"].as_object_mut().unwrap();
+        purpose.insert(
+            "chapter_placement".into(),
+            json!({
+                "planned_scene_count": 2, "is_closer": false
+            }),
+        );
+        purpose.remove("scene_summary");
+        purpose.remove("planned_purpose");
+        purpose.remove("chapter_synopsis");
+        purpose.insert("expected_beats".into(), json!([]));
+        purpose.insert("content_rating".into(), json!("general"));
+        server.current_guard_token = pull.then_some("revision:2");
+
+        let earlier_calls = server.calls("test_agent").len();
+        run.execute(true, &server.connect().await).await.unwrap();
+        let calls = server.calls("test_agent");
+        let prompt = calls[earlier_calls]["test_prompt"].as_str().unwrap();
+        for marker in [SCOPED_SUMMARY, SCOPED_PURPOSE, SCOPED_BEAT, SCOPED_SYNOPSIS] {
+            assert!(
+                !prompt.contains(marker),
+                "{route} restored withheld text [{marker}]"
+            );
+        }
+        assert!(prompt.contains(INCUMBENT));
+        if pull {
+            let manifest = scene_handoff_manifest(prompt);
+            assert_eq!(manifest["context_revision_token"], "revision:2");
+            assert_eq!(
+                manifest["prepare_scene_request"]["approved_context"]["max_content_rating"],
+                "general"
+            );
+        }
+        assert_eq!(server.calls("save_scene_draft").len(), 1);
+        if prompt.contains("At the chapter close") {
+            stale_routes.push(route);
+        }
+    }
+    assert!(
+        stale_routes.is_empty(),
+        "fresh General revision approved after the plan gained a later scene inherited stale closer in {stale_routes:?}"
+    );
+}

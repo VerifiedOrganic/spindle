@@ -3443,14 +3443,18 @@ async fn build_scene_prompt(
                     next_expectation: None,
                 });
             }
-            // A native packet without a planned scene count has no effective
-            // plan placement. Its default false flag carries no classification.
-            let chapter_placement = prepared.drafting_packet_v1.as_ref().and_then(|packet| {
-                let chapter = &packet.scene_card.chapter;
-                chapter
-                    .planned_scene_count
-                    .map(|count| (count, chapter.is_closer))
-            });
+            // A narrowed cast or budget can omit the packet even when the
+            // plan is known. Older servers report placement only on the packet.
+            let chapter_placement = prepared
+                .scene_purpose
+                .chapter_placement
+                .map(|slot| (slot.planned_scene_count, slot.is_closer))
+                .or_else(|| {
+                    let chapter = &prepared.drafting_packet_v1.as_ref()?.scene_card.chapter;
+                    chapter
+                        .planned_scene_count
+                        .map(|count| (count, chapter.is_closer))
+                });
             let unavailable_chapter_guidance = prepared
                 .coverage
                 .unavailable_passes

@@ -5487,3 +5487,116 @@ async fn scene_craft_intensity_does_not_cross_identical_child_shadow_prose() {
     let after = f.svc.prepare_scene(input).await.unwrap();
     assert!(after.novel.realized_intensity_trend.is_none());
 }
+
+#[tokio::test]
+async fn chapter_placement_survives_a_narrow_cast_and_a_revised_plan() {
+    use spindle_core::models::ScenePreparationApproval;
+
+    let f = CraftFixture::new().await;
+    f.save_scene(8, ContentRating::General).await;
+    let request = PrepareSceneInput {
+        intent: Some(PrepareSceneIntent::Revise),
+        ..f.prepare_input(8)
+    };
+    let before = f.svc.prepare_scene(request.clone()).await.unwrap();
+    assert!(
+        before
+            .drafting_packet_v1
+            .unwrap()
+            .scene_card
+            .chapter
+            .is_closer
+    );
+
+    let mut target = f.planned_scene(8, "The recorded forgery.", "Expose the courier.");
+    target.content_rating = Some(ContentRating::Explicit);
+    f.svc
+        .plan_chapter(PlanChapterInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            pov_character_id: Some(f.inez.clone()),
+            synopsis: "The ledger traps the courier.".into(),
+            target_theme_ids: Vec::new(),
+            target_conflict_ids: Vec::new(),
+            target_plot_line_ids: Vec::new(),
+            scenes: vec![
+                f.planned_scene(3, SUMMARY, PURPOSE),
+                target,
+                f.planned_scene(13, "Interview the dispatcher.", "Close in silence."),
+            ],
+        })
+        .await
+        .unwrap();
+    let complete = f.svc.prepare_scene(request.clone()).await.unwrap();
+    assert_ne!(
+        complete.context_revision_token,
+        before.context_revision_token
+    );
+    assert!(
+        !complete
+            .drafting_packet_v1
+            .unwrap()
+            .scene_card
+            .chapter
+            .is_closer
+    );
+    assert_eq!(
+        complete.scene_purpose.content_rating,
+        ContentRating::General
+    );
+    assert!(complete.scene_purpose.planned_purpose.is_none());
+
+    let narrowed = PrepareSceneInput {
+        character_ids: vec![f.rowan],
+        ..request
+    };
+    let prepared = f.svc.prepare_scene(narrowed.clone()).await.unwrap();
+    assert_eq!(
+        prepared.context_revision_token,
+        complete.context_revision_token
+    );
+    assert_ne!(prepared.preparation_id, complete.preparation_id);
+    assert!(prepared.drafting_packet_v1.is_none());
+    assert!(
+        prepared
+            .coverage
+            .unavailable_passes
+            .iter()
+            .any(|pass| pass.pass == "drafting_packet_v1" && pass.reason.contains("assigned POV"))
+    );
+    let approved = f
+        .svc
+        .prepare_scene(PrepareSceneInput {
+            approved_context: Some(ScenePreparationApproval {
+                expected_preparation_id: prepared.preparation_id.clone(),
+                expected_context_revision_token: prepared.context_revision_token.clone(),
+                max_content_rating: ContentRating::General,
+            }),
+            ..narrowed
+        })
+        .await
+        .unwrap();
+    assert_eq!(approved.preparation_id, prepared.preparation_id);
+    assert!(approved.drafting_packet_v1.is_none());
+    assert!(approved.scene_purpose.planned_purpose.is_none());
+    let placement = |purpose: &spindle_core::models::PrepareScenePurpose| {
+        serde_json::to_value(purpose).unwrap()["chapter_placement"].clone()
+    };
+    assert_eq!(
+        placement(&before.scene_purpose),
+        serde_json::json!({
+            "planned_scene_count": 2, "is_closer": true
+        })
+    );
+    assert_eq!(
+        placement(&approved.scene_purpose),
+        serde_json::json!({
+            "planned_scene_count": 3, "is_closer": false
+        })
+    );
+    assert_eq!(
+        placement(&approved.scene_purpose),
+        placement(&complete.scene_purpose)
+    );
+}
