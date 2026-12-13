@@ -495,8 +495,11 @@ async fn scene_craft_voice_retention_profile_keeps_exact_quote_after_internal_po
 #[tokio::test]
 async fn scene_craft_voice_retention_anchor_allows_shared_ambiguous_quote_prefix() {
     let f = CraftFixture::new().await;
-    let original = "At trial, ‘Stop! Bells’ owners refused to testify.";
-    let replacement = "Later, ‘Stop! Bells’ makers charged extra.";
+    // The marks after Bells are genuine possessives. Each longer quote
+    // also ends in s, so neither possible prefix has independent support.
+    let original =
+        "The clerk wrote ‘Stop! Bells’ owners turned towards the captains’ inside the ledger.";
+    let replacement = "A mate said ‘Stop! Bells’ makers deserted their crews’ near the bow.";
     let id = narrator_anchor(&f, original).await;
     assert_eq!(
         edit_anchor(&f, &id, replacement).await,
@@ -517,4 +520,92 @@ async fn scene_craft_voice_retention_anchor_allows_internal_possessives_before_a
         ContentRating::General
     );
     assert!(draft_packet(&f, None).await.contains(replacement));
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_only_closing_apostrophe_in_both_versions() {
+    assert_short_quote_retention(
+        "The slate read ‘Go! Pass’ over a dark cleat.",
+        "The log showed ‘Go! Pass’ beneath the chart.",
+        "Go! Pass",
+        "A deckhand wrote ‘Go! Past’ behind the mast.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_only_close_before_another_quote() {
+    assert_short_quote_retention(
+        "She wrote 'Hold this' over the tiller and 'Red light' below.",
+        "He read 'Hold this' beside the faded 'White sail' sign.",
+        "Hold this",
+        "A guest wrote 'Hold these' before stepping ashore.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_protects_a_quoted_name_with_the_only_closer() {
+    let f = CraftFixture::new().await;
+    let original = "At trial, ‘Stop! Bells’ owners refused to testify.";
+    let replacement = "Later, ‘Stop! Bells’ makers charged extra.";
+    let id = narrator_anchor(&f, original).await;
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+    assert_eq!(
+        edit_anchor(&f, &id, replacement).await,
+        ContentRating::Explicit
+    );
+    assert!(!draft_packet(&f, None).await.contains("Stop! Bells"));
+    assert!(
+        draft_packet(&f, Some(&explicit))
+            .await
+            .contains(replacement)
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_allows_real_possessives_inside_a_longer_quotation() {
+    let f = CraftFixture::new().await;
+    for (original, replacement) in [
+        (
+            "At trial, ‘Stop! Bells’ owners refused to testify’ was struck from the record.",
+            "Later, ‘Stop! Bells’ makers charged extra’ drew laughter.",
+        ),
+        (
+            "She called ‘Wait! Dogs’ ears are like sails’ as I leaned closer.",
+            "He sang ‘Wait! Dogs’ feet run on rails’ outside the shop.",
+        ),
+    ] {
+        let id = narrator_anchor(&f, original).await;
+        assert_eq!(
+            edit_anchor(&f, &id, replacement).await,
+            ContentRating::General
+        );
+        assert!(draft_packet(&f, None).await.contains(replacement));
+    }
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_distinguishes_a_possessive_prefix_from_a_complete_quote()
+ {
+    for (prefix, line) in [
+        (
+            "The clerk wrote ‘Stop! Bells’ owners turned towards the shipmates’, and shut the ledger.",
+            "A mate painted “Stop! Bells” on the hull.",
+        ),
+        (
+            "She wrote 'Red flags' owners gathered', then crossed it out.",
+            "One placard read «Red flags» along the bottom.",
+        ),
+    ] {
+        for (original, replacement) in [(prefix, line), (line, prefix)] {
+            let f = CraftFixture::new().await;
+            let id = narrator_anchor(&f, original).await;
+            assert_eq!(
+                edit_anchor(&f, &id, replacement).await,
+                ContentRating::General
+            );
+            assert!(draft_packet(&f, None).await.contains(replacement));
+        }
+    }
 }

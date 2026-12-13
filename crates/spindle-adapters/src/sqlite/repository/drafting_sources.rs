@@ -88,6 +88,18 @@ enum VoiceQuote<'a> {
     Possible(&'a str),
 }
 
+fn finish_voice_alternatives<'a>(possible: &mut Vec<&'a str>, quotes: &mut Vec<VoiceQuote<'a>>) {
+    // When this is the only matching delimiter, an apostrophe after s is
+    // as good a closer as any other. Multiple candidates need the other
+    // version to establish which passage was quoted.
+    if let [only] = possible.as_slice() {
+        quotes.push(VoiceQuote::Complete(only));
+        possible.clear();
+    } else {
+        quotes.extend(possible.drain(..).map(VoiceQuote::Possible));
+    }
+}
+
 fn quoted_voice_passages(
     text: &str,
     opener: char,
@@ -95,51 +107,55 @@ fn quoted_voice_passages(
 ) -> impl Iterator<Item = VoiceQuote<'_>> {
     let single_quoted = matches!(closer, '\'' | '’');
     let mut start = None;
-    let mut saw_possible_end = false;
-    text.match_indices([opener, closer])
-        .filter_map(move |(at, mark)| {
-            let end = at + mark.len();
-            let before = &text[..at];
-            let after = &text[end..];
-            let follows_word = before.ends_with(voice_word_char);
-            let precedes_word = after.starts_with(voice_word_char);
-            if single_quoted && mark.starts_with(closer) && follows_word && precedes_word {
-                return None;
-            }
+    let mut possible = Vec::new();
+    let mut quotes = Vec::new();
+    for (at, mark) in text.match_indices([opener, closer]) {
+        let end = at + mark.len();
+        let before = &text[..at];
+        let after = &text[end..];
+        let follows_word = before.ends_with(voice_word_char);
+        let precedes_word = after.starts_with(voice_word_char);
+        if single_quoted && mark.starts_with(closer) && follows_word && precedes_word {
+            continue;
+        }
 
-            let starts_another_quote = saw_possible_end
-                && (precedes_word
-                    || before.ends_with(char::is_whitespace)
-                        && after
-                            .trim_start_matches(|ch| {
-                                SENTENCE_WRAPPERS.iter().any(|&(opener, _)| opener == ch)
-                            })
-                            .starts_with(voice_word_char));
-            let opens_quote = mark.starts_with(opener)
-                && (opener != closer || !follows_word && (start.is_none() || starts_another_quote));
-            if opens_quote {
-                start = Some(end);
-                saw_possible_end = false;
-                return None;
-            }
+        let starts_another_quote = !possible.is_empty()
+            && (precedes_word
+                || before.ends_with(char::is_whitespace)
+                    && after
+                        .trim_start_matches(|ch| {
+                            SENTENCE_WRAPPERS.iter().any(|&(opener, _)| opener == ch)
+                        })
+                        .starts_with(voice_word_char));
+        let opens_quote = mark.starts_with(opener)
+            && (opener != closer || !follows_word && (start.is_none() || starts_another_quote));
+        if opens_quote {
+            finish_voice_alternatives(&mut possible, &mut quotes);
+            start = Some(end);
+            continue;
+        }
 
-            let opening = start?;
-            let passage = text[opening..at].trim();
-            if single_quoted
-                && before.ends_with(['s', 'S'])
-                && after
-                    .trim_start()
-                    .starts_with(|ch| voice_word_char(ch) || matches!(ch, '-' | '–' | '—'))
-            {
-                // This may close the quote or mark a plural possessive.
-                // Keep scanning for the full quote and keep this alternative.
-                saw_possible_end = true;
-                return Some(VoiceQuote::Possible(passage));
-            }
-            start = None;
-            saw_possible_end = false;
-            Some(VoiceQuote::Complete(passage))
-        })
+        let Some(opening) = start else {
+            continue;
+        };
+        let passage = text[opening..at].trim();
+        if single_quoted
+            && before.ends_with(['s', 'S'])
+            && after
+                .trim_start()
+                .starts_with(|ch| voice_word_char(ch) || matches!(ch, '-' | '–' | '—'))
+        {
+            possible.push(passage);
+            continue;
+        }
+        // An unambiguous closer resolves earlier apostrophes inside
+        // this quote. Do not promote its prefixes to separate quotes.
+        possible.clear();
+        quotes.push(VoiceQuote::Complete(passage));
+        start = None;
+    }
+    finish_voice_alternatives(&mut possible, &mut quotes);
+    quotes.into_iter()
 }
 
 fn voice_quotes(text: &str) -> impl Iterator<Item = VoiceQuote<'_>> {
