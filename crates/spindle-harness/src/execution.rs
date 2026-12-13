@@ -3216,6 +3216,21 @@ async fn build_scene_prompt(
             prepared.novel.style_directive = prepared.style_directive;
             prepared.novel.active_threads =
                 std::mem::take(&mut prepared.scene_purpose.active_threads);
+            if let Some(omission) = prepared
+                .coverage
+                .unavailable_passes
+                .iter()
+                .find(|pass| pass.pass == "editorial_guidance")
+            {
+                prepared.novel.active_threads.push(ActiveThreadSummary {
+                    id: "editorial_guidance".into(),
+                    kind: EDITORIAL_COVERAGE_KIND.into(),
+                    name: "Editorial guidance budget".into(),
+                    statement: omission.reason.clone(),
+                    status: String::new(),
+                    next_expectation: None,
+                });
+            }
             (
                 Ok(crate::mcp::SceneContextEnvelope {
                     hard_constraints: prepared.hard_constraints,
@@ -4179,6 +4194,11 @@ fn assemble_host_scene_prompt(
         "source_path": scene.source_path,
     }))?;
     let mut envelope_for_prompt = scene_context.clone();
+    // The preceding directive block already carries these complete instructions.
+    envelope_for_prompt
+        .novel
+        .active_threads
+        .retain(|thread| !matches!(thread.kind.as_str(), "editorial" | EDITORIAL_COVERAGE_KIND));
     if !scene_writer_skill.trim().is_empty() {
         envelope_for_prompt.standards.clear();
     }
@@ -4537,23 +4557,14 @@ fn chapter_index(state: &HarnessState, chapter_number: i32) -> Option<usize> {
         .position(|chapter| chapter.chapter_number == chapter_number)
 }
 
-/// Maximum number of item lines the "Threads to advance" directive block may
-/// carry before it collapses the remainder into a single overflow note.
+/// Maximum count and width for optional thread and promise summaries.
 const THREADS_TO_ADVANCE_MAX_LINES: usize = 8;
-/// Char-boundary-safe truncation width applied to every directive-block line.
 const THREADS_TO_ADVANCE_LINE_WIDTH: usize = 160;
+const EDITORIAL_COVERAGE_KIND: &str = "editorial_coverage";
 
-/// Build the "## Threads to advance" directive block shared by both agent-brief
-/// builders (host-assembled and MCP-pull). Active threads render first in their
-/// existing order, then promises whose urgency is `due`, `overdue`, or `soon`
-/// (in that order); `watch`/`resolved` promises are excluded. The block caps at
-/// [`THREADS_TO_ADVANCE_MAX_LINES`] item lines and, when more candidates exist,
-/// appends exactly one `+N more in context` line. Every line is truncated to
-/// [`THREADS_TO_ADVANCE_LINE_WIDTH`] chars on a char boundary.
-///
-/// Returns `None` when there are zero active threads AND zero due/overdue/soon
-/// promises, so the caller omits the header entirely rather than emitting an
-/// empty block.
+/// Render author selections first, in full, after the preparation budget has
+/// selected the applicable notes. The line and width caps apply only to the
+/// supplementary narrative threads and due promises.
 fn format_threads_to_advance(
     active_threads: &[ActiveThreadSummary],
     promises_due: &[NarrativePromiseDueSummary],
@@ -4565,13 +4576,33 @@ fn format_threads_to_advance(
         _ => None,
     };
 
-    let mut candidates: Vec<String> = Vec::new();
+    let mut selected = Vec::new();
+    let mut coverage = Vec::new();
+    let mut candidates = Vec::new();
     for thread in active_threads {
-        candidates.push(format!(
-            "- [{}] {} — {}",
-            thread.kind, thread.name, thread.statement
-        ));
+        match thread.kind.as_str() {
+            "editorial" => {
+                let line = if let Some(note) = &thread.next_expectation {
+                    format!(
+                        "- [editorial] {} — Author's selected revision: {note} | Advisory reader reaction: {}",
+                        thread.name, thread.statement
+                    )
+                } else {
+                    format!(
+                        "- [editorial] Author's chapter revision note: {}",
+                        thread.statement
+                    )
+                };
+                selected.push(line);
+            }
+            EDITORIAL_COVERAGE_KIND => coverage.push(format!("- {}", thread.statement)),
+            _ => candidates.push(format!(
+                "- [{}] {} — {}",
+                thread.kind, thread.name, thread.statement
+            )),
+        }
     }
+    selected.extend(coverage);
     let mut relevant_promises: Vec<&NarrativePromiseDueSummary> = promises_due
         .iter()
         .filter(|promise| promise_order(promise.urgency.as_str()).is_some())
@@ -4586,25 +4617,26 @@ fn format_threads_to_advance(
         ));
     }
 
-    if candidates.is_empty() {
+    if selected.is_empty() && candidates.is_empty() {
         return None;
     }
 
     let total = candidates.len();
-    let mut lines: Vec<String> = candidates
-        .into_iter()
-        .take(THREADS_TO_ADVANCE_MAX_LINES)
-        .map(|line| truncate_on_char_boundary(&line, THREADS_TO_ADVANCE_LINE_WIDTH))
-        .collect();
+    selected.extend(
+        candidates
+            .into_iter()
+            .take(THREADS_TO_ADVANCE_MAX_LINES)
+            .map(|line| truncate_on_char_boundary(&line, THREADS_TO_ADVANCE_LINE_WIDTH)),
+    );
     if total > THREADS_TO_ADVANCE_MAX_LINES {
-        lines.push(format!(
+        selected.push(format!(
             "+{} more in context",
             total - THREADS_TO_ADVANCE_MAX_LINES
         ));
     }
 
     let mut block = String::from("## Threads to advance\n");
-    block.push_str(&lines.join("\n"));
+    block.push_str(&selected.join("\n"));
     Some(block)
 }
 
@@ -5594,6 +5626,92 @@ mod tests {
         let long_line = item_lines[0];
         assert_eq!(long_line.chars().count(), 160);
         assert_eq!(long_line.chars().last(), Some('★'));
+    }
+
+    #[test]
+    fn editorial_writer_inputs_preserve_complete_author_notes_ahead_of_advisory_context() {
+        let state = sample_state();
+        let chapter = sample_chapter();
+        let scene = sample_scene();
+        let mut threads = vec![thread("theme", "Sunk Cost", "Every chip doubles the lie.")];
+        threads.extend(
+            (2..=8).map(|n| thread("conflict", &format!("Other thread {n}"), "Optional thread.")),
+        );
+        let long = format!(
+            "Preserve the knock. {}Check the cellar exit remains visible.",
+            "Éva should keep her attention on only one vantage point to maintain the effect. "
+                .repeat(42)
+        );
+        assert!((3000..=4000).contains(&long.len()));
+        let mut chosen: Vec<_> = (1..=12)
+            .map(|n| {
+                let mut item = thread(
+                    "editorial",
+                    &format!("Selected reader reaction {n}"),
+                    "The hiding place confused me — “Éva believed the third knock.”",
+                );
+                item.status = "accepted; unresolved".into();
+                item.next_expectation = Some(format!(
+                    "Preserve signal {n}. Revise the exit. Check the causal chain."
+                ));
+                item
+            })
+            .collect();
+        chosen[11].next_expectation = Some(long.clone());
+        threads.extend(chosen);
+        let omission = "The preparation budget omitted 1 author-selected editorial note.";
+        threads.push(thread(
+            EDITORIAL_COVERAGE_KIND,
+            "Editorial guidance budget",
+            omission,
+        ));
+        let envelope = sample_envelope(threads.clone(), Vec::new());
+        let host = assemble_host_scene_prompt(
+            &state,
+            &chapter,
+            &scene,
+            &envelope,
+            "scene-writer",
+            String::new(),
+            None,
+        )
+        .unwrap();
+        let prose =
+            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, None, "")
+                .unwrap();
+        let pull =
+            build_scene_mcp_pull_prompt(&state, &chapter, &scene, None, &threads, &[]).unwrap();
+        for (kind, prompt) in [("JSON", host), ("decoupled prose", prose), ("pull", pull)] {
+            let block = extract_threads_block(&prompt).expect("threads block");
+            assert!(
+                block.contains(&long),
+                "{kind} dropped the full author instruction"
+            );
+            for n in 1..=11 {
+                assert!(
+                    block.contains(&format!("Preserve signal {n}.")),
+                    "{kind} dropped selection {n}"
+                );
+            }
+            let author = block
+                .find("Author's selected revision:")
+                .expect("author attribution");
+            let reaction = block
+                .find("Advisory reader reaction:")
+                .expect("advisory attribution");
+            let theme = block.find("Sunk Cost").expect("optional thread control");
+            assert!(
+                author < reaction && reaction < theme,
+                "{kind} must prioritize selected revisions"
+            );
+            assert!(block.contains("Éva believed the third knock."));
+            assert!(block.contains(omission));
+            assert_eq!(
+                prompt.matches(long.as_str()).count(),
+                1,
+                "{kind} duplicates the full instruction"
+            );
+        }
     }
 
     #[test]

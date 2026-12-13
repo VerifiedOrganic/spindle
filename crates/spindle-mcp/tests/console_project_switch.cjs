@@ -1032,3 +1032,56 @@ test('Editorial reveals the supporting quote only in the corresponding chapter p
   await settle();
   assert.match(ui.element('editorial-prose-0').innerHTML, /The &lt;third&gt; knock\./);
 });
+
+test('Editorial requires the exact supporting passage before the first acceptance', async () => {
+  const ui = makeConsole();
+  await settle();
+  ui.switchPane('editorial');
+  await settle();
+  const page = editorial('reader-reaction');
+  const row = page.items[0];
+  row.item.reader_memory_id = 'reader:current';
+  row.item.reader_observation = {
+    scene_order: 2,
+    evidence: {scene_id: 'scene:exact', text_sha256: 'digest', start_byte: 0, end_byte: 18}
+  };
+  row.reader_observation_current = true;
+  ui.request('get_editorial_queue').resolve(page);
+  await settle();
+
+  const box = ui.element('editorial-out');
+  const save = box.querySelector('[data-editorial]');
+  const inspect = box.querySelector('[data-inspect]');
+  ui.element('editorial-note-0').value = 'Preserve the knock and clarify the exit';
+  assert.equal(save.disabled, true);
+  ui.select('editorial-status-0', 'dismissed');
+  assert.equal(save.disabled, false);
+  ui.select('editorial-status-0', 'accepted');
+  assert.equal(save.disabled, true);
+
+  for (const candidate of [
+    {...row, chapter_preview: {markdown: 'Chapter text'}},
+    {...row, item: {...row.item, reader_memory_id: 'reader:other'},
+      chapter_preview: {markdown: 'Chapter text', observation_quote: 'The third knock.'}},
+    {...row, item: {...row.item, reader_observation: {...row.item.reader_observation,
+      evidence: {...row.item.reader_observation.evidence, text_sha256: 'other-digest'}}},
+      chapter_preview: {markdown: 'Chapter text', observation_quote: 'The third knock.'}}
+  ]) {
+    inspect.click();
+    await settle();
+    ui.request('get_editorial_queue').resolve(editorialPage(candidate));
+    await settle();
+    assert.equal(save.disabled, true);
+  }
+  inspect.click();
+  await settle();
+  ui.request('get_editorial_queue').resolve(editorialPage({
+    ...row, chapter_preview: {markdown: 'Chapter text', observation_quote: 'The third knock.'}
+  }));
+  await settle();
+  assert.equal(save.disabled, false);
+  assert.deepEqual(ui.calls.filter(call => call.name === 'decide_editorial_item'), []);
+  save.click();
+  await settle();
+  assert.equal(ui.calls.filter(call => call.name === 'decide_editorial_item').length, 1);
+});

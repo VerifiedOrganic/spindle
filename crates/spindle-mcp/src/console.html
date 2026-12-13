@@ -788,15 +788,21 @@ function isCurrentEditorialSelection(view) {
 }
 
 function editorialBasis({item, current_source_hash, reader_observation_current}) {
+  const observation = item.reader_observation;
+  const evidence = observation?.evidence;
+  const passage = evidence && JSON.stringify([
+    observation.kind, observation.scene_order, evidence.scene_id,
+    evidence.text_sha256, evidence.start_byte, evidence.end_byte
+  ]);
   return {itemId:item.id, projectId:item.project_id, branchId:item.branch_id,
     book:item.book_number, chapter:item.chapter_number, revision:item.revision, sourceHash:current_source_hash,
-    readerMemoryId:item.reader_memory_id, observationCurrent:reader_observation_current};
+    readerMemoryId:item.reader_memory_id, observationCurrent:reader_observation_current, passage};
 }
 
 function sameEditorialBasis(a, b) {
   return a.itemId === b.itemId && a.projectId === b.projectId && a.branchId === b.branchId &&
     a.book === b.book && a.chapter === b.chapter && a.revision === b.revision && a.sourceHash === b.sourceHash &&
-    a.readerMemoryId === b.readerMemoryId && a.observationCurrent === b.observationCurrent;
+    a.readerMemoryId === b.readerMemoryId && a.observationCurrent === b.observationCurrent && a.passage === b.passage;
 }
 
 async function renderEditorial(offset = editorialOffset) {
@@ -845,6 +851,7 @@ async function renderEditorial(offset = editorialOffset) {
       <button id="editorial-inspect-${i}" data-inspect="${i}">Read current chapter</button><div id="editorial-prose-${i}"></div>
       <p id="editorial-review-${i}" class="note" hidden>The concern or chapter changed since this draft was written. Review the decision history and read the current chapter before confirming your updated review.</p>
       <button id="editorial-confirm-${i}" data-confirm="${i}" hidden disabled>Confirm updated review</button>
+      <p id="editorial-passage-${i}" class="note" hidden>Read the supporting passage before accepting this revision.</p>
       <label for="editorial-note-${i}">Revision request or decision note</label>
       <textarea id="editorial-note-${i}" maxlength="2000" placeholder="What should change, or how was this addressed?"></textarea>
       <div class="actions"><label for="editorial-status-${i}">Decision</label><select id="editorial-status-${i}">
@@ -860,10 +867,17 @@ async function renderEditorial(offset = editorialOffset) {
       if (draft) { note.value = draft.note; status.value = draft.status; }
       const inspect = $("editorial-inspect-"+i), confirm = $("editorial-confirm-"+i), warning = $("editorial-review-"+i);
       const needsReview = () => !sameEditorialBasis(form.basis, basis);
-      const obsoleteAcceptance = () => v.reader_observation_current === false && status.value === "accepted";
-      const updateSave = () => { save.disabled = needsReview() || obsoleteAcceptance(); };
+      let previewBasis, reviewedPassage, saving = false;
+      const passageNotice = $("editorial-passage-"+i);
+      const needsPassage = () => status.value === "accepted" && v.reader_observation_current === true &&
+        (!reviewedPassage || !sameEditorialBasis(reviewedPassage, basis));
+      const acceptBlocked = () => status.value === "accepted" &&
+        (v.reader_observation_current === false || needsPassage());
+      const updateSave = () => {
+        passageNotice.hidden = !needsPassage();
+        save.disabled = saving || needsReview() || acceptBlocked();
+      };
       status.onchange = updateSave;
-      let previewBasis;
       confirm.hidden = true;
       confirm.disabled = true;
       warning.hidden = !needsReview();
@@ -871,6 +885,8 @@ async function renderEditorial(offset = editorialOffset) {
       if (needsReview()) $("editorial-history-"+i).open = true;
       inspect.onclick = () => perform(inspect, view, async () => {
         previewBasis = undefined;
+        reviewedPassage = undefined;
+        updateSave();
         confirm.hidden = true;
         confirm.disabled = true;
         const prose = $("editorial-prose-"+i);
@@ -888,11 +904,14 @@ async function renderEditorial(offset = editorialOffset) {
           return;
         }
         const quote = match?.chapter_preview?.observation_quote;
-        const evidence = observed.observationCurrent === true && typeof quote === "string"
-          ? `<p>Supporting passage</p><blockquote>${esc(quote)}</blockquote>` : "";
+        const hasQuote = observed.observationCurrent === true && observed.passage &&
+          typeof quote === "string" && quote.trim() && typeof markdown === "string";
+        const evidence = hasQuote ? `<p>Supporting passage</p><blockquote>${esc(quote)}</blockquote>` : "";
         prose.innerHTML = markdown === null ? '<p class="note">The source chapter has been removed.</p>' :
           `<div class="preview-prose">${evidence}<div class="md">${renderMarkdown(markdown)}</div></div>`;
         previewBasis = observed;
+        if (hasQuote) reviewedPassage = observed;
+        updateSave();
         confirm.hidden = !needsReview();
         confirm.disabled = confirm.hidden;
       });
@@ -906,7 +925,8 @@ async function renderEditorial(offset = editorialOffset) {
         if (!save.disabled) save.focus();
       };
       save.onclick = () => perform(save, view, async () => {
-        if (needsReview() || obsoleteAcceptance()) return;
+        saving = true;
+        if (needsReview() || acceptBlocked()) return;
         const submittedBasis = form.basis;
         const args = {project_id:pid, item_id:v.item.id, expected_revision:submittedBasis.revision, reviewed_source_hash:submittedBasis.sourceHash, status:status.value, note:note.value};
         const result = await callTool("decide_editorial_item", args, view, isCurrentEditorialSelection);
@@ -919,7 +939,10 @@ async function renderEditorial(offset = editorialOffset) {
           currentForm.status.value = "accepted";
         }
         return renderEditorial(offset);
-      }, isCurrentEditorialSelection);
+      }, isCurrentEditorialSelection).finally(() => {
+        saving = false;
+        if (isCurrent(view)) updateSave();
+      });
     });
     if (editorFocus) {
       const field = view.editorialForms.get(editorFocus.id)?.[editorFocus.field];

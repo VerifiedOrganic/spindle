@@ -227,7 +227,6 @@ impl SqliteSpindleService {
                                     && decision.reviewed_source_hash.as_ref() == Some(current_hash)
                                     && !decision.note.trim().is_empty()
                             })?;
-                            let author_note = crate::format::truncate_to_bytes(&decision.note, 400);
                             if is_reader_reaction(item) {
                                 let (record, observation) =
                                     source.current_editorial_observation(item)?;
@@ -254,7 +253,7 @@ impl SqliteSpindleService {
                                         )
                                     ),
                                     status: "accepted; unresolved".into(),
-                                    next_expectation: Some(author_note.into()),
+                                    next_expectation: Some(decision.note.clone()),
                                 })
                             } else if source
                                 .readings
@@ -268,7 +267,7 @@ impl SqliteSpindleService {
                                     id: item.id.clone(),
                                     kind: "editorial".into(),
                                     name: "Author's chapter revision note".into(),
-                                    statement: author_note.into(),
+                                    statement: decision.note.clone(),
                                     status: "accepted; unresolved".into(),
                                     next_expectation: None,
                                 })
@@ -276,7 +275,6 @@ impl SqliteSpindleService {
                                 None
                             }
                         })
-                        .take(5)
                         .collect();
                     snapshot.commit()?;
                     Ok(threads)

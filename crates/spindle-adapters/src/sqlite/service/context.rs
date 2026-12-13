@@ -2362,16 +2362,16 @@ impl SqliteSpindleService {
         };
 
         if input.wants_novel_section("active_threads") {
-            active_threads.extend(
-                self.editorial_threads(
+            let editorial = self
+                .editorial_threads(
                     &input.project_id,
                     &active_branch.id,
                     (input.book_number, input.chapter_number),
                     Some(input.scene_order),
                     target_rating_enum.as_ref().map(|rating| rating.as_str()),
                 )
-                .await?,
-            );
+                .await?;
+            active_threads.splice(..0, editorial);
             active_threads.extend(
                 self.reader_question_threads(
                     &input.project_id,
@@ -4199,16 +4199,25 @@ impl SqliteSpindleService {
             if !truncated_sections.iter().any(|s| s == sec_id) {
                 let sec_cost = untruncated_section_tokens.get(sec_id).copied().unwrap_or(0);
                 if sec_id == "active_threads" {
-                    scene_purpose.active_threads.clear();
+                    let original_count = scene_purpose.active_threads.len();
+                    scene_purpose
+                        .active_threads
+                        .retain(|thread| thread.kind == "editorial");
+                    if scene_purpose.active_threads.len() < original_count {
+                        estimated_tokens = estimated_tokens
+                            .saturating_sub(sec_cost)
+                            .saturating_add(active_thread_tokens(&scene_purpose.active_threads));
+                        push_truncated(&mut truncated_sections, sec_id);
+                    }
                 } else {
                     crate::format::apply_scene_context_bundle_trims(
                         &[sec_id.to_string()],
                         &mut scene_context.novel,
                         &mut scene_context.scene,
                     );
+                    estimated_tokens = estimated_tokens.saturating_sub(sec_cost);
+                    push_truncated(&mut truncated_sections, sec_id);
                 }
-                estimated_tokens = estimated_tokens.saturating_sub(sec_cost);
-                push_truncated(&mut truncated_sections, sec_id);
             }
         }
 
@@ -4260,6 +4269,39 @@ impl SqliteSpindleService {
             }
         }
 
+        if estimated_tokens > effective_budget && !scene_purpose.active_threads.is_empty() {
+            let remaining_cost = estimated_tokens
+                .saturating_sub(active_thread_tokens(&scene_purpose.active_threads))
+                .max(hard_constraint_tokens);
+            let available = effective_budget.saturating_sub(remaining_cost);
+            let mut retained = Vec::new();
+            let mut omitted = Vec::new();
+            for thread in scene_purpose.active_threads.drain(..) {
+                retained.push(thread);
+                if active_thread_tokens(&retained) > available {
+                    omitted.push(retained.pop().expect("thread was just appended").id);
+                }
+            }
+            scene_purpose.active_threads = retained;
+            estimated_tokens =
+                remaining_cost.saturating_add(active_thread_tokens(&scene_purpose.active_threads));
+            if !omitted.is_empty() {
+                push_truncated(&mut truncated_sections, "active_threads");
+                let ids = omitted
+                    .iter()
+                    .take(8)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                unavailable_passes.push(PrepareSceneUnavailablePass {
+                    pass: "editorial_guidance".into(),
+                    reason: format!(
+                        "The preparation budget omitted {} author-selected editorial notes. Inspect accepted items in the editorial queue for this scene. Omitted item IDs include {}.",
+                        omitted.len(), ids,
+                    ),
+                });
+            }
+        }
         if estimated_tokens > effective_budget && existing_prose.is_some() {
             let other_tokens = estimated_tokens
                 .saturating_sub(existing_prose_tokens)
@@ -4349,7 +4391,9 @@ impl SqliteSpindleService {
             truncated_sections.iter().map(String::as_str).collect();
         let mut included_sections = vec!["hard_constraints".to_string()];
         for section in PREPARE_SCENE_SECTIONS {
-            if !truncated_set.contains(*section) {
+            if !truncated_set.contains(*section)
+                || (*section == "active_threads" && !scene_purpose.active_threads.is_empty())
+            {
                 included_sections.push((*section).to_string());
             }
         }
@@ -5073,6 +5117,11 @@ fn purpose_and_cursor_tokens(
     spindle_core::context_bundle::estimate_text_tokens(&text)
 }
 
+fn active_thread_tokens(threads: &[spindle_core::models::ActiveThreadSummary]) -> usize {
+    let markdown = crate::format::format_scene_context_active_threads_markdown(threads);
+    spindle_core::context_bundle::estimate_text_tokens(markdown.trim_start_matches('\n'))
+}
+
 fn scene_context_section_token_map(
     scene_context: &spindle_core::models::SceneContextOutput,
 ) -> std::collections::BTreeMap<String, usize> {
@@ -5772,7 +5821,7 @@ fn build_drafting_packet_v1_for_prepare_scene(
                     format!("Author's chapter revision note: {statement}")
                 };
                 source_versions.push(source.clone());
-                (source, truncate_chars(&text, 700))
+                (source, text)
             } else {
                 (
                     plan_source.clone(),

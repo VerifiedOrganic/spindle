@@ -396,9 +396,9 @@ async fn editorial_reaction_requires_author_selection_and_the_exact_current_pass
 
 #[tokio::test]
 async fn editorial_author_decision_invalidates_an_older_preparation_at_commit() {
-    let (_temp, svc) = fresh_service_local().await;
+    let (temp, svc) = fresh_service_local().await;
     let project = recap_project(&svc, "Editorial freshness").await;
-    let original = "MOCK_READER_DIP. Éva made the same bargain until the ferry left without her and she had to cross the river in a borrowed boat.";
+    let original = "Éva made the same bargain until the ferry left without her and she had to cross the river in a borrowed boat.";
     let scene = recap_scene(&svc, &project, 1, 1, 1, original).await;
     let location = svc
         .create_location(CreateLocationInput {
@@ -411,6 +411,15 @@ async fn editorial_author_decision_invalidates_an_older_preparation_at_commit() 
         })
         .await
         .unwrap();
+    let reader = start_editorial_reader(
+        &svc,
+        &temp,
+        vec![reader_response(json!({
+            "engagement": "dipping",
+            "notes": "Éva misses the ferry.",
+            "concerns": [{"severity": "info", "description": "The second bargain repeats the first."}]
+        }))],
+    );
     let read = svc
         .read_episode(ReadEpisodeInput {
             project_id: project.clone(),
@@ -435,6 +444,7 @@ async fn editorial_author_decision_invalidates_an_older_preparation_at_commit() 
     )
     .await;
     assert_eq!(items.len(), 1);
+    assert_eq!(reader.join().unwrap(), 1);
     let input: PrepareSceneInput = serde_json::from_value(json!({
         "project_id": project, "scene_id": scene, "location_id": location.location_id,
         "intent": "revise"
@@ -474,4 +484,304 @@ async fn editorial_author_decision_invalidates_an_older_preparation_at_commit() 
         fresh.dependency_tokens.scene_text_hash,
         prepared.dependency_tokens.scene_text_hash
     );
+}
+
+fn reader_response(outcome: Value) -> (u16, String) {
+    (200, json!({"choices": [{"message": {"content": outcome.to_string()}, "finish_reason": "stop"}]}).to_string())
+}
+
+fn start_editorial_reader(
+    svc: &SqliteSpindleService,
+    temp: &tempfile::TempDir,
+    responses: Vec<(u16, String)>,
+) -> std::thread::JoinHandle<usize> {
+    let (endpoint, server) = spawn_json_response_server(responses);
+    let routes = temp.path().join("editorial-reader.toml");
+    std::fs::write(&routes, format!("[health_check]\nenabled = false\n[[agents]]\nid = \"reader\"\nname = \"Reader\"\nprovider = \"openai-compatible\"\nendpoint = \"{endpoint}\"\nmodel = \"reader-test\"\nratings = [\"general\", \"teen\"]\n[[routing]]\nroute = \"reader_sim\"\nagent = \"reader\"\n")).unwrap();
+    svc.configure_agents(ConfigureAgentsInput {
+        config_path: Some(routes.display().to_string()),
+    })
+    .unwrap();
+    server
+}
+
+async fn editorial_scene_fixture(
+    responses: Vec<(u16, String)>,
+) -> (
+    tempfile::TempDir,
+    SqliteSpindleService,
+    String,
+    String,
+    PrepareSceneInput,
+    GetEditorialQueueInput,
+    std::thread::JoinHandle<usize>,
+) {
+    let (temp, svc) = fresh_service_local().await;
+    let project = recap_project(&svc, "Editorial independent review").await;
+    let location = svc
+        .create_location(CreateLocationInput {
+            project_id: project.clone(),
+            name: "House".into(),
+            summary: "River house".into(),
+            realm: None,
+            kind: "building".into(),
+            initial_state: Default::default(),
+        })
+        .await
+        .unwrap();
+    let branch = svc.repository.get_active_branch(&project).await.unwrap().id;
+    recap_scene(
+        &svc, &project, 1, 1, 1,
+        "The neighbors crossed the bridge after the last ferry docked and hid their lamps in the gaps beneath the old stone.",
+    ).await;
+    let scene = recap_scene(&svc, &project, 1, 1, 2,
+        "Éva believed the third knock. She hid the ledger beneath the sill and watched the shadow move across the only staircase.").await;
+    let server = start_editorial_reader(&svc, &temp, responses);
+    let prepare = serde_json::from_value(json!({
+        "project_id": project, "branch_id": branch, "scene_id": scene,
+        "location_id": location.location_id, "intent": "revise"
+    }))
+    .unwrap();
+    let queue = GetEditorialQueueInput {
+        project_id: project.clone(),
+        branch_id: Some(branch),
+        status: None,
+        offset: None,
+        limit: None,
+        preview_item_id: None,
+    };
+    (temp, svc, project, scene, prepare, queue, server)
+}
+
+async fn read_fixture_chapter(svc: &SqliteSpindleService, q: &GetEditorialQueueInput) {
+    let out = svc
+        .read_episode(ReadEpisodeInput {
+            project_id: q.project_id.clone(),
+            branch_id: q.branch_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            force: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.outcome.status, "read");
+}
+
+#[tokio::test]
+async fn editorial_all_selected_notes_are_reachable_and_a_sixth_changes_freshness() {
+    let observations: Vec<_> = (1..=6).map(|n| json!({
+        "kind": "confusion", "description": format!("Conversation {n} hid a different clue"),
+        "scene_order": 2, "quote": QUOTE,
+    })).collect();
+    let outcome = json!({"engagement": "steady", "notes": "A hidden visitor.",
+        "reactions": {"observations": observations}});
+    let response = reader_response(outcome);
+    let (_temp, svc, project, scene, mut prep, q, server) =
+        editorial_scene_fixture(vec![response]).await;
+    let pov = svc
+        .create_character(CreateCharacterInput {
+            project_id: project.clone(),
+            name: "Éva".into(),
+            summary: "Keeps the river ledger".into(),
+            role: "protagonist".into(),
+            realm: None,
+            aliases: vec![],
+            voice_profile: Default::default(),
+            emotional_profile: Default::default(),
+            initial_state: None,
+        })
+        .await
+        .unwrap();
+    prep.character_ids.push(pov.character_id);
+    read_fixture_chapter(&svc, &q).await;
+    let rows = queue(&svc, &q).await;
+    assert_eq!(rows.len(), 6);
+    let long_note = format!(
+        "Preserve the quiet knock. {}Check that Éva leaves by the cellar.",
+        "Clues should belong to Éva’s point of view and follow the river path. ".repeat(48)
+    );
+    assert!(
+        (3000..=4000).contains(&long_note.len()),
+        "{} bytes",
+        long_note.len()
+    );
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.reader_observation_current, Some(true));
+        let note = if index == 0 {
+            long_note.clone()
+        } else {
+            format!(
+                "Retain the knock. Clarify the clue raised in {}. Check its placement.",
+                row.item.description
+            )
+        };
+        svc.decide_editorial_item(accept(&project, row, &note))
+            .await
+            .unwrap();
+    }
+    let full = svc.prepare_scene(prep.clone()).await.unwrap();
+    let threads = &full.scene_purpose.active_threads;
+    let seen = threads
+        .iter()
+        .filter(|thread| thread.kind == "editorial")
+        .count();
+    assert_eq!(
+        seen, 6,
+        "all author-selected notes must reach the scene when budget allows"
+    );
+    assert!(
+        full.coverage.truncated_sections.is_empty(),
+        "{:?}",
+        full.coverage.truncated_sections
+    );
+    let note = threads
+        .iter()
+        .find(|thread| thread.id == rows[0].item.id)
+        .unwrap();
+    assert_eq!(note.next_expectation.as_deref(), Some(long_note.as_str()));
+    let packet = full.drafting_packet_v1.as_ref().unwrap();
+    let packet_note = packet
+        .continuity
+        .open_threads
+        .iter()
+        .find(|item| item.source.source_id == rows[0].item.id)
+        .unwrap();
+    assert!(packet_note.text.contains(&long_note));
+
+    let tight = svc
+        .prepare_scene(PrepareSceneInput {
+            budget_tokens: Some(full.coverage.hard_constraint_tokens + 300),
+            ..prep.clone()
+        })
+        .await
+        .unwrap();
+    let retained = tight
+        .scene_purpose
+        .active_threads
+        .iter()
+        .filter(|thread| thread.kind == "editorial")
+        .count();
+    assert!(
+        (1..6).contains(&retained),
+        "fit whole notes when some remain affordable"
+    );
+    assert!(tight.coverage.estimated_tokens <= tight.coverage.budget_tokens);
+    assert!(
+        tight
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|section| section == "active_threads")
+    );
+    let omission = tight
+        .coverage
+        .unavailable_passes
+        .iter()
+        .find(|pass| pass.pass == "editorial_guidance")
+        .expect("coverage identifies omitted editorial instructions");
+    assert!(
+        omission
+            .reason
+            .contains(&format!("omitted {}", 6 - retained))
+    );
+    for selected in threads {
+        let kept = tight
+            .scene_purpose
+            .active_threads
+            .iter()
+            .any(|thread| thread.id == selected.id);
+        assert_eq!(
+            omission.reason.contains(&selected.id),
+            !kept,
+            "coverage matches the omitted items"
+        );
+    }
+    assert_eq!(tight.existing_prose, full.existing_prose);
+    assert_eq!(
+        tight.dependency_tokens.editorial_revision_hash,
+        full.dependency_tokens.editorial_revision_hash
+    );
+    for selected in &tight.scene_purpose.active_threads {
+        assert!(threads.iter().any(
+            |item| item.id == selected.id && item.next_expectation == selected.next_expectation
+        ));
+    }
+
+    // The queue is oldest-first. Changing the oldest approved item was invisible to the old cap.
+    let current_rows = queue(&svc, &q).await;
+    svc.decide_editorial_item(accept(
+        &project,
+        &current_rows[0],
+        "Keep the knock. Illuminate the other exit.",
+    ))
+    .await
+    .unwrap();
+    let stale = svc
+        .check_prepare_scene_freshness(
+            &project,
+            &full.branch_id,
+            &full.placement,
+            Some(&scene),
+            &full.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.stale_components, ["editorial"]);
+    assert_eq!(server.join().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn editorial_decision_after_preflight_does_not_publish_receipt() {
+    use crate::sqlite::service::scene_commit::AFTER_SCENE_PREFLIGHT;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let (_temp, svc, project, scene, prep, q, server) =
+        editorial_scene_fixture(vec![reader_reply(true)]).await;
+    read_fixture_chapter(&svc, &q).await;
+    let rows = queue(&svc, &q).await;
+    let selected = reaction(&rows);
+    let prior = svc.prepare_scene(prep.clone()).await.unwrap();
+    let incumbent = svc.repository.get_scene(&scene).await.unwrap().full_text;
+    let mut commit: spindle_core::models::CommitSceneInput = serde_json::from_value(json!({
+        "project_id": project, "branch_id": prior.branch_id, "scene_id": scene,
+        "dependency_tokens": prior.dependency_tokens,
+        "expected_scene_version": prior.scene_version,
+        "idempotency_key": "editorial-after-preflight",
+        "full_text": "Éva traded the fare for a dry coat and crossed in the morning.",
+        "summary": "A different crossing", "content_rating": "general", "authorship": "human"
+    }))
+    .unwrap();
+    let gate = Arc::new((Notify::new(), Notify::new()));
+    let delayed = AFTER_SCENE_PREFLIGHT.scope(gate.clone(), svc.commit_scene(commit.clone()));
+    let approval = async {
+        gate.0.notified().await;
+        let decision = svc
+            .decide_editorial_item(accept(&project, selected, AUTHOR_NOTE))
+            .await;
+        gate.1.notify_one();
+        decision.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(delayed, approval)
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("editorial"), "{error:#}");
+    assert_eq!(
+        svc.repository.get_scene(&scene).await.unwrap().full_text,
+        incumbent
+    );
+    assert!(svc.commit_scene_replay(&commit).await.unwrap().is_none());
+    let new = svc.prepare_scene(prep).await.unwrap();
+    assert_eq!(new.scene_version, prior.scene_version);
+    commit.dependency_tokens = Some(new.dependency_tokens);
+    let success = svc.commit_scene(commit.clone()).await.unwrap();
+    assert_eq!(success.blocking_count, 0);
+    assert!(!success.idempotent_replay);
+    let replay = svc.commit_scene(commit).await.unwrap();
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.operation_id, success.operation_id);
+    assert_eq!(server.join().unwrap(), 1);
 }
