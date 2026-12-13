@@ -2818,33 +2818,57 @@ where
     let project_id = project_id.to_string();
     let branch_id = branch_id.to_string();
     pool.read(move |conn| {
-        let chain = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
         let sql = format!(
             "SELECT {columns} FROM {table} \
              WHERE project_id = ?1 AND branch_id = ?2 ORDER BY {order_by}"
         );
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let mut overridden = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for candidate_branch_id in &chain {
-            let rows = stmt
-                .query_map(rusqlite::params![&project_id, candidate_branch_id], |r| {
-                    map(r)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut branch_keys = Vec::new();
-            for row in rows {
-                let key = key_fn(&row);
-                if !overridden.contains(&key) {
-                    branch_keys.push(key);
+        visit_branch_scoped_in_conn(
+            conn,
+            &sql,
+            &project_id,
+            &branch_id,
+            map,
+            key_fn,
+            |row, effective| {
+                if effective {
                     out.push(row);
                 }
-            }
-            overridden.extend(branch_keys);
-        }
+            },
+        )?;
         Ok(out)
     })
     .await
+}
+
+/// Resolve natural-key shadowing once, retaining access to explicitly named
+/// ancestor rows for callers that also validate stored record IDs.
+fn visit_branch_scoped_in_conn<T, K: Eq + std::hash::Hash>(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    project_id: &str,
+    branch_id: &str,
+    map: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    key_fn: impl Fn(&T) -> K,
+    mut visit: impl FnMut(T, bool),
+) -> rusqlite::Result<()> {
+    let chain = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut overridden = std::collections::HashSet::new();
+    for candidate_branch_id in &chain {
+        let mut branch_keys = Vec::new();
+        for row in stmt.query_map(rusqlite::params![project_id, candidate_branch_id], &map)? {
+            let row = row?;
+            let key = key_fn(&row);
+            let effective = !overridden.contains(&key);
+            if effective {
+                branch_keys.push(key);
+            }
+            visit(row, effective);
+        }
+        overridden.extend(branch_keys);
+    }
+    Ok(())
 }
 
 /// Local extension to map `Err(QueryReturnedNoRows)` into `Ok(None)` cleanly

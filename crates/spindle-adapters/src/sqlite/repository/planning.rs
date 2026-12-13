@@ -1184,6 +1184,7 @@ struct ValidatorPromiseDef {
     planted_at: PlanningStoryPlacement,
     planned_payoff: Option<PlanningStoryPlacement>,
     closed: bool,
+    effective: bool,
 }
 
 fn within_planning_horizon(
@@ -1230,15 +1231,36 @@ fn validate_due_promise_payoffs(
     let accounted_for: std::collections::BTreeSet<_> = ctx
         .ancestor_promise_events
         .iter()
-        .chain(&schedule.promise_events)
-        .filter(|event| event.placement.has_positive_coordinates())
-        .filter_map(|event| {
+        .map(|(event, source_range)| (event, source_range.as_ref(), true))
+        .chain(
+            schedule
+                .promise_events
+                .iter()
+                .map(|event| (event, Some(horizon), false)),
+        )
+        .filter(|(event, _, _)| event.placement.has_positive_coordinates())
+        .filter_map(|(event, source_range, inherited)| {
             let key = ctx.normalize_ref(&event.promise_ref);
             let deadline = ctx.promises.get(&key)?.planned_payoff.as_ref()?;
             let resolves_deadline = match event.action {
                 PlannedPromiseAction::Payoff => event.placement.cmp_story_order(deadline).is_eq(),
                 PlannedPromiseAction::Defer => {
-                    is_explicit_promise_deferral(event, Some(deadline), horizon)
+                    let at = &event.placement;
+                    let order = at.cmp_story_order(deadline);
+                    // An inherited note needs a matching deadline. A fresh
+                    // proposal can explicitly defer a payoff before it is due.
+                    let addresses_deadline = if inherited {
+                        order.is_eq()
+                    } else {
+                        order.is_le()
+                    };
+                    addresses_deadline
+                        && within_planning_horizon(at, horizon)
+                        && source_range.is_some_and(|source| {
+                            within_planning_horizon(at, source)
+                                && within_planning_horizon(deadline, source)
+                                && is_explicit_promise_deferral(event, Some(deadline), source)
+                        })
                 }
                 _ => false,
             };
@@ -1248,6 +1270,7 @@ fn validate_due_promise_payoffs(
 
     for (key, def) in &ctx.promises {
         if let Some(deadline) = &def.planned_payoff
+            && def.effective
             && !def.closed
             && deadline.has_positive_coordinates()
             && within_planning_horizon(deadline, horizon)
@@ -1284,7 +1307,7 @@ struct ValidatorContext {
     character_arcs: std::collections::BTreeMap<String, ValidatorThreadLinks>,
     arc_milestones: std::collections::BTreeMap<String, Vec<PlanningStoryPlacement>>,
     pacing_curves: std::collections::BTreeMap<i32, PlanningCreatePacingCurveInput>,
-    ancestor_promise_events: Vec<PlannedPromiseEvent>,
+    ancestor_promise_events: Vec<(PlannedPromiseEvent, Option<PlanningTargetRange>)>,
     ancestor_pov_plan: Vec<PlannedPov>,
     ancestor_intensity_targets: Vec<PlannedIntensity>,
     chapter_povs: std::collections::BTreeMap<(i32, i32), String>,
@@ -1333,6 +1356,7 @@ impl ValidatorContext {
                         planted_at: np.planted_at.clone(),
                         planned_payoff: np.planned_payoff.clone(),
                         closed: false,
+                        effective: true,
                     });
             }
             PlanningOperation::CreatePlotLine(pl) => {
@@ -1380,7 +1404,12 @@ impl ValidatorContext {
         }
     }
 
-    fn load_from_db(&mut self, conn: &rusqlite::Connection, scope: &PlanningScope) -> Result<()> {
+    fn load_from_db(
+        &mut self,
+        conn: &rusqlite::Connection,
+        scope: &PlanningScope,
+        horizon: &PlanningTargetRange,
+    ) -> Result<()> {
         if let Ok((genre, project_type, rc_json)) = conn.query_row(
             "SELECT genre, project_type, reader_contract FROM project WHERE id=?1",
             [&scope.project_id],
@@ -1426,36 +1455,6 @@ impl ValidatorContext {
                         description,
                     });
                 }
-            }
-
-            let mut np_stmt = conn.prepare(&format!(
-                "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise WHERE project_id=?1 AND branch_id=?2"
-            ))?;
-            let np_rows = np_stmt
-                .query_map(rusqlite::params![scope.project_id, branch_id], |row| {
-                    NarrativePromise::try_from(row)
-                })?;
-            for row in np_rows {
-                let Ok(promise) = row else { continue };
-                let closed = promise.archived_at.is_some()
-                    || matches!(
-                        promise.status_at(i64::MAX).unwrap_or(&promise.status),
-                        "paid_off" | "abandoned"
-                    );
-                let placement = |at: StoredStoryPlacement| PlanningStoryPlacement {
-                    book_number: at.book_number,
-                    chapter_number: at.chapter_number,
-                    scene_order: at.scene_order,
-                    note: at.note,
-                };
-                self.promises.insert(
-                    self.normalize_str(&promise.id),
-                    ValidatorPromiseDef {
-                        planted_at: placement(promise.planted_at),
-                        planned_payoff: promise.planned_payoff.map(placement),
-                        closed,
-                    },
-                );
             }
 
             let mut pl_stmt = conn.prepare(
@@ -1565,6 +1564,36 @@ impl ValidatorContext {
                 }
             }
         }
+        use crate::format::{SCENE_RADIX, story_index};
+        let cursor = story_index(
+            horizon.book_number,
+            horizon.chapter_end,
+            (SCENE_RADIX - 1) as i32,
+        );
+        let placement = |at: StoredStoryPlacement| PlanningStoryPlacement {
+            book_number: at.book_number,
+            chapter_number: at.chapter_number,
+            scene_order: at.scene_order,
+            note: at.note,
+        };
+        super::narrative::visit_narrative_promises_in_conn(
+            conn,
+            &scope.project_id,
+            &scope.branch_id,
+            |promise, effective| {
+                let closed = promise.archived_at.is_some()
+                    || matches!(promise.status_at(cursor), Some("paid_off" | "abandoned"));
+                self.promises.insert(
+                    self.normalize_str(&promise.id),
+                    ValidatorPromiseDef {
+                        planted_at: placement(promise.planted_at),
+                        planned_payoff: promise.planned_payoff.map(placement),
+                        closed,
+                        effective,
+                    },
+                );
+            },
+        )?;
         Ok(())
     }
 }
@@ -2060,13 +2089,19 @@ fn validate_stage_input_in_conn_excluding(
         }
     }
 
+    let effective_horizon = input
+        .target_range
+        .clone()
+        .or(horizon)
+        .unwrap_or_else(|| s.horizon.clone());
+
     let receipt_refs = apply::refs_in_conn(conn, &s.id).unwrap_or_default();
     let mut ctx = ValidatorContext::default();
     for (out_ref, db_id) in &receipt_refs {
         ctx.id_to_ref.insert(db_id.clone(), out_ref.clone());
     }
     if let Some(ref scope) = s.scope {
-        let _ = ctx.load_from_db(conn, scope);
+        let _ = ctx.load_from_db(conn, scope, &effective_horizon);
     }
 
     let mut available = std::collections::BTreeMap::new();
@@ -2113,8 +2148,23 @@ fn validate_stage_input_in_conn_excluding(
                 }
             }
             if ancestor_ids.contains(&p.id) {
-                ctx.ancestor_promise_events
-                    .extend(p.artifact.schedule.promise_events.clone());
+                let source_range = p.artifact.target_range.as_ref().or_else(|| {
+                    p.generation_receipt
+                        .as_ref()?
+                        .calls
+                        .last()?
+                        .configuration
+                        .as_ref()
+                        .map(|configuration| &configuration.horizon)
+                });
+                ctx.ancestor_promise_events.extend(
+                    p.artifact
+                        .schedule
+                        .promise_events
+                        .iter()
+                        .cloned()
+                        .map(|event| (event, source_range.cloned())),
+                );
                 ctx.ancestor_pov_plan
                     .extend(p.artifact.schedule.pov_plan.clone());
                 ctx.ancestor_intensity_targets
@@ -2161,11 +2211,6 @@ fn validate_stage_input_in_conn_excluding(
     });
 
     let mut seen_plan_chapters = std::collections::BTreeSet::new();
-    let effective_horizon = input
-        .target_range
-        .clone()
-        .or(horizon)
-        .unwrap_or_else(|| s.horizon.clone());
 
     for (idx, item) in input.operations.iter().enumerate() {
         let item_path = format!("/operations/{idx}");
@@ -3276,6 +3321,7 @@ fn validate_stage_input_in_conn_excluding(
         let all_promise_events: Vec<&PlannedPromiseEvent> = ctx
             .ancestor_promise_events
             .iter()
+            .map(|(event, _)| event)
             .chain(input.schedule.promise_events.iter())
             .collect();
         let mut plant_by_promise: std::collections::BTreeMap<String, PlanningStoryPlacement> = ctx
@@ -3296,13 +3342,9 @@ fn validate_stage_input_in_conn_excluding(
                         .entry(key)
                         .or_insert_with(|| ev.placement.clone());
                 }
-                // Use scheduled payoffs as fallbacks for open canonical dates.
-                PlannedPromiseAction::Payoff
-                    if ctx
-                        .promises
-                        .get(&key)
-                        .is_none_or(|def| def.planned_payoff.is_none()) =>
-                {
+                PlannedPromiseAction::Payoff => {
+                    // Validate the proposal's ordering using its scheduled payoff.
+                    // Compare the date with canon separately below.
                     payoff_by_promise.insert(key, ev.placement.clone());
                 }
                 _ => {}
@@ -3456,7 +3498,8 @@ fn validate_stage_input_in_conn_excluding(
                     .planned_payoff
                     .as_ref()
                     .is_some_and(|p| within_planning_horizon(p, &effective_horizon));
-                if !def.closed
+                if def.effective
+                    && !def.closed
                     && (plant_in_horizon || payoff_in_horizon)
                     && !scheduled_keys.contains(promise_key)
                 {
@@ -4140,7 +4183,7 @@ impl Repository {
                         ctx.id_to_ref.insert(db_id.clone(), out_ref.clone());
                     }
                     if let Some(ref scope) = s.scope {
-                        ctx.load_from_db(conn, scope)?;
+                        ctx.load_from_db(conn, scope, &target_range)?;
                     }
                     let mut all_intensity = Vec::new();
                     for p in &all {

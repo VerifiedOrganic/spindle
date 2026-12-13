@@ -3,6 +3,27 @@ use super::canon_policy::{legacy_claim, legacy_snapshot_claim, mirror_legacy_cla
 use super::*;
 use spindle_core::canon::*;
 
+pub(super) fn visit_narrative_promises_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    visit: impl FnMut(NarrativePromise, bool),
+) -> rusqlite::Result<()> {
+    let sql = format!(
+        "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise
+         WHERE project_id = ?1 AND branch_id = ?2 ORDER BY created_at"
+    );
+    visit_branch_scoped_in_conn(
+        conn,
+        &sql,
+        project_id,
+        branch_id,
+        |row| NarrativePromise::try_from(row),
+        |promise| (promise.promise_type.clone(), promise.description.clone()),
+        visit,
+    )
+}
+
 impl Repository {
     pub async fn create_plot_line(&self, input: &CreatePlotLineInput) -> Result<PlotLine> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
@@ -636,17 +657,25 @@ impl Repository {
         project_id: &str,
         branch_id: &str,
     ) -> Result<Vec<NarrativePromise>> {
-        list_branch_scoped(
-            &self.inner.pool,
-            NARRATIVE_PROMISE_COLUMNS,
-            "narrative_promise",
-            "created_at",
-            project_id,
-            branch_id,
-            |r| NarrativePromise::try_from(r),
-            |p| (p.promise_type.clone(), p.description.clone()),
-        )
-        .await
+        let project_id = project_id.to_string();
+        let branch_id = branch_id.to_string();
+        self.inner
+            .pool
+            .read(move |conn| {
+                let mut promises = Vec::new();
+                visit_narrative_promises_in_conn(
+                    conn,
+                    &project_id,
+                    &branch_id,
+                    |promise, effective| {
+                        if effective {
+                            promises.push(promise);
+                        }
+                    },
+                )?;
+                Ok(promises)
+            })
+            .await
     }
 
     pub async fn list_all_plot_lines(&self, project_id: &str) -> Result<Vec<PlotLine>> {
