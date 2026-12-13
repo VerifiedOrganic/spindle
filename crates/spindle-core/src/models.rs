@@ -3172,7 +3172,7 @@ pub struct CommitSceneChapterSummary {
     /// Relationship shifts across the chapter.
     #[serde(default)]
     pub relationship_shifts: Vec<String>,
-    /// Character-arc advances across the chapter.
+    /// List exact character_arc_id values for recorded advances. Other text is advisory.
     #[serde(default)]
     pub arc_advances: Vec<String>,
     /// Narrative promise events across the chapter.
@@ -6390,8 +6390,14 @@ pub struct SaveSummaryInput {
     pub character_changes: Vec<String>,
     #[serde(default)]
     pub relationship_shifts: Vec<String>,
+    /// Exact character_arc_id values record progress. Other entries are advisory.
+    /// A manual save replaces the previous list.
     #[serde(default)]
     pub arc_advances: Vec<String>,
+    /// For automatic summaries only. Require this active branch and retain the
+    /// chapter's recorded advances without counting generated suggestions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_for_branch: Option<String>,
     #[serde(default)]
     pub promise_events: Vec<String>,
 }

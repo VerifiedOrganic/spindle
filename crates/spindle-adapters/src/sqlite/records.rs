@@ -1465,6 +1465,23 @@ pub struct ChapterSummary {
     pub updated_at: Timestamp,
 }
 
+impl ChapterSummary {
+    /// Only a standalone arc ID can carry an advance between generations.
+    /// Keep the original order and never put free-text notes into diagnostics.
+    pub(in crate::sqlite) fn recorded_arc_ids(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.arc_advances
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("character_arc:")
+                    .is_some_and(|suffix| suffix.parse::<ulid::Ulid>().is_ok())
+                    && seen.insert(id.as_str())
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 impl<'a> TryFrom<&Row<'a>> for ChapterSummary {
     type Error = rusqlite::Error;
     fn try_from(r: &Row<'a>) -> Result<Self, Self::Error> {

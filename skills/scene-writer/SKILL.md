@@ -65,6 +65,8 @@ Preflight with `commit_scene` (`dry_run: true`) using the payload you intend to 
 
 Call `commit_scene` once with exactly one of `full_text` or `prose_path`, plus `summary`, `content_rating`, `authorship`, the preparation token and `expected_scene_version`, the typed `continuity` package, `beat_annotations`, an optional chapter-final `chapter_summary`, and a client `idempotency_key`. It applies prose, approved continuity, beats, summary, and cursor in one write.
 
+In `chapter_summary.arc_advances`, list each approved `character_arc_id` as a separate string. Notes and proposals stay advisory. A manual summary replaces the list. After a rewrite, check `pacing_warnings` and reconfirm only advances the new prose supports.
+
 Long scenes: use workspace `prose_path` (exactly one; primary-resolved) not `full_text`; continuity follow-ups.
 
 1. **Inspect the receipt**: Check `issues`, `warnings`, `blocking_count`, `coverage`, `applied`, `beat_count`, `chapter_summary_saved`, `writer_cursor`, `follow_ups`, and `undo_support`. Retry only with the same key and payload; a different payload fails.

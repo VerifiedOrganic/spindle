@@ -346,7 +346,11 @@ impl AuthoringDraftWrite {
         Ok(())
     }
 
-    pub(super) fn bind_in_tx(&self, tx: &rusqlite::Connection, scene_id: &str) -> Result<()> {
+    pub(super) fn bind_in_tx(
+        &self,
+        tx: &rusqlite::Connection,
+        scene_id: &str,
+    ) -> Result<Vec<String>> {
         self.target.validate_in_tx(tx)?;
         if let Some(path) = self.staged_path.as_deref() {
             self.target.verify_selected_artifact(tx, path)?;
@@ -376,16 +380,31 @@ impl AuthoringDraftWrite {
                 ],
             )?;
         }
-        if self.target.replacement_for_revision.is_some() {
-            tx.execute(
-                "DELETE FROM chapter_summary
-                 WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
-                rusqlite::params![
-                    self.target.project_id, self.target.branch_id, self.target.book_number, self.target.chapter_number,
-                ],
-            )?;
+        if self.host.is_none() && self.target.replacement_for_revision.is_none() {
+            return Ok(Vec::new());
         }
-        Ok(())
+        // Remove only the old local summary, in the same transaction as its
+        // replacement manuscript. A later review of that prose must survive
+        // publication of the run. Never expose the discarded review's text.
+        let removed = tx.query_row(
+            &format!("DELETE FROM chapter_summary
+                WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4
+                RETURNING {CHAPTER_SUMMARY_COLUMNS}"),
+            rusqlite::params![
+                self.target.project_id, self.target.branch_id, self.target.book_number, self.target.chapter_number,
+            ],
+            |row| ChapterSummary::try_from(row),
+        ).optional_inner()?;
+        let Some(summary) = removed else {
+            return Ok(Vec::new());
+        };
+        super::plans::recompute_pacing_for_book_in_conn(
+            tx,
+            &self.target.project_id,
+            &self.target.branch_id,
+            self.target.book_number,
+        )?;
+        Ok(summary.recorded_arc_ids())
     }
 }
 

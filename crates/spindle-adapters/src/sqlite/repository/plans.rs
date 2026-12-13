@@ -1064,7 +1064,8 @@ impl Repository {
         let key_events_json = serde_json::to_string(&input.key_events)?;
         let character_changes_json = serde_json::to_string(&input.character_changes)?;
         let relationship_shifts_json = serde_json::to_string(&input.relationship_shifts)?;
-        let arc_advances_json = serde_json::to_string(&input.arc_advances)?;
+        let mut arc_advances = input.arc_advances.clone();
+        let generated_for_branch = input.generated_for_branch.clone();
         let promise_events_json = serde_json::to_string(&input.promise_events)?;
         let id = mint_id("chapter_summary");
         let digest_id = mint_id("book_digest");
@@ -1077,6 +1078,34 @@ impl Repository {
                 let branch_id = branch_id.clone();
                 move |conn| {
                     let tx = conn.savepoint()?;
+                    if let Some(expected) = generated_for_branch {
+                        // Read the current list and write its replacement in the same
+                        // transaction. A child can override an inherited list with an
+                        // explicitly empty one, which also has to survive regeneration.
+                        let active: String = tx.query_row(
+                            "SELECT COALESCE(active_branch_id, (SELECT id FROM bible_branch
+                               WHERE project_id = ?1 AND name = 'main')) FROM project WHERE id = ?1",
+                            [&project_id],
+                            |row| row.get(0),
+                        )?;
+                        if active != expected || branch_id != expected {
+                            return Err(rusqlite::Error::ToSqlConversionFailure(
+                                "active branch changed before saving the generated summary".into(),
+                            ));
+                        }
+                        for entry in &mut arc_advances {
+                            if entry.starts_with("character_arc:") {
+                                *entry = format!("Proposed advance: {entry}");
+                            }
+                        }
+                        if let Some(previous) = chapter_summary_in_conn(
+                            &tx, &project_id, &branch_id, book_number, chapter_number,
+                        )? {
+                            arc_advances.extend(previous.recorded_arc_ids());
+                        }
+                    }
+                    let arc_advances_json = serde_json::to_string(&arc_advances)
+                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                     tx.execute(
                         "DELETE FROM chapter_summary \
                          WHERE project_id = ?1 AND branch_id = ?2 \
@@ -1184,14 +1213,18 @@ impl Repository {
                     )?;
 
                     recompute_pacing_for_book_in_conn(&tx, &project_id, &branch_id, book_number)?;
+                    // Return the receipt for this write even if another summary
+                    // immediately supersedes it on a different connection.
+                    let saved = tx.query_row(
+                        &format!("SELECT {CHAPTER_SUMMARY_COLUMNS} FROM chapter_summary WHERE id = ?1"),
+                        [&id],
+                        |row| ChapterSummary::try_from(row),
+                    )?;
                     tx.commit()?;
-                    Ok(())
+                    Ok(saved)
                 }
             })
-            .await?;
-        self.get_chapter_summary(&project_id, &branch_id, book_number, chapter_number)
-            .await?
-            .ok_or_else(|| anyhow!("chapter_summary vanished after save"))
+            .await
     }
 
     /// All per-book "story so far" digests on the branch, ordered by book.
@@ -1245,30 +1278,7 @@ impl Repository {
         self.inner
             .pool
             .read(move |conn| {
-                let chain = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
-                let sql = format!(
-                    "SELECT {CHAPTER_SUMMARY_COLUMNS} FROM chapter_summary \
-                     WHERE project_id = ?1 AND branch_id = ?2 \
-                       AND book_number = ?3 AND chapter_number = ?4 LIMIT 1"
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                for candidate_branch_id in &chain {
-                    if let Some(summary) = stmt
-                        .query_row(
-                            rusqlite::params![
-                                &project_id,
-                                candidate_branch_id,
-                                book_number,
-                                chapter_number
-                            ],
-                            |r| ChapterSummary::try_from(r),
-                        )
-                        .optional_inner()?
-                    {
-                        return Ok(Some(summary));
-                    }
-                }
-                Ok(None)
+                chapter_summary_in_conn(conn, &project_id, &branch_id, book_number, chapter_number)
             })
             .await
     }
@@ -1912,6 +1922,35 @@ impl Repository {
             })
             .await
     }
+}
+
+/// Resolve the effective row using the caller's transaction or read snapshot.
+fn chapter_summary_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    book_number: i32,
+    chapter_number: i32,
+) -> rusqlite::Result<Option<ChapterSummary>> {
+    let chain = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
+    let sql = format!(
+        "SELECT {CHAPTER_SUMMARY_COLUMNS} FROM chapter_summary \
+                     WHERE project_id = ?1 AND branch_id = ?2 \
+                       AND book_number = ?3 AND chapter_number = ?4 LIMIT 1"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    for candidate_branch_id in &chain {
+        if let Some(summary) = stmt
+            .query_row(
+                rusqlite::params![project_id, candidate_branch_id, book_number, chapter_number],
+                |r| ChapterSummary::try_from(r),
+            )
+            .optional_inner()?
+        {
+            return Ok(Some(summary));
+        }
+    }
+    Ok(None)
 }
 
 /// Scan just the evidence column. A nearer branch's summary supersedes

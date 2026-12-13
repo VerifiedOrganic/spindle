@@ -616,6 +616,7 @@ async fn get_scene_delete_impact_reports_chapter_artifacts() {
         .unwrap();
 
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: 1,

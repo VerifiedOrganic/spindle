@@ -1816,6 +1816,7 @@ async fn project_with_target_plan(
 /// Save a summary for the source chapter so the source chapter is eligible.
 async fn save_source_summary(svc: &SqliteSpindleService, project_id: &str, chapter: i32) {
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: project_id.to_string(),
         book_number: 1,
         chapter_number: chapter,

@@ -797,6 +797,7 @@ async fn end_to_end_full_flow_against_sqlite() {
 
     let summary = svc
         .save_summary(SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: 1,
@@ -2838,6 +2839,7 @@ async fn serial_context_keeps_recent_books_and_old_commitments_without_future_su
         for chapter in 1..=40 {
             svc.repository
                 .save_summary(&SaveSummaryInput {
+                    generated_for_branch: None,
                     project_id: project_id.clone(),
                     book_number: book,
                     chapter_number: chapter,
@@ -2906,6 +2908,7 @@ async fn save_summary_maintains_book_digest_idempotently() {
     let repo = svc.repository();
     let branch = repo.get_active_branch(&proj.project_id).await.unwrap();
     let mk = |chapter: i32, summary: &str| SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: chapter,
@@ -3042,6 +3045,7 @@ async fn save_summary_populates_open_threads_from_unresolved_threads() {
     let repo = svc.repository();
     let branch = repo.get_active_branch(&proj.project_id).await.unwrap();
     repo.save_summary(&SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -3157,6 +3161,7 @@ async fn save_summary_open_threads_deterministic_across_rebuilds() {
     let repo = svc.repository();
     let branch = repo.get_active_branch(&proj.project_id).await.unwrap();
     let mk = |summary: &str| SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -3504,6 +3509,7 @@ async fn save_summary_recomputes_pacing_over_budget() {
     // Four independently evidenced chapters consume 0.40 of the arc's 0.30 book budget.
     for chapter in 1..=4 {
         svc.save_summary(SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: chapter,

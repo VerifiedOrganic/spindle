@@ -2060,29 +2060,13 @@ impl ToolRouter {
         live_scene.blocked_reason = None;
         finish_host_selection(live_scene);
 
-        // Detach any summary of the old prose. Its generation stays readable
-        // for recovery and cannot be selected by the current chapter.
+        // The manuscript transaction detached the previous local row.
+        // Release only the old artifact here. Another session may already
+        // have recorded a review of the new prose during publication.
         if !replacing {
             let chapter_state = &mut harness_state.chapters[chapter_index];
-            let persisted_summary = repo
-                .get_chapter_summary(
-                    &project_id,
-                    &harness_state.active_branch_id,
-                    input.book_number,
-                    input.chapter_number,
-                )
-                .await?;
-            if chapter_state.summary_saved || persisted_summary.is_some() {
-                repo.delete_chapter_summaries_for_chapter(
-                    &project_id,
-                    &harness_state.active_branch_id,
-                    input.book_number,
-                    input.chapter_number,
-                )
-                .await?;
-                chapter_state.summary_saved = false;
-                chapter_state.summary_artifact_path = None;
-            }
+            chapter_state.summary_saved = false;
+            chapter_state.summary_artifact_path = None;
         }
 
         let (updated_run, updated_ch, updated_sc, updated_cp) =
@@ -2578,6 +2562,7 @@ impl ToolRouter {
             let save_output = self
                 .service
                 .save_summary(SaveSummaryInput {
+                    generated_for_branch: Some(state.active_branch_id.clone()),
                     project_id: state.project_id.clone(),
                     book_number: state.book_number,
                     chapter_number,

@@ -1,6 +1,13 @@
 use super::*;
 use spindle_core::models::CommitSceneOutput;
 
+pub(in crate::sqlite) struct PersistedDraft {
+    pub scene: Scene,
+    pub created: bool,
+    pub prior: Option<Scene>,
+    pub displaced_arc_ids: Vec<String>,
+}
+
 /// In-transaction write helpers backing the atomic `commit_scene` boundary.
 ///
 /// Every method here runs inside the single SQLite writer transaction opened by
@@ -167,13 +174,13 @@ impl CanonTransaction<'_> {
 
     /// Save a draft and capture its actual prior row for the post-commit style
     /// signal. The draft caller invalidates derived memory after committing.
-    pub(crate) fn persist_draft_in_tx(
+    pub(in crate::sqlite) fn persist_draft_in_tx(
         &self,
         branch_id: &str,
         input: &SaveSceneDraftInput,
         receipt_claim: Option<(&str, &str)>,
         draft_origin: Option<&str>,
-    ) -> Result<(Scene, bool, Option<Scene>)> {
+    ) -> Result<PersistedDraft> {
         let project_id = &input.project_id;
         super::canon_events::check_branch_in_project(self.raw_tx(), project_id, branch_id)?;
         let prior = self.find_scene_by_natural_key_in_tx(
@@ -209,10 +216,16 @@ impl CanonTransaction<'_> {
             origin,
             true,
         )?;
-        if let Some(authoring_draft) = &self.authoring_draft {
-            authoring_draft.bind_in_tx(self.raw_tx(), &scene.id)?;
-        }
-        Ok((scene, created, prior))
+        let displaced_arc_ids = match &self.authoring_draft {
+            Some(write) => write.bind_in_tx(self.raw_tx(), &scene.id)?,
+            None => Vec::new(),
+        };
+        Ok(PersistedDraft {
+            scene,
+            created,
+            prior,
+            displaced_arc_ids,
+        })
     }
 
     /// Update a target the caller loaded and validated in this transaction.

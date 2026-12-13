@@ -1893,6 +1893,7 @@ async fn save_chapter_summary(
             .context("summary artifact missing generated package")?;
         let save_output = client
             .save_summary(&SaveSummaryInput {
+                generated_for_branch: Some(state.active_branch_id.clone()),
                 project_id: state.project_id.clone(),
                 book_number: state.book_number,
                 chapter_number,

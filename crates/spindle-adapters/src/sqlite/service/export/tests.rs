@@ -750,6 +750,7 @@ async fn export_recap_folds_summaries_and_promises_at_cursor() {
         (3, "Chapter three burns the CH3SENTINEL bridge."),
     ] {
         svc.save_summary(SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.clone(),
             book_number: 1,
             chapter_number: ch,
@@ -862,6 +863,7 @@ async fn export_recap_and_bible_withhold_unrevealed_secret_then_reveal() {
 
     // A chapter summary that names the sentinel (recap prose carrier).
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -1164,6 +1166,7 @@ async fn export_recap_writes_deterministic_artifact_inside_workspace() {
     let (tmp, svc) = fresh_service_workspace().await;
     let proj = recap_project(&svc, "Artifact Recap").await;
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.clone(),
         book_number: 1,
         chapter_number: 1,

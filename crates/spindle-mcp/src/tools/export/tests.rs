@@ -127,6 +127,7 @@ async fn export_recap_tool_folds_summary_end_to_end() {
     .expect("project output");
 
     let save_summary_args = serde_json::to_value(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: project.project_id.clone(),
         book_number: 1,
         chapter_number: 1,

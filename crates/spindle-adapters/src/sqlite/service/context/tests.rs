@@ -1162,6 +1162,7 @@ async fn briefing_lists_immediately_preceding_chapter_summary() {
     .await
     .unwrap();
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: 11,
@@ -1787,6 +1788,7 @@ async fn scene_context_surfaces_story_so_far_digest() {
     .unwrap();
     svc.repository()
         .save_summary(&SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: 1,
@@ -2054,6 +2056,7 @@ async fn scene_context_renders_open_threads_line() {
     .unwrap();
     svc.repository()
         .save_summary(&SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: 1,
@@ -2176,6 +2179,7 @@ async fn scene_context_omits_open_threads_when_all_resolved() {
     let repo = svc.repository();
     let branch = repo.get_active_branch(&proj.project_id).await.unwrap();
     repo.save_summary(&SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -2298,6 +2302,7 @@ async fn scene_context_open_threads_respects_per_book_cap_with_multibyte() {
     .unwrap();
     svc.repository()
         .save_summary(&SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: 1,

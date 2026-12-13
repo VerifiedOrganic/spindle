@@ -23,8 +23,9 @@ fn accepted_draft_output(
     scene: &crate::sqlite::records::Scene,
     created: bool,
     advisories: DraftSaveAdvisories,
+    displaced_arc_ids: &[String],
 ) -> SaveSceneDraftOutput {
-    SaveSceneDraftOutput {
+    let mut output = SaveSceneDraftOutput {
         scene_id: scene.id.clone(),
         status: if created { "saved" } else { "updated" }.to_owned(),
         draft_origin: scene
@@ -39,7 +40,14 @@ fn accepted_draft_output(
         retcon_findings: advisories.retcon_findings,
         anti_slop: advisories.anti_slop,
         ..SaveSceneDraftOutput::default()
+    };
+    if !displaced_arc_ids.is_empty() {
+        output.pacing_warnings.push(format!(
+            "Recheck the chapter's recorded advances after this edit. Reconfirm any that still apply in the new summary ({})",
+            displaced_arc_ids.join(", ")
+        ));
     }
+    output
 }
 
 impl SqliteSpindleService {
@@ -530,7 +538,7 @@ impl SqliteSpindleService {
                 tx.validate_draft_research_query_pack(
                     save_input.research_query_pack_input.as_deref(),
                 )?;
-                let (scene, created, prior_scene) = tx.persist_draft_in_tx(
+                let written = tx.persist_draft_in_tx(
                     &branch_for_write,
                     &save_input,
                     receipt_claim
@@ -538,10 +546,11 @@ impl SqliteSpindleService {
                         .map(|(id, key)| (id.as_str(), key.as_str())),
                     draft_origin.as_deref(),
                 )?;
+                let scene = &written.scene;
                 if let Some(id) = originating_generation_id.as_deref() {
                     tx.attribute_draft_generation(
                         id,
-                        &scene,
+                        scene,
                         &explicit_receipt_scene_key(&save_input),
                         None,
                     )?;
@@ -570,28 +579,21 @@ impl SqliteSpindleService {
                         },
                     )?;
                 }
-                tx.record_draft_research_usage(&scene, &save_input)?;
+                tx.record_draft_research_usage(scene, &save_input)?;
                 let receipt_source = request_digest
                     .map(|digest| {
-                        Ok::<_, anyhow::Error>((digest, tx.draft_source_revision(&scene)?))
+                        Ok::<_, anyhow::Error>((digest, tx.draft_source_revision(scene)?))
                     })
                     .transpose()?;
-                Ok(Ok((
-                    scene,
-                    created,
-                    prior_scene,
-                    save_input,
-                    receipt_source,
-                )))
+                Ok(Ok((written, save_input, receipt_source)))
             })
         };
         let commit = || {
             Box::pin(async move {
-                let (scene, created, prior_scene, save_input, receipt_source) =
-                    match persist().await? {
-                        Ok(written) => written,
-                        Err(replayed) => return Ok(Err(replayed)),
-                    };
+                let (written, save_input, receipt_source) = match persist().await? {
+                    Ok(written) => written,
+                    Err(replayed) => return Ok(Err(replayed)),
+                };
                 let acknowledgment = match receipt_source {
                     Some((request_digest, source_revision_after)) => {
                         // The application transaction pins these reads to the writer.
@@ -601,7 +603,7 @@ impl SqliteSpindleService {
                             .as_ref()
                             .context("keyed draft has no anti-slop configuration")?;
                         let advisories = Box::pin(self.draft_save_advisories(
-                            &scene,
+                            &written.scene,
                             save_input.tone.as_deref(),
                             config,
                         ))
@@ -609,7 +611,12 @@ impl SqliteSpindleService {
                         let receipt = DraftSaveReceipt {
                             request_digest,
                             source_revision_after,
-                            output: accepted_draft_output(&scene, created, advisories),
+                            output: accepted_draft_output(
+                                &written.scene,
+                                written.created,
+                                advisories,
+                                &written.displaced_arc_ids,
+                            ),
                         };
                         let operation = save_input
                             .save_operation
@@ -627,13 +634,7 @@ impl SqliteSpindleService {
                     }
                     None => None,
                 };
-                Ok::<_, anyhow::Error>(Ok((
-                    scene,
-                    created,
-                    prior_scene,
-                    save_input,
-                    acknowledgment,
-                )))
+                Ok::<_, anyhow::Error>(Ok((written, save_input, acknowledgment)))
             })
         };
         let draft = if keyed {
@@ -641,11 +642,12 @@ impl SqliteSpindleService {
         } else {
             commit().await?
         };
-        let (scene, created, prior_scene, save_input, acknowledgment) = match draft {
+        let (written, save_input, acknowledgment) = match draft {
             Ok(accepted) => accepted,
             Err(replayed) => return Ok(replayed),
         };
 
+        let scene = written.scene;
         self.refresh_committed_draft_derived_state(&scene).await;
 
         // Style-learning capture (evolution §3.9). Only an OPERATOR re-save over
@@ -653,8 +655,8 @@ impl SqliteSpindleService {
         // pair) is a style signal. Best-effort — a capture failure must never
         // fail the save.
         if !is_agent_save
-            && !created
-            && let Some(prior) = prior_scene.as_ref()
+            && !written.created
+            && let Some(prior) = written.prior.as_ref()
             && let Err(e) = self
                 .maybe_capture_style_edit(branch_id, prior, &scene, &save_input)
                 .await
@@ -668,7 +670,12 @@ impl SqliteSpindleService {
         let config = load_project_anti_slop_config();
         let advisories =
             Box::pin(self.draft_save_advisories(&scene, save_input.tone.as_deref(), &config)).await;
-        Ok(accepted_draft_output(&scene, created, advisories))
+        Ok(accepted_draft_output(
+            &scene,
+            written.created,
+            advisories,
+            &written.displaced_arc_ids,
+        ))
     }
 
     async fn draft_save_advisories(

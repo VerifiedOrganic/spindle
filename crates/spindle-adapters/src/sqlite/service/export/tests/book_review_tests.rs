@@ -512,6 +512,7 @@ async fn book_review_binds_advice_to_summary_pacing_refrain_and_payoff_evidence(
     }
     publication_plan(&svc, id, 1, 6, &[1]).await;
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: id.clone(),
         book_number: 1,
         chapter_number: 1,

@@ -316,10 +316,21 @@ The save follows these rules:
 | Handoff ID | Fresh host revisions and replacements require the current `handoff_id` from `authoring_execute_next`. An ordinary first host draft can omit the ID when the tool supplies none. |
 | Stale handoff | If the plan or the revision source changes, discard the reply and call `authoring_execute_next` again |
 
-Re-saving a scene removes the chapter summary from the database and detaches
-its file from the run. The old file stays available for recovery. The run rebuilds
-the summary after the scene commits again. The save reports the fiction anti-slop
-scan in `save_output.anti_slop`. Both soft and hard hits allow the save to finish.
+A host re-save removes the old local chapter summary with the manuscript write
+and detaches its file from the run. The old file stays available for recovery.
+The run rebuilds the summary after the scene commits again. Check
+`save_output.pacing_warnings` for displaced character advances. Confirm each
+one against the revised text before recording it again. The fiction anti-slop
+scan appears in `save_output.anti_slop`. Both soft and hard hits allow the save
+to finish.
+
+To record progress, include each author-approved `character_arc_id` as a
+separate string in the chapter summary's `arc_advances`. Descriptions and
+generated proposals stay advisory. A manual summary replaces this list.
+Include every advance you want to retain. Generated summaries identify
+the run's branch with `generated_for_branch` and preserve recorded IDs from
+the current effective summary. If the active branch changed, switch back to
+the run's branch before retrying.
 
 An ordinary first draft can also go through `commit_scene` with the `run_id`
 set, using `full_text` or a workspace-relative `prose_path`. A live success

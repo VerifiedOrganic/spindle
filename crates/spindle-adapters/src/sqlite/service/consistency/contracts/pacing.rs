@@ -105,6 +105,7 @@ impl PacingFixture {
         arc_advances: Vec<String>,
     ) {
         svc.save_summary(SaveSummaryInput {
+            generated_for_branch: None,
             project_id: self.project_id.clone(),
             book_number: book,
             chapter_number: chapter,
@@ -922,4 +923,156 @@ async fn review_pacing_constraints_create_a_local_override_when_only_the_parent_
         .unwrap();
     assert_eq!(parent.per_book_budget["1"], 0.25);
     assert_eq!(parent.current_progress, 0.0);
+}
+
+#[tokio::test]
+async fn pacing_generated_summary_retains_only_recorded_advances_in_the_effective_chapter() {
+    let (_tmp, svc) = fresh_service().await;
+    let fixture = PacingFixture::create(&svc).await;
+    let budgets = BTreeMap::from([("1".into(), 0.25)]);
+    let chosen = fixture
+        .arc(&svc, "growth", Vec::new(), budgets.clone())
+        .await;
+    let other = fixture.arc(&svc, "fall", Vec::new(), budgets).await;
+    let selected = &chosen.character_arc_id;
+    let proposed = &other.character_arc_id;
+    let old = vec![
+        selected.clone(),
+        "Rough note only.".into(),
+        selected.clone(),
+    ];
+    fixture.summary(&svc, 1, 2, old.clone()).await;
+    fixture.summary(&svc, 2, 2, vec![proposed.clone()]).await;
+    let repo = svc.repository();
+    let parent = repo
+        .get_active_branch(&fixture.project_id)
+        .await
+        .unwrap()
+        .id;
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: fixture.project_id.clone(),
+            name: "Alternate crossing".into(),
+            branch_type: "alternative".into(),
+            description: None,
+            parent_branch_id: None,
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: fixture.project_id.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+
+    let note = format!("Mara almost managed {proposed}");
+    let generated = || {
+        serde_json::from_value::<SaveSummaryInput>(serde_json::json!({
+            "project_id": fixture.project_id, "book_number":1, "chapter_number":2,
+            "summary":"She stays on duty.", "generated_for_branch":child,
+            "arc_advances":[note,proposed]
+        }))
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let saved = svc.save_summary(generated()).await.unwrap();
+        let current = repo
+            .get_chapter_summary(&fixture.project_id, &child, 1, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.id, saved.chapter_summary_id);
+        assert_eq!(current.summary, "She stays on duty.");
+        assert_eq!(
+            current
+                .arc_advances
+                .iter()
+                .filter(|value| *value == selected)
+                .count(),
+            1
+        );
+        assert!(current.arc_advances.contains(&note));
+        assert!(!current.arc_advances.contains(proposed));
+        assert!(
+            !current
+                .arc_advances
+                .contains(&"Rough note only.".to_string())
+        );
+        assert_eq!(
+            fixture
+                .directive(&svc, &chosen, 1, 3, 1)
+                .await
+                .current_progress,
+            0.125
+        );
+        assert_eq!(
+            fixture
+                .directive(&svc, &other, 1, 3, 1)
+                .await
+                .current_progress,
+            0.0
+        );
+    }
+    // A deliberate replacement removes a previously recorded ID. A later
+    // regeneration must not resurrect the parent's value or a machine proposal.
+    fixture.summary(&svc, 1, 2, Vec::new()).await;
+    svc.save_summary(generated()).await.unwrap();
+    assert_eq!(
+        fixture
+            .directive(&svc, &chosen, 1, 3, 1)
+            .await
+            .current_progress,
+        0.0
+    );
+    assert_eq!(
+        fixture
+            .directive(&svc, &other, 1, 3, 1)
+            .await
+            .current_progress,
+        0.0
+    );
+    assert_eq!(
+        repo.get_chapter_summary(&fixture.project_id, &parent, 1, 2)
+            .await
+            .unwrap()
+            .unwrap()
+            .arc_advances,
+        old
+    );
+}
+
+#[tokio::test]
+async fn pacing_generated_summary_for_an_inactive_branch_cannot_replace_the_current_summary() {
+    let (_tmp, svc) = fresh_service().await;
+    let fixture = PacingFixture::create(&svc).await;
+    let repo = svc.repository();
+    let parent = repo
+        .get_active_branch(&fixture.project_id)
+        .await
+        .unwrap()
+        .id;
+    fixture.summary(&svc, 1, 1, Vec::new()).await;
+    let prior = repo
+        .get_chapter_summary(&fixture.project_id, &parent, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let input = serde_json::from_value(serde_json::json!({
+        "project_id":fixture.project_id,"book_number":1,"chapter_number":1,
+        "summary":"Detached generated text.","generated_for_branch":"branch:inactive"
+    }))
+    .unwrap();
+    let result = svc.save_summary(input).await;
+    let after = repo
+        .get_chapter_summary(&fixture.project_id, &parent, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.id, prior.id,
+        "a stale run overwrote the active branch"
+    );
+    assert!(result.is_err());
 }

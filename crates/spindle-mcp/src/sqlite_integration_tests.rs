@@ -449,6 +449,7 @@ async fn mcp_priority_flow_full_chapter_with_branching_and_search() {
     assert_eq!(updated.tension, 15);
 
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: project.project_id.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -3443,6 +3444,20 @@ async fn checkpoint_revision_resave_invalidates_summary_and_pipeline_regenerates
         "summary row must exist before the revision"
     );
 
+    // The prose revision invalidates the summary. Surface any author's
+    // recorded evidence so it can be confirmed again after the change.
+    let prior_advance = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let reviewed = serde_json::json!({
+        "project_id": fx.project_id, "book_number": 1, "chapter_number": 1,
+        "summary": "The first pass.", "arc_advances":[prior_advance, "The old notes are private."]
+    });
+    let saved = fx
+        .router
+        .call_tool("save_summary", reviewed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(saved.is_error, Some(false), "{saved:?}");
+
     // Operator revises the scene during await_checkpoint_review.
     let resave_args = serde_json::json!({
         "project_id": fx.project_id,
@@ -3465,6 +3480,10 @@ async fn checkpoint_revision_resave_invalidates_summary_and_pipeline_regenerates
         .await
         .unwrap();
     assert_eq!(resaved.is_error, Some(false), "revision re-save failed");
+    let resaved = resaved.structured_content.unwrap();
+    let warnings = resaved["save_output"]["pacing_warnings"].to_string();
+    assert!(warnings.contains(prior_advance), "{warnings}");
+    assert!(!warnings.contains("old notes"));
 
     // The stale summary row is gone and the harness flag is reset.
     assert!(
@@ -22346,5 +22365,133 @@ async fn restoring_away_shared_continuity_invalidates_the_live_handoff() {
         .unwrap();
     assert_eq!(saved[0].phase, "draft_saved");
     assert!(reopened.get_canonical_fact(fact_id).await.is_err());
+    shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_adoption_preserves_the_author_review_and_row_identity() {
+    let fx = mining_run_fixture("", None).await;
+    host_draft_and_save_scene_1(&fx, "Mara stands the first watch at the gate.").await;
+    for expected in ["commit scene changes", "annotate beats"] {
+        let step = execute_next(&fx).await;
+        assert!(
+            step["executed_action"].as_str().unwrap().contains(expected),
+            "{step:?}"
+        );
+    }
+    let branch = fx
+        .svc
+        .repository()
+        .get_active_branch(&fx.project_id)
+        .await
+        .unwrap();
+    let arc_id = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let save_args = serde_json::json!({
+        "project_id": fx.project_id, "book_number": 1, "chapter_number": 1,
+        "summary": "The old summary.", "arc_advances":[arc_id,"earlier note"]
+    });
+    let saved = fx
+        .router
+        .call_tool("save_summary", save_args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(saved.is_error, Some(false), "{saved:?}");
+    let step = execute_next(&fx).await;
+    let row = fx
+        .svc
+        .repository()
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.arc_advances.iter().any(|v| v == arc_id),
+        "{step:?} {row:?}"
+    );
+    assert!(
+        step["executed_action"]
+            .as_str()
+            .unwrap()
+            .contains("run checkpoint"),
+        "{step:?}"
+    );
+    assert_eq!(row.summary, "The old summary.");
+    assert_eq!(row.arc_advances, [arc_id, "earlier note"]);
+    assert_eq!(
+        saved.structured_content.unwrap()["chapter_summary_id"],
+        row.id
+    );
+    shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_invalidation_reports_the_actual_displaced_row_and_spares_a_newer_review() {
+    let fx = mining_run_fixture("", None).await;
+    host_draft_and_save_scene_1(&fx, "First-pass prose at the gate.").await;
+    for _ in 0..6 {
+        if execute_next(&fx).await["executed_action"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("run checkpoint")
+        {
+            break;
+        }
+    }
+
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    let summary = |label: &str, id: &str| {
+        serde_json::from_value::<spindle_core::models::SaveSummaryInput>(serde_json::json!({
+            "project_id":fx.project_id,"book_number":1,"chapter_number":1,
+            "summary":label, "arc_advances":[id]
+        }))
+        .unwrap()
+    };
+    let old = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let current = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1K";
+    let later = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1M";
+    fx.svc
+        .save_summary(summary("First pass.", old))
+        .await
+        .unwrap();
+    let edited = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seams(
+            serde_json::from_value(serde_json::json!({
+                "project_id":fx.project_id, "run_id":fx.run_id, "book_number":1,
+                "chapter_number":1, "scene_order":1, "content_rating":"general",
+                "full_text":"A gust hit the gate. Mara let go.",
+                "summary":"Mara makes a choice.",
+                "continuity_notes":["Only the prose changed."]
+            }))
+            .unwrap(),
+            || async {
+                fx.svc
+                    .save_summary(summary("Before the prose write.", current))
+                    .await
+                    .unwrap();
+            },
+            || async {
+                fx.svc
+                    .save_summary(summary("After the prose write.", later))
+                    .await
+                    .unwrap();
+            },
+        )
+        .await
+        .unwrap();
+
+    let row = repo
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap();
+    let warnings = edited.save_output.pacing_warnings.join(" ");
+    assert!(
+        warnings.contains(current)
+            && !warnings.contains(old)
+            && !warnings.contains(later)
+            && row.as_ref().is_some_and(|row| row.arc_advances == [later]),
+        "warnings {warnings:?}, current row {row:?}"
+    );
     shutdown(fx).await;
 }

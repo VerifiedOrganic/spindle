@@ -1589,3 +1589,33 @@ async fn scene_handoff_pull_does_not_reuse_revision_after_preparation_changes() 
         initial_plan_digest
     );
 }
+
+#[tokio::test]
+async fn generated_summary_save_identifies_the_branch_that_supplied_the_run() {
+    let run = Run::new(false, false);
+    let mut state = run.state();
+    let server = DraftFixture::new(false, serde_json::json!({}));
+    let client = server.connect().await;
+    let mut artifact =
+        ChapterSummaryArtifact::new(1, "draft".into(), "fixture".into(), "summary".into());
+    artifact.package = Some(
+        serde_json::from_value(serde_json::json!({
+            "summary":"She stayed.",
+            "arc_advances":["She made a decision."]
+        }))
+        .unwrap(),
+    );
+    let file = ArtifactStore::summary_relative_path(1);
+    run.store.save_json(&file, &artifact).unwrap();
+    state.chapters[0].summary_artifact_path = Some(file);
+
+    save_chapter_summary(&run.state_path, &mut state, &client, &run.store, 1)
+        .await
+        .unwrap();
+
+    let args = server.calls("save_summary");
+    assert_eq!(args.len(), 1);
+    assert_eq!(args[0]["arc_advances"][0], "She made a decision.");
+    assert!(!state.active_branch_id.is_empty());
+    assert_eq!(args[0]["generated_for_branch"], state.active_branch_id);
+}

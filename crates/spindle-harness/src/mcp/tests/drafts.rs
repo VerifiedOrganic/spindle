@@ -279,6 +279,7 @@ impl ServerHandler for DraftFixture {
                 };
                 json!({"output":rest,"truncated":false})
             }
+            "save_summary" => json!({"chapter_summary_id":"chapter_summary:recorded"}),
             "save_scene_draft" if self.refuse_save => {
                 return Err(ErrorData::internal_error(
                     "fixture refused the save before writing",
