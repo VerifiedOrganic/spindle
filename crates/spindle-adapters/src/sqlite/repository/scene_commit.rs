@@ -217,7 +217,14 @@ impl CanonTransaction<'_> {
             true,
         )?;
         let displaced_arc_ids = match &self.authoring_draft {
-            Some(write) => write.bind_in_tx(self.raw_tx(), &scene.id)?,
+            Some(write) => write.bind_in_tx(
+                self.raw_tx(),
+                &scene.id,
+                prior
+                    .as_ref()
+                    .is_none_or(|prior| prior.full_text != scene.full_text),
+                created,
+            )?,
             None => Vec::new(),
         };
         Ok(PersistedDraft {
@@ -564,6 +571,13 @@ impl CanonTransaction<'_> {
         let id = mint_id("chapter_summary");
         let digest_id = mint_id("book_digest");
         let now = timestamp_to_micros(chrono::Utc::now());
+        let review_source = super::authoring_recovery::chapter_review_source(
+            self.raw_tx(),
+            project_id,
+            branch_id,
+            book_number,
+            chapter_number,
+        )?;
         self.raw_tx().execute(
             "DELETE FROM chapter_summary \
              WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
@@ -572,8 +586,8 @@ impl CanonTransaction<'_> {
         self.raw_tx().execute(
             "INSERT INTO chapter_summary (id, project_id, branch_id, book_number, \
              chapter_number, summary, key_events, character_changes, relationship_shifts, \
-             arc_advances, promise_events, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+             arc_advances, promise_events, created_at, updated_at, reviewed_prose_digest) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
             rusqlite::params![
                 &id,
                 project_id,
@@ -587,6 +601,7 @@ impl CanonTransaction<'_> {
                 &arc_advances_json,
                 &promise_events_json,
                 now,
+                review_source,
             ],
         )?;
 

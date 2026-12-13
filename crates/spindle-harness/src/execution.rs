@@ -463,6 +463,7 @@ fn advance_saved_draft(
         superseded_handoff_plan_revision: None,
         host_revision_handoff,
         host_publishing_source_revision: None,
+        host_draft_write_receipt: None,
         selected_draft_save: Some(spindle_core::models::SelectedDraftSave::Ordinary),
     });
     if let Some(attempt) = revision_attempt {

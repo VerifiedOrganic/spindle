@@ -41,16 +41,40 @@ fn accepted_draft_output(
         anti_slop: advisories.anti_slop,
         ..SaveSceneDraftOutput::default()
     };
-    if !displaced_arc_ids.is_empty() {
-        output.pacing_warnings.push(format!(
-            "Recheck the chapter's recorded advances after this edit. Reconfirm any that still apply in the new summary ({})",
-            displaced_arc_ids.join(", ")
+    output
+        .pacing_warnings
+        .extend(SqliteSpindleService::draft_displacement_warning(
+            displaced_arc_ids,
         ));
-    }
     output
 }
 
 impl SqliteSpindleService {
+    pub fn draft_displacement_warning(displaced_arc_ids: &[String]) -> Option<String> {
+        (!displaced_arc_ids.is_empty()).then(|| format!(
+            "Recheck the chapter's recorded advances after this edit. Reconfirm any that still apply in the new summary ({})",
+            displaced_arc_ids.join(", ")
+        ))
+    }
+
+    /// Rebuild advisories over an accepted host write for its publication.
+    pub async fn recovered_host_draft_output(
+        &self,
+        scene: &crate::sqlite::records::Scene,
+        receipt: &spindle_core::models::HostDraftWriteReceipt,
+    ) -> SaveSceneDraftOutput {
+        let config = load_project_anti_slop_config();
+        let advisories = self
+            .draft_save_advisories(scene, scene.tone.as_deref(), &config)
+            .await;
+        accepted_draft_output(
+            scene,
+            receipt.created,
+            advisories,
+            &receipt.displaced_arc_ids,
+        )
+    }
+
     /// Save scene draft — the minimal MVP version. Returns the scene id and
     /// status. The full SurrealDB-side service runs many validators here
     /// (pacing, agency, tone deviation, world rule scan, etc.); those land

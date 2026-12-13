@@ -22495,3 +22495,366 @@ async fn summary_invalidation_reports_the_actual_displaced_row_and_spares_a_newe
     );
     shutdown(fx).await;
 }
+
+async fn host_review_recovery_summary(
+    fx: &MiningRunFixture,
+    label: &str,
+    advances: &[&str],
+) -> String {
+    fx.svc
+        .save_summary(
+            serde_json::from_value(serde_json::json!({
+                "project_id": fx.project_id, "book_number": 1, "chapter_number": 1,
+                "summary": label, "arc_advances": advances,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .chapter_summary_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_keep_existing_preserves_review_of_the_same_manuscript() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    let prose = "Mara matches the watch to the wind.";
+    host_draft_and_save_scene_1(&fx, prose).await;
+    let id = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let review = host_review_recovery_summary(&fx, "Review of the exact manuscript.", &[id]).await;
+
+    let mut input = host_run_target_save(&fx);
+    input.full_text = "_keep_existing_".into();
+    let response = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seam(input, || async {})
+        .await
+        .unwrap();
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    let scene = repo.get_scene(&response.scene_id).await.unwrap();
+    let after = repo
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap();
+    let warnings = response.save_output.pacing_warnings;
+    shutdown(fx).await;
+    assert_eq!(scene.full_text, prose);
+    assert_eq!(
+        after.as_ref().map(|summary| summary.id.as_str()),
+        Some(review.as_str()),
+        "{warnings:?}"
+    );
+    assert_eq!(after.unwrap().arc_advances, [id]);
+    assert!(!warnings.join(" ").contains(id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_newer_review_survives_publication_and_run_can_continue() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    host_draft_and_save_scene_1(&fx, "First watch.").await;
+    for expected in ["commit scene changes", "annotate beats", "save summary"] {
+        let outcome = execute_next(&fx).await;
+        assert!(
+            outcome["executed_action"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{outcome:?}"
+        );
+    }
+    let old = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let new = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1K";
+    host_review_recovery_summary(&fx, "Earlier review.", &[old]).await;
+    let response = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seams(
+            host_run_target_save(&fx),
+            || async {},
+            || async {
+                host_review_recovery_summary(&fx, "Newer review.", &[new]).await;
+            },
+        )
+        .await
+        .unwrap();
+    let branch = fx
+        .svc
+        .repository()
+        .get_active_branch(&fx.project_id)
+        .await
+        .unwrap();
+    let row = fx
+        .svc
+        .repository()
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.arc_advances, [new]);
+    assert!(response.save_output.pacing_warnings.join(" ").contains(old));
+    let args = serde_json::json!({"run_id": fx.run_id, "project_id": fx.project_id});
+    let status = fx
+        .router
+        .call_tool("authoring_status", args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(status.is_error, Some(false), "{status:?}");
+    for expected in [
+        "commit scene changes",
+        "annotate beats",
+        "save summary",
+        "run checkpoint",
+    ] {
+        let advanced = fx
+            .router
+            .call_tool("authoring_execute_next", args.as_object())
+            .await
+            .unwrap();
+        assert_eq!(advanced.is_error, Some(false), "{advanced:?}");
+        let advanced = advanced.structured_content.unwrap();
+        assert!(
+            advanced["executed_action"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{advanced:?}"
+        );
+    }
+    let after = fx
+        .svc
+        .repository()
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    shutdown(fx).await;
+    assert_eq!(after.id, row.id);
+    assert_eq!(after.summary, "Newer review.");
+    assert_eq!(after.arc_advances, [new]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_does_not_adopt_a_review_after_prose_changes() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    host_draft_and_save_scene_1(&fx, "A reviewed passage.").await;
+    let review = host_review_recovery_summary(&fx, "Review of the first text.", &[]).await;
+    for expected in ["commit scene changes", "annotate beats"] {
+        let advanced = execute_next(&fx).await;
+        assert!(
+            advanced["executed_action"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{advanced:?}"
+        );
+    }
+    fx.svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: fx.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: "An independently edited passage.".into(),
+            summary: "Changed outside the run.".into(),
+            content_rating: ContentRating::General,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let outcome = execute_next(&fx).await;
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    let current = repo
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, chapters, _, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert!(!chapters[0].summary_saved);
+    assert_eq!(outcome["next_action"], "blocked", "{outcome}");
+    assert_eq!(current.id, review);
+    shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_interrupted_host_replacement_retains_displacement_notice() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    host_draft_and_save_scene_1(&fx, "Old version.").await;
+    let old = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let private_review = "Private directions for the next review.";
+    let private_note = "An unstructured observation for the author.";
+    host_review_recovery_summary(&fx, private_review, &[old, private_note]).await;
+    request_scene_redraft(&fx.router, &fx.project_id, &fx.run_id).await;
+    let handoff = execute_next(&fx).await;
+    let input = host_replacement_input(&fx, &handoff);
+    let (wrote, written) = tokio::sync::oneshot::channel();
+    let interrupted = fx.router.handle_authoring_save_scene_draft_with_seams(
+        input.clone(),
+        || async {},
+        || async {
+            wrote.send(()).unwrap();
+            std::future::pending::<()>().await;
+        },
+    );
+    tokio::select! {
+        result = interrupted => panic!("publication wasn't interrupted: {result:?}"),
+        signal = written => signal.unwrap(),
+    }
+    let reopened = reopen_host_run_target_fixture(&fx).await;
+    let branch = reopened.get_active_branch(&fx.project_id).await.unwrap();
+    assert!(
+        reopened
+            .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let router = crate::tools::ToolRouter::with_tool_profile_and_serialization(
+        SqliteSpindleService::new(reopened.clone()),
+        Some("workflow-authoring".to_owned()),
+        std::sync::Arc::new(crate::tools::ToolSerializationState::default()),
+    );
+    let args = serde_json::json!({"run_id": fx.run_id, "project_id": fx.project_id});
+    let recovered = router
+        .call_tool("authoring_execute_next", args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(recovered.is_error, Some(false), "{recovered:?}");
+    let (_, _, scenes, _) = reopened
+        .get_authoring_run(&fx.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(scenes[0].phase, "draft_saved");
+    assert_eq!(
+        reopened
+            .get_scene(scenes[0].scene_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .full_text,
+        input.full_text
+    );
+    let received = recovered.structured_content.unwrap();
+    shutdown(fx).await;
+    let message = received["message"].as_str().unwrap();
+    assert!(message.contains(old), "{received}");
+    assert!(!message.contains(private_review));
+    assert!(!message.contains(private_note));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_interrupted_ordinary_host_publication_keeps_the_later_review() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let args = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+    let offer = fx
+        .router
+        .call_tool("authoring_execute_next", args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(offer["handoff_id"].is_string());
+    let text = "The warden shared a lamp with the next watch.";
+    let mut input = serde_json::json!({
+        "project_id": fx.project_id, "run_id": fx.run_id, "handoff_id": offer["handoff_id"],
+        "book_number": 1, "chapter_number": 1, "scene_order": 1, "full_text": text,
+        "summary": "The warden shares.", "content_rating": "general",
+        "tone": "solemn", "continuity_notes": ["No durable changes."],
+    });
+    let review = |summary: &str, id: &str| {
+        fx.svc.save_summary(
+            serde_json::from_value(serde_json::json!({
+                "project_id": fx.project_id, "book_number": 1, "chapter_number": 1,
+                "summary": summary, "arc_advances": [id],
+            }))
+            .unwrap(),
+        )
+    };
+    let old = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let new = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1K";
+    review("Earlier review.", old).await.unwrap();
+    let (wrote, written) = tokio::sync::oneshot::channel();
+    let interrupted = fx.router.handle_authoring_save_scene_draft_with_seams(
+        serde_json::from_value(input.clone()).unwrap(),
+        || async {},
+        || async {
+            wrote.send(()).unwrap();
+            std::future::pending::<()>().await;
+        },
+    );
+    tokio::select! {
+        result = interrupted => panic!("publication wasn't interrupted: {result:?}"),
+        signal = written => signal.unwrap(),
+    }
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    assert!(
+        repo.get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let accepted = repo
+        .list_authoring_scene_sources(&fx.project_id, &branch.id, 1)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|scene| scene.chapter_number == 1 && scene.scene_order == 1)
+        .unwrap();
+    let (_, accepted_revision) = repo.get_scene_draft_source(&accepted.id).await.unwrap();
+    let latest = review("Review of the committed manuscript.", new)
+        .await
+        .unwrap()
+        .chapter_summary_id;
+    input["handoff_id"] = serde_json::Value::Null;
+    input["full_text"] = "_keep_existing_".into();
+    let repo = Repository::new(
+        SqlitePool::open(&fx._tmp.path().join("test_verify.db"))
+            .await
+            .unwrap(),
+        fx.data_dir.clone(),
+    );
+    let router = crate::tools::ToolRouter::with_tool_profile_and_serialization(
+        SqliteSpindleService::new(repo.clone()),
+        Some("workflow-authoring".to_owned()),
+        std::sync::Arc::new(crate::tools::ToolSerializationState::default()),
+    );
+    let output = router
+        .call_tool("authoring_save_scene_draft", input.as_object())
+        .await
+        .unwrap();
+    assert_eq!(output.is_error, Some(false), "{output:?}");
+    let received = output.structured_content.unwrap();
+    let current = repo
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap();
+    let manuscript = repo
+        .get_scene(received["scene_id"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(manuscript.full_text, text);
+    assert_eq!(manuscript.id, accepted.id);
+    let (_, published_revision) = repo.get_scene_draft_source(&accepted.id).await.unwrap();
+    assert_eq!(accepted_revision, published_revision);
+
+    assert_eq!(
+        current.as_ref().map(|row| row.id.as_str()),
+        Some(latest.as_str()),
+        "receipt: {}",
+        received["save_output"]["pacing_warnings"]
+    );
+    assert!(
+        received["save_output"]["pacing_warnings"]
+            .to_string()
+            .contains(old)
+    );
+    assert!(
+        !received["save_output"]["pacing_warnings"]
+            .to_string()
+            .contains(new)
+    );
+    verify_shutdown(fx).await;
+}

@@ -803,6 +803,20 @@ fn decode_v2_branch_snapshot(
             }
         }
     }
+    if let Some(summaries) = snapshot.rows_by_table.get_mut("chapter_summary")
+        && let Some(first) = summaries.first()
+    {
+        let has_source = first.contains_key("reviewed_prose_digest");
+        for summary in summaries {
+            anyhow::ensure!(
+                summary.contains_key("reviewed_prose_digest") == has_source,
+                "chapter summary snapshot rows use mixed source column sets"
+            );
+            if !has_source {
+                summary.insert("reviewed_prose_digest".into(), Value::Null);
+            }
+        }
+    }
     Ok(snapshot)
 }
 

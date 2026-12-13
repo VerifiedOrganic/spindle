@@ -1155,7 +1155,7 @@ impl Repository {
                 let branch_id = branch_id.clone();
                 move |conn| {
                     let tx = conn.savepoint()?;
-                    if let Some(expected) = generated_for_branch {
+                    if let Some(expected) = generated_for_branch.as_ref() {
                         // Read the current list and write its replacement in the same
                         // transaction. A child can override an inherited list with an
                         // explicitly empty one, which also has to survive regeneration.
@@ -1165,7 +1165,7 @@ impl Repository {
                             [&project_id],
                             |row| row.get(0),
                         )?;
-                        if active != expected || branch_id != expected {
+                        if active != *expected || branch_id != *expected {
                             return Err(rusqlite::Error::ToSqlConversionFailure(
                                 "active branch changed before saving the generated summary".into(),
                             ));
@@ -1181,6 +1181,13 @@ impl Repository {
                             arc_advances.extend(previous.recorded_arc_ids());
                         }
                     }
+                    let review_source = if generated_for_branch.is_none() {
+                        super::authoring_recovery::chapter_review_source(
+                            &tx, &project_id, &branch_id, book_number, chapter_number,
+                        )?
+                    } else {
+                        None
+                    };
                     let arc_advances_json = serde_json::to_string(&arc_advances)
                         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                     tx.execute(
@@ -1192,12 +1199,12 @@ impl Repository {
                     tx.execute(
                         "INSERT INTO chapter_summary (id, project_id, branch_id, book_number, \
                          chapter_number, summary, key_events, character_changes, relationship_shifts, \
-                         arc_advances, promise_events, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                         arc_advances, promise_events, created_at, updated_at, reviewed_prose_digest) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
                         rusqlite::params![
                             &id, &project_id, &branch_id, book_number, chapter_number, &summary,
                             &key_events_json, &character_changes_json, &relationship_shifts_json,
-                            &arc_advances_json, &promise_events_json, now,
+                            &arc_advances_json, &promise_events_json, now, review_source,
                         ],
                     )?;
 

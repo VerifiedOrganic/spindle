@@ -683,7 +683,8 @@ mod authoring_recovery;
 pub(crate) use authoring::check_active_run_scene_handoff_plan_revision_in_conn;
 pub use authoring_recovery::{
     AcceptedAuthoringRevision, AuthoringArtifactGuard, AuthoringDraftWrite,
-    AuthoringManuscriptToKeep, AuthoringWriteTarget, HostDraftSnapshot, LegacyDraftSelection,
+    AuthoringManuscriptToKeep, AuthoringSummarySnapshot, AuthoringWriteTarget, HostDraftSnapshot,
+    LegacyDraftSelection,
 };
 pub(crate) mod branch_restore;
 mod branches;

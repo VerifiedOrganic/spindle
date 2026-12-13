@@ -601,6 +601,19 @@ fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_,
                 }
                 return (table.as_str(), Cow::Owned(annotations));
             }
+            if table == "chapter_summary"
+                && rows
+                    .iter()
+                    .any(|row| row.get("reviewed_prose_digest") == Some(&Value::Null))
+            {
+                let mut summaries = rows.clone();
+                for summary in &mut summaries {
+                    if summary.get("reviewed_prose_digest") == Some(&Value::Null) {
+                        summary.remove("reviewed_prose_digest");
+                    }
+                }
+                return (table.as_str(), Cow::Owned(summaries));
+            }
             let digest_rows = if table == "chapter_outline"
                 && rows.iter().any(|row| {
                     OUTLINE_PROVENANCE
@@ -1181,6 +1194,12 @@ impl BranchRestoreTransaction<'_> {
                 && snapshot.rows_by_table.contains_key(table.name)
             {
                 row.entry("intensity_source").or_insert(Value::Null);
+            }
+            if table.name == "chapter_summary"
+                && snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+            {
+                row.entry("reviewed_prose_digest").or_insert(Value::Null);
             }
             validate_snapshot_ownership(
                 self.conn,

@@ -73,6 +73,7 @@ fn issue_host_handoff(
     diagnostics.superseded_handoff_plan_revision = None;
     diagnostics.host_revision_handoff = handoff_id.clone().map(HostRevisionHandoff::Issued);
     diagnostics.host_publishing_source_revision = None;
+    diagnostics.host_draft_write_receipt = None;
     handoff_id
 }
 
@@ -163,6 +164,7 @@ fn finish_host_selection(scene: &mut spindle_harness::state::SceneState) {
     diagnostics.superseded_handoff_plan_revision = None;
     diagnostics.selected_draft_save = Some(SelectedDraftSave::Ordinary);
     diagnostics.host_publishing_source_revision = None;
+    diagnostics.host_draft_write_receipt = None;
     if replaced || diagnostics.host_revision_handoff.is_some() {
         diagnostics.host_revision_handoff = Some(HostRevisionHandoff::Retired);
     }
@@ -173,7 +175,7 @@ fn recover_pending_draft(
     pending: &spindle_harness::plan::PendingDraftRecovery,
     state_path: &Path,
     plan_revision: Option<i64>,
-) -> anyhow::Result<AuthoringArtifactGuard> {
+) -> anyhow::Result<(AuthoringArtifactGuard, Option<String>)> {
     use spindle_harness::state::ScenePhase;
 
     let chapter = pending.chapter_number;
@@ -201,6 +203,15 @@ fn recover_pending_draft(
     let revision = artifact.manuscript_revision.clone().filter(|_| artifact.package.is_some()).context(
         "the selected draft has no verified manuscript identity; re-save with authoring_save_scene_draft using _keep_existing_ and the verified package",
     )?;
+    let warning = scene
+        .draft_diagnostics
+        .as_ref()
+        .filter(|diagnostics| {
+            diagnostics.host_revision_handoff == Some(HostRevisionHandoff::Publishing)
+        })
+        .and_then(|diagnostics| diagnostics.host_draft_write_receipt.as_ref())
+        .filter(|receipt| receipt.revision == revision)
+        .and_then(|receipt| SpindleService::draft_displacement_warning(&receipt.displaced_arc_ids));
     let guard = AuthoringArtifactGuard {
         target,
         scene_id: pending.scene_id.clone(),
@@ -217,7 +228,7 @@ fn recover_pending_draft(
     scene.phase = ScenePhase::DraftSaved;
     scene.blocked_reason = None;
     chapter.recompute_status();
-    Ok(guard)
+    Ok((guard, warning))
 }
 
 fn retry_artifact_pointer<'a>(
@@ -531,7 +542,7 @@ impl ToolRouter {
             if let Some(pending) = outcome.pending_draft_recovery() {
                 let chapter = pending.chapter_number;
                 let order = pending.scene_order;
-                let guard = recover_pending_draft(
+                let (guard, warning) = recover_pending_draft(
                     &mut harness_state,
                     pending,
                     &authoring_state_path(data_dir, &run_id),
@@ -578,12 +589,18 @@ impl ToolRouter {
                     status,
                 )
                 .await;
+                let mut message =
+                    format!("Recovered saved draft for chapter {chapter} scene {order}");
+                if let Some(warning) = warning {
+                    message.push_str(". ");
+                    message.push_str(&warning);
+                }
                 return Ok(AuthoringExecuteNextOutput {
                     handoff_id: None,
                     run_id,
                     next_action: recovered.next_action.to_string(),
                     executed_action: action.to_string(),
-                    message: format!("Recovered saved draft for chapter {chapter} scene {order}"),
+                    message,
                     status: status.to_owned(),
                 });
             }
@@ -909,6 +926,61 @@ impl ToolRouter {
             }
 
             let action_to_execute = outcome.next_action.clone();
+            if let NextAction::SaveChapterSummary { chapter_number } = &action_to_execute
+                && let Some(spindle_harness::plan::AuthorReview::Current(id)) =
+                    snapshot.author_reviews.get(chapter_number)
+            {
+                let chapter = outcome
+                    .state
+                    .chapters
+                    .iter_mut()
+                    .find(|chapter| chapter.chapter_number == *chapter_number)
+                    .context("reviewed chapter disappeared from the authoring run")?;
+                chapter.summary_saved = true;
+                chapter.recompute_status();
+                let next = reconcile_state(outcome.state.clone(), &snapshot);
+                let status = match next.next_action {
+                    NextAction::Complete => "completed",
+                    NextAction::AwaitCheckpointReview { .. } | NextAction::AwaitResearch { .. } => {
+                        "blocked"
+                    }
+                    _ => "active",
+                };
+                let (updated_run, updated_ch, updated_sc, updated_cp) =
+                    map_harness_to_records(&run_id, &outcome.state, status, Some(run.created_at));
+                if !repo
+                    .try_publish_authoring_review(
+                        updated_run,
+                        updated_ch,
+                        updated_sc,
+                        updated_cp,
+                        run_updated_at_micros,
+                        plan_revisions,
+                        *chapter_number,
+                        id.clone(),
+                    )
+                    .await?
+                {
+                    continue;
+                }
+                authoring_emit_step_events(
+                    repo,
+                    &run_id,
+                    &action_to_execute,
+                    &outcome.state,
+                    &run.status,
+                    status,
+                )
+                .await;
+                return Ok(AuthoringExecuteNextOutput {
+                    handoff_id: None,
+                    run_id,
+                    next_action: next.next_action.to_string(),
+                    executed_action: action_to_execute.to_string(),
+                    message: format!("Adopted author review {id} for chapter {chapter_number}."),
+                    status: status.to_owned(),
+                });
+            }
             if let Some((chapter, order)) = draft_action_position(&action_to_execute)
                 && let Some(scene) = find_harness_scene(&outcome.state, chapter, order)
                 && let Some(diagnostics) = scene.draft_diagnostics.as_ref()
@@ -1952,14 +2024,23 @@ impl ToolRouter {
                 .select_host_replacement(draft_write, run_revision, staged_path)
                 .await?;
         }
-        let save_output =
+        let save_output = if let Some((scene, receipt)) = repo
+            .recover_ordinary_host_draft(draft_write.clone())
+            .await?
+        {
+            draft_write.revision.clone_from(&receipt.revision);
+            self.service
+                .recovered_host_draft_output(&scene, &receipt)
+                .await
+        } else {
             draft_write
                 .clone()
                 .scope(self.service.save_scene_draft_with_seam(
                     authoring_save_scene_input(&input),
                     before_scene_write,
                 ))
-                .await?;
+                .await?
+        };
 
         after_manuscript_write().await;
 

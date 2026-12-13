@@ -630,7 +630,12 @@ impl Repository {
                     }
                     if let Some(authoring_write) = &authoring_write {
                         authoring_write
-                            .bind_in_tx(&tx, &existing_id)
+                            .bind_in_tx(
+                                &tx,
+                                &existing_id,
+                                existing_full_text != new_full_text,
+                                false,
+                            )
                             .map_err(|error| {
                                 rusqlite::Error::ToSqlConversionFailure(error.into())
                             })?;
@@ -693,7 +698,7 @@ impl Repository {
                         ],
                     )?;
                     if let Some(authoring_write) = &authoring_write {
-                        authoring_write.bind_in_tx(&tx, &scene_id)
+                        authoring_write.bind_in_tx(&tx, &scene_id, true, true)
                             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                     }
                     tx.commit()?;

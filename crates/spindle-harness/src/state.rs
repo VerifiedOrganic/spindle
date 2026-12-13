@@ -601,6 +601,8 @@ pub struct SceneDraftDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_publishing_source_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_draft_write_receipt: Option<spindle_core::models::HostDraftWriteReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_draft_save: Option<spindle_core::models::SelectedDraftSave>,
 }
 

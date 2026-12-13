@@ -94,6 +94,10 @@ impl CheckpointKey {
 /// SQLite snapshot used to advance the run.
 enum RunPublicationGuard {
     Artifact(Box<super::AuthoringArtifactGuard>),
+    AdoptReview {
+        chapter_number: i32,
+        summary_id: String,
+    },
     CheckpointCreation {
         key: Box<CheckpointKey>,
         save_point_id: String,
@@ -943,6 +947,33 @@ impl Repository {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub async fn try_publish_authoring_review(
+        &self,
+        run: AuthoringRun,
+        chapters: Vec<AuthoringRunChapter>,
+        scenes: Vec<AuthoringRunScene>,
+        checkpoints: Vec<AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        chapter_number: i32,
+        summary_id: String,
+    ) -> Result<bool> {
+        self.try_publish_authoring_run_checked(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            Some(RunPublicationGuard::AdoptReview {
+                chapter_number,
+                summary_id,
+            }),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn try_publish_authoring_checkpoint(
         &self,
         run: AuthoringRun,
@@ -1293,6 +1324,53 @@ impl Repository {
                     )
                     .optional_inner()?;
                 if &current != source {
+                    return Ok(false);
+                }
+            }
+
+            if let Some(RunPublicationGuard::AdoptReview {
+                chapter_number,
+                summary_id,
+            }) = &guard
+            {
+                let reviewed_source: Option<String> = tx
+                    .query_row(
+                        "SELECT s.reviewed_prose_digest
+                         FROM chapter_summary s JOIN project p ON p.id = s.project_id
+                         WHERE s.project_id = ?1 AND s.branch_id = ?2 AND s.book_number = ?3
+                           AND s.chapter_number = ?4 AND s.id = ?5
+                           AND s.branch_id = COALESCE(p.active_branch_id, (
+                               SELECT id FROM bible_branch WHERE project_id = p.id AND name = 'main'))
+                           AND EXISTS (
+                               SELECT 1 FROM authoring_run_scene
+                               WHERE authoring_run_id = ?6 AND chapter_number = ?4)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM authoring_run_scene
+                               WHERE authoring_run_id = ?6 AND chapter_number = ?4
+                                 AND (phase != 'beats_annotated' OR replacement_for_revision IS NOT NULL))",
+                        rusqlite::params![
+                            run.project_id,
+                            run.active_branch_id,
+                            run.book_number,
+                            chapter_number,
+                            summary_id,
+                            run.id,
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional_inner()?
+                    .flatten();
+                let Some(reviewed_source) = reviewed_source else {
+                    return Ok(false);
+                };
+                let current = super::authoring_recovery::chapter_review_source(
+                    tx,
+                    &run.project_id,
+                    &run.active_branch_id,
+                    run.book_number,
+                    *chapter_number,
+                )?;
+                if current.as_deref() != Some(reviewed_source.as_str()) {
                     return Ok(false);
                 }
             }

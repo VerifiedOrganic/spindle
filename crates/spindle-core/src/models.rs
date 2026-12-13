@@ -9618,6 +9618,14 @@ pub enum HostRevisionHandoff {
     Publishing,
 }
 
+/// Publication evidence recorded in the manuscript transaction for a host handoff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostDraftWriteReceipt {
+    pub revision: String,
+    pub created: bool,
+    pub displaced_arc_ids: Vec<String>,
+}
+
 /// Receipt locator for a selected draft generation that is awaiting acknowledgment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

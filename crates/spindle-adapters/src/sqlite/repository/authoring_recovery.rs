@@ -1,6 +1,7 @@
 use super::*;
 use spindle_core::models::{
-    CommitSceneChangesOutput, ContentRating, HostRevisionHandoff, SelectedDraftSave,
+    CommitSceneChangesOutput, ContentRating, HostDraftWriteReceipt, HostRevisionHandoff,
+    SelectedDraftSave,
 };
 
 /// The run snapshot observed before an authoring operation dispatches work.
@@ -99,6 +100,7 @@ struct SelectedDraft {
     handoff: Option<HostRevisionHandoff>,
     requires_revision_offer: bool,
     publishing_source_revision: Option<String>,
+    host_receipt: Option<HostDraftWriteReceipt>,
 }
 
 /// The manuscript observed by a keep-existing repair before it writes a new package.
@@ -245,6 +247,7 @@ impl AuthoringDraftWrite {
             handoff,
             requires_revision_offer,
             publishing_source_revision,
+            ..
         } = self.target.selected_draft_in_tx(conn)?;
         let Some(host) = &self.host else {
             anyhow::ensure!(
@@ -327,7 +330,8 @@ impl AuthoringDraftWrite {
             tx.execute(
                 "UPDATE authoring_run_scene SET draft_diagnostics = json_set(
                      json_remove(draft_diagnostics, '$.handoff_plan_revision', '$.handoff_plan', '$.handoff_draft_plan',
-                                 '$.superseded_handoff_plan_revision', '$.host_publishing_source_revision'),
+                                 '$.superseded_handoff_plan_revision', '$.host_publishing_source_revision',
+                                 '$.host_draft_write_receipt'),
                      '$.host_revision_handoff', json(?1))
                  WHERE authoring_run_id = ?2 AND chapter_number = ?3 AND scene_order = ?4",
                 rusqlite::params![
@@ -350,6 +354,8 @@ impl AuthoringDraftWrite {
         &self,
         tx: &rusqlite::Connection,
         scene_id: &str,
+        prose_changed: bool,
+        created: bool,
     ) -> Result<Vec<String>> {
         self.target.validate_in_tx(tx)?;
         if let Some(path) = self.staged_path.as_deref() {
@@ -362,27 +368,41 @@ impl AuthoringDraftWrite {
             rusqlite::params![scene_id, self.revision, self.target.run_id],
         )?;
         anyhow::ensure!(stamped == 1, "could not stamp the manuscript write");
+        let displaced_arc_ids = if prose_changed
+            && (self.host.is_some() || self.target.replacement_for_revision.is_some())
+        {
+            self.detach_summary_in_tx(tx)?
+        } else {
+            Vec::new()
+        };
         if self.host.is_some()
-            && self.target.replacement_for_revision.is_none()
             && self.target.selected_draft_in_tx(tx)?.handoff
                 == Some(HostRevisionHandoff::Publishing)
         {
             let (_, source_revision) = super::scenes::read_draft_source_in_conn(tx, scene_id)?;
+            let receipt = HostDraftWriteReceipt {
+                revision: self.revision.clone(),
+                created,
+                displaced_arc_ids: displaced_arc_ids.clone(),
+            };
             tx.execute(
                 "UPDATE authoring_run_scene SET draft_diagnostics =
-                     json_set(draft_diagnostics, '$.host_publishing_source_revision', ?1)
-                 WHERE authoring_run_id = ?2 AND chapter_number = ?3 AND scene_order = ?4",
+                     json_set(draft_diagnostics, '$.host_publishing_source_revision', ?1,
+                              '$.host_draft_write_receipt', json(?2))
+                 WHERE authoring_run_id = ?3 AND chapter_number = ?4 AND scene_order = ?5",
                 rusqlite::params![
                     source_revision,
+                    serde_json::to_string(&receipt)?,
                     self.target.run_id,
                     self.target.chapter_number,
                     self.target.scene_order
                 ],
             )?;
         }
-        if self.host.is_none() && self.target.replacement_for_revision.is_none() {
-            return Ok(Vec::new());
-        }
+        Ok(displaced_arc_ids)
+    }
+
+    fn detach_summary_in_tx(&self, tx: &rusqlite::Connection) -> Result<Vec<String>> {
         // Remove only the old local summary, in the same transaction as its
         // replacement manuscript. A later review of that prose must survive
         // publication of the run. Never expose the discarded review's text.
@@ -591,7 +611,8 @@ impl AuthoringWriteTarget {
             "SELECT scene_artifact_path, draft_diagnostics -> '$.selected_draft_save',
                     draft_diagnostics -> '$.host_revision_handoff',
                     COALESCE(phase = 'draft_saved' AND verify_status = 'findings', 0),
-                    json_extract(draft_diagnostics, '$.host_publishing_source_revision')
+                    json_extract(draft_diagnostics, '$.host_publishing_source_revision'),
+                    draft_diagnostics -> '$.host_draft_write_receipt'
              FROM authoring_run_scene
              WHERE authoring_run_id = ?1 AND chapter_number = ?2 AND scene_order = ?3",
             rusqlite::params![self.run_id, self.chapter_number, self.scene_order],
@@ -602,6 +623,7 @@ impl AuthoringWriteTarget {
                     handoff: row::opt_json(row, 2)?,
                     requires_revision_offer: row.get(3)?,
                     publishing_source_revision: row.get(4)?,
+                    host_receipt: row::opt_json(row, 5)?,
                 })
             },
         )?)
@@ -747,7 +769,104 @@ fn verify_authoring_manuscript_revision(
     Ok(())
 }
 
+/// Scene IDs, order, and exact prose identify a chapter review. Draft metadata,
+/// continuity publication, and rating diagnostics do not change its prose.
+pub(super) fn chapter_review_source(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    book_number: i32,
+    chapter_number: i32,
+) -> rusqlite::Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, scene_order, full_text FROM scene
+         WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4
+         ORDER BY scene_order, id",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![
+        project_id,
+        branch_id,
+        book_number,
+        chapter_number
+    ])?;
+    let mut digest = Sha256::new();
+    digest.update(b"chapter-review-prose-v1");
+    let mut has_prose = false;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let order: i32 = row.get(1)?;
+        let text: String = row.get(2)?;
+        digest.update(order.to_be_bytes());
+        for value in [id, text] {
+            digest.update((value.len() as u64).to_be_bytes());
+            digest.update(value.as_bytes());
+        }
+        has_prose = true;
+    }
+    Ok(has_prose.then(|| format!("{:x}", digest.finalize())))
+}
+
+#[derive(Debug)]
+pub struct AuthoringSummarySnapshot {
+    pub chapter_number: i32,
+    /// The row ID and whether its saved manuscript proof still matches.
+    /// Legacy and generated summaries have no review proof.
+    pub author_review: Option<(String, bool)>,
+}
+
 impl Repository {
+    pub async fn authoring_summary_snapshot(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        book_number: i32,
+        start_chapter: i32,
+        end_chapter: i32,
+    ) -> Result<Vec<AuthoringSummarySnapshot>> {
+        let (project_id, branch_id) = (project_id.to_owned(), branch_id.to_owned());
+        self.inner
+            .pool
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT chapter_number, id, reviewed_prose_digest FROM chapter_summary
+                 WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3
+                   AND chapter_number BETWEEN ?4 AND ?5",
+                )?;
+                let mut rows = stmt.query(rusqlite::params![
+                    project_id,
+                    branch_id,
+                    book_number,
+                    start_chapter,
+                    end_chapter
+                ])?;
+                let mut summaries = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let chapter_number = row.get(0)?;
+                    let source: Option<String> = row.get(2)?;
+                    let author_review = if let Some(source) = source {
+                        let current = chapter_review_source(
+                            conn,
+                            &project_id,
+                            &branch_id,
+                            book_number,
+                            chapter_number,
+                        )?;
+                        Some((row.get(1)?, current.as_deref() == Some(source.as_str())))
+                    } else {
+                        None
+                    };
+                    summaries.push(AuthoringSummarySnapshot {
+                        chapter_number,
+                        author_review,
+                    });
+                }
+                Ok(summaries)
+            })
+            .await
+    }
+
     /// Read prose and revision together, from the run's exact manuscript placement.
     pub async fn authoring_manuscript_to_keep(
         &self,
@@ -757,6 +876,48 @@ impl Repository {
         self.inner
             .pool
             .read(move |conn| Ok(target.manuscript_to_keep(conn, selected_path)))
+            .await?
+    }
+
+    /// An ordinary host retry already owns the manuscript if it matches the
+    /// original package and the accepted scene stamp. Publication can reuse
+    /// that write without spending its generation or repeating draft effects.
+    pub async fn recover_ordinary_host_draft(
+        &self,
+        write: AuthoringDraftWrite,
+    ) -> Result<Option<(Scene, HostDraftWriteReceipt)>> {
+        let Some(manuscript) = write.manuscript_to_keep.as_ref() else {
+            return Ok(None);
+        };
+        if write.target.replacement_for_revision.is_some() {
+            return Ok(None);
+        }
+        let scene_id = manuscript.scene_id.clone();
+        self.inner
+            .pool
+            .read(move |conn| {
+                Ok((|| -> Result<_> {
+                    write.target.validate_in_tx(conn)?;
+                    let selected = write.target.selected_draft_in_tx(conn)?;
+                    let Some(receipt) = selected
+                        .host_receipt
+                        .filter(|_| selected.handoff == Some(HostRevisionHandoff::Publishing))
+                    else {
+                        return Ok(None);
+                    };
+                    write.validate_host_revision_handoff_in_tx(conn)?;
+                    verify_authoring_manuscript_revision(
+                        conn,
+                        &write.target.run_id,
+                        &scene_id,
+                        Some(&receipt.revision),
+                    )?;
+                    Ok(Some((
+                        super::scenes::read_draft_source_in_conn(conn, &scene_id)?.0,
+                        receipt,
+                    )))
+                })())
+            })
             .await?
     }
 

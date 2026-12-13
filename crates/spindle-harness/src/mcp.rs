@@ -369,6 +369,7 @@ impl McpHarnessClient {
             active_branch_name: active_branch.name,
             chapters,
             summarized_chapters,
+            author_reviews: Default::default(),
         })
     }
 
