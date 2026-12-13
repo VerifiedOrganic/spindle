@@ -509,7 +509,7 @@ pub fn format_chapter_briefing_scene_context_markdown(
             ));
         }
         if let Some(warning) = scene_context.scene.agency_check.warning.as_deref() {
-            lines.push(format!("- Agency warning: {warning}"));
+            lines.push(format!("- Optional agency check: {warning}"));
         }
         push_briefing_list(
             &mut lines,
@@ -1250,11 +1250,11 @@ pub fn format_scene_context_location_markdown(location: &LocationSummary) -> Str
 }
 
 pub fn format_scene_context_agency_warning_markdown(agency_check: &AgencyCheckSummary) -> String {
-    let mut lines = vec!["\n## Agency warning".to_string()];
+    let mut lines = vec!["\n## Optional agency check".to_string()];
     if let Some(warning) = agency_check.warning.as_deref() {
-        lines.push(format!("- Warning: {warning}"));
+        lines.push(format!("- {warning}"));
     } else {
-        lines.push("- Warning: none.".to_string());
+        lines.push("- No craft question raised.".to_string());
     }
     lines.join("\n")
 }
@@ -1269,11 +1269,11 @@ pub fn format_scene_context_agency_check_markdown(agency_check: &AgencyCheckSumm
             .unwrap_or("unknown")
     ));
     lines.push(format!(
-        "- Scenes since active choice: {}",
+        "- Recent scenes without a choice keyword match: {}",
         agency_check.scenes_since_active_choice
     ));
     lines.push(format!(
-        "- Needs active choice: {}",
+        "- Optional agency question raised: {}",
         agency_check.needs_active_choice
     ));
     lines.join("\n")
@@ -2870,8 +2870,11 @@ pub fn agency_check_from_scene_history(
     let needs_active_choice = scenes_since_active_choice >= 3;
     let warning = needs_active_choice.then(|| {
         format!(
-            "{} has gone {} scenes without a clear active choice. Put a costly decision on-page.",
-            protagonist.name, scenes_since_active_choice
+            "A keyword scan of the last {scenes_since_active_choice} scenes found no overt choice \
+             cues for {}. It can miss quiet or unspoken choices. If it fits the planned turn, \
+             would clarifying a choice, refusal, or consequence help the reader? Let a planned \
+             pause stand.",
+            protagonist.name
         )
     });
 
@@ -5303,6 +5306,116 @@ mod secret_visibility_tests {
             block.contains("Narration may carry the POV character's private awareness"),
             "generic fallback wording: {block}"
         );
+    }
+}
+
+#[cfg(test)]
+mod agency_history_tests {
+    use super::*;
+
+    fn protagonist() -> CharacterStateSummary {
+        CharacterStateSummary {
+            character_id: "character:iona".into(),
+            name: "Iona".into(),
+            summary: String::new(),
+            role: "protagonist".into(),
+            emotional_state: BTreeMap::new(),
+            goals: Vec::new(),
+            status: Vec::new(),
+            notes: Vec::new(),
+            emotional_profile: None,
+            voice_profile: None,
+        }
+    }
+
+    fn scene(scene_order: i32, prose: &str) -> Scene {
+        let now = chrono::Utc::now();
+        Scene {
+            id: format!("scene:{scene_order}"),
+            project_id: "project:test".into(),
+            branch_id: "branch:test".into(),
+            book_id: "book:test".into(),
+            chapter_id: "chapter:test".into(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order,
+            full_text: prose.into(),
+            summary: String::new(),
+            content_rating: "general".into(),
+            tone: None,
+            draft_origin: None,
+            created_at: now,
+            updated_at: now,
+            location_id: None,
+            prose_revision: String::new(),
+        }
+    }
+
+    #[test]
+    fn agency_history_at_threshold_offers_an_optional_craft_question() {
+        let scenes = vec![
+            scene(1, "Iona warmed both hands on the cup."),
+            scene(2, "Iona watched the clock."),
+            scene(
+                3,
+                "Iona kept the letter in her coat. The wastebasket stayed empty.",
+            ),
+            scene(4, "Iona refused to sign."),
+        ];
+        let check = agency_check_from_scene_history(&scenes, &[protagonist()], 1, 1, 4);
+        let json = serde_json::to_value(&check).unwrap();
+        assert_eq!(json["protagonist_character_id"], "character:iona");
+        assert_eq!(json["scenes_since_active_choice"], 3);
+        assert_eq!(json["needs_active_choice"], true);
+        let warning = json["warning"].as_str().expect("optional craft question");
+        for cue in [
+            "keyword scan",
+            "3 scenes",
+            "Iona",
+            "If it fits",
+            "refusal",
+            "consequence",
+            "planned pause",
+            "?",
+        ] {
+            assert!(warning.contains(cue), "missing {cue:?} from {warning:?}");
+        }
+        assert!(!warning.contains("costly decision"), "{warning}");
+    }
+
+    #[test]
+    fn agency_history_markdown_describes_the_signal_as_a_scan() {
+        let scenes = vec![
+            scene(1, "Iona warmed both hands on the cup."),
+            scene(2, "Iona watched the clock."),
+            scene(3, "Iona kept the letter in her coat."),
+        ];
+        let check = agency_check_from_scene_history(&scenes, &[protagonist()], 1, 1, 4);
+        let markdown = format!(
+            "{}\n{}",
+            format_scene_context_agency_warning_markdown(&check),
+            format_scene_context_agency_check_markdown(&check)
+        );
+        assert!(markdown.contains("Optional agency check"), "{markdown}");
+        assert!(markdown.contains("keyword match: 3"), "{markdown}");
+        assert!(!markdown.contains("Needs active choice"), "{markdown}");
+    }
+
+    #[test]
+    fn agency_history_stays_quiet_below_threshold_or_after_recent_choice() {
+        let characters = [protagonist()];
+        let scenes = vec![
+            scene(1, "Iona watched the clock."),
+            scene(2, "Iona warmed both hands on the cup."),
+            scene(3, "Iona refused to sign."),
+            scene(4, "Iona kept the letter in her coat."),
+        ];
+        for (current_order, expected_count) in [(3, 2), (5, 1)] {
+            let check = agency_check_from_scene_history(&scenes, &characters, 1, 1, current_order);
+            assert_eq!(check.scenes_since_active_choice, expected_count);
+            assert!(!check.needs_active_choice);
+            assert_eq!(check.warning, None);
+        }
     }
 }
 

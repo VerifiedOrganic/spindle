@@ -3770,6 +3770,30 @@ fn previous_scene_in_state(
     }
 }
 
+fn format_agency_advisory(scene: &spindle_core::models::SceneContextSceneLayer) -> Option<String> {
+    let check = &scene.agency_check;
+    if !check.needs_active_choice {
+        return None;
+    }
+
+    // Rebuild from the signal so a legacy warning cannot become a writing instruction.
+    let protagonist_id = check.protagonist_character_id.as_deref();
+    let protagonist = scene
+        .characters
+        .iter()
+        .find(|character| Some(character.character_id.as_str()) == protagonist_id)
+        .map(|character| character.name.trim())
+        .filter(|name| !name.is_empty())
+        .or(protagonist_id)
+        .unwrap_or("the protagonist");
+    let scenes = check.scenes_since_active_choice;
+    Some(format!(
+        "A keyword scan of the last {scenes} scenes found no overt choice cues for {protagonist}. \
+         It can miss quiet or unspoken choices. If it fits the planned turn, would clarifying a \
+         choice, refusal, or consequence help the reader? Let a planned pause stand."
+    ))
+}
+
 fn assemble_decoupled_prose_prompt(
     state: &HarnessState,
     chapter: &crate::state::ChapterState,
@@ -3964,14 +3988,8 @@ fn assemble_decoupled_prose_prompt(
     if !friction.is_empty() {
         let _ = writeln!(out, "- Active dramatic friction: {}", friction.join(" | "));
     }
-    if scene_context.scene.agency_check.needs_active_choice {
-        let warn = scene_context
-            .scene
-            .agency_check
-            .warning
-            .as_deref()
-            .unwrap_or("POV must make an active, costly choice that drives events.");
-        let _ = writeln!(out, "- Agency demand: {warn}");
+    if let Some(advisory) = format_agency_advisory(&scene_context.scene) {
+        let _ = writeln!(out, "- Optional agency check: {advisory}");
     }
     if !scene_context.novel.pacing_directives.is_empty()
         || scene_context.novel.realized_intensity_trend.is_some()
@@ -4467,9 +4485,15 @@ fn assemble_host_scene_prompt(
         .novel
         .active_threads
         .retain(|thread| !matches!(thread.kind.as_str(), "editorial" | EDITORIAL_COVERAGE_KIND));
+    envelope_for_prompt.scene.agency_check.warning = format_agency_advisory(&scene_context.scene);
     if !scene_writer_skill.trim().is_empty() {
         envelope_for_prompt.standards.clear();
     }
+    // A fallback MCP server can also send the previous stock scene-writer skill.
+    let scene_writer_skill = scene_writer_skill.replace(
+        " When `scenes_since_active_choice >= 3`, the protagonist must make an active, costly choice that drives events.",
+        "",
+    );
     let scene_context_json = serde_json::to_string_pretty(&envelope_for_prompt)?;
     let hard_constraints_section = format_hard_constraints_section(&scene_context.hard_constraints);
     let packet_section = {
@@ -5614,6 +5638,179 @@ mod tests {
             voice_samples: Vec::new(),
             scene_negatives: Vec::new(),
         }
+    }
+
+    fn agency_writer_prompts(
+        agency_check: AgencyCheckSummary,
+        planning: ScenePromptPlanning<'_>,
+    ) -> [String; 2] {
+        let state = sample_state();
+        let chapter = sample_chapter();
+        let scene = sample_scene();
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        envelope.scene.agency_check = agency_check;
+        envelope
+            .scene
+            .characters
+            .push(spindle_core::models::CharacterStateSummary {
+                character_id: "character:dave".into(),
+                name: "Dave".into(),
+                summary: String::new(),
+                role: "protagonist".into(),
+                emotional_state: Default::default(),
+                goals: Vec::new(),
+                status: Vec::new(),
+                notes: Vec::new(),
+                emotional_profile: None,
+                voice_profile: None,
+            });
+
+        [
+            assemble_host_scene_prompt(
+                &state,
+                &chapter,
+                &scene,
+                &envelope,
+                "scene-writer skill text",
+                String::new(),
+                planning,
+            )
+            .unwrap(),
+            assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, planning, "")
+                .unwrap(),
+        ]
+    }
+
+    #[test]
+    fn agency_writer_prompts_keep_prepared_quiet_turns_advisory() {
+        let purpose = spindle_core::models::PrepareScenePurpose {
+            chapter_synopsis: None,
+            scene_title: None,
+            scene_summary: Some("Dave listens in silence while the room empties.".into()),
+            planned_purpose: Some("A pause to absorb the previous scene.".into()),
+            chapter_guidance: None,
+            pov_character_id: Some("character:dave".into()),
+            location_id: "location:vegas-strip".into(),
+            character_ids: vec!["character:dave".into()],
+            content_rating: ContentRating::General,
+            expected_beats: Vec::new(),
+            active_threads: Vec::new(),
+        };
+        let check = AgencyCheckSummary {
+            protagonist_character_id: Some("character:dave".into()),
+            scenes_since_active_choice: 3,
+            needs_active_choice: true,
+            warning: Some("A keyword scan found no overt choice cues.".into()),
+        };
+        let prompts = agency_writer_prompts(
+            check,
+            ScenePromptPlanning {
+                prepared_purpose: Some(&purpose),
+                ..Default::default()
+            },
+        );
+        for prompt in prompts {
+            assert!(prompt.contains("A pause to absorb the previous scene."));
+            for cue in [
+                "keyword scan",
+                "3 scenes",
+                "Dave",
+                "If it fits",
+                "refusal",
+                "consequence",
+                "planned pause",
+                "?",
+            ] {
+                assert!(prompt.contains(cue), "missing {cue:?} from {prompt}");
+            }
+            assert!(!prompt.contains("Agency demand"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn agency_writer_prompts_replace_legacy_orders_and_missing_warnings() {
+        for warning in [
+            Some(
+                "Dave has gone 4 scenes without a clear active choice. Put a costly decision on-page.",
+            ),
+            Some("POV must make an active, costly choice that drives events."),
+            None,
+        ] {
+            let check = AgencyCheckSummary {
+                protagonist_character_id: Some("character:dave".into()),
+                scenes_since_active_choice: 4,
+                needs_active_choice: true,
+                warning: warning.map(str::to_owned),
+            };
+            let [host, prose] = agency_writer_prompts(
+                check,
+                ScenePromptPlanning {
+                    legacy_source_rating: Some(&ContentRating::General),
+                    ..Default::default()
+                },
+            );
+            assert!(host.contains("\"scenes_since_active_choice\": 4"));
+            assert!(host.contains("\"needs_active_choice\": true"));
+            for prompt in [host, prose] {
+                assert!(!prompt.contains("costly decision"), "{prompt}");
+                assert!(!prompt.contains("must make an active"), "{prompt}");
+                assert!(!prompt.contains("Agency demand"), "{prompt}");
+                assert!(prompt.contains("keyword scan"), "{prompt}");
+                assert!(prompt.contains("4 scenes"), "{prompt}");
+                assert!(prompt.contains("planned pause"), "{prompt}");
+            }
+        }
+    }
+
+    #[test]
+    fn agency_writer_prompts_do_not_pressure_after_a_recent_choice() {
+        let check = AgencyCheckSummary {
+            protagonist_character_id: Some("character:dave".into()),
+            scenes_since_active_choice: 1,
+            needs_active_choice: false,
+            warning: Some("Put a costly decision on-page.".into()),
+        };
+        let [host, prose] = agency_writer_prompts(check, Default::default());
+        assert!(host.contains("\"scenes_since_active_choice\": 1"));
+        assert!(host.contains("\"needs_active_choice\": false"));
+        assert!(host.contains("\"warning\": null"));
+        for prompt in [host, prose] {
+            assert!(!prompt.contains("costly decision"), "{prompt}");
+            assert!(!prompt.contains("Optional agency check"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn agency_writer_prompts_strip_obsolete_agency_rule_from_legacy_skill() {
+        let state = sample_state();
+        let chapter = sample_chapter();
+        let scene = sample_scene();
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        envelope.scene.agency_check = AgencyCheckSummary {
+            protagonist_character_id: Some("character:dave".into()),
+            scenes_since_active_choice: 3,
+            needs_active_choice: true,
+            warning: None,
+        };
+        let skill = "- **Pacing & Agency (`novel.pacing_directives`, `scene.agency_check`)**: Advance `behind` or `stalled` arcs; hold `in_cooldown` or `ahead` arcs. When `scenes_since_active_choice >= 3`, the protagonist must make an active, costly choice that drives events.";
+        let prompt = assemble_host_scene_prompt(
+            &state,
+            &chapter,
+            &scene,
+            &envelope,
+            skill,
+            String::new(),
+            ScenePromptPlanning {
+                legacy_source_rating: Some(&ContentRating::General),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(prompt.contains("Advance `behind` or `stalled` arcs"));
+        assert!(
+            !prompt.contains("the protagonist must make an active"),
+            "{prompt}"
+        );
     }
 
     /// Pull the "## Threads to advance" block (header through the last consecutive
