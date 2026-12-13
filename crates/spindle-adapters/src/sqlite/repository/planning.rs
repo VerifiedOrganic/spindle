@@ -3296,15 +3296,14 @@ fn validate_stage_input_in_conn_excluding(
                         .entry(key)
                         .or_insert_with(|| ev.placement.clone());
                 }
-                PlannedPromiseAction::Payoff => {
-                    // A schedule can fill in an open date. It cannot move a recorded payoff.
+                // Use scheduled payoffs as fallbacks for open canonical dates.
+                PlannedPromiseAction::Payoff
                     if ctx
                         .promises
                         .get(&key)
-                        .is_none_or(|def| def.planned_payoff.is_none())
-                    {
-                        payoff_by_promise.insert(key, ev.placement.clone());
-                    }
+                        .is_none_or(|def| def.planned_payoff.is_none()) =>
+                {
+                    payoff_by_promise.insert(key, ev.placement.clone());
                 }
                 _ => {}
             }
