@@ -317,10 +317,9 @@ impl StateHistory<'_, '_> {
                 .range(start..=end)
                 .rev()
                 .find_map(|(_, revisions)| {
-                    revisions
-                        .iter()
-                        .copied()
-                        .find(|next| self.precedes(next, source))
+                    revisions.iter().copied().find(|next| {
+                        Self::written_before(next, source) && self.visible_to(next, source)
+                    })
                 })
             else {
                 break;
@@ -341,8 +340,10 @@ impl StateHistory<'_, '_> {
             })
     }
 
-    fn precedes(&self, prior: &CharacterState, state: &CharacterState) -> bool {
-        prior.rowid < state.rowid && self.visible_to(prior, state)
+    fn written_before(prior: &CharacterState, state: &CharacterState) -> bool {
+        // A restore can allocate older writes in newer SQLite slots. Match
+        // the repository's donor order, using rowid only to break time ties.
+        (prior.created_at, prior.rowid) < (state.created_at, state.rowid)
     }
 
     fn first_field_observation<T: PartialEq + serde::Serialize>(
@@ -391,7 +392,7 @@ impl StateHistory<'_, '_> {
                     });
                 let prior_order = DraftingCueSource::state_write_order(prior);
                 let live = (include_live
-                    && prior.rowid < state.rowid
+                    && Self::written_before(prior, state)
                     && prior_order < write_order
                     && prior.scene_id.as_deref() == Some(scene_id)
                     && state_origin.is_none_or(|id| {

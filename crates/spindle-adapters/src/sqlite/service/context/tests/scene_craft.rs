@@ -6172,10 +6172,18 @@ async fn t78_state_history_with_inverted_ids(f: &CraftFixture, branch: &str, sam
         assert!(copies[0].created_at < copies[1].created_at);
     }
 
+    invert_state_ids(f, copies[0], copies[1]).await;
+}
+
+async fn invert_state_ids(
+    f: &CraftFixture,
+    first: &crate::sqlite::records::CharacterState,
+    last: &crate::sqlite::records::CharacterState,
+) {
     // Same-millisecond ULIDs allow either key order. Force the inverted
     // ordering to keep the round-trip probe deterministic.
-    let latest_id = copies[1].id.clone();
-    let earlier_id = copies[0].id.clone();
+    let latest_id = last.id.clone();
+    let earlier_id = first.id.clone();
     f.svc
         .repository()
         .pool()
@@ -6355,4 +6363,90 @@ async fn t78_restore_accepts_old_checkpoints_and_rejects_incomplete_recorded_ord
         );
         assert_eq!(t73_prepared_state(&f, 8).await.goals, [T78_LATEST_GOAL]);
     }
+}
+
+async fn restore_two_goal_updates(f: &CraftFixture, initial: String) {
+    let mut states = f
+        .svc
+        .repository()
+        .list_character_state_history_for_branch(&f.project.project_id, &f.project.branch_id)
+        .await
+        .unwrap();
+    states.retain(|row| row.character_id == f.inez && row.scene_order >= 2);
+    states.sort_by_key(|row| row.rowid);
+    assert_eq!(states.len(), 2);
+    assert!(states[0].created_at < states[1].created_at);
+    invert_state_ids(f, &states[0], &states[1]).await;
+    let accepted = t78_checkpoint(f, "After both changes").await;
+    t78_restore(f, initial).await;
+    t78_restore(f, accepted).await;
+}
+
+#[tokio::test]
+async fn restore_different_write_times_keeps_an_earlier_replay_restriction() {
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let initial = t78_checkpoint(&f, "Before the updates").await;
+    let goal = "Inez has a confidential dispatch for the ferry.";
+    let status = "Inez checks the lights.";
+    t73_patch_state(&f, Some(&source), Some(goal), None).await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+    t73_patch_state(&f, Some(&source), Some(goal), Some(status)).await;
+    let before = t73_prepared_state(&f, 8).await;
+    assert!(!before.goals.contains(&goal.to_owned()));
+    assert_eq!(before.status, [status]);
+    restore_two_goal_updates(&f, initial).await;
+    let after = t73_prepared_state(&f, 8).await;
+    assert_eq!(after.status, [status]);
+    assert_eq!(
+        after.goals, before.goals,
+        "a replay lost its original rating on restore"
+    );
+}
+
+#[tokio::test]
+async fn restore_different_write_times_preserves_later_scene_inheritance() {
+    let f = CraftFixture::new().await;
+    let first = f.save_scene(2, ContentRating::General).await;
+    let next = f.save_scene(3, ContentRating::General).await;
+    let initial = t78_checkpoint(&f, "Before the updates").await;
+    let goal = "Bring the last passenger home.";
+    let status = "Inez checks the lights.";
+    t73_patch_state(&f, Some(&next), Some(goal), None).await;
+    t73_patch_state(&f, Some(&first), None, Some(status)).await;
+    let before = t73_prepared_state(&f, 3).await;
+    assert!(!before.goals.contains(&goal.to_owned()));
+    assert_eq!(before.status, [status]);
+    assert_eq!(t73_prepared_state(&f, 8).await.goals, [goal]);
+    restore_two_goal_updates(&f, initial).await;
+    let after = t73_prepared_state(&f, 3).await;
+    assert_eq!(after.status, [status]);
+    assert_eq!(after.goals, before.goals);
+    assert_eq!(t73_prepared_state(&f, 8).await.goals, [goal]);
+}
+
+#[tokio::test]
+async fn restore_different_write_times_preserves_a_childs_inherited_goal() {
+    let f = CraftFixture::new().await;
+    let initial = t78_checkpoint(&f, "Before the new goal").await;
+    let goal = "Meet the passenger who left the letter.";
+    let status = "Inez takes her place in the line.";
+    t73_patch_state(&f, None, Some(goal), None).await;
+    let updated = t78_checkpoint(&f, "Goal before the fork").await;
+    let child = t54_child_branch(&f, "A different place in line").await;
+    t54_switch_branch(&f, &child).await;
+    t73_patch_state(&f, None, None, Some(status)).await;
+    let before = t73_prepared_state(&f, 8).await;
+    assert_eq!(before.goals, [goal]);
+    assert_eq!(before.status, [status]);
+    t54_switch_branch(&f, &f.project.branch_id).await;
+    t78_restore(&f, initial).await;
+    t78_restore(&f, updated).await;
+    t54_switch_branch(&f, &child).await;
+    let after = t73_prepared_state(&f, 8).await;
+    assert_eq!(after.status, [status]);
+    assert_eq!(
+        after.goals, before.goals,
+        "a restored inherited goal is still older than this branch's change"
+    );
 }
