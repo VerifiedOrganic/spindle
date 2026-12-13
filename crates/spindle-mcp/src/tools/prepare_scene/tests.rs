@@ -1895,3 +1895,67 @@ async fn prepare_scene_guarded_pull_binds_the_approved_packet_scope() {
         "original approval admitted changes to {changed:?}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_scene_guard_binds_normalized_query_and_populated_research() {
+    let (router, save, mut request) = guarded_pull_fixture().await;
+    invoke_json(&router, "save_scene_draft", save).await;
+    request["research_query"] = json!("  counterweights  ");
+    let before = invoke_json(&router, "prepare_scene", request.clone()).await;
+    assert!(
+        serde_json::from_value::<spindle_core::models::PrepareSceneOutput>(before.clone())
+            .unwrap()
+            .research
+            .is_empty()
+    );
+
+    let mut normalized = request.clone();
+    normalized["research_query"] = json!("counterweights");
+    let old = approve_pull(normalized.clone(), &before, "mature");
+    let same = invoke_json(&router, "prepare_scene", old.clone()).await;
+    assert_eq!(before["preparation_id"], same["preparation_id"]);
+
+    const WITNESS: &str = "Two brass counterweights hang inside the sluice gate.";
+    let source = invoke_json(
+        &router,
+        "research_add_source",
+        json!({
+            "project_id": request["project_id"],
+            "title": "Sluice maintenance log",
+            "source_type": "reference",
+            "reliability": "high",
+            "summary": WITNESS,
+            "tags": ["maintenance"]
+        }),
+    )
+    .await;
+    invoke_json(
+        &router,
+        "research_add_claim",
+        json!({
+            "project_id": request["project_id"],
+            "source_id": source["source_id"],
+            "claim": WITNESS,
+            "confidence": "high",
+            "tags": ["maintenance"]
+        }),
+    )
+    .await;
+
+    let after = invoke_json(&router, "prepare_scene", normalized.clone()).await;
+    assert!(after["research"].to_string().contains(WITNESS));
+    assert_eq!(
+        after["context_revision_token"],
+        before["context_revision_token"]
+    );
+    assert_ne!(after["preparation_id"], before["preparation_id"]);
+    assert_guarded_pull_refused(&router, &old, WITNESS, &after["context_revision_token"]).await;
+    let refreshed = invoke_json(
+        &router,
+        "prepare_scene",
+        approve_pull(normalized, &after, "mature"),
+    )
+    .await;
+    assert_eq!(refreshed["research"], after["research"]);
+    assert_eq!(refreshed["existing_prose"], GUARDED_PULL_SOURCE);
+}
