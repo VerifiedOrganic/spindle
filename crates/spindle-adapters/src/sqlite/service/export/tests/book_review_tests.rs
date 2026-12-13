@@ -1946,7 +1946,41 @@ async fn promise_scope_memory_uses_status_at_its_cursor() {
     let (_tmp, svc) = fresh_service_local().await;
     let fixture = PayoffReviewFixture::new(&svc).await;
     let project = &fixture.project;
-    fixture.record(&svc, 3, Some(1), None).await;
+    let decision = |status: &str, replaces_event_id| UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: status.into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 3,
+            scene_order: Some(1),
+            note: None,
+        }),
+        replaces_event_id,
+        ..Default::default()
+    };
+    svc.update_promise_status(decision("reinforced", None))
+        .await
+        .unwrap();
+    let old = svc
+        .repository()
+        .get_narrative_promise(&fixture.promise_id)
+        .await
+        .unwrap()
+        .status_history[0]
+        .id
+        .clone();
+    svc.update_promise_status(decision("paid_off", Some(old)))
+        .await
+        .unwrap();
+    let current = svc
+        .repository()
+        .get_narrative_promise(&fixture.promise_id)
+        .await
+        .unwrap()
+        .status_history[1]
+        .id
+        .clone();
+    let mut evidence = Vec::new();
     for (chapter_number, expected) in [
         (1, ThreadUrgencyV1::DueSoon),
         (3, ThreadUrgencyV1::Resolved),
@@ -1971,7 +2005,11 @@ async fn promise_scope_memory_uses_status_at_its_cursor() {
             .await
             .unwrap();
         assert_eq!(memory.selected[0].urgency, expected);
+        evidence.push(memory.selected[0].source_event_ids.clone());
     }
+    // The correction is not known in the earlier chapter. Once it is
+    // effective, the replaced decision no longer supports the thread.
+    assert_eq!(evidence, [vec![], vec![current]]);
 }
 
 #[tokio::test]

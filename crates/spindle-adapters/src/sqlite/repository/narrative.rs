@@ -45,6 +45,12 @@ impl ScopedNarrativePromise {
     /// A missing legacy source is insufficient to reestablish the initial status.
     /// A visible dated decision can still establish status at the cursor.
     pub(crate) fn status_at(&self, cursor: i64) -> Option<&str> {
+        self.status_evidence_at(cursor).map(|(status, _)| status)
+    }
+
+    /// The dated event establishing the effective status, if any. The
+    /// initial plant can be known without a later journal entry.
+    pub(crate) fn status_evidence_at(&self, cursor: i64) -> Option<(&str, Option<&str>)> {
         let (status, event) = self.promise.recorded_status_at(cursor);
         match event {
             Some(event) if event.at.is_none() => None,
@@ -54,7 +60,7 @@ impl ScopedNarrativePromise {
             {
                 None
             }
-            _ => status,
+            _ => status.map(|status| (status, event.map(|decision| decision.id.as_str()))),
         }
     }
 }

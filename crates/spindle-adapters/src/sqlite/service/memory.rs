@@ -692,9 +692,11 @@ impl SqliteSpindleService {
             .into_iter()
             .filter(|scoped| scoped.promise.archived_at.is_none())
         {
-            let Some(status) = scoped.status_at(cursor_index).map(str::to_owned) else {
+            let Some((status, event)) = scoped.status_evidence_at(cursor_index) else {
                 continue;
             };
+            let status = status.to_owned();
+            let source_event_ids = event.into_iter().map(str::to_owned).collect();
             let mut promise = scoped.promise;
             promise.status = status;
             let verdict = crate::format::promise_timing_verdict(&promise, cursor_index);
@@ -723,11 +725,7 @@ impl SqliteSpindleService {
                 blocked: false,
                 scene_relevant: scene_relevant_thread_ids.contains(&promise.id),
                 age_scene_count: verdict.chapters_since_plant.max(0) as u32,
-                source_event_ids: promise
-                    .status_history
-                    .iter()
-                    .map(|event| event.id.clone())
-                    .collect(),
+                source_event_ids,
             });
         }
         for conflict in conflicts {
