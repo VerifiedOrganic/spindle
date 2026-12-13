@@ -785,3 +785,320 @@ async fn editorial_decision_after_preflight_does_not_publish_receipt() {
     assert_eq!(replay.operation_id, success.operation_id);
     assert_eq!(server.join().unwrap(), 1);
 }
+
+#[tokio::test]
+async fn editorial_revision_budget_preserves_the_incumbent_tail_after_selection() {
+    let (_temp, svc, project, scene, prep, q, server) =
+        editorial_scene_fixture(vec![reader_reply(true)]).await;
+    let original = format!(
+        "{}The cellar key at the end must survive. {QUOTE}",
+        "The ferry rose and fell in the darkness beneath the iron pier. ".repeat(110),
+    );
+    assert_eq!(recap_scene(&svc, &project, 1, 1, 2, &original).await, scene);
+    read_fixture_chapter(&svc, &q).await;
+    let rows = queue(&svc, &q).await;
+    let chosen = reaction(&rows);
+    assert_eq!(chosen.reader_observation_current, Some(true));
+
+    let full = svc.prepare_scene(prep.clone()).await.unwrap();
+    let prepare = || {
+        svc.prepare_scene(PrepareSceneInput {
+            budget_tokens: Some(full.coverage.estimated_tokens + 20),
+            ..prep.clone()
+        })
+    };
+    let baseline = prepare().await.unwrap();
+    assert_eq!(baseline.existing_prose.as_deref(), Some(original.as_str()));
+    assert!(baseline.scene_purpose.active_threads.is_empty());
+
+    let long_note = format!(
+        "Retain the cellar key. {}Check the ferryman arrives in time.",
+        "Add only gestures the ferryman could see distinctly from where he waits. ".repeat(50),
+    );
+    svc.decide_editorial_item(accept(&project, chosen, &long_note))
+        .await
+        .unwrap();
+    let selected = prepare().await.unwrap();
+    assert_eq!(
+        selected
+            .existing_prose
+            .as_ref()
+            .map(|prose| (prose.len(), prose.ends_with(QUOTE))),
+        Some((original.len(), true)),
+        "the accepted note cannot displace its supporting passage from the incumbent"
+    );
+    assert_eq!(selected.existing_prose, baseline.existing_prose);
+    assert_eq!(
+        selected.coverage.hard_constraint_tokens,
+        baseline.coverage.hard_constraint_tokens
+    );
+    assert_eq!(
+        serde_json::to_value(&selected.hard_constraints).unwrap(),
+        serde_json::to_value(&baseline.hard_constraints).unwrap()
+    );
+    assert!(selected.coverage.estimated_tokens <= selected.coverage.budget_tokens);
+    assert!(selected.scene_purpose.active_threads.is_empty());
+    assert!(
+        selected
+            .coverage
+            .unavailable_passes
+            .iter()
+            .any(|pass| pass.pass == "editorial_guidance" && pass.reason.contains(&chosen.item.id))
+    );
+    assert!(
+        !selected
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "existing_prose")
+    );
+    assert_eq!(server.join().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn editorial_revision_budget_fits_whole_notes_at_the_threshold() {
+    let descriptions = ["The stairs seemed to shift.", "The ledger changed hands."];
+    let observations: Vec<_> = descriptions
+        .iter()
+        .map(|description| {
+            json!({
+                "kind": "confusion", "description": description, "scene_order": 2, "quote": QUOTE,
+            })
+        })
+        .collect();
+    let response = reader_response(json!({
+        "engagement": "steady", "notes": "A hidden visitor.",
+        "reactions": {"observations": observations}
+    }));
+    let (_temp, svc, project, scene, prep, q, server) =
+        editorial_scene_fixture(vec![response]).await;
+    let original = format!(
+        "{}At the far end of the ferry, Éva pulled the key from her boot. {QUOTE}",
+        "The ferry rose and fell in the darkness beneath the iron pier. ".repeat(65),
+    );
+    assert_eq!(recap_scene(&svc, &project, 1, 1, 2, &original).await, scene);
+    read_fixture_chapter(&svc, &q).await;
+    let rows = queue(&svc, &q).await;
+    assert_eq!(rows.len(), 2);
+    let notes = [
+        "Keep Éva on the cellar stairs. Check she still sees the door.".to_string(),
+        format!(
+            "Keep the brass latch. {}Check the ledger is still dry.",
+            "Give the ferryman one observable reason to wait before he turns back. ".repeat(9)
+        ),
+    ];
+    let first_line = format!(
+        "- [editorial] Selected reader reaction in scene 2 — {} — “{QUOTE}” (accepted; unresolved) | next: {}",
+        descriptions[0], notes[0]
+    );
+    let second_line = format!(
+        "- [editorial] Selected reader reaction in scene 2 — {} — “{QUOTE}” (accepted; unresolved) | next: {}",
+        descriptions[1], notes[1]
+    );
+    let full = svc.prepare_scene(prep.clone()).await.unwrap();
+    let mandatory = full.coverage.hard_constraint_tokens + original.chars().count() / 4;
+    let both_threshold = mandatory
+        + format!("## ACTIVE THREADS\n{first_line}\n{second_line}")
+            .chars()
+            .count()
+            / 4;
+    let prepare = |budget| {
+        svc.prepare_scene(PrepareSceneInput {
+            budget_tokens: Some(budget),
+            ..prep.clone()
+        })
+    };
+    let before = prepare(both_threshold - 1).await.unwrap();
+    assert_eq!(before.existing_prose.as_deref(), Some(original.as_str()));
+    assert!(before.scene_purpose.active_threads.is_empty());
+
+    let mut selected_ids = Vec::new();
+    for index in [0, 1] {
+        let row = rows
+            .iter()
+            .find(|row| row.item.description == descriptions[index])
+            .unwrap();
+        assert_eq!(row.reader_observation_current, Some(true));
+        svc.decide_editorial_item(accept(&project, row, &notes[index]))
+            .await
+            .unwrap();
+        selected_ids.push(row.item.id.as_str());
+    }
+    let below = prepare(both_threshold - 1).await.unwrap();
+    assert_eq!(
+        below.existing_prose.as_ref().map(|prose| prose.len()),
+        Some(original.len())
+    );
+    assert_eq!(below.existing_prose, before.existing_prose);
+    let retained = &below.scene_purpose.active_threads;
+    assert_eq!(retained.len(), 1);
+    let kept = selected_ids
+        .iter()
+        .position(|id| *id == retained[0].id)
+        .unwrap();
+    let omitted = 1 - kept;
+    assert_eq!(
+        retained[0].next_expectation.as_deref(),
+        Some(notes[kept].as_str())
+    );
+    let omitted_prefix: String = notes[omitted].chars().take(20).collect();
+    assert!(
+        !serde_json::to_string(&below)
+            .unwrap()
+            .contains(&omitted_prefix)
+    );
+    let omission = below
+        .coverage
+        .unavailable_passes
+        .iter()
+        .find(|pass| pass.pass == "editorial_guidance")
+        .unwrap();
+    assert!(omission.reason.contains("omitted 1"));
+    assert!(omission.reason.contains(selected_ids[omitted]));
+    assert!(!omission.reason.contains(selected_ids[kept]));
+    assert!(
+        below
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "active_threads")
+    );
+    assert!(
+        below
+            .coverage
+            .included_sections
+            .iter()
+            .any(|s| s == "active_threads")
+    );
+    assert!(below.coverage.estimated_tokens <= both_threshold - 1);
+
+    let exact = prepare(both_threshold).await.unwrap();
+    assert_eq!(exact.existing_prose, before.existing_prose);
+    assert_eq!(exact.scene_purpose.active_threads.len(), 2);
+    for thread in &exact.scene_purpose.active_threads {
+        let index = selected_ids.iter().position(|id| *id == thread.id).unwrap();
+        assert_eq!(
+            thread.next_expectation.as_deref(),
+            Some(notes[index].as_str())
+        );
+    }
+    assert_eq!(exact.coverage.estimated_tokens, both_threshold);
+    assert!(
+        !exact
+            .coverage
+            .unavailable_passes
+            .iter()
+            .any(|p| p.pass == "editorial_guidance")
+    );
+    assert!(
+        !exact
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "active_threads")
+    );
+    assert_eq!(
+        below.dependency_tokens.editorial_revision_hash,
+        exact.dependency_tokens.editorial_revision_hash
+    );
+    assert_eq!(server.join().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn editorial_revision_budget_discloses_a_partial_incumbent_without_a_selection() {
+    let (_temp, svc, project, scene, prep, q, server) =
+        editorial_scene_fixture(vec![reader_reply(true)]).await;
+    let original = format!(
+        "{}Only Éva knew where the ledger was hidden. {QUOTE}",
+        "The ferry rose and fell in the darkness beneath the iron pier. ".repeat(75),
+    );
+    assert_eq!(recap_scene(&svc, &project, 1, 1, 2, &original).await, scene);
+    read_fixture_chapter(&svc, &q).await;
+
+    let full = svc.prepare_scene(prep.clone()).await.unwrap();
+    let hard = full.coverage.hard_constraint_tokens;
+    let too_small = svc
+        .prepare_scene(PrepareSceneInput {
+            budget_tokens: Some(hard - 1),
+            ..prep.clone()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        too_small
+            .to_string()
+            .contains("too small to fit hard constraints")
+    );
+    let partial = svc
+        .prepare_scene(PrepareSceneInput {
+            budget_tokens: Some(hard + 100),
+            ..prep.clone()
+        })
+        .await
+        .unwrap();
+    let excerpt = partial
+        .existing_prose
+        .as_deref()
+        .expect("some incumbent fits");
+    assert!(original.starts_with(excerpt.trim_end_matches('.')));
+    assert!(!excerpt.contains(QUOTE));
+    assert!(partial.coverage.estimated_tokens <= hard + 100);
+    assert!(
+        partial
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "existing_prose")
+    );
+    assert!(
+        !partial
+            .coverage
+            .included_sections
+            .iter()
+            .any(|s| s == "existing_prose")
+    );
+    assert!(partial.scene_purpose.active_threads.is_empty());
+    assert!(
+        !partial
+            .coverage
+            .unavailable_passes
+            .iter()
+            .any(|p| p.pass == "editorial_guidance")
+    );
+    let notice = partial
+        .coverage
+        .unavailable_passes
+        .iter()
+        .find(|pass| pass.pass == "existing_prose")
+        .expect("the revision response identifies the omitted source");
+    let source_id = notice
+        .reason
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("bible://"))
+        .unwrap();
+    assert_eq!(partial.scene_id.as_deref(), Some(source_id));
+    assert_eq!(source_id, scene);
+    let source = svc.read_entity_by_id(source_id).await.unwrap();
+    assert_eq!(source["full_text"].as_str(), Some(original.as_str()));
+
+    let rows = queue(&svc, &q).await;
+    svc.decide_editorial_item(accept(&project, reaction(&rows), AUTHOR_NOTE))
+        .await
+        .unwrap();
+    let selected = svc
+        .prepare_scene(PrepareSceneInput {
+            budget_tokens: Some(hard + 100),
+            ..prep
+        })
+        .await
+        .unwrap();
+    assert!(
+        selected
+            .existing_prose
+            .as_ref()
+            .is_some_and(|prose| prose.len() >= excerpt.len()
+                && original.starts_with(prose.trim_end_matches('.')))
+    );
+    assert!(selected.coverage.estimated_tokens <= hard + 100);
+    assert_eq!(server.join().unwrap(), 1);
+}

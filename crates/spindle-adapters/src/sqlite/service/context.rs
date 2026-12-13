@@ -4185,8 +4185,20 @@ impl SqliteSpindleService {
             .map(spindle_core::context_bundle::estimate_text_tokens)
             .unwrap_or(0);
 
-        let mut estimated_tokens = scene_context_with_cov
-            .bundle_estimated_tokens
+        let bundle_tokens = if intent == PrepareSceneIntent::Revise {
+            // Charge the full compulsory prefix, including the scene context heading.
+            let bundle_hard_tokens = untruncated_section_tokens
+                .get("hard_constraints")
+                .copied()
+                .unwrap_or(0);
+            scene_context_with_cov
+                .bundle_estimated_tokens
+                .saturating_sub(bundle_hard_tokens)
+                .saturating_add(scene_context_with_cov.hard_constraint_tokens)
+        } else {
+            scene_context_with_cov.bundle_estimated_tokens
+        };
+        let mut estimated_tokens = bundle_tokens
             .saturating_add(purpose_cursor_tokens)
             .saturating_add(style_directive_tokens)
             .saturating_add(shelf_digest_tokens)
@@ -4286,11 +4298,19 @@ impl SqliteSpindleService {
         }
 
         if estimated_tokens > effective_budget && existing_prose.is_some() {
+            // The lower-context trims above leave only editorial threads. Reserve the
+            // incumbent's budget before fitting those whole notes for a revision.
+            let editorial_tokens = if intent == PrepareSceneIntent::Revise {
+                active_thread_tokens(&scene_purpose.active_threads)
+            } else {
+                0
+            };
             let other_tokens = estimated_tokens
+                .saturating_sub(editorial_tokens)
                 .saturating_sub(existing_prose_tokens)
                 .max(hard_constraint_tokens);
-            if effective_budget > other_tokens && effective_budget - other_tokens >= 8 {
-                let allowed_tokens = effective_budget - other_tokens;
+            let allowed_tokens = effective_budget.saturating_sub(other_tokens);
+            if allowed_tokens >= 8 && allowed_tokens < existing_prose_tokens {
                 if let Some(prose) = existing_prose.as_mut() {
                     *prose = truncate_chars(prose, allowed_tokens * 4);
                 }
@@ -4298,7 +4318,9 @@ impl SqliteSpindleService {
                     .as_deref()
                     .map(spindle_core::context_bundle::estimate_text_tokens)
                     .unwrap_or(0);
-                estimated_tokens = other_tokens.saturating_add(new_prose_tokens);
+                estimated_tokens = other_tokens
+                    .saturating_add(new_prose_tokens)
+                    .saturating_add(editorial_tokens);
                 existing_prose_tokens = new_prose_tokens;
                 push_truncated(&mut truncated_sections, "existing_prose");
             }
@@ -4393,6 +4415,25 @@ impl SqliteSpindleService {
                 estimated_tokens = other_tokens;
             }
             push_truncated(&mut truncated_sections, "existing_prose");
+        }
+        if intent == PrepareSceneIntent::Revise
+            && truncated_sections
+                .iter()
+                .any(|section| section == "existing_prose")
+            && let Some(scene) = target_scene.as_ref()
+        {
+            let disposition = if existing_prose.is_some() {
+                "shortened"
+            } else {
+                "omitted"
+            };
+            unavailable_passes.push(PrepareSceneUnavailablePass {
+                pass: "existing_prose".into(),
+                reason: format!(
+                    "The preparation budget {disposition} the incumbent prose. Read the complete full_text at bible://{} before revising.",
+                    scene.id,
+                ),
+            });
         }
         estimated_tokens = estimated_tokens.max(hard_constraint_tokens);
 
