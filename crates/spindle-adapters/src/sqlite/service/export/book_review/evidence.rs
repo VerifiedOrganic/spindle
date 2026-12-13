@@ -167,6 +167,7 @@ impl PromiseScope<'_> {
 pub(super) fn review_promise(
     promise: &NarrativePromise,
     scope: &PromiseScope<'_>,
+    unknown_legacy_scope_from: Option<i64>,
 ) -> Result<PromiseReview> {
     let record_hash = source_hash(promise)?;
     let planting = promise.planted_at.clone().into_core();
@@ -176,7 +177,14 @@ pub(super) fn review_promise(
         cursor.is_some_and(|cursor| story_index_from_placement(&promise.planted_at) <= cursor);
     let (recorded_status, event) = cursor
         .filter(|_| planted)
-        .map(|cursor| promise.recorded_status_at(cursor))
+        .map(|cursor| {
+            let (status, event) = promise.recorded_status_at(cursor);
+            if event.is_none() && unknown_legacy_scope_from.is_some_and(|from| from <= cursor) {
+                (None, None)
+            } else {
+                (status, event)
+            }
+        })
         .unwrap_or_default();
     let status = recorded_status.filter(|_| event.is_none_or(|event| event.at.is_some()));
     let planned_later = payoff

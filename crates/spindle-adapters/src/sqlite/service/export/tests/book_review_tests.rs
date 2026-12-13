@@ -1837,6 +1837,68 @@ async fn promise_scope_writer_cues_use_status_at_the_scene() {
 }
 
 #[tokio::test]
+async fn promise_scope_legacy_orphaned_scene_keeps_unresolved_history_unknown() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let record = serde_json::json!({
+        "id": "promise_event:legacy",
+        "previous_status": "planted",
+        "status": "paid_off",
+        "at": {"book_number": 1, "chapter_number": 1, "scene_order": 2, "note": null},
+        "source_scene_id": "scene:missing",
+        "recorded_at": "2026-01-01T00:00:00Z"
+    });
+    for (status_history, state, recorded_status) in [
+        (serde_json::json!([record]), "unknown", Value::Null),
+        (
+            serde_json::json!([{
+                "id": "promise_event:legacy_deferral",
+                "previous_status": "planted",
+                "status": "deferred",
+                "at": {"book_number": 1, "chapter_number": 1, "scene_order": 1, "note": null},
+                "note": "Leave the ledger missing until the sequel.",
+                "recorded_at": "2025-12-31T00:00:00Z"
+            }, record]),
+            "deferred",
+            Value::String("deferred".into()),
+        ),
+    ] {
+        let promise_id = fixture.promise_id.clone();
+        svc.repository()
+            .pool()
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE narrative_promise SET status = 'paid_off', status_history = ?1 WHERE id = ?2",
+                    rusqlite::params![status_history.to_string(), promise_id],
+                )
+            })
+            .await
+            .unwrap();
+        let review = serde_json::to_value(
+            svc.prepare_book_review(input(&fixture.project))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let promise = review["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["promise_id"] == fixture.promise_id)
+            .unwrap();
+        assert_eq!(promise["state"], state, "{promise}");
+        assert_eq!(promise["recorded_status"], recorded_status, "{promise}");
+        assert!(
+            !promise["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|evidence| evidence["scene_id"] == "scene:missing")
+        );
+    }
+}
+
+#[tokio::test]
 async fn book_review_gaps_keep_payoff_evidence_unverified() {
     let (_tmp, svc) = fresh_service_local().await;
     let project = publication_project(&svc, "Ending gap probe").await;

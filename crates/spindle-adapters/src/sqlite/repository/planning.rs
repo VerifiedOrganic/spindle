@@ -1580,7 +1580,8 @@ impl ValidatorContext {
             conn,
             &scope.project_id,
             &scope.branch_id,
-            |promise, effective| {
+            |scoped, effective| {
+                let promise = scoped.promise;
                 let closed = promise.archived_at.is_some()
                     || promise
                         .status_at(cursor)

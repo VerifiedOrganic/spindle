@@ -80,10 +80,11 @@ impl SqliteSpindleService {
                 let mut promises = if book.chapters.is_empty() {
                     Vec::new()
                 } else {
-                    repo.list_narrative_promises_by_project_and_branch(&input.project_id, branch_id)
+                    repo.list_narrative_promise_history_by_branch(&input.project_id, branch_id)
                         .await?
                 };
-                promises.retain(|promise| {
+                promises.retain(|scoped| {
+                    let promise = &scoped.promise;
                     promise.archived_at.is_none()
                         && (promise.planted_at.book_number == input.book_number
                             || promise.planned_payoff.as_ref().is_some_and(|payoff| {
@@ -91,10 +92,10 @@ impl SqliteSpindleService {
                                     && promise.planted_at.book_number < input.book_number
                             }))
                 });
-                promises.sort_by(|a, b| a.id.cmp(&b.id));
+                promises.sort_by(|a, b| a.promise.id.cmp(&b.promise.id));
                 let linked_events = promises
                     .iter()
-                    .flat_map(|promise| &promise.status_history)
+                    .flat_map(|scoped| &scoped.promise.status_history)
                     .filter(|event| {
                         event.source_scene_id.is_some() || event.source_branch_id.is_some()
                     })
@@ -362,8 +363,9 @@ impl SqliteSpindleService {
             scenes: &scene_refs,
             linked_events: &promise_events,
         };
-        for promise in &promises {
-            let PromiseReview { row, advisory } = review_promise(promise, &scope)?;
+        for scoped in &promises {
+            let PromiseReview { row, advisory } =
+                review_promise(&scoped.promise, &scope, scoped.unknown_legacy_scope_from)?;
             promise_refs.insert(row.source_hash.clone(), row.evidence.clone());
             entries.push(BookReviewEntry::Promise(row));
             advisory_promises.extend(advisory);

@@ -8,7 +8,7 @@ pub(super) fn visit_narrative_promises_in_conn(
     conn: &rusqlite::Connection,
     project_id: &str,
     branch_id: &str,
-    visit: impl FnMut(NarrativePromise, bool),
+    visit: impl FnMut(ScopedNarrativePromise, bool),
 ) -> rusqlite::Result<()> {
     let sql = format!(
         "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise
@@ -21,9 +21,21 @@ pub(super) fn visit_narrative_promises_in_conn(
         project_id,
         branch_id,
         |row| scope_promise_history(conn, &lineage, NarrativePromise::try_from(row)?),
-        |promise| (promise.promise_type.clone(), promise.description.clone()),
+        |scoped| {
+            (
+                scoped.promise.promise_type.clone(),
+                scoped.promise.description.clone(),
+            )
+        },
         visit,
     )
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct ScopedNarrativePromise {
+    pub(crate) promise: NarrativePromise,
+    /// The earliest unresolved legacy event without enough evidence to name its branch.
+    pub(crate) unknown_legacy_scope_from: Option<i64>,
 }
 
 /// Return the branch view of an audit journal shared by an inherited promise.
@@ -31,19 +43,28 @@ fn scope_promise_history(
     conn: &rusqlite::Connection,
     lineage: &[String],
     mut promise: NarrativePromise,
-) -> rusqlite::Result<NarrativePromise> {
+) -> rusqlite::Result<ScopedNarrativePromise> {
     let initial = promise.initial_status().to_owned();
     let mut visible = Vec::with_capacity(promise.status_history.len());
+    let mut unresolved = Vec::new();
     for event in std::mem::take(&mut promise.status_history) {
         let in_scope = match (&event.source_branch_id, &event.source_scene_id) {
             (Some(branch_id), _) => lineage.contains(branch_id),
-            (None, Some(scene_id)) => conn
-                .prepare_cached("SELECT branch_id FROM scene WHERE id = ?1 AND project_id = ?2")?
-                .query_row([scene_id, &promise.project_id], |row| {
-                    row.get::<_, String>(0)
-                })
-                .optional_inner()?
-                .is_some_and(|branch_id| lineage.contains(&branch_id)),
+            (None, Some(scene_id)) => {
+                let branch = conn
+                    .prepare_cached(
+                        "SELECT branch_id FROM scene WHERE id = ?1 AND project_id = ?2",
+                    )?
+                    .query_row([scene_id, &promise.project_id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional_inner()?;
+                let Some(branch) = branch else {
+                    unresolved.push(event);
+                    continue;
+                };
+                lineage.contains(&branch)
+            }
             // Older scene-less entries have no way to distinguish branches.
             (None, None) => true,
         };
@@ -51,6 +72,28 @@ fn scope_promise_history(
             visible.push(event);
         }
     }
+    let unknown_legacy_scope_from = if unresolved.is_empty() {
+        None
+    } else {
+        use crate::format::{SCENE_RADIX, story_index};
+        let replaced: std::collections::HashSet<_> = visible
+            .iter()
+            .filter_map(|event| event.replaces_event_id.as_deref())
+            .collect();
+        unresolved
+            .iter()
+            .filter(|event| !replaced.contains(event.id.as_str()))
+            .map(|event| {
+                event.at.as_ref().map_or(i64::MIN, |at| {
+                    story_index(
+                        at.book_number,
+                        at.chapter_number,
+                        at.scene_order.unwrap_or((SCENE_RADIX - 1) as i32),
+                    )
+                })
+            })
+            .min()
+    };
     if let Some(first) = visible.first_mut() {
         first.previous_status.clone_from(&initial);
     }
@@ -59,7 +102,10 @@ fn scope_promise_history(
         .recorded_status_at(i64::MAX)
         .0
         .map_or(initial, str::to_owned);
-    Ok(promise)
+    Ok(ScopedNarrativePromise {
+        promise,
+        unknown_legacy_scope_from,
+    })
 }
 
 impl Repository {
@@ -587,7 +633,7 @@ impl Repository {
                     let lineage = resolve_branch_lineage_in_conn(&tx, Some(&promise.project_id), &source_branch_id)?;
                     anyhow::ensure!(lineage.contains(&promise.branch_id),
                         "promise evidence must belong to the same project and branch");
-                    let mut scoped = scope_promise_history(&tx, &lineage, promise.clone())?;
+                    let mut scoped = scope_promise_history(&tx, &lineage, promise.clone())?.promise;
                     if let Some(at) = &at {
                         anyhow::ensure!(at.book_number > 0 && (0..CHAPTER_RADIX as i32).contains(&at.chapter_number)
                             && at.scene_order.is_none_or(|s| (0..SCENE_RADIX as i32).contains(&s)),
@@ -732,6 +778,19 @@ impl Repository {
         project_id: &str,
         branch_id: &str,
     ) -> Result<Vec<NarrativePromise>> {
+        Ok(self
+            .list_narrative_promise_history_by_branch(project_id, branch_id)
+            .await?
+            .into_iter()
+            .map(|scoped| scoped.promise)
+            .collect())
+    }
+
+    pub(crate) async fn list_narrative_promise_history_by_branch(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+    ) -> Result<Vec<ScopedNarrativePromise>> {
         let project_id = project_id.to_string();
         let branch_id = branch_id.to_string();
         self.inner
