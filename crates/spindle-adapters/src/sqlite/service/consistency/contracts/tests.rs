@@ -4540,8 +4540,27 @@ mod secret_leak_audit {
         let quote = "I know you’re reincarnated";
         let preposed = format!("Inés Vidal told Mara:\r\n\r\n“{quote}.”");
         let folded = format!("Inés\nVidal tightened the rope. “{quote},” she told Mara.");
+        let preposed_pronoun =
+            format!("Été. Inés Vidal tightened the rope. She told Mara: “{quote}.”");
         let mut cases = vec![
             (preposed, vec![(&ines, 0, ".")]),
+            (preposed_pronoun.clone(), vec![(&ines, 0, ".")]),
+            (
+                format!("Inés\nVidal tightened the rope. She said to Mara: “{quote}.”"),
+                vec![(&ines, 0, ".")],
+            ),
+            (
+                format!("Inés Vidal tightened the rope.\n\nShe told Mara: “{quote}.”"),
+                vec![],
+            ),
+            (
+                format!("Bran perhaps whispered \"Wait\", but Inés Vidal told Mara: “{quote}.”"),
+                vec![(&ines, 0, ".")],
+            ),
+            (
+                format!("If Bran whispered \"Wait\", but Inés Vidal told Mara: “{quote}.”"),
+                vec![],
+            ),
             (
                 format!("Inés Vidal said:\u{2029}“{quote}.”"),
                 vec![(&ines, 0, ".")],
@@ -4761,6 +4780,12 @@ mod secret_leak_audit {
             "after hearing from Bran you had just said “Wait!”",
             "after hearing from Bran you shouted then whispered “Wait!”",
             "after seeing the guard you trusted the most yell “Stop!”",
+            "after hearing the guard whom you promised a reward shout “Wait!”",
+            "after hearing the guard whom you trained clear his throat and then call out “Wait!”",
+            "after discovering that the guard claims you opened the gate and then called out “Wait!”",
+            "after learning how you opened the gate and then called out “Wait!”",
+            "after learning why you opened the gate and then called out “Wait!”",
+            "after hearing the recording where you opened the gate and then called out “Wait!”",
         ] {
             cases.push((
                 format!(
@@ -4770,7 +4795,11 @@ mod secret_leak_audit {
             ));
         }
         let reveal_order = cases.len() as i32 + 1;
-        cases.extend([(folded.clone(), vec![]), (folded, vec![])]);
+        cases.extend([
+            (folded.clone(), vec![]),
+            (folded, vec![]),
+            (preposed_pronoun, vec![]),
+        ]);
         let mut scenes = Vec::new();
         for (index, (prose, _)) in cases.iter().enumerate() {
             scenes.push(save_dialogue_scene(&svc, &project, 2, index as i32 + 1, prose).await);

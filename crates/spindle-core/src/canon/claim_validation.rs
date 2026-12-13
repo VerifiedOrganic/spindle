@@ -680,7 +680,7 @@ pub fn secret_dialogue_assertion(
     )
 }
 
-/// Locate the value in dialogue by the cast member, including a postposed
+/// Locate the value in dialogue by the cast member, including an adjacent
 /// pronoun tag when the immediately preceding sentence establishes the speaker.
 pub fn secret_dialogue_assertion_with_resolver(
     text: &str,

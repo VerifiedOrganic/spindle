@@ -2866,3 +2866,138 @@ async fn native_unit_overspend_round5_distinguishes_a_source_auxiliary_from_a_ba
     ])
     .await;
 }
+
+#[tokio::test]
+async fn native_unit_overspend_final_keeps_a_destination_with_the_other_movement() {
+    let expected = "Mira paid for shipping precisely five chits";
+    assert_native_payment_spans(&[
+        ("Mira paid for shipping precisely five chits from her wages before Sol sailed his skiff to the island.", expected),
+        ("Mira paid for shipping precisely five chits from her wages while Sol jumped into the lifeboat.", expected),
+        ("Mira paid for shipping precisely five chits from her wages before Sol could escort the visitors to the pier.", expected),
+        ("Mira paid for shipping precisely five chits from her wages before Sol escorted the visitors to the pier.", expected),
+        ("Mira paid for shipping precisely five chits from her wages before Sol circled back to the island.", expected),
+        ("Mira paid for shipping precisely five chits from her wages after Sol climbed onto his skiff.", expected),
+        ("Mira paid for shipping precisely five chits from her wages after Sol applauded.", expected),
+    ]).await;
+    assert_no_native_payment(&[
+        "Mira paid for shipping precisely five chits from her wages after Sol applauded to the wharf.",
+        "Mira paid for shipping precisely five chits from her wages to the wharf before Sol sailed his skiff.",
+        "Mira paid for shipping precisely five chits from her wages after polishing the deck to the wharf.",
+    ]).await;
+}
+
+#[tokio::test]
+async fn native_unit_overspend_final_distinguishes_document_work_from_represented_deletion() {
+    assert_no_native_payment(&[
+        "While Sol deleted the entire production database in the incident report, Mira paid Sol five chits.",
+        "“Déjà vu.” While Sol deleted the entire production database in the incident report, Mira paid Sol five chits.",
+    ]).await;
+    let expected = "Mira paid Sol five chits.";
+    assert_native_payment_spans(&[
+        (
+            "While Sol deleted the bibliography in the report, Mira paid Sol five chits.",
+            expected,
+        ),
+        (
+            "While Sol deleted the citation in the report, Mira paid Sol five chits.",
+            expected,
+        ),
+        (
+            "While Sol deleted the illustration in the report, Mira paid Sol five chits.",
+            expected,
+        ),
+        (
+            "While Sol deleted the chapter in the report, Mira paid Sol five chits.",
+            expected,
+        ),
+        (
+            "While Sol copied the transcript in the report, Mira paid Sol five chits.",
+            expected,
+        ),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn native_unit_overspend_final_keeps_complete_modifiers_with_the_audience() {
+    assert_no_native_payment(&[
+        "As Sol explained to the officers that at precisely the same moment had seen him, Mira paid Sol five chits.",
+        "“Déjà vu.” As Sol explained to the officers that at precisely the same moment had seen him, Mira paid Sol five chits.",
+        "As Sol explained to the officers that in roughly the same place had seen him, Mira paid Sol five chits.",
+        "As Sol explained to the officers that in both the sessions had questioned him, Mira paid Sol five chits.",
+        "As Sol explained to the officers that on all the previous trips had seen him, Mira paid Sol five chits.",
+        "As Sol explained to the officers that with only his authority could arrest him, Mira paid Sol five chits.",
+        "As Sol explained to the officers that during lunch that day had seen him, Mira paid Sol five chits.",
+        "As Sol explained to the officers that before noon on Tuesday saw him, Mira paid Sol five chits.",
+        "As Sol explained to the officers that earlier this month had seen him, Mira paid Sol five chits.",
+    ]).await;
+    let expected = "Mira paid Sol five chits.";
+    assert_native_payment_spans(&[
+        ("As Sol explained to the officers that at precisely the same moment the watch had seen him, Mira paid Sol five chits.", expected),
+        ("As Sol explained to the officers that during lunch that day the crew had seen him, Mira paid Sol five chits.", expected),
+        ("As Sol explained to the officers that earlier this month the crew had seen him, Mira paid Sol five chits.", expected),
+        ("As Sol explained to the officers that the mooring had failed, Mira paid Sol five chits.", expected),
+    ]).await;
+}
+
+#[tokio::test]
+async fn native_unit_overspend_final_keeps_direct_purchases_after_bounded_openers() {
+    let payment = "Mira paid Sol five chits.";
+    let purchases = [
+        "At the market",
+        "For the broken latch",
+        "For two lengths of muslin",
+        "In exchange for the quilt",
+        "Alongside the canal",
+        "Beneath the mural",
+        "Across the courtyard",
+    ]
+    .map(|opening| format!("Été. {opening}, {payment}"));
+    let examples = purchases.each_ref().map(|prose| (prose.as_str(), payment));
+    assert_native_payment_spans(&examples).await;
+    for prose in &purchases {
+        let case = native_payment_case(prose, 2.0, 2).await;
+        let reopened = service_over_same_db(
+            &case.temp.path().join("svc.db"),
+            &case.temp.path().join("data"),
+        )
+        .await;
+        for service in [&case.service, &reopened] {
+            assert!(
+                check_native_payment(service, &case.project_id)
+                    .await
+                    .is_empty(),
+                "{prose}"
+            );
+        }
+    }
+    assert_no_native_payment(&[
+        "For all Sol knew, Mira paid Sol five chits.",
+        "If the bridge survived, Mira paid Sol five chits.",
+        "Beneath the arch in a dream, Mira paid Sol five chits.",
+        "Alongside the canal in the report, Mira paid Sol five chits.",
+        "For the latch if it worked, Mira paid Sol five chits.",
+        "For an imagined purchase in a dream, Mira paid Sol five chits.",
+        "For two chits of muslin, Mira paid Sol five chits.",
+        "With no real explanation, Mira paid Sol five chits.",
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn native_unit_overspend_final_distinguishes_other_locations_from_qualified_frames() {
+    let payment = "Mira paid Sol five chits.";
+    assert_native_payment_spans(&[
+        ("Inside the warehouse, Mira paid Sol five chits.", payment),
+        ("Behind the awning, Mira paid Sol five chits.", payment),
+    ])
+    .await;
+    assert_no_native_payment(&[
+        "Inside the warehouse in his dream, Mira paid Sol five chits.",
+        "Behind the awning in the report, Mira paid Sol five chits.",
+        "Behind the awning perhaps, Mira paid Sol five chits.",
+        "For the record, Mira paid Sol five chits.",
+        "For the sake of argument, Mira paid Sol five chits.",
+    ])
+    .await;
+}

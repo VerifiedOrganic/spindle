@@ -4399,10 +4399,8 @@ fn native_payment_has_physical_route(words: &[&str]) -> bool {
         let timed = &words[time_start + 1..index];
         let clause_has_destination =
             if let Some(predicate) = native_payment_explicit_clause_head(timed) {
-                // Movement can govern the destination through an object or
-                // particle. Auxiliaries can license a bare motion verb.
                 native_payment_lexical_action(&timed[predicate..])
-                    .is_some_and(|(action, _)| native_payment_motion_action(action))
+                    .is_some_and(|(action, local)| native_payment_motion_owns_route(action, local))
             } else {
                 // A gerund without its own subject needs movement evidence.
                 timed
@@ -4474,33 +4472,70 @@ fn native_payment_clause_predicate(word: &str) -> bool {
 fn native_payment_calendar_adjunct_at(words: &[&str], index: usize) -> bool {
     index > 0
         && matches!(words[index - 1], "earlier" | "later")
-        && words
-            .get(index..index + 2)
-            .is_some_and(|calendar| native_payment_setting_nominal(calendar).is_empty())
+        && native_payment_calendar_phrase(&words[index..])
+}
+
+fn native_payment_calendar_phrase(words: &[&str]) -> bool {
+    matches!(
+        words,
+        [
+            "this" | "that" | "last" | "next",
+            "morning" | "afternoon" | "evening" | "night" | "day" | "week" | "month" | "year",
+            ..
+        ]
+    )
+}
+
+fn native_payment_fronted_preposition(word: &str) -> bool {
+    payment_setting_preposition(word) || matches!(word, "after" | "before" | "during")
+}
+
+fn native_payment_fronted_subject_start(word: &str) -> bool {
+    payment_determiner(word) || matches!(word, "he" | "i" | "it" | "she" | "they" | "we" | "you")
+}
+
+fn native_payment_fronted_subject(words: &[&str], mut start: usize) -> Option<usize> {
+    loop {
+        if native_payment_calendar_phrase(&words[start..]) {
+            start += 2;
+        } else if native_payment_fronted_preposition(words.get(start)?) {
+            // A fronted prepositional phrase needs a nominal head before
+            // another phrase or a separately identified subject can begin.
+            let nominal_start = start + 1;
+            start = (nominal_start + 1..words.len())
+                .take_while(|&index| !native_payment_clause_predicate(words[index]))
+                .find(|&index| {
+                    let next = words[index];
+                    (native_payment_fronted_preposition(next)
+                        || native_payment_fronted_subject_start(next)
+                        || native_payment_calendar_phrase(&words[index..]))
+                        && native_payment_adjunct_nominal(&words[nominal_start..index])
+                })?;
+        } else {
+            return native_payment_fronted_subject_start(words[start]).then_some(start);
+        }
+    }
+}
+
+fn native_payment_adjunct_nominal(words: &[&str]) -> bool {
+    let modifiers = words
+        .iter()
+        .take_while(|word| {
+            native_payment_clause_adverb(word)
+                || matches!(**word, "all" | "both" | "each" | "even" | "just" | "only")
+        })
+        .count();
+    native_payment_coordinated_nominal(&words[modifiers..], true)
 }
 
 fn native_payment_explicit_clause_head(words: &[&str]) -> Option<usize> {
     let mut subject = words
         .iter()
         .position(|word| !native_payment_clause_adverb(word))?;
-    if native_payment_calendar_adjunct_at(words, subject) {
-        subject += 2 + words[subject + 2..]
-            .iter()
-            .position(|word| !native_payment_clause_adverb(word))?;
-    }
-    if payment_setting_preposition(words[subject]) {
-        // The first nominal belongs to the fronted adjunct. A separate
-        // determiner can introduce the clause's subject before its predicate.
-        let adjunct = subject + 1;
-        subject = (adjunct + 1..words.len())
-            .take_while(|&index| {
-                !payment_setting_preposition(words[index])
-                    && !native_payment_clause_predicate(words[index])
-            })
-            .find(|&index| {
-                payment_determiner(words[index])
-                    && native_payment_subject_nominal(&words[adjunct..index])
-            })?;
+    if native_payment_calendar_adjunct_at(words, subject)
+        || native_payment_fronted_preposition(words[subject])
+    {
+        subject = native_payment_fronted_subject(words, subject)?;
     }
     if native_payment_finite_predicate(words[subject]) {
         return None;
@@ -4590,12 +4625,36 @@ fn native_payment_motion_action(word: &str) -> bool {
     ) || native_payment_stem_in(
         word,
         &[
-            "bring", "carry", "come", "drive", "fly", "go", "head", "lead", "leave", "move",
-            "return", "ride", "run", "rush", "scramble", "step", "swim", "travel", "walk",
+            "bring", "carry", "climb", "come", "drive", "escort", "fly", "go", "head", "jump",
+            "lead", "leave", "move", "return", "ride", "run", "rush", "sail", "scramble", "step",
+            "swim", "travel", "walk",
         ],
     )
 }
 
+fn native_payment_motion_owns_route(action: &str, local: &[&str]) -> bool {
+    let directed = native_payment_motion_action(action)
+        || local.first() == Some(&"back") && native_payment_stem_in(action, &["circle", "turn"]);
+    if !directed {
+        return false;
+    }
+    // Keep the destination with its local predicate through a particle, a
+    // direct object or a means of travel. A new event or a detached clause
+    // cannot inherit the motion merely because it precedes the destination.
+    let particles = local
+        .iter()
+        .take_while(|word| {
+            native_payment_clause_adverb(word) || matches!(**word, "back" | "out" | "up" | "down")
+        })
+        .count();
+    let complements = &local[particles..];
+    let mut phrases = complements.split(|word| matches!(*word, "by" | "in" | "on" | "with"));
+    phrases
+        .next()
+        .is_none_or(|object| object.is_empty() || native_payment_coordinated_nominal(object, true))
+        && phrases.all(|modifier| native_payment_coordinated_nominal(modifier, true))
+        && !local.iter().any(|word| word.contains([',', ';', '–', '—']))
+}
 fn native_payment_modal_predicate(word: &str, next: Option<&str>, has_subject: bool) -> bool {
     let Some(next) = next else {
         return false;
@@ -4727,14 +4786,17 @@ fn native_payment_payer<'a>(
     let (opener, setting) = context.trim().split_once(char::is_whitespace)?;
     let opener = opener.to_ascii_lowercase();
     let has_setting = match opener.as_str() {
-        "in" => matches!(
-            setting
-                .to_ascii_lowercase()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .as_slice(),
-            ["the", "morning" | "afternoon" | "evening" | "night"]
-        ),
+        "in" => {
+            let lower = setting.to_ascii_lowercase();
+            let words: Vec<_> = lower.split_whitespace().collect();
+            match words.as_slice() {
+                ["the", "morning" | "afternoon" | "evening" | "night"] => true,
+                ["exchange", "for", consideration @ ..] => {
+                    native_payment_fronted_nominal(consideration, true)
+                }
+                _ => false,
+            }
+        }
         "on" => matches!(
             setting.trim().to_ascii_lowercase().as_str(),
             "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"
@@ -4743,11 +4805,53 @@ fn native_payment_payer<'a>(
         "after" | "around" | "at" | "before" | "during" | "near" | "outside" | "upon" => {
             native_payment_setting_phrase(setting)
         }
+        opener
+            if native_payment_location_link(opener)
+                || matches!(opener, "across" | "alongside" | "for") =>
+        {
+            let lower = setting.to_ascii_lowercase();
+            let words: Vec<_> = lower.split_whitespace().collect();
+            native_payment_fronted_nominal(&words, opener == "for")
+        }
         _ => false,
     };
     has_setting.then(|| exact_payer(subject)).flatten()
 }
 
+fn native_payment_fronted_nominal(words: &[&str], consideration: bool) -> bool {
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    let quantified = consideration && parse_elapsed_number(&[*first]).is_some();
+    if !payment_determiner(first) && !quantified
+        || consideration && words.starts_with(&["the", "sake", "of"])
+    {
+        return false;
+    }
+    let nominal = if quantified { rest } else { words };
+    let mut phrases = nominal.split(|word| *word == "of");
+    let valid = |phrase: &[&str]| {
+        // A determiner can establish a place noun that ends in -ing.
+        let determined_ing_noun = matches!(
+            phrase,
+            [determiner, modifiers @ .., head]
+                if payment_determiner(determiner) && head.ends_with("ing")
+                    && !modifiers.iter().any(|word| native_payment_clause_predicate(word))
+        );
+        native_payment_actual_setting(phrase)
+            && (native_payment_coordinated_nominal(phrase, true) || determined_ing_noun)
+            && !matches!(
+                phrase.last().copied(),
+                Some("apparently" | "maybe" | "perhaps" | "possibly" | "presumably" | "probably")
+            )
+            && !phrase.iter().any(|word| {
+                payment_setting_preposition(word)
+                    || NON_AFFIRMATIVE_MARKERS.contains(word)
+                    || native_payment_imagined_modifier(word)
+            })
+    };
+    phrases.all(valid)
+}
 fn native_payment_setting_phrase(setting: &str) -> bool {
     let lower = setting.to_ascii_lowercase();
     let words: Vec<_> = lower.split_whitespace().collect();
@@ -4928,14 +5032,14 @@ fn native_payment_document_work(predicate: &str, document: &str, object: &[&str]
             let textual_work = predicate == "wrote"
                 || native_payment_stem_in(
                     predicate,
-                    &[
-                        "delete", "edit", "read", "redact", "revise", "sign", "write",
-                    ],
+                    &["edit", "read", "redact", "revise", "sign", "write"],
                 );
             let edits_or_reads = textual_work
                 || native_payment_stem_in(
                     predicate,
-                    &["change", "copy", "correct", "erase", "remove", "replace"],
+                    &[
+                        "change", "copy", "correct", "delete", "erase", "remove", "replace",
+                    ],
                 );
             (textual_work, edits_or_reads, object)
         }
@@ -4959,8 +5063,11 @@ fn native_payment_document_work(predicate: &str, document: &str, object: &[&str]
     );
     let textual_operand = matches!(
         head.strip_suffix('s').unwrap_or(head),
-        "caption"
+        "bibliography"
+            | "caption"
             | "chart"
+            | "chapter"
+            | "citation"
             | "date"
             | "entry"
             | "equation"
@@ -4968,6 +5075,7 @@ fn native_payment_document_work(predicate: &str, document: &str, object: &[&str]
             | "figure"
             | "footnote"
             | "heading"
+            | "illustration"
             | "initial"
             | "line"
             | "name"

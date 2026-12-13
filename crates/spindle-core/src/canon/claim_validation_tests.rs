@@ -3731,3 +3731,130 @@ fn dialogue_attribution_folded_antecedent_licenses_only_its_quote() {
         assert_eq!(actual, expected, "{prose:?}");
     }
 }
+
+#[test]
+fn final_reporting_keeps_quoted_commands_inside_overt_embedded_clauses() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    for adjunct in [
+        "after hearing the guard whom you promised a reward shout “Wait!”",
+        "after hearing the guard whom you trained clear his throat and then call out “Wait!”",
+        "after discovering that the guard claims you opened the gate and then called out “Wait!”",
+        "after learning how you opened the gate and then called out “Wait!”",
+        "after hearing the recording where you opened the gate and then called out “Wait!”",
+        "after learning why you opened the gate and then called out “Wait!”",
+    ] {
+        let prose = format!("If {adjunct} {report} and withdrew, we will change it.");
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+        let prose = format!("Été. {adjunct} {report} and withdrew.");
+        assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
+    }
+}
+
+#[test]
+fn final_reporting_attributes_an_independent_named_report_across_but() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let actual = format!("Inés Vidal told Celia Barr: “{quote}”");
+    for (frame, expected) in [
+        ("Nora perhaps whispered \"Wait\", but ", Some(quote)),
+        ("If Nora whispered \"Wait\", but ", None),
+        ("Perhaps after Nora whispered \"Wait\", but ", None),
+        ("Nora perhaps whispered \"Wait, but \" ", None),
+        ("Nora perhaps whispered \"Wait\", but perhaps ", None),
+        ("Nora perhaps whispered \"Wait\", and ", None),
+        ("Inés perhaps whispered \"Wait\", but ", None),
+    ] {
+        assert_recipient_dialogue_checks(&format!("{frame}{actual}"), &cast, expected);
+    }
+}
+
+#[test]
+fn final_reporting_resolves_preposed_pronouns_from_the_nearby_subject() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    for (prefix, tag, expected) in [
+        (
+            "Été. Inés Vidal folded the map. ",
+            "She told Celia Barr",
+            Some(quote),
+        ),
+        ("Inés Vidal folded the map. ", "She said", Some(quote)),
+        (
+            "Inés Vidal folded the map. ",
+            "She said to Celia Barr",
+            Some(quote),
+        ),
+        ("Scout folded the map. ", "She told Celia Barr", Some(quote)),
+        (
+            "Inés Vidal glanced at Nora Pike. ",
+            "She told Celia Barr",
+            None,
+        ),
+        (
+            "Inés Vidal folded the map.\n\n",
+            "She told Celia Barr",
+            None,
+        ),
+        ("Inés Vidal folded the map. ", "She told Inés Vidal", None),
+        (
+            "Inés Vidal folded the map. ",
+            "She never told Celia Barr",
+            None,
+        ),
+        (
+            "Inés Vidal folded the map. ",
+            "If it got late, she would tell Celia Barr",
+            None,
+        ),
+        ("“Inés Vidal folded the map.” ", "She told Celia Barr", None),
+        ("The bell rang. ", "She told Celia Barr", None),
+    ] {
+        let prose = format!("{prefix}{tag}: “{quote}”");
+        assert_recipient_dialogue_checks(&prose, &cast, expected);
+    }
+    let prose = format!(
+        "Inés folded the map. Nora Pike set down the compass. She told Celia Barr: “{quote}”"
+    );
+    assert_recipient_dialogue_checks(&prose, &cast, None);
+    let range =
+        secret_dialogue_assertion_with_resolver(&prose, &cast, "character:nora", "silver acorn")
+            .expect("the nearest distinct speaker owns the tag");
+    assert_eq!(
+        (range.start, range.end),
+        (
+            prose.find(quote).unwrap(),
+            prose.find(quote).unwrap() + quote.len()
+        )
+    );
+}
+
+#[test]
+fn final_reporting_preserves_postposed_tags_with_ordinary_to_adjuncts() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn,";
+    for tag in [
+        format!("“{quote}” Inés Vidal said to him."),
+        format!("“{quote}” Inés Vidal said to the crowd."),
+        format!("Inés Vidal folded the map. “{quote}” she said to him."),
+        format!("Inés Vidal folded the map. “{quote}” she said to the crowd."),
+    ] {
+        assert_recipient_dialogue_checks(&tag, &cast, Some(quote));
+    }
+    assert_recipient_dialogue_checks(
+        &format!("Inés Vidal folded the map. “{quote}” she said to Celia Barr if the gate opened."),
+        &cast,
+        None,
+    );
+}
+
+#[test]
+fn final_reporting_restarts_after_a_condition_with_its_own_complement() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let prose = format!(
+        "If after hearing the alarm you ask who called—yell “Wait!” Inés Vidal told Celia Barr: “{quote}”"
+    );
+    assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
+}

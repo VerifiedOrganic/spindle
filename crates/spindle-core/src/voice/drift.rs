@@ -120,7 +120,7 @@ pub(crate) fn directly_attributed_dialogue_ranges(
     dialogue_ranges_for_tags(scene_text, aliases, resolve_pronoun, true, assert_intro)
 }
 
-/// Dialogue licensed by an adjacent antecedent and a postposed pronoun tag.
+/// Dialogue licensed by an adjacent antecedent and a pronoun tag.
 pub(crate) fn pronoun_attributed_dialogue_ranges(
     scene_text: &str,
     aliases: &[String],
@@ -254,8 +254,21 @@ fn dialogue_ranges_for_tags(
             let intro_start = quote_start - before_quote.len() + paragraph + tag_start;
             return assert_intro(
                 quote_start,
-                Some(&narration.frame(scene_text, intro_start, intro_end)),
+                Some(&narration.frame(scene_text, intro_start, intro_end, aliases)),
             );
+        }
+        if let Some((previous, tag)) = preceding_dialogue_tag(before, complete_start)
+            && pronoun_tag.captures(tag).is_some_and(|matched| {
+                let end = matched
+                    .get(0)
+                    .expect("capture includes the complete tag")
+                    .end();
+                speech_tag_tail(&tag[end..], &matched, aliases).is_some_and(str::is_empty)
+            })
+            && resolve_pronoun(previous)
+        {
+            return is_asserted(after_quote, before, quote, narration)
+                && assert_intro(quote_start, Some(tag));
         }
         let postposed_tag = named_tags.iter().flatten().any(|tag| {
             tag.captures(after)
@@ -349,10 +362,23 @@ fn has_temporal_consequence(tail: &str) -> bool {
     let Some(matched) = CONDITION.captures(condition) else {
         return false;
     };
-    if matched["object"].eq_ignore_ascii_case("that") {
+    static EMBEDDED_CLAUSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?x)\b(?:
+                (?i:who|whom|whose|which|how|where|why)\s+\p{L}
+                |(?i:that)\s+(?:(?i:i|you|he|she|it|we|they|the|a|an|his|her|their)\b|\p{Lu}\p{L}+)
+            )",
+        )
+        .expect("static relative or complement in a temporal adjunct")
+    });
+    let head = matched.name("head").expect("captured predicate head");
+    // The predicate must be outside any overt relative or complement
+    // opened in the adjunct. Its own object can still contain a clause.
+    if matched["object"].eq_ignore_ascii_case("that")
+        || EMBEDDED_CLAUSE.is_match(&condition[..head.start()])
+    {
         return false;
     }
-    let head = matched.name("head").expect("captured predicate head");
     let is_finite = finite_clause(&matched["clause"]).is_some();
     if let Some(marker) = marker {
         // A dash or colon after an overt subject and verb can also divide
@@ -461,7 +487,13 @@ impl ReportingNarration {
         self.boundaries[..boundary].last().copied().unwrap_or(0)
     }
 
-    fn frame(&self, source: &str, tag_start: usize, end: usize) -> Cow<'_, str> {
+    fn frame(
+        &self,
+        source: &str,
+        tag_start: usize,
+        end: usize,
+        aliases: &[String],
+    ) -> Cow<'_, str> {
         let preceding = self
             .quotations
             .partition_point(|quote| quote.range.end <= end);
@@ -477,11 +509,23 @@ impl ReportingNarration {
             let local = Self::new(local_source);
             return Cow::Owned(
                 local
-                    .frame(local_source, tag_start - start, local_source.len())
+                    .frame(local_source, tag_start - start, local_source.len(), aliases)
                     .into_owned(),
             );
         }
         let start = self.start(end);
+        if let Some(prior) = self.quotations[..preceding].last()
+            && start <= prior.range.start
+            && prior.range.end <= tag_start
+            && independent_adversative_report(
+                &self.text[start..prior.range.start],
+                &source[prior.range.end..tag_start],
+                &source[tag_start..end],
+                aliases,
+            )
+        {
+            return Cow::Borrowed(&self.text[tag_start..end]);
+        }
         // A matched introduction immediately after a terminal quote can
         // start a new report even after an earlier wish or condition. Any
         // intervening narration may still continue the earlier clause.
@@ -497,6 +541,45 @@ impl ReportingNarration {
             .map_or(start, |prior| prior.range.end);
         Cow::Borrowed(&self.text[start..end])
     }
+}
+
+fn independent_adversative_report(
+    earlier: &str,
+    conjunction: &str,
+    report: &str,
+    aliases: &[String],
+) -> bool {
+    static EARLIER_REPORT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let verbs = direct_speech_verbs();
+        regex::Regex::new(&format!(
+            r"(?x)^\s*(?P<name>\p{{Lu}}\p{{L}}*(?:\s+\p{{Lu}}\p{{L}}*){{0,2}})\s+
+                (?i:apparently|maybe|perhaps|possibly|probably|supposedly)\s+(?i:{verbs})\s*$",
+        ))
+        .expect("static independently hedged speech report")
+    });
+    let Some(conjunction) = conjunction.strip_prefix(',') else {
+        return false;
+    };
+    if conjunction.trim() != "but" || !report.starts_with(char::is_uppercase) {
+        return false;
+    }
+    let Some(tag) = EARLIER_REPORT.captures(earlier) else {
+        return false;
+    };
+    let earlier_speaker = normalize_alias(&tag["name"]);
+    !aliases
+        .iter()
+        .any(|alias| normalize_alias(alias) == earlier_speaker)
+        && aliases
+            .iter()
+            .any(|alias| window_has_name_prefix(report, alias))
+}
+
+fn window_has_name_prefix(report: &str, alias: &str) -> bool {
+    report
+        .get(..alias.len())
+        .is_some_and(|name| name.eq_ignore_ascii_case(alias))
+        && report[alias.len()..].starts_with(char::is_whitespace)
 }
 
 static CONDITIONAL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -550,12 +633,29 @@ fn preceding_dialogue_sentence(before: &str, complete_start: bool) -> Option<&st
         .or_else(|| complete_start.then_some(prefix))
 }
 
+fn preceding_dialogue_tag(before: &str, complete_start: bool) -> Option<(&str, &str)> {
+    let boundary = before.rfind(['.', '!', '?'])? + 1;
+    let (prior, tag) = before.split_at(boundary);
+    let tag = tag.trim_start();
+    let previous = preceding_dialogue_sentence(prior, complete_start)?;
+    Some((previous, tag))
+}
+
 pub(crate) fn visit_dialogue_antecedents(scene_text: &str, mut visit: impl FnMut(&str)) {
     for pattern in DIALOGUE_PATTERNS {
         for_each_quote(scene_text, pattern, |quote| {
             let (before, complete_start) =
                 dialogue_prefix(quote.before, quote.narration, quote.start);
             if let Some(previous) = preceding_dialogue_sentence(before, complete_start) {
+                visit(previous);
+            }
+            if let Some((previous, tag)) = preceding_dialogue_tag(before, complete_start)
+                && tag.split_whitespace().next().is_some_and(|word| {
+                    ["he", "she", "they"]
+                        .iter()
+                        .any(|pronoun| word.eq_ignore_ascii_case(pronoun))
+                })
+            {
                 visit(previous);
             }
         });
@@ -578,9 +678,9 @@ fn speech_tag_tail<'a>(
     tag: &regex::Captures<'_>,
     speaker_aliases: &[String],
 ) -> Option<&'a str> {
-    if tag.name("addressed").is_none() {
-        return Some(tail);
-    }
+    static TO_RECIPIENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s+to\b").expect("static preposition before a recipient")
+    });
     static NAMED_RECIPIENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^\s+\p{Lu}[\p{L}\p{M}'’-]*(?:\s+\p{Lu}[\p{L}\p{M}'’-]*)*\b")
             .expect("static named recipient pattern")
@@ -597,6 +697,18 @@ fn speech_tag_tail<'a>(
         )
         .expect("static reporting hedge pattern")
     });
+    let tail = if tag.name("addressed").is_some() {
+        tail
+    } else if let Some(recipient) = TO_RECIPIENT.find(tail).and_then(|preposition| {
+        let recipient = &tail[preposition.end()..];
+        NAMED_RECIPIENT.is_match(recipient).then_some(recipient)
+    }) {
+        recipient
+    } else {
+        // Ordinary postposed tags can take a lowercase adjunct. Only an
+        // explicit named recipient occupies the addressed-tag position.
+        return Some(tail);
+    };
     let clause = reporting_clause(tail);
     let name = NAMED_RECIPIENT.find(clause)?;
     let name_text = name.as_str().trim_start();
