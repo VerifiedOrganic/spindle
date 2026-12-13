@@ -232,6 +232,46 @@ class BookExperimentTest(unittest.TestCase):
         experiment.advance(self.run, {**first, "text": "The air stilled.\n\n---\n\n" + first["text"]})
         self.assertEqual(len(self.server.saved), 1)
 
+    def test_quoted_markdown_headings_are_rejected(self):
+        first = self.response(self.request)
+        state = experiment.load(self.run)
+        for heading in (
+            "> ## Chapter 88\n\n",
+            "  > > ### Scene 4.2\r\n\r\n",
+            "> Interlude\n> ---\n\n",
+            ">> Interlude\n> > ==========\n\n",
+        ):
+            with self.subTest(heading=heading), self.assertRaisesRegex(ValueError, "heading"):
+                experiment.validate_response(state, {**first, "text": first["text"] + "\n\n" + heading})
+
+    def test_html_headings_are_rejected(self):
+        first = self.response(self.request)
+        state = experiment.load(self.run)
+        for heading in (
+            "<h2>Chapter 88</h2>",
+            "> <H3 id=\"interlude\">Interlude</H3>",
+            "<h4\nclass=\"scene\">The last scene</h4>",
+        ):
+            with self.subTest(heading=heading), self.assertRaisesRegex(ValueError, "heading"):
+                experiment.validate_response(state, {**first, "text": first["text"] + "\n\n" + heading})
+
+    def test_ordinary_quotes_punctuation_and_scene_breaks_remain_exact_prose(self):
+        first = self.response(self.request)
+        text = (
+            "“Chapter 88,” she read. The crate was marked #2.\n\n"
+            "> The note read: two keys < three locks.\n"
+            "> And the figure &lt;h2&gt; was etched beneath it.\n"
+            ">\n"
+            "> ---\n\n"
+            "She folded it.\n"
+            "> ---\n\n"
+            "---\n\n"
+            "Then she saw the stamp <h2o>.\n\n"
+        ) + first["text"]
+        next_request = experiment.advance(self.run, {**first, "text": text})
+        self.assertEqual(next_request["chapter_number"], 2)
+        self.assertEqual(next(iter(self.server.saved.values()))["full_text"], text)
+
     def test_cli_null_reply_cannot_be_mistaken_for_resume(self):
         import contextlib
         import io

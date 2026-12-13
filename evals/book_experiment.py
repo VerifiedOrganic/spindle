@@ -172,6 +172,26 @@ def decode_reply(data):
     return reply
 
 
+def has_manuscript_heading(text):
+    # Setext underlines belong to the preceding line only within the same
+    # quote level. Blank lines leave room for ordinary prose breaks.
+    previous_depth, previous_content = 0, ""
+    for line in text.splitlines():
+        prefix = re.match(r"(?:[ \t]*>)*", line)[0]
+        depth = prefix.count(">")
+        content = line[len(prefix):].lstrip(" \t")
+        if re.match(r"#{1,6}(?:\s|$)", content) or (
+            depth == previous_depth
+            and previous_content.strip()
+            and re.fullmatch(r"=+|-+", content.strip())
+        ):
+            return True
+        previous_depth, previous_content = depth, content
+
+    return re.search(r"""<h[1-6](?:\s(?:[^<>"']|"[^"]*"|'[^']*')*)?/?>""",
+                     text, re.IGNORECASE) is not None
+
+
 def validate_response(state, response):
     if (not isinstance(response, dict) or response.get("writer_id") != state["writer_id"]
             or response.get("request_sha256") != state["request"]["request_sha256"]
@@ -184,12 +204,8 @@ def validate_response(state, response):
     if (not isinstance(text, str)
             or not PROTOCOL["min_words"] <= len(text.split()) <= PROTOCOL["max_words"]):
         raise ValueError("scene outside the fixed word budget")
-    lines = text.splitlines()
-    # A delimiter after a blank line can be an ordinary scene break.
-    if (any(re.match(r"[ \t]*#{1,6}(?:\s|$)", line) for line in lines)
-            or any(prev.strip() and re.fullmatch(r"=+|-+", line.strip())
-                   for prev, line in zip(lines, lines[1:]))):
-        raise ValueError("remove the Markdown heading before submission")
+    if has_manuscript_heading(text):
+        raise ValueError("remove the heading before submission")
     if any(row["response"]["text"].split() == text.split() for row in state["records"]):
         raise ValueError("this complete chapter was already used")
 
