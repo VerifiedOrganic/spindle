@@ -3888,37 +3888,26 @@ pub(crate) fn is_non_explicit_question(text: &str) -> bool {
 }
 
 fn build_reader_sim_prompt(
-    contract: &spindle_core::models::ReaderContract,
-    style_directive: &spindle_core::style::StyleDirective,
+    audience: &super::serial_service::ReaderAudience,
     prior_notes: &str,
     prose: &str,
 ) -> String {
-    let style = if contract.style_notes.is_empty() {
-        "(none stated)".to_string()
-    } else {
-        contract.style_notes.join("; ")
-    };
-    let boundaries = if contract.boundaries.is_empty() {
-        "(none stated)".to_string()
-    } else {
-        contract.boundaries.join("; ")
-    };
     let prior = if prior_notes.trim().is_empty() {
         "(no prior notes — this is the first chapter you have read)".to_string()
     } else {
         prior_notes.to_string()
     };
-    let questions = style_directive.target_reader_questions();
-    let lens_block = if questions.is_empty() {
+    let lens_block = if audience.lenses.is_empty() {
         String::new()
     } else {
-        format!("Genre lens to watch for:\n- {}\n", questions.join("\n- "))
+        format!(
+            "Genre lens to watch for:\n- {}\n",
+            audience.lenses.join("\n- ")
+        )
     };
     format!(
         "You are performing a {header}.\n\
          You are the reader this book promises: {promise}\n\
-         Style you were promised: {style}\n\
-         Boundaries you were promised: {boundaries}\n\
          {lens_block}\
          Below are your notes from the chapters you actually read, followed by \
          the available prose from this chapter in spine order. Read only this \
@@ -3948,9 +3937,7 @@ fn build_reader_sim_prompt(
          general-rated chapters). Keep those separate from your replacement notes. Missing \
          chapters are unknown; never invent events to fill a gap.",
         header = READER_SIM_HEADER,
-        promise = contract.promise,
-        style = style,
-        boundaries = boundaries,
+        promise = audience.promise,
         lens_block = lens_block,
         prior = prior,
         prose = prose,

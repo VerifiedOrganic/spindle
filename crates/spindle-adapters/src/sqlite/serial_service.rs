@@ -451,7 +451,7 @@ impl SqliteSpindleService {
             .read_available_chapter(
                 &input.project_id,
                 &source.scenes,
-                &source.style,
+                &source.audience,
                 Some(rating.clone()),
                 &prior_notes,
                 source.coverage.is_complete(),
@@ -1173,7 +1173,7 @@ const READER_CACHE_CURSOR: &str = "typeof(book_number) = 'integer'
 struct ReaderSource {
     branch_id: String,
     scenes: Vec<super::records::Scene>,
-    style: spindle_core::style::StyleDirective,
+    audience: ReaderAudience,
     coverage: ReaderChapterCoverage,
     hashes: BTreeMap<(i32, i32), String>,
     readings: BTreeMap<(i32, i32), ReaderMemoryRecord>,
@@ -1276,11 +1276,15 @@ fn resolve_reader_source(
         .and_then(|words| usize::try_from(words).ok())
         .filter(|&words| words > 0)
         .unwrap_or(super::service::DEFAULT_MIN_SCENE_WORD_COUNT);
-    let style = reader_style_directive(conn, project, &manuscript.branch_id)?;
+    let audience = ReaderAudience::new(
+        project.genre,
+        project.project_type,
+        project.reader_contract.promise,
+    );
     let mut source = ReaderSource {
         branch_id: manuscript.branch_id,
         scenes: Vec::new(),
-        style,
+        audience,
         coverage: ReaderChapterCoverage::default(),
         hashes: BTreeMap::new(),
         readings: BTreeMap::new(),
@@ -1293,11 +1297,13 @@ fn resolve_reader_source(
 
     let records = reader_memory_rows(conn, input, &source.branch_id)?;
     let mut hash = sha2::Sha256::new();
+    // A v3 receipt may reflect author-only context. The v4 fingerprint
+    // binds the audience portion to the exact context sent to the model.
     hash.update(serde_json::to_vec(&(
-        "reader-memory-v3",
+        "reader-memory-v4",
         &input.project_id,
         &source.branch_id,
-        &source.style,
+        &source.audience,
         min_words,
         model_signature,
     ))?);
@@ -1510,52 +1516,28 @@ fn reader_memory_rows(
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn reader_style_directive(
-    conn: &rusqlite::Connection,
-    project: super::records::Project,
-    branch_id: &str,
-) -> Result<spindle_core::style::StyleDirective> {
-    use spindle_core::style::{StyleDirective, StyleRule};
+/// Audience context for both the model request and its reading fingerprint.
+#[derive(serde::Serialize)]
+pub(super) struct ReaderAudience {
+    pub(super) promise: String,
+    pub(super) lenses: Vec<&'static str>,
+}
 
-    let lineage =
-        super::repository::resolve_branch_lineage_in_conn(conn, Some(&project.id), branch_id)?;
-    let mut statement = conn.prepare_cached(
-        "SELECT rule_type, rule_name, description FROM world_rule
-         WHERE project_id = ?1 AND branch_id = ?2 AND lower(rule_type) = 'style'
-         ORDER BY rule_type, rule_name, id",
-    )?;
-    let mut overridden = BTreeSet::new();
-    let mut rules = Vec::new();
-    for branch in lineage {
-        let mut branch_keys = BTreeSet::new();
-        for row in statement.query_map(rusqlite::params![project.id, branch], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })? {
-            let (rule_type, rule_name, description) = row?;
-            let key = (rule_type, rule_name.clone());
-            if !overridden.contains(&key) {
-                branch_keys.insert(key);
-                rules.push(StyleRule {
-                    rule_name,
-                    description,
-                });
-            }
+impl ReaderAudience {
+    pub(super) fn new(genre: String, project_type: String, promise: String) -> Self {
+        // Derive lenses from public cues so private style guidance cannot
+        // introduce or suppress a reader expectation.
+        let directive = spindle_core::style::StyleDirective {
+            genre,
+            project_type,
+            promise,
+            ..Default::default()
+        };
+        Self {
+            lenses: directive.target_reader_questions(),
+            promise: directive.promise,
         }
-        overridden.extend(branch_keys);
     }
-    Ok(StyleDirective::assemble(
-        project.genre,
-        project.project_type,
-        project.reader_contract.promise,
-        project.reader_contract.style_notes,
-        project.reader_contract.boundaries,
-        rules,
-        project.narrator_voice.map(|voice| voice.into_core()),
-    ))
 }
 
 fn reader_chapter_coverage(
@@ -1874,7 +1856,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reader_sim_episode_cache_and_book_review_follow_style_and_prior_inputs() {
+    async fn reader_sim_episode_cache_and_book_review_follow_audience_and_prior_inputs() {
         use spindle_core::book_review::{
             BookReviewEntry, BookReviewReadingState, PrepareBookReviewInput,
         };
@@ -1949,15 +1931,12 @@ mod tests {
             Some(changed.memory.source_hash.as_str())
         );
 
-        svc.create_world_rule(CreateWorldRuleInput {
-            project_id,
-            rule_name: "View from the orbiting ship".into(),
-            rule_type: "style".into(),
-            description: "Ground the sci-fi in operational constraints. AUTHOR_ONLY_RED_HERRING"
-                .into(),
-            scan_pattern: None,
-            relevance_tags: vec![],
-            established_in: None,
+        let new_promise = "A sci-fi story about the cost of staying in orbit.";
+        svc.update_entity(UpdateEntityInput {
+            entity_type: "project".into(),
+            entity_id: project_id,
+            changes: serde_json::json!({"promise": new_promise}),
+            allow_rename: None,
         })
         .await
         .unwrap();
@@ -1975,8 +1954,273 @@ mod tests {
         let calls = dispatch.lock().unwrap();
         assert!(calls.iter().any(|record| matches!(record,
             crate::ai::DispatchRecord::Dispatch { prompt, .. }
-                if prompt.contains("Sci-fi grounding:") && !prompt.contains("AUTHOR_ONLY_RED_HERRING")
+                if prompt.contains("Sci-fi grounding:") && prompt.contains(new_promise)
         )));
+    }
+
+    #[tokio::test]
+    async fn reader_sim_episode_preserves_current_evidence_after_writer_only_edits() {
+        use spindle_core::book_review::PrepareBookReviewInput;
+
+        let (tmp, svc, project_id) = service().await;
+        let reader = ReaderHttpFixture::start().await;
+        let config = reader.write_config(tmp.path(), "reader_sim", "fixture-reader", &["general"]);
+        svc.repository()
+            .model_router()
+            .configure(config.to_str())
+            .unwrap();
+        let text = "MOCK_READER_NOTES_ECHO. Mara kept the brass key because she wanted to ask her sister why the gate was locked before sunset.";
+        for chapter in 1..=2 {
+            plan(&svc, &project_id, chapter, &[1]).await;
+            draft(&svc, &project_id, chapter, 1, text).await;
+        }
+        let first = svc
+            .read_episode(ReadEpisodeInput {
+                project_id: project_id.clone(),
+                branch_id: None,
+                book_number: 1,
+                chapter_number: 1,
+                force: false,
+            })
+            .await
+            .unwrap();
+        let input = ReadEpisodeInput {
+            project_id: project_id.clone(),
+            branch_id: None,
+            book_number: 1,
+            chapter_number: 2,
+            force: false,
+        };
+        let current = svc.read_episode(input.clone()).await.unwrap();
+        assert_eq!(current.outcome.status, "read");
+        assert_eq!(
+            current.memory.loaded_memory_id,
+            first.memory.stored_memory_id
+        );
+        let private_note = "WRITER-ONLY: Marcel secretly carries the missing blue map.";
+        let private_boundary = "Don't reveal the blue map before chapter three.";
+        let private_rule = "Ground the sci-fi in operational constraints.";
+        let private_voice = "The narrator must treat the stolen map like a grocery list.";
+        svc.update_entity(UpdateEntityInput {
+            entity_type: "project".into(),
+            entity_id: project_id.clone(),
+            changes: serde_json::json!({
+                "style_notes": [private_note],
+                "boundaries": [private_boundary],
+            }),
+            allow_rename: None,
+        })
+        .await
+        .unwrap();
+        svc.create_world_rule(CreateWorldRuleInput {
+            project_id: project_id.clone(),
+            rule_name: "View from the orbiting ship".into(),
+            rule_type: "style".into(),
+            description: private_rule.into(),
+            scan_pattern: None,
+            relevance_tags: vec![],
+            established_in: None,
+        })
+        .await
+        .unwrap();
+        svc.set_narrator_voice(SetNarratorVoiceInput {
+            project_id: project_id.clone(),
+            narrator_voice: spindle_core::style::NarratorVoice {
+                chapter_ending_style: Some("cliffhanger".into()),
+                notes: vec![private_voice.into()],
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        let review = svc
+            .prepare_book_review(PrepareBookReviewInput {
+                project_id,
+                branch_id: None,
+                book_number: 1,
+                page_size: None,
+                continuation: None,
+            })
+            .await
+            .unwrap();
+        let cached = svc.read_episode(input.clone()).await.unwrap();
+        assert!(
+            cached.memory.cached,
+            "writer-only edits invalidated the receipt"
+        );
+        assert_eq!(cached.memory.source_hash, current.memory.source_hash);
+        assert_eq!(
+            cached.memory.stored_memory_id,
+            current.memory.stored_memory_id
+        );
+        assert_eq!(
+            cached.memory.loaded_memory_id,
+            current.memory.loaded_memory_id
+        );
+        assert_eq!(
+            reader.requests().len(),
+            2,
+            "no model calls on cached read or review"
+        );
+        assert_eq!(review.coverage.model_read_chapters, 2);
+
+        let refreshed = svc
+            .read_episode(ReadEpisodeInput {
+                force: true,
+                ..input
+            })
+            .await
+            .unwrap();
+        assert_eq!(refreshed.outcome.status, "read");
+        let requests = reader.requests();
+        assert_eq!(requests.len(), 3);
+        let prompt = requests[2]["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(requests[2]["messages"], requests[1]["messages"]);
+        assert!(prompt.contains("Choices have lasting consequences"));
+        assert!(prompt.contains("Serial pull:"));
+        assert!(prompt.contains(&first.outcome.notes));
+        for private in [
+            private_note,
+            private_boundary,
+            private_rule,
+            private_voice,
+            "Sci-fi grounding:",
+            "Hook ending:",
+        ] {
+            assert!(
+                !prompt.contains(private),
+                "writer-only input reached the reader: {private:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_sim_episode_rejects_v3_receipts_but_keeps_editorial_history() {
+        use spindle_core::book_review::PrepareBookReviewInput;
+
+        let (_tmp, svc, project_id) = service().await;
+        let prose = "MOCK_READER_DIP. Mara took the key from the guard and promised to return it before the market closed and the clocks fell silent.";
+        draft(&svc, &project_id, 1, 1, prose).await;
+        let input = ReadEpisodeInput {
+            project_id: project_id.clone(),
+            branch_id: None,
+            book_number: 1,
+            chapter_number: 1,
+            force: false,
+        };
+        let initial = svc.read_episode(input.clone()).await.unwrap();
+        assert_eq!(initial.outcome.status, "read");
+        let id = initial.memory.stored_memory_id.unwrap();
+        let queue_input = GetEditorialQueueInput {
+            project_id: project_id.clone(),
+            branch_id: None,
+            status: None,
+            offset: None,
+            limit: None,
+            preview_item_id: None,
+        };
+        let editorial = svc.get_editorial_queue(queue_input.clone()).await.unwrap();
+        let old_item = editorial.items[0].item.id.clone();
+        let signature = reader_model_signature(&svc).unwrap();
+        // Reconstruct the v3 receipt for this one-scene fixture using the
+        // pre-upgrade fingerprint, with all other receipt fields valid.
+        let source = svc
+            .repository()
+            .pool()
+            .read({
+                let input = input.clone();
+                move |conn| {
+                    let current = reader_source(conn, &input, &signature).unwrap();
+                    let scene = &current.scenes[0];
+                    let mut hash = sha2::Sha256::new();
+                    hash.update(
+                        serde_json::to_vec(&(
+                            "reader-memory-v3",
+                            &input.project_id,
+                            &current.branch_id,
+                            spindle_core::style::StyleDirective {
+                                genre: "fantasy".into(),
+                                project_type: "webserial".into(),
+                                promise: "Choices have lasting consequences".into(),
+                                ..Default::default()
+                            },
+                            super::super::service::DEFAULT_MIN_SCENE_WORD_COUNT,
+                            signature,
+                        ))
+                        .unwrap(),
+                    );
+                    hash.update(
+                        serde_json::to_vec(&(
+                            (1, 1),
+                            ReaderChapterCoverage {
+                                scene_slots: 1,
+                                available_scenes: 1,
+                                gaps: vec![],
+                            },
+                            BTreeMap::<i32, Option<&str>>::new(),
+                        ))
+                        .unwrap(),
+                    );
+                    hash.update(
+                        serde_json::to_vec(&(
+                            &scene.id,
+                            1,
+                            &scene.full_text,
+                            &scene.content_rating,
+                            scene.updated_at,
+                        ))
+                        .unwrap(),
+                    );
+                    Ok(format!("{:x}", hash.finalize()))
+                }
+            })
+            .await
+            .unwrap();
+        svc.repository()
+            .pool()
+            .write({
+                let old_item = old_item.clone();
+                move |conn| {
+                    conn.execute(
+                        "UPDATE reader_memory SET payload=json_set(payload,'$.source_hash',?2,'$.outcome.notes','Writer-only v3 feedback') WHERE id=?1",
+                        rusqlite::params![id, source],
+                    )?;
+                    conn.execute(
+                        "UPDATE editorial_item SET payload=json_set(payload,'$.source_hash',?2), dedupe_key='v3-fixture:'||id WHERE id=?1",
+                        rusqlite::params![old_item, source],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let report = svc
+            .prepare_book_review(PrepareBookReviewInput {
+                project_id,
+                branch_id: None,
+                book_number: 1,
+                page_size: None,
+                continuation: None,
+            })
+            .await
+            .unwrap();
+        let fresh = svc.read_episode(input).await.unwrap();
+        assert_eq!(
+            (report.coverage.model_read_chapters, fresh.memory.cached),
+            (0, false),
+            "v3 appeared as current book or episode evidence"
+        );
+        assert_eq!(report.coverage.unknown_reading_chapters, 1);
+        assert_eq!(fresh.memory.stale_records_ignored, 1);
+        assert_eq!(fresh.outcome.status, "read");
+        assert_ne!(fresh.outcome.notes, "Writer-only v3 feedback");
+        let editorial = svc.get_editorial_queue(queue_input).await.unwrap();
+        assert!(
+            editorial
+                .items
+                .iter()
+                .any(|row| row.item.id == old_item && row.source_changed)
+        );
     }
 
     #[tokio::test]

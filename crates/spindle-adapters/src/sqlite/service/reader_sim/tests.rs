@@ -141,6 +141,120 @@ async fn reader_sim_http_rejects_tool_options_and_preserves_text_settings() {
     assert!(requests[0].get("tools").is_none());
 }
 
+#[tokio::test]
+async fn reader_sim_chapter_uses_public_audience_and_keeps_writer_guidance_private() {
+    use crate::ai::reader_test_support::ReaderHttpFixture;
+    use spindle_core::models::{ReaderSimChapterInput, SetNarratorVoiceInput};
+
+    let (tmp, svc) = fresh_service_local().await;
+    let promise = "Trust has a cost on the last ferry.";
+    let private_note = "WRITER-ONLY: Marcel secretly carries the missing blue map.";
+    let private_boundary = "Don't reveal the blue map before chapter three.";
+    let private_rule = "Use LitRPG progression after the map is found.";
+    let private_voice = "Marcel narrates events as if the theft were someone else's.";
+    let prose = "Ana waited at the ferry gate until the porter put the brass key in her hand.";
+    let prior = "Earlier, Ana asked the porter to return before the last ferry.";
+    let project = svc
+        .create_project(CreateProjectInput {
+            name: "The Last Ferry".into(),
+            project_type: "webserial".into(),
+            genre: "Sci-Fi".into(),
+            reader_contract: ReaderContract {
+                promise: promise.into(),
+                style_notes: vec![private_note.into()],
+                boundaries: vec![private_boundary.into()],
+            },
+        })
+        .await
+        .unwrap();
+    let scene = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: prose.into(),
+            summary: "A quiet closing image".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    svc.create_world_rule(CreateWorldRuleInput {
+        project_id: project.project_id.clone(),
+        rule_name: "Map treatment".into(),
+        rule_type: "style".into(),
+        description: private_rule.into(),
+        scan_pattern: None,
+        relevance_tags: vec![],
+        established_in: None,
+    })
+    .await
+    .unwrap();
+    svc.set_narrator_voice(SetNarratorVoiceInput {
+        project_id: project.project_id.clone(),
+        narrator_voice: spindle_core::style::NarratorVoice {
+            chapter_ending_style: Some("cliffhanger".into()),
+            notes: vec![private_voice.into()],
+            ..Default::default()
+        },
+    })
+    .await
+    .unwrap();
+
+    let router = svc.repository().model_router();
+    let reader = ReaderHttpFixture::start().await;
+    let config = reader.write_config(tmp.path(), "reader_sim", "fixture-reader", &["general"]);
+    router.configure(config.to_str()).unwrap();
+    let read = svc
+        .reader_sim_chapter(ReaderSimChapterInput {
+            project_id: project.project_id.clone(),
+            scene_ids: vec![scene.scene_id],
+            rating: Some("general".into()),
+            prior_notes: prior.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(read.status, "read");
+    let requests = reader.requests();
+    assert_eq!(requests.len(), 1);
+    let prompt = requests[0]["messages"][1]["content"].as_str().unwrap();
+    for expected in [promise, prose, prior, "Sci-fi grounding:", "Serial pull:"] {
+        assert!(
+            prompt.contains(expected),
+            "missing reader input {expected:?}"
+        );
+    }
+    let leaked = [
+        private_note,
+        private_boundary,
+        private_rule,
+        private_voice,
+        "LitRPG integration:",
+        "Progression payoff:",
+        "Hook ending:",
+    ]
+    .into_iter()
+    .filter(|private| prompt.contains(private))
+    .collect::<Vec<_>>();
+    assert!(
+        leaked.is_empty(),
+        "writer-only input reached the reader: {leaked:?}"
+    );
+
+    let writer = svc
+        .style_directive_for(&project.project_id, &project.branch_id)
+        .await
+        .unwrap()
+        .render_markdown()
+        .unwrap();
+    for expected in [private_note, private_boundary, private_rule, private_voice] {
+        assert!(
+            writer.contains(expected),
+            "missing writer guidance {expected:?}"
+        );
+    }
+}
+
 // ── Reader-simulation chapter pass (evolution §3.6, P3.4) ───────────────
 
 #[tokio::test]
@@ -487,40 +601,25 @@ async fn reader_sim_chapter_skips_empty_prose_without_model_call() {
 
 #[test]
 fn build_reader_sim_prompt_injects_genre_lenses_only_when_declared() {
-    use spindle_core::models::ReaderContract;
-    use spindle_core::style::StyleDirective;
+    use crate::sqlite::serial_service::ReaderAudience;
 
-    let contract = ReaderContract {
-        promise: "LitRPG webseries climb with sci-fi hazards and explicit chemistry.".into(),
-        style_notes: vec![],
-        boundaries: vec![],
-    };
-    let genre_directive = StyleDirective::assemble(
-        "Sci-Fi LitRPG",
-        "webseries",
-        &contract.promise,
-        vec![],
-        vec![],
-        vec![],
-        None,
+    let genre_audience = ReaderAudience::new(
+        "Sci-Fi LitRPG".into(),
+        "webseries".into(),
+        "LitRPG webseries climb with sci-fi hazards and explicit chemistry.".into(),
     );
-    let enriched = build_reader_sim_prompt(
-        &contract,
-        &genre_directive,
-        "",
-        "[chapter 1 scene 1]\nProse.",
-    );
+    let enriched = build_reader_sim_prompt(&genre_audience, "", "[chapter 1 scene 1]\nProse.");
     assert!(enriched.contains("Genre lens to watch for:"));
     assert!(enriched.contains("LitRPG integration:"));
     assert!(enriched.contains("Sci-fi grounding:"));
     assert!(enriched.contains("Explicit chemistry:"));
     assert!(enriched.contains("Serial pull:"));
 
-    let plain = build_reader_sim_prompt(
-        &contract,
-        &StyleDirective::default(),
-        "",
-        "[chapter 1 scene 1]\nProse.",
+    let plain_audience = ReaderAudience::new(
+        "fantasy".into(),
+        "novel".into(),
+        "Trust has a cost on the last ferry.".into(),
     );
+    let plain = build_reader_sim_prompt(&plain_audience, "", "[chapter 1 scene 1]\nProse.");
     assert!(!plain.contains("Genre lens to watch for:"));
 }

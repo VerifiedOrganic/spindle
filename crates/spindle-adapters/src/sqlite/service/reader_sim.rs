@@ -1,7 +1,6 @@
+use super::super::serial_service::ReaderAudience;
 use super::*;
-use spindle_core::models::{
-    ReaderContract, ReaderModelProvenance, ReaderObservation, ReaderReactions,
-};
+use spindle_core::models::{ReaderModelProvenance, ReaderObservation, ReaderReactions};
 
 impl SqliteSpindleService {
     /// Run the cumulative reader-simulation pass for a single chapter (evolution
@@ -18,7 +17,7 @@ impl SqliteSpindleService {
         &self,
         input: spindle_core::models::ReaderSimChapterInput,
     ) -> Result<spindle_core::models::ReaderSimChapterOutcome> {
-        self.repository.get_project(&input.project_id).await?;
+        let project = self.repository.get_project(&input.project_id).await?;
         let mut resolved_scenes = Vec::new();
         for scene_id in &input.scene_ids {
             let scene = self.repository.get_scene(scene_id).await?;
@@ -51,13 +50,11 @@ impl SqliteSpindleService {
                 "teen" => 1,
                 _ => 0,
             });
-        let style = match resolved_scenes.first() {
-            Some(first) => {
-                self.style_directive_for(&input.project_id, &first.branch_id)
-                    .await?
-            }
-            None => spindle_core::style::StyleDirective::default(),
-        };
+        let audience = ReaderAudience::new(
+            project.genre,
+            project.project_type,
+            project.reader_contract.promise,
+        );
         let usable = resolved_scenes
             .iter()
             .all(|scene| scene_stub_reason(&scene.full_text, 1).is_none());
@@ -65,7 +62,7 @@ impl SqliteSpindleService {
             .read_available_chapter(
                 &input.project_id,
                 &resolved_scenes,
-                &style,
+                &audience,
                 rating,
                 &input.prior_notes,
                 usable,
@@ -79,7 +76,7 @@ impl SqliteSpindleService {
         &self,
         project_id: &str,
         scenes: &[crate::sqlite::records::Scene],
-        style: &spindle_core::style::StyleDirective,
+        audience: &ReaderAudience,
         rating: Option<String>,
         prior_notes: &str,
         complete: bool,
@@ -110,11 +107,6 @@ impl SqliteSpindleService {
             ));
         }
 
-        let contract = ReaderContract {
-            promise: style.promise.clone(),
-            style_notes: style.style_notes.clone(),
-            boundaries: style.boundaries.clone(),
-        };
         let prose = available
             .iter()
             .map(|scene| {
@@ -130,7 +122,7 @@ impl SqliteSpindleService {
         } else {
             format!("[Only part of this chapter is available.]\n{prose}")
         };
-        let prompt = build_reader_sim_prompt(&contract, style, prior_notes, &prose);
+        let prompt = build_reader_sim_prompt(audience, prior_notes, &prose);
 
         // Fallback ladder (§2.3): reader_sim → review (on NoRoute) → skip. The
         // chokepoint inside complete() gates the rating for the uncleared case,
