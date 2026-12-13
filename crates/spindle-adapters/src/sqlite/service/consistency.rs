@@ -3891,10 +3891,12 @@ fn audit_native_unit_spend(
         let suffix = &text[amount_end..end];
         let (object, supplement) = suffix.split_once(',').unwrap_or((suffix, ""));
         let supplement = supplement.trim().to_ascii_lowercase();
+        let fee = native_payment_fee_apposition(&supplement);
         if text[end..paragraph_end]
             .trim_start_matches(['.', '!'])
             .starts_with('?')
             || sentence_has_dialogue(sentence)
+            || fee == Some(NativePaymentFee::Imagined)
             || contains_any_marker(object, &["if", "unless"])
             || [
                 "if ",
@@ -3949,7 +3951,8 @@ fn audit_native_unit_spend(
         if !native_payment_amount_stays_in_clause(
             &sentence[verb_end..mention_offset],
             object,
-            tender.is_some() || native_payment_fee_apposition(&supplement),
+            &supplement,
+            tender.is_some() || fee == Some(NativePaymentFee::Actual),
         ) {
             continue;
         }
@@ -4057,8 +4060,12 @@ fn native_payment_narrative_start(
             mark if expected_close == Some(mark) => {
                 closing_quotes.pop();
                 // A closing delimiter directly after sentence punctuation belongs
-                // to the preceding dialogue. Narration can start after it.
-                if offset >= start && prefix[start..offset].trim().is_empty() {
+                // to the preceding dialogue. Unicode ellipses count here when
+                // the quote closes, without breaking prose inside open dialogue.
+                if offset >= start
+                    && (prefix[start..offset].trim().is_empty()
+                        || closing_quotes.is_empty() && prefix[..offset].trim_end().ends_with('…'))
+                {
                     start = offset + mark.len();
                 }
             }
@@ -4093,46 +4100,62 @@ fn native_payment_tender(after_amount: &str) -> Option<std::ops::Range<usize>> {
     TENDER.find(after_amount).map(|matched| matched.range())
 }
 
-fn native_payment_fee_apposition(supplement: &str) -> bool {
-    // A detached financial source can follow the fee label. Keep the
-    // label's grammar separate from that second supplement.
-    let label = if let Some((label, source)) = supplement.split_once(',') {
-        if source.contains(',') {
-            return false;
-        }
-        let source: Vec<_> = source.split_whitespace().collect();
-        let ["from", funds @ ..] = source.as_slice() else {
-            return false;
-        };
-        if !native_payment_monetary_source(funds) || native_payment_has_physical_route(funds) {
-            return false;
-        }
-        label
-    } else {
-        supplement
-    };
+#[derive(PartialEq, Eq)]
+enum NativePaymentFee {
+    Actual,
+    Imagined,
+}
+
+fn native_payment_fee_apposition(supplement: &str) -> Option<NativePaymentFee> {
+    let (label, source) = supplement
+        .split_once(',')
+        .map_or((supplement, None), |(label, source)| (label, Some(source)));
     let words: Vec<_> = label.split_whitespace().collect();
-    if matches!(words.as_slice(), ["as", "payment"]) {
-        return true;
-    }
     let ["as", nominal @ ..] = words.as_slice() else {
-        return false;
+        return None;
     };
     let mut phrases = nominal.splitn(2, |word| *word == "for");
     let charge = phrases.next().unwrap_or_default();
-    matches!(
+    if !matches!(
         charge.last(),
         Some(&("charge" | "fee" | "payment" | "price"))
-    ) && native_payment_coordinated_nominal(charge, false)
-        && !native_payment_nonactual_apposition(charge)
-        && phrases
-            .next()
-            .is_none_or(|service| native_payment_coordinated_nominal(service, true))
+    ) || words != ["as", "payment"] && !native_payment_coordinated_nominal(charge, false)
+    {
+        return None;
+    }
+    // An explicitly imagined charge can exclude a payment. An uncertain
+    // label can still accompany a real disbursement, as can a fee for a
+    // simulated service.
+    if native_payment_nonactual_apposition(charge) {
+        return charge
+            .iter()
+            .any(|word| native_payment_imagined_modifier(word))
+            .then_some(NativePaymentFee::Imagined);
+    }
+    // A detached financial source can follow the fee label. Keep the
+    // label's grammar separate from that second supplement.
+    if let Some(source) = source {
+        if source.contains(',') {
+            return None;
+        }
+        let source: Vec<_> = source.split_whitespace().collect();
+        let ["from", funds @ ..] = source.as_slice() else {
+            return None;
+        };
+        if !native_payment_monetary_source(funds) || native_payment_has_physical_route(funds) {
+            return None;
+        }
+    }
+    phrases
+        .next()
+        .is_none_or(|service| native_payment_coordinated_nominal(service, true))
+        .then_some(NativePaymentFee::Actual)
 }
 
 fn native_payment_amount_stays_in_clause(
     before_amount: &str,
     after_amount: &str,
+    supplement: &str,
     has_explicit_fee: bool,
 ) -> bool {
     // A nominal apposition can describe a recipient. A separate assertion
@@ -4178,7 +4201,7 @@ fn native_payment_amount_stays_in_clause(
     let lower = outside.to_ascii_lowercase();
     let mut words: Vec<_> = lower.split_whitespace().collect();
     let has_price_link = words.last() == Some(&"for");
-    if native_payment_purpose_owns_amount(&words, after_amount, has_explicit_fee) {
+    if native_payment_purpose_owns_amount(&words, after_amount, supplement, has_explicit_fee) {
         return false;
     }
     let original_next = outside.split_whitespace().skip(1).map(Some);
@@ -4218,6 +4241,7 @@ fn native_payment_amount_stays_in_clause(
 fn native_payment_purpose_owns_amount(
     words: &[&str],
     after_amount: &str,
+    supplement: &str,
     has_explicit_fee: bool,
 ) -> bool {
     // Skip manner adverbs before identifying the competing action.
@@ -4252,6 +4276,7 @@ fn native_payment_purpose_owns_amount(
     if let [service_object @ .., "for"] = object {
         // Exchange actions take their own consideration, and search actions
         // take a target even when the place searched is already specified.
+        // Prior reservation can also describe a target of an inspection.
         let exchanges = matches!(
             action,
             "bartering" | "exchanging" | "selling" | "swapping" | "trading"
@@ -4259,7 +4284,10 @@ fn native_payment_purpose_owns_amount(
         let seeks_target = matches!(
             action,
             "checking" | "hunting" | "looking" | "searching" | "watching"
-        );
+        ) || matches!(action, "examining" | "inspecting" | "scouring")
+            && matches!(after.as_slice(), ["that" | "which", description @ ..]
+                if matches!(native_payment_funds_clause_head(description),
+                    Some((_, NativePaymentFunds::Reserved))));
         // A location attached to the amount can identify the target the
         // service acts on. Financial provenance and an explicit fee can
         // independently identify the money used as payment.
@@ -4294,12 +4322,36 @@ fn native_payment_purpose_owns_amount(
         && !native_payment_has_physical_route(&after);
     let physical_object = matches!(first, Some("to" | "into" | "onto"))
         || first == Some("from") && !has_monetary_source
-        || first == Some("in") && !has_explicit_fee;
+        || first == Some("in") && !has_explicit_fee
+        || native_payment_route_after_temporal_supplement(supplement);
     link != 0
         || predicate != 0
         || !fee_activity
         || physical_object
         || !(marked_price || has_explicit_fee || has_monetary_source)
+}
+
+fn native_payment_route_after_temporal_supplement(supplement: &str) -> bool {
+    // A comma that closes an intervening time adjunct puts a following
+    // destination back in the shipping clause. A destination inside the
+    // adjunct can still belong to that clause's own mover.
+    let Some((adjunct, route)) = supplement.split_once(',') else {
+        return false;
+    };
+    let mut time = adjunct.split_whitespace();
+    if !time.next().is_some_and(native_payment_time_link) || time.next().is_none() {
+        return false;
+    }
+    let mut route = route.split_whitespace();
+    match (route.next(), route.next()) {
+        (Some("into" | "onto"), Some(_)) => true,
+        // A determiner or a place adverb establishes a destination. A bare
+        // word after "to" can introduce the purpose of the payment.
+        (Some("to"), Some(next)) => {
+            payment_determiner(next) || matches!(next, "home" | "town" | "uptown" | "downtown")
+        }
+        _ => false,
+    }
 }
 
 fn native_payment_time_link(word: &str) -> bool {
@@ -4341,9 +4393,9 @@ fn native_payment_located_amount(words: &[&str]) -> bool {
     {
         return false;
     }
-    if relative && native_payment_source_clause_head(description).is_some() {
-        // With a subject actively drawing the amount from a source, a
-        // following location can describe the source rather than the coins.
+    if relative && native_payment_funds_clause_head(description).is_some() {
+        // A location can describe where the subject drew or reserved
+        // the fee instead of identifying what the service acts on.
         return false;
     }
     !description
@@ -4357,13 +4409,29 @@ fn native_payment_located_amount(words: &[&str]) -> bool {
         })
 }
 
-fn native_payment_source_clause_head(description: &[&str]) -> Option<usize> {
+enum NativePaymentFunds {
+    Acquired,
+    Reserved,
+}
+
+fn native_payment_funds_clause_head(description: &[&str]) -> Option<(usize, NativePaymentFunds)> {
     let predicate = native_payment_explicit_clause_head(description)?;
     let (action, tail) = native_payment_lexical_action(&description[predicate..])?;
-    ((matches!(action, "took" | "taken" | "withdrew" | "drew")
+    if (matches!(action, "took" | "taken" | "withdrew" | "drew")
         || native_payment_stem_in(action, &["draw", "take", "transfer", "withdraw"]))
-        && matches!(tail, ["from", _, ..] | ["out", "of", _, ..]))
-    .then_some(predicate)
+        && matches!(tail, ["from", _, ..] | ["out", "of", _, ..])
+    {
+        return Some((predicate, NativePaymentFunds::Acquired));
+    }
+    let reservation = match (action, tail) {
+        ("set", ["aside", rest @ ..]) => rest,
+        (action, tail) if native_payment_stem_in(action, &["reserve"]) => tail,
+        _ => return None,
+    };
+    reservation
+        .first()
+        .is_none_or(|word| native_payment_location_link(word) || matches!(*word, "for" | "from"))
+        .then_some((predicate, NativePaymentFunds::Reserved))
 }
 
 fn native_payment_source_auxiliary(object: &str) -> Option<std::ops::Range<usize>> {
@@ -4379,11 +4447,11 @@ fn native_payment_source_auxiliary(object: &str) -> Option<std::ops::Range<usize
     }
     let lower = object.to_ascii_lowercase();
     let description: Vec<_> = lower.split_whitespace().skip(1).collect();
-    let predicate = native_payment_source_clause_head(&description)?;
+    let (predicate, _) = native_payment_funds_clause_head(&description)?;
     if !matches!(description[predicate], "had" | "has") {
         return None;
     }
-    // Only this auxiliary is proven to participate in an acquisition.
+    // Only this auxiliary is proven to participate in acquiring or reserving the fee.
     WORD.find_iter(object)
         .nth(predicate + 1)
         .map(|word| word.range())
@@ -4916,9 +4984,17 @@ fn native_payment_actual_setting(phrase: &[&str]) -> bool {
 }
 
 fn native_payment_documentary_setting(head: &str) -> bool {
+    native_payment_narrative_document(head)
+        || matches!(
+            head.strip_suffix('s').unwrap_or(head),
+            "account" | "report" | "rumor" | "rumour" | "statement" | "theory" | "version"
+        )
+}
+
+fn native_payment_narrative_document(head: &str) -> bool {
     matches!(
-        head.strip_suffix('s').unwrap_or(head),
-        "account" | "report" | "rumor" | "rumour" | "statement" | "story" | "theory" | "version"
+        head,
+        "manuscript" | "manuscripts" | "novel" | "novels" | "story" | "stories"
     )
 }
 
@@ -4980,7 +5056,9 @@ fn native_payment_temporal_clause(opener: &str, setting: &str) -> bool {
                     matches!(next, "am" | "are" | "is" | "was" | "were")
                         || super::validators::is_finite_action_verb(next)
                 });
+            // “Lay” can be the finite past of “lie” in a physical setting.
             if copular
+                || word == "lay"
                 || (is_action || reporting) && !word.ends_with("ing") && !nominal_before_predicate
             {
                 if !native_payment_temporal_setting_is_actual(&words[..index], None)
@@ -5017,16 +5095,18 @@ fn native_payment_temporal_setting_is_actual(words: &[&str], predicate: Option<&
             .split(|word| payment_setting_preposition(word))
             .next()
             .unwrap_or_default();
+        let nominal = native_payment_document_nominal(phrase);
         if let Some(predicate) = predicate
-            && let Some((head, modifiers)) = native_payment_setting_nominal(phrase).split_last()
+            && let Some((head, modifiers)) = nominal.split_last()
         {
             // Editing or reading a document can give its object a
             // document locative. A physical or speech action inside the
             // same document can instead describe its represented events.
             if native_payment_documentary_setting(head)
-                && !modifiers
-                    .iter()
-                    .any(|word| native_payment_imagined_modifier(word))
+                && !modifiers.iter().any(|word| {
+                    native_payment_imagined_modifier(word)
+                        && !(*word == "fictional" && native_payment_narrative_document(head))
+                })
                 && native_payment_document_work(predicate, head, &words[..index])
             {
                 return true;
@@ -5043,8 +5123,29 @@ fn native_payment_temporal_setting_is_actual(words: &[&str], predicate: Option<&
                 return true;
             }
         }
-        native_payment_actual_setting(phrase)
+        native_payment_actual_setting(nominal)
     })
+}
+
+fn native_payment_document_nominal<'a>(phrase: &'a [&'a str]) -> &'a [&'a str] {
+    let nominal = native_payment_setting_nominal(phrase);
+    // A relative with its own subject and predicate modifies the document.
+    // It does not replace the nominal head that the edit acts on.
+    nominal
+        .iter()
+        .enumerate()
+        .find_map(|(index, word)| {
+            if !native_payment_documentary_setting(word) {
+                return None;
+            }
+            let relative = match &nominal[index + 1..] {
+                ["that" | "which", rest @ ..] => rest,
+                ["he" | "i" | "it" | "she" | "they" | "we" | "you", ..] => &nominal[index + 1..],
+                _ => return None,
+            };
+            native_payment_explicit_clause_head(relative).map(|_| &nominal[..index + 1])
+        })
+        .unwrap_or(nominal)
 }
 
 fn native_payment_document_work(predicate: &str, document: &str, object: &[&str]) -> bool {
@@ -5083,10 +5184,8 @@ fn native_payment_document_work(predicate: &str, document: &str, object: &[&str]
     // Articles and possessives both introduce edited content. For a
     // generic action, the operand itself must identify written or graphic
     // content before the document can be read as the site of the edit.
-    let narrative = matches!(
-        document.strip_suffix('s').unwrap_or(document),
-        "account" | "story" | "stories"
-    );
+    let narrative =
+        native_payment_narrative_document(document) || matches!(document, "account" | "accounts");
     let textual_operand = matches!(
         head.strip_suffix('s').unwrap_or(head),
         "bibliography"
