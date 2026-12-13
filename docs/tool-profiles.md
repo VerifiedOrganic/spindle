@@ -30,7 +30,7 @@ require, without opening a project database. Unset, Spindle starts
 | `new-book` | New-book entry: planning sessions, human gates and handoff | 15 | 21,798 | 5,450 | 28,618 | 7,155 |
 | `research` | Researcher | 16 | 7,514 | 1,879 | 20,471 | 5,118 |
 | `style` | Editor core + style reference (incl. voice anchors) | 44 | 37,883 | 9,471 | 109,663 | 27,416 |
-| `release` | Whole-book review, scene editing, export, and bible lookup | 65 | 50,361 | 12,591 | 120,673 | 30,169 |
+| `release` | Whole-book and scene review, export, and bible lookup | 65 | 50,361 | 12,591 | 120,673 | 30,169 |
 | `setup` | New-book setup reference | 10 | 4,092 | 1,023 | 9,476 | 2,369 |
 | `full` | Every model-facing skill and reference unit | 180 | 186,902 | 46,726 | 420,639 | 105,160 |
 
@@ -47,7 +47,9 @@ Every profile includes the `spindle` entry core, seven tools: `get_reference`,
 profile. For serial releases, use `workflow-authoring` or `full`.
 
 For a [whole-book review](book-review.md), choose `release` or `full` and load
-`editor/book-review`. The `style` profile covers a different editor reference.
+`editor/book-review`. For an approved revision, switch to `workflow-authoring`
+or `full` to prepare and commit the scene. The `style` profile covers a
+different editor reference.
 
 ### Startup names
 

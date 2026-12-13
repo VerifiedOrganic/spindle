@@ -972,3 +972,44 @@ fn serial_release_guidance_matches_available_profiles() {
         release.description.trim_end_matches('.')
     );
 }
+
+#[test]
+fn book_review_revision_step_uses_profiles_with_both_guarded_tools() {
+    const GUIDE: &str = include_str!("../../../../../docs/book-review.md");
+    let edit = GUIDE
+        .split_once("3. **Prepare and check the edit.**")
+        .unwrap()
+        .1
+        .split_once("4. **Reread the result.**")
+        .unwrap()
+        .0;
+    let (profiles, instructions) = edit.split_once("`prepare_scene`").unwrap();
+    assert!(instructions.contains("`commit_scene`"));
+    for name in ["workflow-authoring", "full"] {
+        assert!(profiles.contains(name), "step 3 needs a switch to {name}");
+        let profile = generated_profile(name);
+        assert!(
+            profile.tools.contains(&"prepare_scene") && profile.tools.contains(&"commit_scene")
+        );
+    }
+}
+
+#[test]
+fn book_review_profile_guidance_does_not_offer_unavailable_edits() {
+    let release = generated_profile("release");
+    assert!(
+        release.tools.contains(&"prepare_book_review") && release.tools.contains(&"record_note")
+    );
+    if !release.tools.contains(&"commit_scene") {
+        assert!(
+            !release.description.contains("scene editing"),
+            "release offers no guarded commit"
+        );
+    }
+    const REFERENCE: &str = include_str!("../../../../../skills/editor/references/book-review.md");
+    let handoff = REFERENCE
+        .split_once("## Carry a selected change into revision")
+        .unwrap()
+        .1;
+    assert!(handoff.contains("human") && handoff.contains("workflow-authoring"));
+}

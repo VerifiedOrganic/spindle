@@ -173,8 +173,11 @@ required.
    what to preserve, what to change and how to check the result.
    The selected reaction reaches the affected scene. An accepted chapter
    concern contributes the author's note within that chapter.
-3. **Prepare and check the edit.** Call `prepare_scene` with `intent: "revise"`
-   and the selected scene and branch. Compare the proposed prose with the
+3. **Prepare and check the edit.** Use `workflow-authoring` or `full`.
+   If you're still in `release`, [switch profiles](tool-profiles.md)
+   with `use_profile`. Confirm the project and branch before you edit.
+   Call `prepare_scene` with `intent: "revise"` and the selected scene
+   and branch. Compare the proposed prose with the
    incumbent for the protected elements and run the applicable consistency
    checks. Retain the incumbent if the evidence or approval is missing, or
    the candidate fails. Check for omitted notes or truncated prose. Read
@@ -187,8 +190,9 @@ required.
      resource's `draft_source_revision` to the offer. Edit its `full_text`
      and use the current `handoff_id` with `authoring_save_scene_draft`.
      This lets the run track the attempt and verify it.
-4. **Reread the result.** Return to release or full for a fresh map. Reread
-   the passage, its setup and its consequences. If earlier chapters changed, rebuild the reader's
-   memory from the earliest changed or unread chapter through the passage.
+4. **Reread the result.** Use `release` or `full` for a fresh map. Reread
+   the passage, its setup and its consequences. For a simulated reread,
+   use `workflow-authoring` or `full` again. Rebuild the reader's memory
+   from the earliest changed or unread chapter through the passage.
    Compare the new reaction with the old one before resolving the item.
    Any new reaction has its own selection and decision history.

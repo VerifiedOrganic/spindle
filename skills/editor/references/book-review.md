@@ -49,14 +49,18 @@ change, rescan and reread the affected passages and their consequences.
 
 ## Carry a selected change into revision
 
-For reader feedback, switch to workflow-authoring or full and load
-`authoring-supervisor`. Simulate the reading on the chosen project and
-branch in order. A skipped run gives no reaction. Use an eligible text-only
-HTTP route for the simulation. Preview the editorial item. Match its scene ID, prose
-digest and quote to the passage. Use only a reaction with
+Switch to workflow-authoring or full for a revision. Keep the project,
+branch and scene fixed. For human feedback, check the exact quote against
+the current scene. Carry the author's requested change and what to protect
+straight to the scene writer. No simulated reading is required.
+
+For a simulated reading, load `authoring-supervisor`. Read the chapters
+in order on the selected branch. A skipped run gives no reaction. Use an
+eligible text-only HTTP route. Preview the editorial item. Match its scene
+ID, prose digest and quote to the passage. Use only a reaction with
 `reader_observation_current: true` for a passage revision.
 
-When the author selects an experiment, record the decision with the project
+When the author selects a simulated reaction, record the decision with the project
 ID and `status: "accepted"`. From the same preview row, copy `item.id`
 to `item_id`, `item.revision` to `expected_revision`, and `current_source_hash`
 to `reviewed_source_hash`. If the row changed, read it again before deciding.

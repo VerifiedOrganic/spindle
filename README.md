@@ -397,7 +397,7 @@ reconnect it so it can request the required profile from the primary. See
 | `revision` | 35 | Branches, alternatives, and history |
 | `style` | 44 | Style profiles |
 | `research` | 16 | Sources, claims, and research packs |
-| `release` | 65 | Whole-book review, scene editing, export, and bible lookup |
+| `release` | 65 | Whole-book and scene review, export, and bible lookup |
 | `setup` | 10 | New-book setup only |
 | `full` | 180 | Everything at once, at the largest context cost |
 
