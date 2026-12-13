@@ -4089,3 +4089,49 @@ fn speech_scope_keeps_imagined_dialogue_inside_the_hypothetical() {
         None,
     );
 }
+
+#[test]
+fn speech_scope_preserves_the_main_report_after_a_closed_concession() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    let first_report =
+        "Nora D’Arcy whispered “Stay back!” because she was unsure whether the lock would open";
+    for (frame, expected) in [
+        (format!("Though {first_report}, {report}"), Some(quote)),
+        (format!("Although {first_report},\n{report}"), Some(quote)),
+        (format!("Even though {first_report}, {report}"), Some(quote)),
+        (format!("Though {first_report}\n{report}"), None),
+        (format!("If {first_report}, {report}"), None),
+        (format!("Even if {first_report}, {report}"), None),
+        (
+            format!("Imagine that though {first_report}, {report}"),
+            None,
+        ),
+        (format!("Perhaps though {first_report}, {report}"), None),
+        (format!("Though {first_report}, perhaps {report}"), None),
+        (
+            format!("Though {first_report}, if the captain paid, {report}"),
+            None,
+        ),
+        (
+            format!("Though {first_report} if the key fitted, {report}"),
+            Some(quote),
+        ),
+        (
+            format!("Though {first_report}, she told Celia Barr: “{quote}”"),
+            None,
+        ),
+        (
+            format!(
+                "Though {first_report}, Inés Vidal asked Celia Barr: “Is the signal silver acorn?”"
+            ),
+            None,
+        ),
+        (format!("Suppose {first_report}. {report}"), Some(quote)),
+        (format!("Suppose {first_report}\n\n{report}"), Some(quote)),
+        (format!("Suppose {first_report}. Perhaps {report}"), None),
+    ] {
+        assert_recipient_dialogue_checks(&frame, &cast, expected);
+    }
+}

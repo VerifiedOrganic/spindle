@@ -548,7 +548,7 @@ impl ReportingNarration {
         if let Some(prior) = self.quotations[..preceding].last()
             && start <= prior.range.start
             && prior.range.end <= tag_start
-            && independent_adversative_report(
+            && independent_contrastive_report(
                 &self.text[start..prior.range.start],
                 &source[prior.range.end..tag_start],
                 &source[tag_start..end],
@@ -574,9 +574,9 @@ impl ReportingNarration {
     }
 }
 
-fn independent_adversative_report(
+fn independent_contrastive_report(
     earlier: &str,
-    conjunction: &str,
+    continuation: &str,
     report: &str,
     aliases: &[String],
 ) -> bool {
@@ -606,10 +606,26 @@ fn independent_adversative_report(
         regex::Regex::new(r"(?i)^[\s,]*(?:because|since|as|while|although|though)\s+")
             .expect("static subordinator after a report")
     });
-    let Some((reason, conjunction)) = conjunction.rsplit_once(',') else {
+    static CONCESSIVE_OPENER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*(?:although|(?:even\s+)?though)\s+")
+            .expect("static concessive subordinator")
+    });
+    let Some((reason, after_comma)) = continuation.rsplit_once(',') else {
         return false;
     };
-    if !conjunction.trim().eq_ignore_ascii_case("but")
+    let after_comma = after_comma.trim();
+    let (earlier, closes_clause) = if let Some(opener) = CONCESSIVE_OPENER.find(earlier) {
+        // An intervening narrator comma can open a new condition
+        // between the subordinate reason and the second report.
+        let reason = reason.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ',');
+        (
+            &earlier[opener.end()..],
+            after_comma.is_empty() && !reason.contains(','),
+        )
+    } else {
+        (earlier, after_comma.eq_ignore_ascii_case("but"))
+    };
+    if !closes_clause
         || starts_reporting_condition(earlier)
         || LEADING_REPORTING_HEDGE.is_match(earlier)
         || LEADING_HYPOTHETICAL_REPORT.is_match(earlier)

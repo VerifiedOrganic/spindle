@@ -4936,7 +4936,23 @@ mod secret_leak_audit {
         let independent = format!("{uncertainty}, but {report}");
         let reason = "because she was unsure whether the lock would open";
         let with_recipient = format!("Nora told the watchman “Stay back” {reason}, but {report}");
+        let concession = format!("Nora D’Arcy whispered “Stay back!” {reason}");
         let pre_reveal = [
+            (format!("Though {concession}, {report}"), true),
+            (format!("Although {concession},\n{report}"), true),
+            (format!("Though {concession}\n{report}"), false),
+            (format!("Even if {concession}, {report}"), false),
+            (format!("Imagine that though {concession}, {report}"), false),
+            (format!("Though {concession}, perhaps {report}"), false),
+            (
+                format!("Though {concession}, if the captain paid, {report}"),
+                false,
+            ),
+            (
+                format!("Though {concession}, she told Mara: “{quote}”"),
+                false,
+            ),
+            (format!("Suppose {concession}\n\n{report}"), true),
             (
                 format!("Unless after Anne-Marie called “Stop!” {report}, we will wait."),
                 false,
