@@ -5,6 +5,7 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Map;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod implicit_refs;
@@ -148,7 +149,8 @@ pub(crate) const BRANCH_RESTORE_MANIFEST: &[RestoreTable] = &[
 ];
 
 pub(crate) const PRE_VOICE_ORIGIN_MANIFEST_VERSION: u64 = 1;
-pub(crate) const DEPENDENCY_MANIFEST_VERSION: u64 = 2;
+pub(crate) const PRE_CHAPTER_OUTLINE_ORIGIN_MANIFEST_VERSION: u64 = 2;
+pub(crate) const DEPENDENCY_MANIFEST_VERSION: u64 = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BranchPreImage {
@@ -432,18 +434,21 @@ impl BranchPreImage {
         hash.update(serde_json::to_vec(&(
             "checkpoint-input-v2",
             SnapshotVersion::Current.format(),
-            DEPENDENCY_MANIFEST_VERSION,
+            PRE_CHAPTER_OUTLINE_ORIGIN_MANIFEST_VERSION,
             &self.project_id,
             &self.branch_id,
             &self.branch_name,
             sampled_scene_ids,
-            &self.snapshot.rows_by_table,
+            checkpoint_digest_rows(&self.snapshot.rows_by_table),
         ))?);
         let lineage =
             resolve_branch_lineage_in_conn(conn, Some(&self.project_id), &self.branch_id)?;
         for ancestor in lineage.iter().skip(1) {
             let rows = capture_branch_rows(conn, &self.project_id, ancestor)?;
-            hash.update(serde_json::to_vec(&(ancestor, rows))?);
+            hash.update(serde_json::to_vec(&(
+                ancestor,
+                checkpoint_digest_rows(&rows),
+            ))?);
         }
         let referenced_events =
             checkpoint_external_timeline_events(conn, &self.project_id, &lineage)?;
@@ -497,6 +502,32 @@ impl BranchPreImage {
         );
         Ok(())
     }
+}
+
+// Retain the digest of a pre-origin checkpoint when its outline origins are
+// still unknown. Explicitly recorded origins participate in the digest.
+fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_, [SnapshotRow]>> {
+    rows_by_table
+        .iter()
+        .map(|(table, rows)| {
+            let digest_rows = if table == "chapter_outline"
+                && rows
+                    .iter()
+                    .any(|row| row.get("origin") == Some(&Value::Null))
+            {
+                let mut outlines = rows.clone();
+                for outline in &mut outlines {
+                    if outline.get("origin") == Some(&Value::Null) {
+                        outline.remove("origin");
+                    }
+                }
+                Cow::Owned(outlines)
+            } else {
+                Cow::Borrowed(rows.as_slice())
+            };
+            (table.as_str(), digest_rows)
+        })
+        .collect()
 }
 
 /// The shallow audit dereferences both endpoint IDs of each effective
@@ -1033,7 +1064,15 @@ impl BranchRestoreTransaction<'_> {
             .collect();
         let mut retained = BTreeMap::new();
         let mut inserted = BTreeMap::new();
-        for (key, row) in desired {
+        for (key, mut row) in desired {
+            if table.name == "chapter_outline"
+                && snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+            {
+                // Provenance from a later live outline cannot describe a
+                // historical row from the legacy snapshot.
+                row.entry("origin").or_insert(Value::Null);
+            }
             validate_snapshot_ownership(
                 self.conn,
                 &self.pre_image.project_id,

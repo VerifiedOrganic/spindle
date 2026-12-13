@@ -384,6 +384,10 @@ pub(super) fn operation_state(
         state.insert(format!("{index}:target:{name}"), value);
         Ok(())
     };
+    // Preserve the base-state hashes of proposals staged before outline origin
+    // was tracked. Provenance is private metadata for the same outline.
+    const OUTLINE_BASE_STATE: &str =
+        "o.id, o.chapter_id, o.branch_id, o.format, o.content, o.beats, o.updated_at";
     use PlanningOperation::*;
     match &item.operation {
         UpdateReaderContract(_) => {
@@ -420,7 +424,9 @@ pub(super) fn operation_state(
             )?;
             target(
                 "chapter_outline",
-                "SELECT o.* FROM chapter_outline o JOIN chapter c ON c.id=o.chapter_id WHERE c.project_id=?1 AND o.branch_id=?2 AND c.book_number=?3 AND c.chapter_number=?4",
+                &format!(
+                    "SELECT {OUTLINE_BASE_STATE} FROM chapter_outline o JOIN chapter c ON c.id=o.chapter_id WHERE c.project_id=?1 AND o.branch_id=?2 AND c.book_number=?3 AND c.chapter_number=?4"
+                ),
                 &[project, branch, &n("book_number"), &n("chapter_number")],
             )?;
         }
@@ -436,7 +442,9 @@ pub(super) fn operation_state(
             let id = input["entity_id"].as_str().unwrap_or("");
             target(
                 "chapter_outline",
-                "SELECT o.* FROM chapter_outline o JOIN chapter c ON c.id=o.chapter_id WHERE c.project_id=?1 AND o.branch_id=?2 AND (c.id=?3 OR (?3='' AND c.book_number=?4 AND c.chapter_number=?5))",
+                &format!(
+                    "SELECT {OUTLINE_BASE_STATE} FROM chapter_outline o JOIN chapter c ON c.id=o.chapter_id WHERE c.project_id=?1 AND o.branch_id=?2 AND (c.id=?3 OR (?3='' AND c.book_number=?4 AND c.chapter_number=?5))"
+                ),
                 &[
                     project,
                     branch,

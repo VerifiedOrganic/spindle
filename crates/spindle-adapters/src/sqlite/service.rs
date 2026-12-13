@@ -719,7 +719,10 @@ fn decode_v2_branch_snapshot(
 ) -> Result<crate::sqlite::repository::BranchRestoreSnapshot> {
     use crate::sqlite::repository::{
         BranchRestoreSnapshot, SnapshotVersion,
-        branch_restore::{DEPENDENCY_MANIFEST_VERSION, PRE_VOICE_ORIGIN_MANIFEST_VERSION},
+        branch_restore::{
+            DEPENDENCY_MANIFEST_VERSION, PRE_CHAPTER_OUTLINE_ORIGIN_MANIFEST_VERSION,
+            PRE_VOICE_ORIGIN_MANIFEST_VERSION,
+        },
     };
     use serde_json::Value;
 
@@ -729,7 +732,11 @@ fn decode_v2_branch_snapshot(
     anyhow::ensure!(
         matches!(
             manifest_version,
-            Some(DEPENDENCY_MANIFEST_VERSION | PRE_VOICE_ORIGIN_MANIFEST_VERSION)
+            Some(
+                DEPENDENCY_MANIFEST_VERSION
+                    | PRE_CHAPTER_OUTLINE_ORIGIN_MANIFEST_VERSION
+                    | PRE_VOICE_ORIGIN_MANIFEST_VERSION
+            )
         ),
         "save point snapshot dependency manifest is unsupported"
     );
@@ -753,6 +760,17 @@ fn decode_v2_branch_snapshot(
             if !has_origin {
                 anchor.insert("origin_anchor_id".into(), Value::Null);
             }
+        }
+    }
+    if manifest_version != Some(DEPENDENCY_MANIFEST_VERSION)
+        && let Some(outlines) = snapshot.rows_by_table.get_mut("chapter_outline")
+    {
+        for outline in outlines {
+            anyhow::ensure!(
+                !outline.contains_key("origin"),
+                "pre-origin chapter outline snapshot contains an origin column"
+            );
+            outline.insert("origin".into(), Value::Null);
         }
     }
     Ok(snapshot)

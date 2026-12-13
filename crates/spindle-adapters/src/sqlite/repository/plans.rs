@@ -5,6 +5,74 @@ use crate::format::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChapterOutlineOrigin {
+    Authored,
+    Derived,
+    Legacy,
+}
+
+fn scene_manifest_outline(scenes: &[PlannedScene]) -> serde_json::Result<String> {
+    let beats: Vec<_> = scenes
+        .iter()
+        .map(|scene| ChapterOutlineBeat {
+            order: scene.scene_order,
+            summary: scene.summary.clone(),
+            scene_id: None,
+            status: "planned".to_string(),
+        })
+        .collect();
+    serde_json::to_string(&beats)
+}
+
+// Older mirrors stored the same JSON in content and beats at exactly the
+// same time as the local plan. Only their exact scene sequence is a match.
+const OUTLINE_WITH_ORIGIN: &str =
+    "SELECT o.id, o.chapter_id, o.branch_id, o.format, o.content, o.beats, o.updated_at, o.origin, CASE
+         WHEN o.origin IS NULL AND o.format = 'json' AND o.content = o.beats
+              AND o.updated_at = p.updated_at THEN p.scenes
+         END AS legacy_mirror_scenes
+     FROM chapter_outline o JOIN chapter c ON c.id = o.chapter_id
+     JOIN bible_branch b ON b.id = o.branch_id AND b.project_id = c.project_id
+     LEFT JOIN chapter_plan p ON p.project_id = c.project_id AND p.branch_id = o.branch_id
+         AND p.book_number = c.book_number AND p.chapter_number = c.chapter_number
+     WHERE o.chapter_id = ?1 AND o.branch_id = ?2";
+
+fn chapter_outline_origin(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChapterOutlineOrigin> {
+    let origin = match row.get::<_, Option<String>>("origin")?.as_deref() {
+        Some("authored") => ChapterOutlineOrigin::Authored,
+        Some("derived") => ChapterOutlineOrigin::Derived,
+        _ => {
+            let existing_content: String = row.get("content")?;
+            let exact_mirror = row
+                .get::<_, Option<String>>("legacy_mirror_scenes")?
+                .and_then(|raw| serde_json::from_str::<Vec<PlannedScene>>(&raw).ok())
+                .and_then(|scenes| scene_manifest_outline(&scenes).ok())
+                .is_some_and(|mirror| mirror == existing_content);
+            if exact_mirror {
+                ChapterOutlineOrigin::Derived
+            } else {
+                ChapterOutlineOrigin::Legacy
+            }
+        }
+    };
+    Ok(origin)
+}
+
+fn chapter_outline_in_conn(
+    conn: &rusqlite::Connection,
+    chapter_id: &str,
+    branch_id: &str,
+) -> rusqlite::Result<Option<ChapterOutline>> {
+    let sql = format!(
+        "SELECT {CHAPTER_OUTLINE_COLUMNS} FROM chapter_outline
+         WHERE chapter_id = ?1 AND branch_id = ?2"
+    );
+    conn.prepare_cached(&sql)?
+        .query_row([chapter_id, branch_id], |row| ChapterOutline::try_from(row))
+        .optional_inner()
+}
+
 impl Repository {
     // ── Plan amendments (ADR 0003 — living-outline replanning) ────────────────
 
@@ -1178,11 +1246,9 @@ impl Repository {
     // Chapter planning
     // =========================================================================
 
-    /// Plan a chapter: ensure book + chapter exist by number, then upsert
-    /// the chapter_plan row and the chapter_outline that mirrors it. The
-    /// SurrealDB version did all of this in one multi-statement BEGIN/COMMIT;
-    /// the SQLite version uses a single writer transaction for the same
-    /// atomicity. Returns the persisted ChapterPlan.
+    /// Ensure the book and chapter exist, replace the chapter plan, and
+    /// refresh its derived outline when there is no saved authored intent.
+    /// The plan and outline changes share a writer transaction.
     pub async fn plan_chapter(&self, input: &PlanChapterInput) -> Result<ChapterPlan> {
         self.plan_chapter_with_revision_floor(input, None).await
     }
@@ -1224,19 +1290,7 @@ impl Repository {
             .collect();
         let scenes_json = serde_json::to_string(&planned_scenes)?;
 
-        // chapter_outline mirrors the plan as ChapterOutlineBeat[] for the
-        // outline view. Same shape every time so we synthesize from scenes.
-        let outline_beats: Vec<ChapterOutlineBeat> = input
-            .scenes
-            .iter()
-            .map(|s| ChapterOutlineBeat {
-                order: s.scene_order,
-                summary: s.summary.clone(),
-                scene_id: None,
-                status: "planned".to_string(),
-            })
-            .collect();
-        let outline_content = serde_json::to_string(&outline_beats)?;
+        let outline_content = scene_manifest_outline(&planned_scenes)?;
 
         let plan_id = mint_id("chapter_plan");
         let outline_id = mint_id("chapter_outline");
@@ -1264,6 +1318,11 @@ impl Repository {
                         })
                         .transpose()?
                         .max(revision_floor);
+                    let refresh_outline = tx.query_row(
+                        OUTLINE_WITH_ORIGIN,
+                        [&chapter_id, &branch_id],
+                        chapter_outline_origin,
+                    ).optional_inner()? == Some(ChapterOutlineOrigin::Derived);
                     // Replace the chapter_plan row keyed by (project, branch,
                     // book#, chapter#) — the schema's UNIQUE index.
                     tx.execute(
@@ -1284,17 +1343,18 @@ impl Repository {
                             now, next_revision,
                         ],
                     )?;
-                    // Upsert the chapter_outline for the same (chapter, branch).
                     tx.execute(
-                        "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at) \
-                         VALUES (?1, ?2, ?3, 'json', ?4, ?4, ?5) \
-                         ON CONFLICT (chapter_id, branch_id) DO UPDATE SET \
-                            format = excluded.format, \
-                            content = excluded.content, \
-                            beats = excluded.beats, \
-                            updated_at = excluded.updated_at",
+                        "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at, origin)
+                         VALUES (?1, ?2, ?3, 'json', ?4, ?4, ?5, 'derived')
+                         ON CONFLICT (chapter_id, branch_id) DO UPDATE SET
+                            format = excluded.format,
+                            content = excluded.content,
+                            beats = excluded.beats,
+                            updated_at = excluded.updated_at,
+                            origin = excluded.origin
+                         WHERE ?6",
                         rusqlite::params![
-                            &outline_id, &chapter_id, &branch_id, &outline_content, now,
+                            &outline_id, &chapter_id, &branch_id, &outline_content, now, refresh_outline,
                         ],
                     )?;
                     let sql = format!("SELECT {CHAPTER_PLAN_COLUMNS} FROM chapter_plan WHERE id = ?1");
@@ -1558,16 +1618,52 @@ impl Repository {
         let branch_id = branch_id.to_string();
         self.inner
             .pool
+            .read(move |conn| chapter_outline_in_conn(conn, &chapter_id, &branch_id))
+            .await
+    }
+
+    /// Resolve chapter intent on the given branch lineage. A local mirror
+    /// does not supersede an inherited authored outline. Untagged legacy
+    /// records that cannot be proven to be mirrors retain their precedence.
+    pub(crate) async fn get_effective_chapter_outline(
+        &self,
+        chapter_id: &str,
+        branch_id: &str,
+    ) -> Result<Option<(ChapterOutline, super::ChapterOutlineOrigin)>> {
+        let chapter_id = chapter_id.to_string();
+        let branch_id = branch_id.to_string();
+        self.inner
+            .pool
             .read(move |conn| {
-                let sql = format!(
-                    "SELECT {CHAPTER_OUTLINE_COLUMNS} FROM chapter_outline \
-                     WHERE chapter_id = ?1 AND branch_id = ?2 LIMIT 1"
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                stmt.query_row(rusqlite::params![&chapter_id, &branch_id], |r| {
-                    ChapterOutline::try_from(r)
-                })
-                .optional_inner()
+                let project_id = conn
+                    .query_row(
+                        "SELECT c.project_id FROM chapter c
+                 JOIN bible_branch b ON b.project_id = c.project_id
+                 WHERE c.id = ?1 AND b.id = ?2",
+                        [&chapter_id, &branch_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional_inner()?;
+                let Some(project_id) = project_id else {
+                    return Ok(None);
+                };
+                let lineage = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
+                let mut stmt = conn.prepare_cached(OUTLINE_WITH_ORIGIN)?;
+                let mut nearest_mirror = None;
+                for branch in lineage {
+                    if let Some(candidate) = stmt
+                        .query_row([&chapter_id, &branch], |row| {
+                            Ok((ChapterOutline::try_from(row)?, chapter_outline_origin(row)?))
+                        })
+                        .optional_inner()?
+                    {
+                        if candidate.1 != ChapterOutlineOrigin::Derived {
+                            return Ok(Some(candidate));
+                        }
+                        nearest_mirror.get_or_insert(candidate);
+                    }
+                }
+                Ok(nearest_mirror)
             })
             .await
     }
@@ -1593,13 +1689,14 @@ impl Repository {
             .pool
             .write(move |conn| {
                 conn.execute(
-                    "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                    "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at, origin) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'authored') \
                      ON CONFLICT (chapter_id, branch_id) DO UPDATE SET \
                         format = excluded.format, \
                         content = excluded.content, \
                         beats = excluded.beats, \
-                        updated_at = excluded.updated_at",
+                        updated_at = excluded.updated_at, \
+                        origin = excluded.origin",
                     rusqlite::params![
                         &new_id,
                         &chapter_id_owned,

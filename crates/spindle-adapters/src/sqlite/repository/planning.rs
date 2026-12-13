@@ -1183,6 +1183,87 @@ fn interpolate_intensity(points: &[PlanningIntensityPoint], pos: f64) -> f64 {
 struct ValidatorPromiseDef {
     planted_at: PlanningStoryPlacement,
     planned_payoff: Option<PlanningStoryPlacement>,
+    closed: bool,
+}
+
+fn within_planning_horizon(
+    placement: &PlanningStoryPlacement,
+    horizon: &PlanningTargetRange,
+) -> bool {
+    placement.book_number == horizon.book_number
+        && (horizon.chapter_start..=horizon.chapter_end).contains(&placement.chapter_number)
+}
+
+fn describe_promise_placement(placement: &PlanningStoryPlacement) -> String {
+    let mut when = format!(
+        "book {} chapter {}",
+        placement.book_number, placement.chapter_number
+    );
+    if let Some(scene) = placement.scene_order {
+        when.push_str(&format!(" scene {scene}"));
+    }
+    when
+}
+
+fn is_explicit_promise_deferral(
+    event: &PlannedPromiseEvent,
+    planned_payoff: Option<&PlanningStoryPlacement>,
+    horizon: &PlanningTargetRange,
+) -> bool {
+    event
+        .placement
+        .note
+        .as_deref()
+        .is_some_and(|note| !note.trim().is_empty())
+        || planned_payoff.is_some_and(|placement| {
+            (placement.book_number, placement.chapter_number)
+                > (horizon.book_number, horizon.chapter_end)
+        })
+}
+
+fn validate_due_promise_payoffs(
+    ctx: &ValidatorContext,
+    horizon: &PlanningTargetRange,
+    schedule: &PlanningSchedule,
+    findings: &mut Vec<PlanningFinding>,
+) {
+    let accounted_for: std::collections::BTreeSet<_> = ctx
+        .ancestor_promise_events
+        .iter()
+        .chain(&schedule.promise_events)
+        .filter(|event| event.placement.has_positive_coordinates())
+        .filter_map(|event| {
+            let key = ctx.normalize_ref(&event.promise_ref);
+            let deadline = ctx.promises.get(&key)?.planned_payoff.as_ref()?;
+            let resolves_deadline = match event.action {
+                PlannedPromiseAction::Payoff => event.placement.cmp_story_order(deadline).is_eq(),
+                PlannedPromiseAction::Defer => {
+                    is_explicit_promise_deferral(event, Some(deadline), horizon)
+                }
+                _ => false,
+            };
+            resolves_deadline.then_some(key)
+        })
+        .collect();
+
+    for (key, def) in &ctx.promises {
+        if let Some(deadline) = &def.planned_payoff
+            && !def.closed
+            && deadline.has_positive_coordinates()
+            && within_planning_horizon(deadline, horizon)
+            && !accounted_for.contains(key)
+        {
+            findings.push(PlanningFinding {
+                code: "missing_scheduled_promise_payoff".to_string(),
+                severity: PlanningFindingSeverity::Advisory,
+                path: "/schedule/promise_events".to_string(),
+                related_refs: vec![key.clone()],
+                expected: format!("payoff scheduled for {}", describe_promise_placement(deadline)),
+                actual: "no payoff at the recorded date or explicit deferral".to_string(),
+                repair_hint: "Schedule a payoff at the recorded date or add a defer event explaining the postponement.".to_string(),
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1244,13 +1325,15 @@ impl ValidatorContext {
                 }
             }
             PlanningOperation::CreateNarrativePromise(np) => {
-                self.promises.insert(
-                    norm_out,
-                    ValidatorPromiseDef {
+                // An accepted ancestor still carries its original proposal. The live
+                // record takes precedence over that draft and its old payoff date.
+                self.promises
+                    .entry(norm_out)
+                    .or_insert_with(|| ValidatorPromiseDef {
                         planted_at: np.planted_at.clone(),
                         planned_payoff: np.planned_payoff.clone(),
-                    },
-                );
+                        closed: false,
+                    });
             }
             PlanningOperation::CreatePlotLine(pl) => {
                 let themes = pl
@@ -1345,31 +1428,34 @@ impl ValidatorContext {
                 }
             }
 
-            let mut np_stmt = conn.prepare(
-                "SELECT id, planted_at, planned_payoff FROM narrative_promise WHERE project_id=?1 AND branch_id=?2",
-            )?;
+            let mut np_stmt = conn.prepare(&format!(
+                "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise WHERE project_id=?1 AND branch_id=?2"
+            ))?;
             let np_rows = np_stmt
-                .query_map(rusqlite::params![scope.project_id, branch_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (id, planted_json, payoff_json) in np_rows {
-                if let Ok(planted_at) =
-                    serde_json::from_str::<PlanningStoryPlacement>(&planted_json)
-                {
-                    let planned_payoff = payoff_json
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str::<PlanningStoryPlacement>(s).ok());
-                    let key = self.normalize_str(&id);
-                    self.promises.entry(key).or_insert(ValidatorPromiseDef {
-                        planted_at,
-                        planned_payoff,
-                    });
-                }
+                .query_map(rusqlite::params![scope.project_id, branch_id], |row| {
+                    NarrativePromise::try_from(row)
+                })?;
+            for row in np_rows {
+                let Ok(promise) = row else { continue };
+                let closed = promise.archived_at.is_some()
+                    || matches!(
+                        promise.status_at(i64::MAX).unwrap_or(&promise.status),
+                        "paid_off" | "abandoned"
+                    );
+                let placement = |at: StoredStoryPlacement| PlanningStoryPlacement {
+                    book_number: at.book_number,
+                    chapter_number: at.chapter_number,
+                    scene_order: at.scene_order,
+                    note: at.note,
+                };
+                self.promises.insert(
+                    self.normalize_str(&promise.id),
+                    ValidatorPromiseDef {
+                        planted_at: placement(promise.planted_at),
+                        planned_payoff: promise.planned_payoff.map(placement),
+                        closed,
+                    },
+                );
             }
 
             let mut pl_stmt = conn.prepare(
@@ -2002,7 +2088,15 @@ fn validate_stage_input_in_conn_excluding(
                     available.extend(output_refs(op));
                 }
                 if ancestor_ids.contains(&p.id) {
-                    ctx.ingest_operation(&op.output_ref, &op.operation);
+                    let recorded_promise =
+                        matches!(op.operation, PlanningOperation::CreateNarrativePromise(_))
+                            && receipt_refs.contains_key(&op.output_ref);
+                    // An applied receipt identifies a canonical row even if a
+                    // rewind has removed it. Only unresolved proposals can
+                    // contribute their own promise definitions.
+                    if !recorded_promise {
+                        ctx.ingest_operation(&op.output_ref, &op.operation);
+                    }
                     match &op.operation {
                         PlanningOperation::CreateChapter(ch) => {
                             if let Some(ch_no) = ch.chapter_number {
@@ -3203,7 +3297,14 @@ fn validate_stage_input_in_conn_excluding(
                         .or_insert_with(|| ev.placement.clone());
                 }
                 PlannedPromiseAction::Payoff => {
-                    payoff_by_promise.insert(key, ev.placement.clone());
+                    // A schedule can fill in an open date. It cannot move a recorded payoff.
+                    if ctx
+                        .promises
+                        .get(&key)
+                        .is_none_or(|def| def.planned_payoff.is_none())
+                    {
+                        payoff_by_promise.insert(key, ev.placement.clone());
+                    }
                 }
                 _ => {}
             }
@@ -3226,6 +3327,22 @@ fn validate_stage_input_in_conn_excluding(
             match ev.action {
                 PlannedPromiseAction::Plant => {}
                 PlannedPromiseAction::Payoff => {
+                    if let Some(def) = ctx.promises.get(&key)
+                        && !def.closed
+                        && let Some(deadline) = &def.planned_payoff
+                        && deadline.has_positive_coordinates()
+                        && !ev.placement.cmp_story_order(deadline).is_eq()
+                    {
+                        findings.push(PlanningFinding {
+                            code: "scheduled_promise_payoff_date_conflict".to_string(),
+                            severity: PlanningFindingSeverity::Advisory,
+                            path: format!("/schedule/promise_events/{idx}/placement"),
+                            related_refs: vec![key.clone()],
+                            expected: describe_promise_placement(deadline),
+                            actual: describe_promise_placement(&ev.placement),
+                            repair_hint: "Use the recorded payoff date or explicitly defer or amend the promise.".to_string(),
+                        });
+                    }
                     if let Some(planted_at) = plant_by_promise.get(&key)
                         && ev.placement.cmp_story_order(planted_at) == std::cmp::Ordering::Less
                     {
@@ -3293,21 +3410,9 @@ fn validate_stage_input_in_conn_excluding(
                     }
                 }
                 PlannedPromiseAction::Defer => {
-                    let has_note = ev
-                        .placement
-                        .note
-                        .as_deref()
-                        .is_some_and(|n| !n.trim().is_empty());
-                    let has_future_dest = ctx
-                        .promises
-                        .get(&key)
-                        .and_then(|d| d.planned_payoff.as_ref())
-                        .is_some_and(|p| {
-                            p.book_number > effective_horizon.book_number
-                                || (p.book_number == effective_horizon.book_number
-                                    && p.chapter_number > effective_horizon.chapter_end)
-                        });
-                    if !has_note && !has_future_dest {
+                    let def = ctx.promises.get(&key);
+                    let deadline = def.and_then(|def| def.planned_payoff.as_ref());
+                    if !is_explicit_promise_deferral(ev, deadline, &effective_horizon) {
                         findings.push(PlanningFinding {
                             code: "deferred_promise_missing_note_or_destination".to_string(),
                             severity: PlanningFindingSeverity::Blocking,
@@ -3322,15 +3427,8 @@ fn validate_stage_input_in_conn_excluding(
                                 "Provide a non-empty note on the defer event or set planned_payoff to a future book/chapter."
                                     .to_string(),
                         });
-                    } else if ctx
-                        .promises
-                        .get(&key)
-                        .and_then(|d| d.planned_payoff.as_ref())
-                        .is_some_and(|p| {
-                            p.book_number == effective_horizon.book_number
-                                && p.chapter_number >= effective_horizon.chapter_start
-                                && p.chapter_number <= effective_horizon.chapter_end
-                        })
+                    } else if def.is_some_and(|def| !def.closed)
+                        && deadline.is_some_and(|p| within_planning_horizon(p, &effective_horizon))
                     {
                         findings.push(PlanningFinding {
                             code: "promise_unresolved_deadline".to_string(),
@@ -3354,15 +3452,14 @@ fn validate_stage_input_in_conn_excluding(
                 .map(|ev| ctx.normalize_ref(&ev.promise_ref))
                 .collect();
             for (promise_key, def) in &ctx.promises {
-                let plant_in_horizon = def.planted_at.book_number == effective_horizon.book_number
-                    && def.planted_at.chapter_number >= effective_horizon.chapter_start
-                    && def.planted_at.chapter_number <= effective_horizon.chapter_end;
-                let payoff_in_horizon = def.planned_payoff.as_ref().is_some_and(|p| {
-                    p.book_number == effective_horizon.book_number
-                        && p.chapter_number >= effective_horizon.chapter_start
-                        && p.chapter_number <= effective_horizon.chapter_end
-                });
-                if (plant_in_horizon || payoff_in_horizon) && !scheduled_keys.contains(promise_key)
+                let plant_in_horizon = within_planning_horizon(&def.planted_at, &effective_horizon);
+                let payoff_in_horizon = def
+                    .planned_payoff
+                    .as_ref()
+                    .is_some_and(|p| within_planning_horizon(p, &effective_horizon));
+                if !def.closed
+                    && (plant_in_horizon || payoff_in_horizon)
+                    && !scheduled_keys.contains(promise_key)
                 {
                     findings.push(PlanningFinding {
                         code: "unscheduled_in_horizon_promise".to_string(),
@@ -3412,6 +3509,10 @@ fn validate_stage_input_in_conn_excluding(
                 });
             }
         }
+    }
+
+    if matches!(input.level, PlanningLevel::Chapter | PlanningLevel::Scene) {
+        validate_due_promise_payoffs(&ctx, &effective_horizon, &input.schedule, &mut findings);
     }
 
     let combined_intensity: Vec<PlannedIntensity> = ctx

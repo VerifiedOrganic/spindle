@@ -499,10 +499,7 @@ impl SqliteSpindleService {
     ) -> Result<crate::sqlite::repository::branch_restore::SavePointPublication> {
         use crate::sqlite::repository::{
             SnapshotVersion,
-            branch_restore::{
-                DEPENDENCY_MANIFEST_VERSION, PRE_VOICE_ORIGIN_MANIFEST_VERSION,
-                SavePointPublication,
-            },
+            branch_restore::{DEPENDENCY_MANIFEST_VERSION, SavePointPublication},
         };
         use serde_json::{Value, json};
         use std::io::Write;
@@ -566,8 +563,7 @@ impl SqliteSpindleService {
             .and_then(Value::as_str)
             .context("published snapshot lacks its capture time")?;
         let created_at = chrono::DateTime::parse_from_rfc3339(actual_timestamp)?.timestamp_micros();
-        if actual["dependency_manifest_version"].as_u64() == Some(PRE_VOICE_ORIGIN_MANIFEST_VERSION)
-        {
+        if actual["dependency_manifest_version"].as_u64() != Some(DEPENDENCY_MANIFEST_VERSION) {
             // Compare an interrupted old publication in the current schema.
             // Registration still retains the hash of the original file bytes.
             let snapshot = decode_v2_branch_snapshot(&actual)?;

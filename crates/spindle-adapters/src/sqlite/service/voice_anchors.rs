@@ -1041,7 +1041,7 @@ mod tests {
             .await
             .unwrap();
         let (path, mut payload) = checkpoint_json(&svc, &point.save_point_id).await;
-        assert_eq!(payload["dependency_manifest_version"], 2);
+        assert_eq!(payload["dependency_manifest_version"], 3);
         assert_eq!(
             payload["tables"]["voice_anchor"][0]["origin_anchor_id"],
             root.id
@@ -1600,7 +1600,7 @@ mod tests {
             payload
         );
         let (_, backup) = checkpoint_json(&svc, &restore.backup_save_point_id).await;
-        assert_eq!(backup["dependency_manifest_version"], 2);
+        assert_eq!(backup["dependency_manifest_version"], 3);
         assert_eq!(
             backup["tables"]["voice_anchor"][0].get("origin_anchor_id"),
             Some(&serde_json::Value::Null)
@@ -1786,7 +1786,7 @@ mod tests {
             .unwrap()
             .save_point_id;
         let (path, mut payload) = checkpoint_json(&svc, &point).await;
-        assert_eq!(payload["dependency_manifest_version"], 2);
+        assert_eq!(payload["dependency_manifest_version"], 3);
         payload["tables"]["voice_anchor"][0]["branch_id"] = serde_json::json!(sibling);
         replace_checkpoint_fixture(&svc, &point, &path, &payload).await;
         let retry = svc

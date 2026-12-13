@@ -722,6 +722,7 @@ pub(crate) use planning::{
     PlanningSessionMetadataUpdate, PlanningStagedCommitCandidate,
 };
 mod plans;
+pub(crate) use plans::ChapterOutlineOrigin;
 mod projects;
 mod quantity;
 mod relationships;
