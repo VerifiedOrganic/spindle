@@ -1,8 +1,8 @@
-use super::canon_backfill::mark_legacy_rows_mapped_in_conn;
 use super::canon_policy::{legacy_claim, legacy_snapshot_claim, mirror_legacy_claims_in_tx};
 use super::*;
 use crate::sqlite::records::canonical_promise_status;
 use spindle_core::canon::*;
+use spindle_core::models::PromiseStatusEvent;
 
 pub(super) fn visit_narrative_promises_in_conn(
     conn: &rusqlite::Connection,
@@ -56,8 +56,28 @@ impl ScopedNarrativePromise {
     }
 }
 
+/// Resolve the authoring branch even for journal entries predating explicit scope.
+pub(super) fn promise_event_branch(
+    conn: &rusqlite::Connection,
+    promise: &NarrativePromise,
+    event: &PromiseStatusEvent,
+) -> rusqlite::Result<Option<String>> {
+    match (&event.source_branch_id, &event.source_scene_id) {
+        (Some(branch), _) => Ok(Some(branch.clone())),
+        (None, Some(scene)) => conn
+            .prepare_cached("SELECT branch_id FROM scene WHERE id = ?1 AND project_id = ?2")?
+            .query_row([scene, &promise.project_id], |row| row.get(0))
+            .optional_inner(),
+        (None, None) => Ok(Some(promise.branch_id.clone())),
+    }
+}
+
+pub(super) fn promise_event_origin(id: &str) -> &str {
+    id.split_once("@promoted:").map_or(id, |(origin, _)| origin)
+}
+
 /// Return the branch view of an audit journal shared by an inherited promise.
-fn scope_promise_history(
+pub(super) fn scope_promise_history(
     conn: &rusqlite::Connection,
     lineage: &[String],
     mut promise: NarrativePromise,
@@ -65,29 +85,29 @@ fn scope_promise_history(
     let initial = promise.initial_status().to_owned();
     let mut visible = Vec::with_capacity(promise.status_history.len());
     let mut unresolved = Vec::new();
+    let mut originals = std::collections::HashMap::new();
     for event in std::mem::take(&mut promise.status_history) {
-        let in_scope = match (&event.source_branch_id, &event.source_scene_id) {
-            (Some(branch_id), _) => lineage.contains(branch_id),
-            (None, Some(scene_id)) => {
-                let branch = conn
-                    .prepare_cached(
-                        "SELECT branch_id FROM scene WHERE id = ?1 AND project_id = ?2",
-                    )?
-                    .query_row([scene_id, &promise.project_id], |row| {
-                        row.get::<_, String>(0)
-                    })
-                    .optional_inner()?;
-                let Some(branch) = branch else {
-                    unresolved.push(event);
-                    continue;
-                };
-                lineage.contains(&branch)
-            }
-            // Older scene-less entries have no way to distinguish branches.
-            (None, None) => true,
+        let Some(branch) = promise_event_branch(conn, &promise, &event)? else {
+            unresolved.push(event);
+            continue;
         };
-        if in_scope {
+        if let Some(depth) = lineage.iter().position(|id| *id == branch) {
+            let origin = promise_event_origin(&event.id).to_owned();
+            let best = originals
+                .entry(origin)
+                .or_insert_with(|| (depth, event.id.clone()));
+            if depth < best.0 {
+                *best = (depth, event.id.clone());
+            }
             visible.push(event);
+        }
+    }
+    visible.retain(|event| originals[promise_event_origin(&event.id)].1 == event.id);
+    for event in &mut visible {
+        if let Some(prior) = event.replaces_event_id.as_mut()
+            && let Some((_, visible_id)) = originals.get(promise_event_origin(prior))
+        {
+            prior.clone_from(visible_id);
         }
     }
     let unknown_legacy_scope_from = if unresolved.is_empty() {
@@ -586,7 +606,6 @@ impl Repository {
         mined_branch_id: Option<&str>,
     ) -> Result<String> {
         use crate::format::{CHAPTER_RADIX, SCENE_RADIX, story_index, story_index_from_placement};
-        use spindle_core::models::PromiseStatusEvent;
         anyhow::ensure!(
             !input.status.trim().is_empty(),
             "promise status must not be empty"
@@ -734,7 +753,7 @@ impl Repository {
                         None,
                         0,
                     )?;
-                    let mirrored = mirror_legacy_claims_in_tx(
+                    mirror_legacy_claims_in_tx(
                         &tx,
                         &promise.project_id,
                         &source_branch_id,
@@ -742,15 +761,6 @@ impl Repository {
                         source_scene_id.as_deref(),
                         vec![snapshot_claim, claim],
                     )?;
-                    if wrote_on_owner && mirrored.is_some() {
-                        mark_legacy_rows_mapped_in_conn(
-                            &tx,
-                            &promise.project_id,
-                            &source_branch_id,
-                            &[("narrative_promise".to_string(), promise.id.clone())],
-                            timestamp_to_micros(chrono::Utc::now()),
-                        )?;
-                    }
                     tx.commit()?;
                     Ok(scoped.status)
                 })())

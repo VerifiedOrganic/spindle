@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spindle_core::canon::*;
-use spindle_core::models::{StoryClock, StoryPlacement, normalize_name};
+use spindle_core::models::{PromiseStatusEvent, StoryClock, StoryPlacement, normalize_name};
 
 use super::canon_events::{
     append_canon_decision_in_tx, load_events_for_branches_in_conn,
@@ -278,9 +278,118 @@ struct BranchLegacyRows {
     scene_clocks: Vec<crate::sqlite::records::StoredSceneClock>,
     timeline_event_clocks: Vec<crate::sqlite::records::StoredTimelineEventClock>,
     narrative_promises: Vec<NarrativePromise>,
+    promise_journals: Vec<PromiseJournal>,
     relationships: Vec<RelatesTo>,
     relationship_deltas: Vec<StoredRelationshipSceneDeltaRow>,
     canon_deltas: Vec<crate::sqlite::records::StoredCanonDelta>,
+}
+
+struct PromiseJournal {
+    branch_id: String,
+    promise: NarrativePromise,
+    entries: Vec<(u32, PromiseStatusEvent)>,
+    ancestor_copies: Vec<String>,
+}
+
+impl PromiseJournal {
+    fn snapshot_key(&self) -> String {
+        format!("{}:journal:{}", self.promise.id, self.branch_id)
+    }
+
+    fn event_key(&self, id: &str) -> String {
+        format!("{}:journal-event:{id}", self.promise.id)
+    }
+
+    fn snapshot(&self) -> Result<String> {
+        Ok(serde_json::to_string(&(
+            &self.promise,
+            &self.ancestor_copies,
+        ))?)
+    }
+}
+
+fn promise_seed(promise: &NarrativePromise) -> NarrativePromise {
+    let mut seed = promise.clone();
+    seed.status = promise.initial_status().to_owned();
+    seed.status_history.clear();
+    if seed.archived_at.is_none() {
+        seed.updated_at = seed.created_at;
+    }
+    seed
+}
+
+fn promise_seed_snapshot(promise: &NarrativePromise) -> Result<String> {
+    // Version this mapping independently of the row payload. The previous
+    // mapping bundled decisions from other branches into the owner's events.
+    Ok(serde_json::to_string(&(
+        "promise_seed",
+        promise_seed(promise),
+    ))?)
+}
+
+fn load_promise_journals(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    legacy_by_branch: &BTreeMap<String, BranchLegacyRows>,
+) -> Result<BTreeMap<String, Vec<PromiseJournal>>> {
+    use super::narrative::{promise_event_branch, promise_event_origin, scope_promise_history};
+
+    let lineages = legacy_by_branch
+        .keys()
+        .map(|branch_id| {
+            Ok((
+                branch_id,
+                resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut journals: BTreeMap<String, Vec<PromiseJournal>> = BTreeMap::new();
+    for owner in legacy_by_branch.values() {
+        for promise in &owner.narrative_promises {
+            if promise.archived_at.is_some() {
+                continue;
+            }
+            let mut grouped: BTreeMap<String, Vec<(u32, PromiseStatusEvent)>> = BTreeMap::new();
+            for (index, event) in promise.status_history.iter().enumerate() {
+                if let Some(branch) = promise_event_branch(conn, promise, event)?
+                    && lineages
+                        .get(&branch)
+                        .is_some_and(|lineage| lineage.contains(&promise.branch_id))
+                {
+                    grouped
+                        .entry(branch)
+                        .or_default()
+                        .push((u32::try_from(index)? + 1, event.clone()));
+                }
+            }
+            for (branch, entries) in &grouped {
+                let lineage = &lineages[branch];
+                let local_origins: BTreeSet<&str> = entries
+                    .iter()
+                    .map(|(_, event)| promise_event_origin(&event.id))
+                    .collect();
+                let ancestor_copies = lineage
+                    .iter()
+                    .skip(1)
+                    .filter_map(|ancestor| grouped.get(ancestor))
+                    .flatten()
+                    .filter(|(_, event)| local_origins.contains(promise_event_origin(&event.id)))
+                    .map(|(_, event)| event.id.clone())
+                    .collect();
+                let scoped = scope_promise_history(conn, lineage, promise.clone())?.promise;
+                journals
+                    .entry(branch.clone())
+                    .or_default()
+                    .push(PromiseJournal {
+                        branch_id: branch.clone(),
+                        promise: scoped,
+                        entries: entries.clone(),
+                        ancestor_copies,
+                    });
+            }
+        }
+    }
+    Ok(journals)
 }
 
 impl BranchLegacyRows {
@@ -559,6 +668,7 @@ impl BranchLegacyRows {
             scene_clocks,
             timeline_event_clocks,
             narrative_promises,
+            promise_journals: Vec::new(),
             relationships,
             relationship_deltas,
             canon_deltas,
@@ -655,8 +765,23 @@ impl BranchLegacyRows {
         for r in &self.narrative_promises {
             map.insert(
                 ("narrative_promise".to_string(), r.id.clone()),
-                serde_json::to_string(r)?,
+                promise_seed_snapshot(r)?,
             );
+        }
+        for journal in &self.promise_journals {
+            map.insert(
+                ("narrative_promise".to_string(), journal.snapshot_key()),
+                journal.snapshot()?,
+            );
+            for (index, entry) in &journal.entries {
+                map.insert(
+                    (
+                        "narrative_promise".to_string(),
+                        journal.event_key(&entry.id),
+                    ),
+                    serde_json::to_string(&(index, entry))?,
+                );
+            }
         }
         for r in &self.relationships {
             let pk = format!("{}|{}|{}", r.branch_id, r.in_id, r.out_id);
@@ -1096,6 +1221,223 @@ fn assertion_draft(
     }
 }
 
+fn promise_journal_position(entry: &PromiseStatusEvent) -> Option<CanonPositionV1> {
+    let at = entry.at.as_ref()?;
+    CanonPositionV1::new(
+        at.book_number,
+        at.chapter_number,
+        at.scene_order
+            .unwrap_or(crate::format::SCENE_RADIX as i32 - 1),
+    )
+    .ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backfill_promise_journal(
+    tx: &rusqlite::Connection,
+    journal: &PromiseJournal,
+    migration_version: u32,
+    promise_events: &mut BTreeMap<String, String>,
+    counts: &mut CanonStoreBackfillCountsV1,
+    quarantined: &mut Vec<CanonSourceMapEntryV1>,
+    now_micros: i64,
+) -> Result<()> {
+    let store = CanonBackfillStoreKind::NarrativePromise;
+    let np = &journal.promise;
+    let project_id = &np.project_id;
+    let branch_id = &journal.branch_id;
+    let natural_key = format!("{}|{}", np.promise_type, np.description);
+    let lineage = resolve_branch_lineage_in_conn(tx, Some(project_id), branch_id)?;
+    for (index, entry) in &journal.entries {
+        let mirrored_revision = format!("legacy:{}", entry.id);
+        let mirrored_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM canon_event WHERE project_id = ?1 AND branch_id = ?2
+             AND subject_id = ?3 AND predicate = 'promise'
+             AND (source_revision_id = ?4 OR instr(source_revision_id, ?4 || '#supersedes:') = 1)
+             ORDER BY append_seq DESC LIMIT 1",
+                rusqlite::params![project_id, branch_id, &np.id, mirrored_revision],
+                |row| row.get(0),
+            )
+            .optional_inner()?;
+        if let Some(event_id) = mirrored_id {
+            // Includes provisional mirrors. Backfill is not a new author decision.
+            promise_events.insert(journal.event_key(&entry.id), event_id);
+            continue;
+        }
+        let key = journal.event_key(&entry.id);
+        let raw = serde_json::to_string(&(index, entry))?;
+        if let Some(existing) = check_already_mapped_in_tx(
+            tx,
+            project_id,
+            branch_id,
+            store,
+            &key,
+            migration_version,
+            &raw,
+            counts,
+            quarantined,
+        )? {
+            if let Some(event_id) = existing.event_ids.into_iter().next() {
+                promise_events.insert(key, event_id);
+            }
+            continue;
+        }
+
+        let op = match crate::sqlite::records::canonical_promise_status(&entry.status)
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "plant" | "planted" => PromiseOperation::Plant,
+            "paid_off" => PromiseOperation::Payoff,
+            "abandoned" | "dropped" => PromiseOperation::Abandon,
+            _ => PromiseOperation::Reinforce,
+        };
+        let source_scene_id = if let Some(id) = &entry.source_scene_id {
+            let branch: Option<String> = tx
+                .query_row(
+                    "SELECT branch_id FROM scene WHERE id = ?1 AND project_id = ?2",
+                    [id, project_id],
+                    |row| row.get(0),
+                )
+                .optional_inner()?;
+            branch
+                .filter(|branch| lineage.contains(branch))
+                .map(|_| id.clone())
+        } else {
+            None
+        };
+        let position = promise_journal_position(entry)
+            .or_else(|| story_placement_to_canon_position(&np.planted_at.clone().into_core()));
+        let supersedes = entry.replaces_event_id.as_ref().and_then(|id| {
+            promise_events
+                .get(&format!("{}:journal-event:{id}", np.id))
+                .cloned()
+        });
+        let draft = assertion_draft(
+            &np.id,
+            ClaimAssertion::Promise {
+                operation: op,
+                thread: resolved_entity(&np.id),
+            },
+            TemporalScope::Current,
+            position,
+            Some(*index),
+            None,
+            source_scene_id.clone(),
+            supersedes,
+            "narrative_promise",
+            &natural_key,
+        );
+        let event_ids = emit_backfill_events_and_source_map_in_tx(
+            tx,
+            project_id,
+            branch_id,
+            store,
+            &key,
+            migration_version,
+            raw,
+            format!("backfill:{key}"),
+            source_scene_id,
+            format!("backfill promise journal decision {}", entry.id),
+            vec![draft],
+            counts,
+            now_micros,
+        )?;
+        if let Some(event_id) = event_ids.into_iter().next() {
+            promise_events.insert(key, event_id);
+        }
+    }
+
+    let key = journal.snapshot_key();
+    let raw = journal.snapshot()?;
+    if check_already_mapped_in_tx(
+        tx,
+        project_id,
+        branch_id,
+        store,
+        &key,
+        migration_version,
+        &raw,
+        counts,
+        quarantined,
+    )?
+    .is_none()
+    {
+        let draft = assertion_draft(
+            &np.id,
+            ClaimAssertion::Attribute {
+                operation: AttributeOperation::Set,
+                key: "legacy.narrative_promise".into(),
+                value: ClaimScalar::Text {
+                    value: serde_json::to_string(np)?,
+                },
+                nature: AttributeNature::Evolving,
+            },
+            TemporalScope::Current,
+            np.status_history
+                .iter()
+                .filter_map(promise_journal_position)
+                .max(),
+            Some(0),
+            None,
+            None,
+            None,
+            "narrative_promise",
+            &natural_key,
+        );
+        let mut drafts = vec![draft];
+        drafts.extend(journal.ancestor_copies.iter().filter_map(|id| {
+            let ancestor = promise_events.get(&journal.event_key(id))?;
+            Some(promise_ancestor_copy_mask(&np.id, ancestor))
+        }));
+        emit_backfill_events_and_source_map_in_tx(
+            tx,
+            project_id,
+            branch_id,
+            store,
+            &key,
+            migration_version,
+            raw,
+            format!("backfill:{key}"),
+            None,
+            format!("backfill scoped promise {}", np.id),
+            drafts,
+            counts,
+            now_micros,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn promise_ancestor_copy_mask(promise_id: &str, event_id: &str) -> CanonEventDraftV1 {
+    CanonEventDraftV1 {
+        subject: resolved_entity(promise_id),
+        payload: CanonEventPayloadV1::CoverageMask {
+            mask: StreamCoverageMaskV1 {
+                target: CoverageMaskTargetV1::AncestorEvent {
+                    event_id: event_id.to_owned(),
+                },
+                start_position: None,
+                end_position: None,
+                tombstone: false,
+            },
+        },
+        effective_position: None,
+        within_scene_order: None,
+        in_world_time: None,
+        scene_id: None,
+        source_claim_ids: Vec::new(),
+        evidence_sha256: evidence_sha256(&[]),
+        provenance: CanonProvenanceKind::LegacyUnverified,
+        supersedes_event_id: None,
+        withdraws_event_id: None,
+        legacy_record_scope: None,
+        merge_provenance: None,
+    }
+}
+
 fn canonical_fact_scalar(fact: &CanonicalFact) -> ClaimScalar {
     if let Some(num) = fact.value_number {
         let rendered = if num.fract() == 0.0 {
@@ -1137,6 +1479,7 @@ fn backfill_branch_in_tx(
     legacy: &BranchLegacyRows,
     scene_positions: &BTreeMap<String, CanonPositionV1>,
     report: &mut CanonBackfillReportV1,
+    promise_events: &mut BTreeMap<String, String>,
     now_micros: i64,
 ) -> Result<()> {
     let branch_id = &branch.id;
@@ -2987,8 +3330,10 @@ fn backfill_branch_in_tx(
         let store = CanonBackfillStoreKind::NarrativePromise;
         let mut counts = CanonStoreBackfillCountsV1::default();
 
-        for np in &legacy.narrative_promises {
-            let raw_snap = serde_json::to_string(np)?;
+        for raw in &legacy.narrative_promises {
+            let np = promise_seed(raw);
+            let raw_snap = promise_seed_snapshot(raw)?;
+            let snapshot_value = serde_json::to_string(&np)?;
             if check_already_mapped_in_tx(
                 tx,
                 project_id,
@@ -3016,7 +3361,7 @@ fn backfill_branch_in_tx(
                             operation: AttributeOperation::Set,
                             key: "legacy.narrative_promise".to_string(),
                             value: ClaimScalar::Text {
-                                value: raw_snap.clone(),
+                                value: snapshot_value.clone(),
                             },
                             nature: AttributeNature::Evolving,
                         },
@@ -3100,52 +3445,8 @@ fn backfill_branch_in_tx(
                 &natural_key,
             )];
 
-            let replaced_ids: BTreeSet<&str> = np
-                .status_history
-                .iter()
-                .filter_map(|e| e.replaces_event_id.as_deref())
-                .collect();
             let mut step = 1u32;
-            let mut emitted_status_transition = false;
-            for entry in &np.status_history {
-                if replaced_ids.contains(entry.id.as_str()) {
-                    continue;
-                }
-                let op = match entry.status.trim().to_ascii_lowercase().as_str() {
-                    "planted" => PromiseOperation::Plant,
-                    "reinforced" | "advanced" | "in_progress" => PromiseOperation::Reinforce,
-                    "paid_off" | "resolved" | "fulfilled" => PromiseOperation::Payoff,
-                    "abandoned" | "dropped" => PromiseOperation::Abandon,
-                    _ => PromiseOperation::Reinforce,
-                };
-                if op == PromiseOperation::Plant && step == 1 {
-                    continue;
-                }
-                let transition_pos = entry
-                    .at
-                    .as_ref()
-                    .and_then(story_placement_to_canon_position)
-                    .or(planted_pos);
-                drafts.push(assertion_draft(
-                    &subject_id,
-                    ClaimAssertion::Promise {
-                        operation: op,
-                        thread: resolved_entity(&np.id),
-                    },
-                    TemporalScope::Current,
-                    transition_pos,
-                    Some(step),
-                    None,
-                    None,
-                    None,
-                    "narrative_promise",
-                    &natural_key,
-                ));
-                emitted_status_transition = true;
-                step += 1;
-            }
-
-            if !emitted_status_transition {
+            if raw.status_history.is_empty() {
                 let terminal_op = match np.status.trim().to_ascii_lowercase().as_str() {
                     "reinforced" | "advanced" | "in_progress" => Some(PromiseOperation::Reinforce),
                     "paid_off" | "resolved" | "fulfilled" => Some(PromiseOperation::Payoff),
@@ -3184,7 +3485,7 @@ fn backfill_branch_in_tx(
                     operation: AttributeOperation::Set,
                     key: "legacy.narrative_promise".to_string(),
                     value: ClaimScalar::Text {
-                        value: raw_snap.clone(),
+                        value: snapshot_value,
                     },
                     nature: AttributeNature::Evolving,
                 },
@@ -3225,6 +3526,17 @@ fn backfill_branch_in_tx(
             )?;
         }
 
+        for journal in &legacy.promise_journals {
+            backfill_promise_journal(
+                tx,
+                journal,
+                migration_version,
+                promise_events,
+                &mut counts,
+                &mut report.quarantined_entries,
+                now_micros,
+            )?;
+        }
         report.record_store_counts(store, &counts);
     }
 
@@ -3907,7 +4219,16 @@ pub(crate) fn backfill_project_canon_in_tx(
     let mut legacy_by_branch = BTreeMap::new();
     for branch in &branches {
         let rows = BranchLegacyRows::load(tx, project_id, &branch.id)?;
-        let snapshots = rows.current_snapshots_by_key()?;
+        legacy_by_branch.insert(branch.id.clone(), rows);
+    }
+    for (branch, journals) in load_promise_journals(tx, project_id, &legacy_by_branch)? {
+        legacy_by_branch
+            .get_mut(&branch)
+            .expect("branch legacy rows loaded")
+            .promise_journals = journals;
+    }
+    for branch in &branches {
+        let snapshots = legacy_by_branch[&branch.id].current_snapshots_by_key()?;
         reconcile_branch_source_maps_in_tx(
             tx,
             project_id,
@@ -3916,10 +4237,10 @@ pub(crate) fn backfill_project_canon_in_tx(
             &snapshots,
             now_micros,
         )?;
-        legacy_by_branch.insert(branch.id.clone(), rows);
     }
 
     let mut report = CanonBackfillReportV1::new(project_id, migration_version);
+    let mut promise_events = BTreeMap::new();
     for branch in &branches {
         let scene_positions = load_branch_scene_positions_in_conn(tx, project_id, &branch.id)?;
         let legacy = legacy_by_branch
@@ -3933,6 +4254,7 @@ pub(crate) fn backfill_project_canon_in_tx(
             legacy,
             &scene_positions,
             &mut report,
+            &mut promise_events,
             now_micros,
         )?;
     }

@@ -18,6 +18,126 @@ pub(super) fn require_merge_write(succeeded: bool, table: &str) -> rusqlite::Res
 }
 
 impl Repository {
+    /// Promote only the source branch's accepted decisions on effective promises.
+    pub(crate) async fn promote_promise_events(
+        &self,
+        project_id: &str,
+        source_branch: &str,
+        target_branch: &str,
+        promise_ids: &[String],
+        accepted_scenes: &[Scene],
+    ) -> Result<()> {
+        if source_branch == target_branch || promise_ids.is_empty() {
+            return Ok(());
+        }
+        let project_id = project_id.to_owned();
+        let source_branch = source_branch.to_owned();
+        let target_branch = target_branch.to_owned();
+        let promise_ids = promise_ids.to_vec();
+        let accepted_scenes = accepted_scenes.to_vec();
+        self.with_transaction(move |unit| {
+            let tx = unit.raw_tx();
+            let lineage = resolve_branch_lineage_in_conn(tx, Some(&project_id), &target_branch)?;
+            let mut select = tx.prepare_cached(&format!(
+                "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise WHERE id = ?1 AND project_id = ?2"
+            ))?;
+            let mut target_scene = tx.prepare_cached(
+                "SELECT id FROM scene WHERE project_id = ?1 AND branch_id = ?2
+                 AND book_number = ?3 AND chapter_number = ?4 AND scene_order = ?5",
+            )?;
+            for id in promise_ids {
+                let mut promise = select.query_row([&id, &project_id], |row| NarrativePromise::try_from(row))?;
+                if !lineage.contains(&promise.branch_id) {
+                    continue;
+                }
+                let mut target_events = std::collections::HashMap::new();
+                let mut source_events = Vec::new();
+                for event in &promise.status_history {
+                    let origin = super::narrative::promise_event_origin(&event.id).to_owned();
+                    let branch = super::narrative::promise_event_branch(tx, &promise, event)?;
+                    if branch.as_deref() == Some(&source_branch) {
+                        source_events.push(event.clone());
+                    }
+                    if let Some(depth) = branch.and_then(|branch| lineage.iter().position(|id| *id == branch)) {
+                        let current = target_events.entry(origin).or_insert_with(|| (depth, event.id.clone()));
+                        if depth < current.0 {
+                            *current = (depth, event.id.clone());
+                        }
+                    }
+                }
+
+                let original_len = promise.status_history.len();
+                for mut event in source_events {
+                    let origin = super::narrative::promise_event_origin(&event.id).to_owned();
+                    if target_events.contains_key(&origin) {
+                        continue;
+                    }
+                    if let Some(prior) = event.replaces_event_id.as_mut() {
+                        let Some((_, target_id)) = target_events.get(super::narrative::promise_event_origin(prior)) else {
+                            // The decision it corrects was outside the accepted history.
+                            continue;
+                        };
+                        prior.clone_from(target_id);
+                    }
+                    if let Some(scene_id) = &event.source_scene_id {
+                        let exists: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM scene WHERE id = ?1 AND project_id = ?2)", [scene_id, &project_id], |row| row.get(0))?;
+                        if !exists {
+                            continue;
+                        }
+                        let (source, revision) = super::scenes::read_draft_source_in_conn(tx, scene_id)?;
+                        let mut visible_id = None;
+                        for branch in &lineage {
+                            visible_id = target_scene.query_row(
+                                rusqlite::params![&project_id, branch, source.book_number, source.chapter_number, source.scene_order],
+                                |row| row.get::<_, String>(0),
+                            ).optional_inner()?;
+                            if visible_id.is_some() {
+                                break;
+                            }
+                        }
+                        let Some(visible_id) = visible_id else { continue; };
+                        if source.branch_id == source_branch {
+                            if !accepted_scenes.iter().any(|scene| scene.id == source.id) {
+                                continue;
+                            }
+                            let (target, target_revision) = super::scenes::read_draft_source_in_conn(tx, &visible_id)?;
+                            require_merge_write(target.branch_id == target_branch
+                                && Repository::scene_revision_fingerprint(&target) == Repository::scene_revision_fingerprint(&source), "promise evidence scene")?;
+                            if event.source_scene_revision.as_deref() == Some(&revision) {
+                                event.source_scene_id = Some(visible_id);
+                                event.source_scene_revision = Some(target_revision);
+                            }
+                        } else if visible_id != *scene_id {
+                            continue;
+                        }
+                    }
+
+                    event.id = format!("{origin}@promoted:{target_branch}");
+                    event.source_branch_id = Some(target_branch.clone());
+                    target_events.insert(origin, (0, event.id.clone()));
+                    promise.status_history.push(event);
+                }
+                if promise.status_history.len() == original_len {
+                    continue;
+                }
+                let scoped = super::narrative::scope_promise_history(tx, &lineage, promise.clone())?.promise;
+                let history = serde_json::to_string(&promise.status_history)?;
+                let status = if promise.branch_id == target_branch { scoped.status } else { promise.status };
+                let changed = tx.execute(
+                    "UPDATE narrative_promise SET status_history = ?1, status = ?2 WHERE id = ?3 AND project_id = ?4",
+                    rusqlite::params![&history, &status, &id, &project_id],
+                )?;
+                let saved = tx.query_row(
+                    "SELECT status_history = ?1 AND status = ?2 FROM narrative_promise WHERE id = ?3 AND project_id = ?4",
+                    rusqlite::params![&history, &status, &id, &project_id],
+                    |row| row.get(0),
+                )?;
+                require_merge_write(changed == 1 && saved, "narrative_promise journal")?;
+            }
+            Ok(())
+        }).await
+    }
+
     // =========================================================================
     // Bible branch
     // =========================================================================

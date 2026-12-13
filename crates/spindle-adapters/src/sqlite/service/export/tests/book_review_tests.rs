@@ -2324,3 +2324,570 @@ async fn t42_writer_and_memory_keep_only_established_legacy_promise_status() {
         ]
     );
 }
+
+#[tokio::test]
+async fn promise_promotion_backfill_does_not_publish_child_abandonment_on_main_or_sibling() {
+    use spindle_core::canon::{CanonCursorV1, CanonTier, PromiseThreadStatus};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project_id = &fixture.project.project_id;
+    let main = &fixture.project.branch_id;
+    let child = promise_scope_branch(&svc, project_id, main, "Canon abandoned branch").await;
+    let sibling = promise_scope_branch(&svc, project_id, main, "Canon untouched sibling").await;
+    let grandchild =
+        promise_scope_branch(&svc, project_id, &child, "Canon abandoned descendant").await;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project_id.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: "abandoned".into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: None,
+            note: None,
+        }),
+        note: Some("The question is intentionally left open on this branch.".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for (branch, expected) in [
+        (main, "planted"),
+        (&sibling, "planted"),
+        (&child, "abandoned"),
+        (&grandchild, "abandoned"),
+    ] {
+        let rows = svc
+            .repository()
+            .list_narrative_promises_by_project_and_branch(project_id, branch)
+            .await
+            .unwrap();
+        let promise = rows
+            .iter()
+            .find(|row| row.id == fixture.promise_id)
+            .unwrap();
+        assert_eq!(promise.status, expected, "legacy status on {branch}");
+    }
+
+    svc.backfill_project_canon(project_id).await.unwrap();
+    let mut actual = Vec::new();
+    for branch in [main, &sibling, &child, &grandchild] {
+        let view = svc
+            .canon_state_at(
+                project_id,
+                branch,
+                CanonCursorV1::unbounded(),
+                CanonTier::Ratified,
+                None,
+            )
+            .await
+            .unwrap();
+        actual.push(view.open_threads[&fixture.promise_id].status);
+    }
+    assert_eq!(
+        actual,
+        [
+            PromiseThreadStatus::Planted,
+            PromiseThreadStatus::Planted,
+            PromiseThreadStatus::Abandoned,
+            PromiseThreadStatus::Abandoned
+        ],
+        "ratified thread status on main, sibling, child, descendant",
+    );
+}
+
+#[tokio::test]
+async fn promise_promotion_select_alternative_preserves_child_local_and_inherited_abandonment() {
+    use spindle_core::models::SelectAlternativeInput;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project_id = &fixture.project.project_id;
+    let main = &fixture.project.branch_id;
+    let child = promise_scope_branch(&svc, project_id, main, "Promote planned closure").await;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project_id.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    let local = svc
+        .create_narrative_promise(CreateNarrativePromiseInput {
+            project_id: project_id.clone(),
+            promise_type: "mystery".into(),
+            description: "A seal on the alternate ledger's final page.".into(),
+            planted_at: StoryPlacement {
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: Some(1),
+                note: None,
+            },
+            planned_payoff: None,
+            notes: vec![],
+        })
+        .await
+        .unwrap();
+
+    let ids = [&fixture.promise_id, &local.narrative_promise_id];
+    for id in ids {
+        svc.update_promise_status(UpdatePromiseStatusInput {
+            narrative_promise_id: id.clone(),
+            status: "abandoned".into(),
+            at: Some(StoryPlacement {
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: None,
+                note: None,
+            }),
+            note: Some("Keep this question unanswered at the ending.".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn projected_statuses(
+        svc: &SqliteSpindleService,
+        project_id: &str,
+        branch: &str,
+        ids: [&String; 2],
+    ) -> Vec<(String, usize)> {
+        let rows = svc
+            .repository()
+            .list_narrative_promises_by_project_and_branch(project_id, branch)
+            .await
+            .unwrap();
+        ids.iter()
+            .map(|id| {
+                let row = rows.iter().find(|row| row.id == id.as_str()).unwrap();
+                (row.status.clone(), row.status_history.len())
+            })
+            .collect()
+    }
+    let expected = vec![("abandoned".into(), 1), ("abandoned".into(), 1)];
+    assert_eq!(
+        projected_statuses(&svc, project_id, &child, ids).await,
+        expected
+    );
+    let promotion = svc
+        .select_alternative(SelectAlternativeInput {
+            project_id: project_id.clone(),
+            branch_id: child,
+        })
+        .await
+        .unwrap();
+    assert_eq!(promotion.target_branch_id, *main);
+    assert_eq!(
+        projected_statuses(&svc, project_id, main, ids).await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn promise_promotion_rebinds_payoff_evidence_to_the_accepted_scene() {
+    use spindle_core::models::SelectAlternativeInput;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    publication_plan(&svc, &project.project_id, 1, 1, &[1, 2, 3]).await;
+    let child = promise_scope_branch(
+        &svc,
+        &project.project_id,
+        &project.branch_id,
+        "Ledger payoff",
+    )
+    .await;
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    let prose = "The keeper knelt in the lamp glow and lifted the runner from the cedar chest. Mira recognized her mother’s ledger by the red stitching, and she held it against her chest while the keeper told her where he had hidden it.";
+    let child_scene = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 3,
+            full_text: prose.into(),
+            summary: "The ledger is recovered.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .scene_id;
+    fixture
+        .record(&svc, 1, Some(3), Some(child_scene.clone()))
+        .await;
+
+    for _ in 0..2 {
+        svc.select_alternative(SelectAlternativeInput {
+            project_id: project.project_id.clone(),
+            branch_id: child.clone(),
+        })
+        .await
+        .unwrap();
+    }
+    let target = svc
+        .repository()
+        .list_scenes_by_project_and_branch(&project.project_id, &project.branch_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|scene| scene.scene_order == 3)
+        .unwrap();
+    assert_ne!(target.id, child_scene);
+    let journal = svc
+        .repository()
+        .list_narrative_promises_by_project_and_branch(&project.project_id, &project.branch_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == fixture.promise_id)
+        .unwrap()
+        .status_history;
+    assert_eq!(
+        journal.len(),
+        1,
+        "repeating a successful selection is idempotent"
+    );
+    assert_eq!(
+        journal[0].source_branch_id.as_deref(),
+        Some(project.branch_id.as_str())
+    );
+
+    let (promise, event) = fixture.review(&svc).await;
+    assert_eq!(promise["state"], "resolved");
+    assert_eq!(event["scene_id"], target.id);
+    assert_eq!(
+        event["text_sha256"],
+        spindle_core::canon::exact_text_sha256(prose)
+    );
+
+    for _ in 0..2 {
+        svc.backfill_project_canon(&project.project_id)
+            .await
+            .unwrap();
+        for (branch, scene_id) in [(&project.branch_id, &target.id), (&child, &child_scene)] {
+            let thread = ratified_promise(&svc, &fixture, branch).await;
+            assert_eq!(
+                thread.status,
+                spindle_core::canon::PromiseThreadStatus::PaidOff
+            );
+            assert_eq!(
+                thread.transitions.len(),
+                2,
+                "planting plus a single payoff on {branch}"
+            );
+            let recorded = svc
+                .list_canon_events_for_lineage(&project.project_id, branch)
+                .await
+                .unwrap();
+            let closure = recorded
+                .iter()
+                .find(|event| event.event_id == *thread.source_event_ids.last().unwrap())
+                .unwrap();
+            assert_eq!(closure.scene_id.as_ref(), Some(scene_id));
+        }
+    }
+}
+
+async fn ratified_promise(
+    svc: &SqliteSpindleService,
+    fixture: &PayoffReviewFixture,
+    branch: &str,
+) -> spindle_core::canon::ProjectedThreadV1 {
+    use spindle_core::canon::{CanonCursorV1, CanonTier};
+
+    svc.canon_state_at(
+        &fixture.project.project_id,
+        branch,
+        CanonCursorV1::unbounded(),
+        CanonTier::Ratified,
+        None,
+    )
+    .await
+    .unwrap()
+    .open_threads[&fixture.promise_id]
+        .clone()
+}
+
+#[tokio::test]
+async fn promise_promotion_backfill_reuses_an_already_mirrored_child_decision() {
+    use spindle_core::canon::{CanonCutoverModeV1, PromiseThreadStatus};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let child = promise_scope_branch(
+        &svc,
+        &project.project_id,
+        &project.branch_id,
+        "Mirrored withdrawal",
+    )
+    .await;
+    let sibling = promise_scope_branch(
+        &svc,
+        &project.project_id,
+        &project.branch_id,
+        "Sibling ledger",
+    )
+    .await;
+    svc.backfill_project_canon(&project.project_id)
+        .await
+        .unwrap();
+    svc.set_canon_cutover_mode(
+        &project.project_id,
+        CanonCutoverModeV1::DualWrite,
+        "promise test",
+    )
+    .await
+    .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: "reinforced".into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: Some(2),
+            note: None,
+        }),
+        note: Some("The child finds a clue to the ledger.".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let initial = ratified_promise(&svc, &fixture, &child).await;
+    assert_eq!(initial.status, PromiseThreadStatus::Reinforced);
+    assert_eq!(initial.transitions.len(), 2);
+    for _ in 0..2 {
+        svc.backfill_project_canon(&project.project_id)
+            .await
+            .unwrap();
+        let current = ratified_promise(&svc, &fixture, &child).await;
+        assert_eq!(current.status, initial.status);
+        assert_eq!(
+            current.source_event_ids, initial.source_event_ids,
+            "backfill must preserve mirrored event identity"
+        );
+        for branch in [&project.branch_id, &sibling] {
+            assert_eq!(
+                ratified_promise(&svc, &fixture, branch).await.status,
+                PromiseThreadStatus::Planted
+            );
+        }
+    }
+
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: "abandoned".into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: None,
+            note: None,
+        }),
+        note: Some("Leave this ledger for a later story.".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ratified_promise(&svc, &fixture, &child).await.status,
+        PromiseThreadStatus::Reinforced
+    );
+    svc.backfill_project_canon(&project.project_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        ratified_promise(&svc, &fixture, &child)
+            .await
+            .source_event_ids,
+        initial.source_event_ids,
+        "backfill must preserve the policy tier of a staged closure"
+    );
+}
+
+#[tokio::test]
+async fn promise_promotion_holds_back_conflicted_and_unselected_evidence() {
+    use spindle_core::models::{MergeBranchInput, SelectAlternativeInput};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let child = promise_scope_branch(
+        &svc,
+        &project.project_id,
+        &project.branch_id,
+        "Ledger conflict",
+    )
+    .await;
+    let sibling = promise_scope_branch(
+        &svc,
+        &project.project_id,
+        &project.branch_id,
+        "Discarded ledger",
+    )
+    .await;
+    let switch = |branch: &String| {
+        svc.switch_branch(SwitchBranchInput {
+            project_id: project.project_id.clone(),
+            branch_id: branch.clone(),
+        })
+    };
+    switch(&sibling).await.unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: "abandoned".into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: None,
+            note: None,
+        }),
+        note: Some("Discard this ending.".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    switch(&child).await.unwrap();
+    let scene = PayoffReviewFixture::save_ending(
+        &svc,
+        project,
+        "The child finds the ledger.",
+        "Child payoff.",
+    )
+    .await;
+    fixture.record(&svc, 1, Some(2), Some(scene)).await;
+    switch(&project.branch_id).await.unwrap();
+    PayoffReviewFixture::save_ending(
+        &svc,
+        project,
+        "The keeper sees an empty chest.",
+        "Main revision.",
+    )
+    .await;
+
+    assert!(
+        svc.select_alternative(SelectAlternativeInput {
+            project_id: project.project_id.clone(),
+            branch_id: child.clone(),
+        })
+        .await
+        .is_err()
+    );
+    let output = svc
+        .merge_branch(MergeBranchInput {
+            project_id: project.project_id.clone(),
+            source_branch_id: child,
+            target_branch_id: Some(project.branch_id.clone()),
+            merge_type: "fast_forward".into(),
+        })
+        .await
+        .unwrap();
+    assert!(output.has_conflicts);
+    let main = svc
+        .repository()
+        .list_narrative_promises_by_project_and_branch(&project.project_id, &project.branch_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == fixture.promise_id)
+        .unwrap();
+    assert_eq!(main.status, "planted");
+    assert!(main.status_history.is_empty());
+}
+
+#[tokio::test]
+async fn promise_promotion_backfill_keeps_a_child_correction_local_to_its_lineage() {
+    use spindle_core::canon::PromiseThreadStatus;
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let project = &fixture.project;
+    let child = promise_scope_branch(
+        &svc,
+        &project.project_id,
+        &project.branch_id,
+        "Ledger correction",
+    )
+    .await;
+    let sibling = promise_scope_branch(
+        &svc,
+        &project.project_id,
+        &project.branch_id,
+        "Unchanged ledger",
+    )
+    .await;
+    let at = |scene_order| StoryPlacement {
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: Some(scene_order),
+        note: None,
+    };
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: "reinforced".into(),
+        at: Some(at(2)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let original = svc
+        .repository()
+        .get_narrative_promise(&fixture.promise_id)
+        .await
+        .unwrap()
+        .status_history[0]
+        .id
+        .clone();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: child.clone(),
+    })
+    .await
+    .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: "abandoned".into(),
+        at: Some(at(1)),
+        replaces_event_id: Some(original),
+        note: Some("Record the abandonment at the earlier decision.".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        svc.backfill_project_canon(&project.project_id)
+            .await
+            .unwrap();
+        for (branch, expected) in [
+            (&project.branch_id, PromiseThreadStatus::Reinforced),
+            (&sibling, PromiseThreadStatus::Reinforced),
+            (&child, PromiseThreadStatus::Abandoned),
+        ] {
+            let thread = ratified_promise(&svc, &fixture, branch).await;
+            assert_eq!(thread.status, expected);
+            assert_eq!(
+                thread.transitions.len(),
+                2,
+                "only planting and the branch's effective decision are visible"
+            );
+        }
+    }
+}
