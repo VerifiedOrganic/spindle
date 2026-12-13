@@ -188,9 +188,10 @@ supervisor](authoring-supervisor.md).
 ## Profiles and skills
 
 Each tool schema a server exposes costs the client context, so Spindle groups
-tools into profiles. `workflow-write` (48 tools) is the default, `full` (179
-tools) has everything, and `use_profile` switches a running session without
-reconnecting. [Tool profiles](tool-profiles.md) lists them all.
+tools into profiles. `workflow-write` is the default, `full` exposes every
+model-facing tool, and `use_profile` switches a running session without
+reconnecting. [Tool profiles](tool-profiles.md) lists the available profiles
+and their tool counts.
 
 Skills are workflow instructions embedded in the binary. The `spindle` entry
 skill routes to the right specialist (`scene-writer`, `new-book`,
