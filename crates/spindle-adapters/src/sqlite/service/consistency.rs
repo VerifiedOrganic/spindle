@@ -4497,7 +4497,9 @@ fn native_payment_fronted_subject_start(word: &str) -> bool {
 fn native_payment_fronted_subject(words: &[&str], mut start: usize) -> Option<usize> {
     loop {
         if native_payment_calendar_phrase(&words[start..]) {
-            start += 2;
+            start += 2 + words[start + 2..]
+                .iter()
+                .position(|word| !native_payment_clause_adverb(word))?;
         } else if native_payment_fronted_preposition(words.get(start)?) {
             // A fronted prepositional phrase needs a nominal head before
             // another phrase or a separately identified subject can begin.
@@ -4649,9 +4651,22 @@ fn native_payment_motion_owns_route(action: &str, local: &[&str]) -> bool {
         .count();
     let complements = &local[particles..];
     let mut phrases = complements.split(|word| matches!(*word, "by" | "in" | "on" | "with"));
-    phrases
-        .next()
-        .is_none_or(|object| object.is_empty() || native_payment_coordinated_nominal(object, true))
+    let object = phrases.next().unwrap_or_default();
+    // A determiner binds the leading participle to the object. The
+    // remaining noun phrase must still be complete on its own.
+    let object = match object {
+        [determiner, participle, nominal @ ..]
+            if payment_determiner(determiner)
+                && participle.ends_with("ed")
+                && nominal
+                    .first()
+                    .is_some_and(|word| !payment_determiner(word)) =>
+        {
+            nominal
+        }
+        _ => object,
+    };
+    (object.is_empty() || native_payment_coordinated_nominal(object, true))
         && phrases.all(|modifier| native_payment_coordinated_nominal(modifier, true))
         && !local.iter().any(|word| word.contains([',', ';', '–', '—']))
 }

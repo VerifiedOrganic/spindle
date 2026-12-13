@@ -3765,6 +3765,10 @@ fn final_reporting_attributes_an_independent_named_report_across_but() {
         ("Nora perhaps whispered \"Wait\", but perhaps ", None),
         ("Nora perhaps whispered \"Wait\", and ", None),
         ("Inés perhaps whispered \"Wait\", but ", None),
+        (
+            "Inés Vidal folded the map. She perhaps whispered \"Wait\", but ",
+            None,
+        ),
     ] {
         assert_recipient_dialogue_checks(&format!("{frame}{actual}"), &cast, expected);
     }

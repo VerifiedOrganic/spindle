@@ -2878,6 +2878,8 @@ async fn native_unit_overspend_final_keeps_a_destination_with_the_other_movement
         ("Mira paid for shipping precisely five chits from her wages before Sol circled back to the island.", expected),
         ("Mira paid for shipping precisely five chits from her wages after Sol climbed onto his skiff.", expected),
         ("Mira paid for shipping precisely five chits from her wages after Sol applauded.", expected),
+        ("Mira paid for shipping precisely five chits from her wages before Sol brought the letters to the pier.", expected),
+        ("Mira paid for shipping precisely five chits from her wages before Sol brought the opened letters to the pier.", expected),
     ]).await;
     assert_no_native_payment(&[
         "Mira paid for shipping precisely five chits from her wages after Sol applauded to the wharf.",
@@ -2930,12 +2932,16 @@ async fn native_unit_overspend_final_keeps_complete_modifiers_with_the_audience(
         "As Sol explained to the officers that during lunch that day had seen him, Mira paid Sol five chits.",
         "As Sol explained to the officers that before noon on Tuesday saw him, Mira paid Sol five chits.",
         "As Sol explained to the officers that earlier this month had seen him, Mira paid Sol five chits.",
+        "As Sol explained to the officers that earlier this month only had seen him, Mira paid Sol five chits.",
+        "As Sol explained to the officers that earlier this month apparently had seen him, Mira paid Sol five chits.",
     ]).await;
     let expected = "Mira paid Sol five chits.";
     assert_native_payment_spans(&[
         ("As Sol explained to the officers that at precisely the same moment the watch had seen him, Mira paid Sol five chits.", expected),
         ("As Sol explained to the officers that during lunch that day the crew had seen him, Mira paid Sol five chits.", expected),
         ("As Sol explained to the officers that earlier this month the crew had seen him, Mira paid Sol five chits.", expected),
+        ("As Sol explained to the officers that earlier this month only the watch had seen him, Mira paid Sol five chits.", expected),
+        ("As Sol explained to the officers that earlier this month apparently the watch had seen him, Mira paid Sol five chits.", expected),
         ("As Sol explained to the officers that the mooring had failed, Mira paid Sol five chits.", expected),
     ]).await;
 }

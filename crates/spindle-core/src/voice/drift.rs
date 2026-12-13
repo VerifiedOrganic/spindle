@@ -567,6 +567,13 @@ fn independent_adversative_report(
         return false;
     };
     let earlier_speaker = normalize_alias(&tag["name"]);
+    // Capitalization at a sentence boundary does not establish a name.
+    if matches!(
+        earlier_speaker.as_str(),
+        "i" | "you" | "he" | "she" | "it" | "we" | "they" | "someone" | "somebody"
+    ) {
+        return false;
+    }
     !aliases
         .iter()
         .any(|alias| normalize_alias(alias) == earlier_speaker)
