@@ -410,7 +410,7 @@ impl Repository {
                 let a = a.clone();
                 let b = b.clone();
                 move |conn| {
-                    let tx = conn.transaction()?;
+                    let tx = conn.savepoint()?;
                     let (in_id, out_id): (String, String) = tx.query_row(
                         "SELECT in_id, out_id FROM relates_to \
                              WHERE branch_id = ?1 \

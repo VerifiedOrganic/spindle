@@ -415,58 +415,31 @@ impl Repository {
         query_pack_input: &str,
         context_hash: &str,
     ) -> Result<ResearchUsage> {
-        let id = mint_id("research_usage");
-        let id_out = id.clone();
         let project_id = project_id.to_string();
         let branch_id = branch_id.to_string();
         let run_id = run_id.to_string();
-        let step_checkpoint_id = step_checkpoint_id.map(|s| s.to_string());
+        let step_checkpoint_id = step_checkpoint_id.map(str::to_owned);
         let scene_id = scene_id.to_string();
-        let source_ids_json = serde_json::to_string(source_ids)?;
-        let note_ids_json = serde_json::to_string(note_ids)?;
-        let claim_ids_json = serde_json::to_string(claim_ids)?;
+        let source_ids = source_ids.to_vec();
+        let note_ids = note_ids.to_vec();
+        let claim_ids = claim_ids.to_vec();
         let query_pack_input = query_pack_input.to_string();
         let context_hash = context_hash.to_string();
-        let now = timestamp_to_micros(chrono::Utc::now());
-
-        self.inner
-            .pool
-            .write(move |conn| {
-                conn.execute(
-                    "INSERT INTO research_usage (id, project_id, branch_id, run_id, step_checkpoint_id, scene_id, \
-                     source_ids, note_ids, claim_ids, query_pack_input, context_hash, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    rusqlite::params![
-                        &id,
-                        &project_id,
-                        &branch_id,
-                        &run_id,
-                        &step_checkpoint_id,
-                        &scene_id,
-                        &source_ids_json,
-                        &note_ids_json,
-                        &claim_ids_json,
-                        &query_pack_input,
-                        &context_hash,
-                        now,
-                    ],
-                )?;
-                Ok(())
-            })
-            .await?;
-
-        let id_lookup = id_out;
-        self.inner
-            .pool
-            .read(move |conn| {
-                let sql =
-                    format!("SELECT {RESEARCH_USAGE_COLUMNS} FROM research_usage WHERE id = ?1");
-                let mut stmt = conn.prepare_cached(&sql)?;
-                stmt.query_row([&id_lookup], |r| ResearchUsage::try_from(r))
-                    .optional_inner()
-            })
-            .await?
-            .ok_or_else(|| anyhow!("research_usage vanished after insert"))
+        self.with_transaction(move |tx| {
+            tx.create_research_usage_in_tx(
+                &project_id,
+                &branch_id,
+                &run_id,
+                step_checkpoint_id.as_deref(),
+                &scene_id,
+                &source_ids,
+                &note_ids,
+                &claim_ids,
+                &query_pack_input,
+                &context_hash,
+            )
+        })
+        .await
     }
 
     pub async fn list_research_usages_by_project(
@@ -821,7 +794,7 @@ impl Repository {
                             item_type: "note".to_string(),
                             id: note.id,
                             title_or_summary: if note.note.len() > 60 {
-                                format!("{}...", &note.note[..57])
+                                format!("{}...", crate::format::truncate_to_bytes(&note.note, 57))
                             } else {
                                 note.note.clone()
                             },
@@ -911,5 +884,83 @@ impl Repository {
                 Ok(results.into_iter().map(|(_, item)| item).collect())
             })
             .await
+    }
+}
+
+impl CanonTransaction<'_> {
+    pub(crate) fn validate_draft_research_query_pack(
+        &self,
+        query_pack: Option<&str>,
+    ) -> Result<()> {
+        if let Some(query_pack) = query_pack {
+            // Match the research_usage CHECK exactly. The pack is opaque JSON text.
+            let valid: bool =
+                self.raw_tx()
+                    .query_row("SELECT json_valid(?1)", [query_pack], |row| row.get(0))?;
+            anyhow::ensure!(valid, "research_query_pack_input must be valid JSON");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_draft_research_usage(
+        &self,
+        scene: &Scene,
+        input: &SaveSceneDraftInput,
+    ) -> Result<()> {
+        if input.research_source_ids.is_empty()
+            && input.research_note_ids.is_empty()
+            && input.research_claim_ids.is_empty()
+        {
+            return Ok(());
+        }
+        let run_id = super::authoring::find_latest_authoring_run_id_in_conn(
+            self.raw_tx(),
+            &scene.project_id,
+        )?;
+        self.create_research_usage_in_tx(
+            &scene.project_id,
+            &scene.branch_id,
+            run_id.as_deref().unwrap_or("manual"),
+            None,
+            &scene.id,
+            &input.research_source_ids,
+            &input.research_note_ids,
+            &input.research_claim_ids,
+            input.research_query_pack_input.as_deref().unwrap_or("{}"),
+            input.research_context_hash.as_deref().unwrap_or_default(),
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_research_usage_in_tx(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        run_id: &str,
+        step_checkpoint_id: Option<&str>,
+        scene_id: &str,
+        source_ids: &[String],
+        note_ids: &[String],
+        claim_ids: &[String],
+        query_pack_input: &str,
+        context_hash: &str,
+    ) -> Result<ResearchUsage> {
+        let id = mint_id("research_usage");
+        let now = timestamp_to_micros(chrono::Utc::now());
+        self.raw_tx().execute(
+            "INSERT INTO research_usage (id, project_id, branch_id, run_id, step_checkpoint_id, scene_id,
+             source_ids, note_ids, claim_ids, query_pack_input, context_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            rusqlite::params![
+                &id, project_id, branch_id, run_id, step_checkpoint_id, scene_id,
+                serde_json::to_string(source_ids)?, serde_json::to_string(note_ids)?,
+                serde_json::to_string(claim_ids)?, query_pack_input, context_hash, now,
+            ],
+        )?;
+        let sql = format!("SELECT {RESEARCH_USAGE_COLUMNS} FROM research_usage WHERE id = ?1");
+        Ok(self
+            .raw_tx()
+            .query_row(&sql, [&id], |row| ResearchUsage::try_from(row))?)
     }
 }

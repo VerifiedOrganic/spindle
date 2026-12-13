@@ -455,8 +455,14 @@ async fn restore_branch_snapshot_replaces_branch_content() {
         Value::Number(serde_json::Number::from(now_us)),
     );
     rows_by_table.insert("character".to_string(), vec![char_row]);
+    // The snapshot explicitly says the replaced character's state is absent.
+    // A missing legacy section would leave its live state outside the rewind.
+    rows_by_table.insert("character_state".to_string(), Vec::new());
 
-    let snapshot = BranchRestoreSnapshot { rows_by_table };
+    let snapshot = BranchRestoreSnapshot {
+        rows_by_table,
+        ..Default::default()
+    };
     repo.restore_branch_snapshot(&project.id, &main_branch.id, &snapshot)
         .await
         .unwrap();

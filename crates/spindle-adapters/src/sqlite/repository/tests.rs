@@ -185,3 +185,67 @@ mod snapshots;
 mod validation;
 #[path = "writer/tests.rs"]
 mod writer;
+
+#[tokio::test]
+async fn standalone_canon_unit_reserves_the_writer_before_any_preflight_read() {
+    let (tmp, repo) = fresh_repo().await;
+    let path = tmp.path().join("repo.db");
+    let blocked = repo.with_transaction(move |_| {
+        let other = rusqlite::Connection::open(path)?;
+        other.busy_timeout(std::time::Duration::ZERO)?;
+        let result = other.execute_batch("BEGIN IMMEDIATE");
+        Ok(matches!(result, Err(ref e) if e.sqlite_error_code()==Some(rusqlite::ErrorCode::DatabaseBusy)))
+    }).await.unwrap();
+    assert!(
+        blocked,
+        "another connection acquired the writer before the receipt check"
+    );
+}
+
+#[tokio::test]
+async fn nested_canon_units_rollback_individually_and_with_the_application() {
+    let (tmp, repo) = fresh_repo().await;
+    let other = rusqlite::Connection::open(tmp.path().join("repo.db")).unwrap();
+    other
+        .execute("CREATE TABLE commit_probe(value TEXT)", [])
+        .unwrap();
+    repo.pool()
+        .application_transaction(false, || async {
+            repo.with_transaction(|unit| {
+                unit.raw_tx()
+                    .execute("INSERT INTO commit_probe VALUES ('kept')", [])?;
+                Ok(())
+            })
+            .await?;
+            let failed: Result<()> = repo
+                .with_transaction(|unit| {
+                    unit.raw_tx()
+                        .execute("INSERT INTO commit_probe VALUES ('discarded')", [])?;
+                    anyhow::bail!("rollback just this unit")
+                })
+                .await;
+            assert!(
+                failed
+                    .unwrap_err()
+                    .to_string()
+                    .contains("rollback just this unit")
+            );
+            let seen = repo
+                .with_transaction(|unit| {
+                    Ok(unit.raw_tx().query_row(
+                        "SELECT group_concat(value) FROM commit_probe",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )?)
+                })
+                .await?;
+            assert_eq!(seen, "kept");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let durable: i64 = other
+        .query_row("SELECT COUNT(*) FROM commit_probe", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(durable, 0);
+}

@@ -23,16 +23,17 @@ pub(super) fn authoring_scene_indices(
     Some((chapter_index, scene_index))
 }
 
-pub(super) fn authoring_artifacts_root(state_path: &Path, state: &HarnessState) -> PathBuf {
-    let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
-    parent.join(&state.artifacts_dir)
-}
-
 pub(super) fn authoring_state_path(data_dir: &Path, run_id: &str) -> PathBuf {
     spindle_adapters::workspace::runtime_dir(data_dir).join(format!(
         "authoring_run_{}_temp.json",
         run_id.replace(":", "_")
     ))
+}
+
+pub(super) fn temporary_authoring_state_path(data_dir: &Path, run_id: &str) -> PathBuf {
+    let mut path = authoring_state_path(data_dir, run_id);
+    path.set_extension(format!("{}.json", ulid::Ulid::new()));
+    path
 }
 
 pub(super) fn map_harness_to_records(
@@ -71,7 +72,7 @@ pub(super) fn map_harness_to_records(
     let mut chapters = Vec::new();
     let mut scenes = Vec::new();
     for ch in &state.chapters {
-        let ch_status = match ch.status {
+        let ch_status = match ch.computed_status() {
             spindle_harness::state::ChapterStatus::Pending => "pending",
             spindle_harness::state::ChapterStatus::InProgress => "in_progress",
             spindle_harness::state::ChapterStatus::Complete => "complete",
@@ -107,6 +108,7 @@ pub(super) fn map_harness_to_records(
                 source_path: sc.source_path.clone(),
                 phase: sc_phase.to_string(),
                 scene_id: sc.scene_id.clone(),
+                replacement_for_revision: sc.replacement_for_revision,
                 scene_artifact_path: sc.scene_artifact_path.clone(),
                 draft_diagnostics: sc
                     .draft_diagnostics
@@ -187,6 +189,7 @@ pub(super) fn map_records_to_harness(
                     source_path: sc.source_path.clone(),
                     phase,
                     scene_id: sc.scene_id.clone(),
+                    replacement_for_revision: sc.replacement_for_revision,
                     scene_artifact_path: sc.scene_artifact_path.clone(),
                     draft_diagnostics,
                     blocked_reason: sc.blocked_reason.clone(),
@@ -252,6 +255,8 @@ pub(super) fn map_records_to_harness(
         checkpoint_interval: run.checkpoint_interval as usize,
         last_checkpoint_end_chapter: run.last_checkpoint_end_chapter,
         artifacts_dir: run.artifacts_dir.clone(),
+        artifact_run_id: Some(run.id.clone()),
+        state_publication: spindle_harness::state::StatePublication::temporary(),
         editorial_directives: run.editorial_directives.clone(),
         mining_policy: run.mining_policy.clone(),
         max_revise_attempts: run.max_revise_attempts,
@@ -278,7 +283,7 @@ impl ToolRouter {
         let repo = self.service.repository();
         let active_branch = repo.get_active_branch(&state.project_id).await?;
         let scenes = repo
-            .list_scenes_by_project_and_branch(&state.project_id, &active_branch.id)
+            .list_authoring_scene_sources(&state.project_id, &active_branch.id, state.book_number)
             .await?;
         let plans = repo
             .list_chapter_plans_by_project(&state.project_id)
@@ -308,27 +313,30 @@ impl ToolRouter {
 
             let persisted_scenes = scenes
                 .iter()
-                .filter(|scene| {
-                    scene.book_number == state.book_number
-                        && scene.chapter_number == chapter.chapter_number
-                })
+                .filter(|scene| scene.chapter_number == chapter.chapter_number)
                 .map(|scene| {
                     (
                         scene.scene_order,
                         PersistedScene {
                             scene_id: scene.id.clone(),
                             scene_order: scene.scene_order,
+                            replacement_revision: Some(scene.revision),
+                            revision_run_id: scene.run_id.clone(),
                         },
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
 
-            let mut chapter_plan = None;
-            if let Some(plan) = plans.iter().find(|plan| {
-                plan.branch_id == active_branch.id
-                    && plan.book_number == state.book_number
+            let effective_plan = plans.iter().find(|plan| {
+                plan.book_number == state.book_number
                     && plan.chapter_number == chapter.chapter_number
-            }) {
+            });
+            let draft_plan = effective_plan
+                .map(|plan| plan.draft_plan_identity())
+                .transpose()?
+                .unwrap_or(AuthoringDraftPlan::RunManifest);
+            let mut chapter_plan = None;
+            if let Some(plan) = effective_plan.filter(|plan| plan.branch_id == active_branch.id) {
                 let mut planned_scenes = Vec::new();
                 for planned in &plan.scenes {
                     let harness_scene = chapter
@@ -386,9 +394,17 @@ impl ToolRouter {
                         })
                     };
 
+                    let (_, content_rating) =
+                        spindle_core::models::planned_scene_location_and_rating(
+                            planned.location_id.as_deref(),
+                            planned.content_rating.as_ref(),
+                            &planned.summary,
+                            &planned.purpose,
+                        );
                     planned_scenes.push(PlannedSceneSnapshot {
                         scene_order: planned.scene_order,
                         character_ids: planned.character_ids.clone(),
+                        content_rating,
                         research_required: planned.research_required,
                         research_tags,
                         explicit_query,
@@ -398,6 +414,7 @@ impl ToolRouter {
                 }
 
                 chapter_plan = Some(ChapterPlanSnapshot {
+                    plan_id: Some(plan.id.clone()),
                     synopsis: plan.synopsis.clone(),
                     pov_character_id: plan.pov_character_id.clone(),
                     scenes: planned_scenes,
@@ -410,6 +427,7 @@ impl ToolRouter {
                     chapter_id: chapter_row.id,
                     scenes: persisted_scenes,
                     chapter_plan,
+                    draft_plan: Some(draft_plan),
                 },
             );
         }
@@ -589,14 +607,15 @@ impl ToolRouter {
             chapters: chapter_seeds,
         };
 
-        let mut harness_state =
-            spindle_harness::state::HarnessState::from_seed(seed, active_branch.id.clone());
-        harness_state.artifacts_dir = "../artifacts".to_string();
-
         let run_id = format!(
             "authoring_run:{}",
             ulid::Ulid::new().to_string().to_lowercase()
         );
+        let mut harness_state =
+            spindle_harness::state::HarnessState::from_seed(seed, active_branch.id.clone());
+        harness_state.artifacts_dir =
+            spindle_harness::artifacts::run_artifacts_dir("../artifacts", &run_id);
+        harness_state.artifact_run_id = Some(run_id.clone());
         let (run, chapters, scenes, checkpoints) =
             map_harness_to_records(&run_id, &harness_state, "active", None);
 
@@ -645,11 +664,15 @@ impl ToolRouter {
                 .context("No active or latest authoring run found for project")?,
         };
 
-        let (run, chapters, scenes, checkpoints) = repo
-            .get_authoring_run(&run_id)
+        let (run, chapters, scenes, checkpoints, revision, plan_revisions) = repo
+            .get_authoring_run_with_plan_revisions(&run_id)
             .await?
             .with_context(|| format!("Authoring run {} not found", run_id))?;
 
+        anyhow::ensure!(
+            run.project_id == project_id,
+            "authoring run does not belong to the requested project"
+        );
         let mut harness_state = map_records_to_harness(&run, &chapters, &scenes, &checkpoints);
 
         // `redraft` is not a forward phase: it resets a poisoned/unparseable
@@ -669,18 +692,51 @@ impl ToolRouter {
             ),
         };
 
+        let snapshot = self.authoring_project_snapshot(&harness_state).await?;
+        let redraft_source = if parsed_phase.is_none() {
+            anyhow::ensure!(
+                run.active_branch_id == snapshot.active_branch_id,
+                "activate the run's branch before requesting a redraft"
+            );
+            let (chapter, order) =
+                authoring_scene_indices(&harness_state, input.chapter_number, input.scene_order)
+                    .context("requested redraft scene is missing from the run")?;
+            let live = &mut harness_state.chapters[chapter].scenes[order];
+            let observed = snapshot
+                .chapters
+                .get(&input.chapter_number)
+                .and_then(|chapter| chapter.scenes.get(&input.scene_order));
+            anyhow::ensure!(
+                (live.replacement_for_revision.is_none() || observed.is_some())
+                    && live
+                        .scene_id
+                        .as_ref()
+                        .is_none_or(|id| observed.is_some_and(|scene| &scene.scene_id == id)),
+                "replacement source scene is missing or moved; inspect the manuscript and start a run for the current placement"
+            );
+            let source = observed.map(|scene| {
+                let revision = scene.replacement_revision.context(
+                    "could not verify the manuscript revision; reload the run before requesting a redraft"
+                )?;
+                Ok::<_, anyhow::Error>((scene.scene_id.clone(), revision))
+            }).transpose()?;
+            if let Some((id, revision)) = &source {
+                live.scene_id = Some(id.clone());
+                live.replacement_for_revision = Some(*revision);
+            }
+            source
+        } else {
+            None
+        };
+
         let data_dir = repo.data_dir();
-        let state_path = authoring_state_path(data_dir, &run_id);
+        let state_path = temporary_authoring_state_path(data_dir, &run_id);
         harness_state.save(&state_path)?;
 
-        // Distinguish scene-level from run-level blocks (defect item 1c): the
-        // reconcile pass against live Spindle state is what raises run-level
-        // errors (residue rules, branch mismatch, …). When it has errors, a
-        // forward advance is allowed even on a scene with no blocked_reason.
-        let run_level_blocked = {
-            let snapshot = self.authoring_project_snapshot(&harness_state).await?;
-            reconcile_state(harness_state.clone(), &snapshot).has_errors()
-        };
+        // Forward advances can resolve a run-level block as well as a
+        // scene-level block. An explicit replacement is a separate operation.
+        let run_level_blocked = parsed_phase.is_some()
+            && reconcile_state(harness_state.clone(), &snapshot).has_errors();
 
         let resolve_result = match parsed_phase {
             Some(phase) => spindle_harness::operator::resolve_scene_block(
@@ -724,8 +780,34 @@ impl ToolRouter {
 
         let (updated_run, updated_ch, updated_sc, updated_cp) =
             map_harness_to_records(&run_id, &harness_state, &final_status, Some(run.created_at));
-        repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-            .await?;
+        let published = if parsed_phase.is_none() {
+            repo.try_request_authoring_redraft(
+                updated_run,
+                updated_ch,
+                updated_sc,
+                updated_cp,
+                revision,
+                plan_revisions,
+                input.chapter_number,
+                input.scene_order,
+                redraft_source,
+            )
+            .await?
+        } else {
+            repo.try_save_authoring_run_handoff(
+                updated_run,
+                updated_ch,
+                updated_sc,
+                updated_cp,
+                revision,
+                plan_revisions,
+            )
+            .await?
+        };
+        anyhow::ensure!(
+            published,
+            "authoring run or manuscript changed during the operation; reload and retry"
+        );
 
         // Journal: resolve_block emits NOTHING — neither the pre-existing forward
         // phases nor `redraft` journal a run event. The ADR D2 vocabulary has no
@@ -756,8 +838,8 @@ impl ToolRouter {
                 .context("No active or latest authoring run found for project")?,
         };
 
-        let (run, chapters, scenes, checkpoints) = repo
-            .get_authoring_run(&run_id)
+        let (run, chapters, scenes, checkpoints, revision, plan_revisions) = repo
+            .get_authoring_run_with_plan_revisions(&run_id)
             .await?
             .with_context(|| format!("Authoring run {} not found", run_id))?;
 
@@ -767,8 +849,19 @@ impl ToolRouter {
         let (updated_run, updated_ch, updated_sc, updated_cp) =
             map_harness_to_records(&run_id, &harness_state, &status, Some(run.created_at));
 
-        repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-            .await?;
+        if !repo
+            .try_save_authoring_run_handoff(
+                updated_run,
+                updated_ch,
+                updated_sc,
+                updated_cp,
+                revision,
+                plan_revisions,
+            )
+            .await?
+        {
+            anyhow::bail!("authoring run changed during the operation; reload and retry");
+        }
 
         // Journal (ADR D2): a genuine status transition into `paused`. Only emit
         // when the status actually changed (diff prev vs new — not on a no-op

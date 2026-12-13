@@ -53,6 +53,16 @@ impl ProxyHandler {
             .clone()
     }
 
+    /// Project the primary catalog in discovery order for listings and switch receipts.
+    async fn projected_tools(&self, profile: Option<&str>) -> Result<Vec<Tool>, McpError> {
+        let primary = self.map_proxy_error(self.client.list_all_tools().await)?;
+        Ok(primary
+            .into_iter()
+            .filter(|tool| crate::tools::profile_has_tool(profile, &tool.name))
+            .map(|tool| crate::tools::project_tool_discovery(profile, tool))
+            .collect())
+    }
+
     /// Recompute skill/reference coverage against the secondary's local
     /// profile. Forwarding these calls would describe the primary's profile,
     /// which can differ after a local `use_profile` switch. Contract
@@ -123,8 +133,8 @@ impl ProxyHandler {
                 &format!("unknown tool profile '{}'", input.profile),
             ));
         };
-        let primary = self.map_proxy_error(self.client.list_all_tools().await)?;
-        let available: BTreeSet<&str> = primary.iter().map(|tool| tool.name.as_ref()).collect();
+        let projected = self.projected_tools(Some(&input.profile)).await?;
+        let available: BTreeSet<&str> = projected.iter().map(|tool| tool.name.as_ref()).collect();
         let missing: Vec<&str> = target
             .iter()
             .copied()
@@ -157,7 +167,10 @@ impl ProxyHandler {
             .tool_profile
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(input.profile.clone());
-        let tools: Vec<String> = target.iter().map(|name| (*name).to_owned()).collect();
+        let tools: Vec<String> = projected
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect();
         let output = UseProfileOutput {
             profile: input.profile,
             tool_count: tools.len(),
@@ -198,12 +211,7 @@ impl ServerHandler for ProxyHandler {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let profile = self.current_profile();
-        let mut tools = self.map_proxy_error(self.client.list_all_tools().await)?;
-        tools.retain(|tool| crate::tools::profile_has_tool(profile.as_deref(), &tool.name));
-        let tools = tools
-            .into_iter()
-            .map(|tool| crate::tools::project_tool_discovery(profile.as_deref(), tool))
-            .collect();
+        let tools = self.projected_tools(profile.as_deref()).await?;
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -227,6 +235,13 @@ impl ServerHandler for ProxyHandler {
             return Ok(CallToolResult::error(vec![rmcp::model::Content::text(
                 format!("unknown tool: {}", request.name),
             )]));
+        }
+        if let Some(denial) = crate::tools::editorial_preview_denial(
+            profile.as_deref(),
+            &request.name,
+            request.arguments.as_ref(),
+        ) {
+            return Ok(denial);
         }
         self.map_proxy_error(self.client.call_tool(request).await)
     }

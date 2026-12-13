@@ -90,7 +90,8 @@ test-skills: ## Run spindle-skills tests
 	cargo test -p spindle-skills
 
 test-integration: ## Run integration tests only
-	cargo test -p spindle-mcp --test '*' -- --include-ignored
+	cargo test --locked -p spindle-mcp --bin spindle-mcp sqlite_integration_tests::
+	cargo test --locked -p spindle-core -p spindle-adapters --test '*'
 
 test-verbose: ## Run all tests with output shown
 	cargo test --workspace -- --nocapture

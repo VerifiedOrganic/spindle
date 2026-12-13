@@ -1,0 +1,274 @@
+//! An in-process tool server for draft, continuation, extraction and save tests.
+use super::*;
+use crate::execution::{
+    HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_TEMPLATE_ID as PROSE,
+    HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID as EXTRACT,
+};
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler,
+    model::{CallToolResult, InitializeResult, ReadResourceResult, ServerCapabilities},
+    service::RequestContext,
+};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub(crate) struct DraftFixture {
+    pub pull: bool,
+    pub refuse_save: bool,
+    pub refuse_extraction: bool,
+    pub fail_check: bool,
+    pub clear_check: bool,
+    pub interrupt: bool,
+    pub lose_save_response: bool,
+    pub source_revision: &'static str,
+    pub writer_skill: &'static str,
+    pub finding: &'static str,
+    pub persisted_plan: Option<&'static str>,
+    pub configured_model: &'static str,
+    pub reconfigure_during_dispatch: bool,
+    accepted: Arc<Mutex<Vec<(Value, Value)>>>,
+    context: Value,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl DraftFixture {
+    pub fn new(pull: bool, context: Value) -> Self {
+        Self {
+            pull,
+            context,
+            refuse_save: false,
+            refuse_extraction: false,
+            fail_check: false,
+            clear_check: false,
+            interrupt: false,
+            lose_save_response: false,
+            source_revision: "before-save",
+            writer_skill: "Finish with a concrete action.",
+            finding: "Use a concrete ending.",
+            persisted_plan: None,
+            configured_model: "fixture-v1",
+            reconfigure_during_dispatch: false,
+            accepted: Default::default(),
+            calls: Default::default(),
+        }
+    }
+
+    pub fn calls(&self, name: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, args)| args.clone())
+            .collect()
+    }
+
+    pub fn accepted_saves(&self) -> Vec<Value> {
+        self.accepted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(args, _)| args.clone())
+            .collect()
+    }
+
+    pub async fn connect(&self) -> McpHarnessClient {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(self.clone().serve(server_io));
+        let client = ().serve(client_io).await.unwrap();
+        tokio::spawn(async move {
+            let _ = task.await.unwrap().unwrap().waiting().await;
+        });
+        McpHarnessClient {
+            client,
+            model_dispatch: true,
+            authoring_draft_writer: None,
+            authoring_plan_revision: None,
+            authoring_draft_context: None,
+        }
+    }
+}
+
+impl ServerHandler for DraftFixture {
+    fn get_info(&self) -> InitializeResult {
+        InitializeResult::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ReadResourceResult, ErrorData> {
+        let data = match request.uri.as_str() {
+            "bible://system/model-routes" => {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(("routes".into(), Value::Null));
+                let mut r = route("draft", "fixture", None);
+                r.caller_should_send_brief = self.pull;
+                r.model_name = self.configured_model.to_owned();
+                if self.pull {
+                    r.adapter_kind = "grok".to_string();
+                }
+                json!([r])
+            }
+            uri if uri.starts_with("bible://system/draft-dispatch/") => {
+                json!({
+                    "agent_id":"fixture",
+                    "adapter_kind":if self.pull {"grok"} else {"http"},
+                    "configuration_digest":crate::artifacts::content_digest(self.configured_model.as_bytes()),
+                    "runtime_revision":if self.reconfigure_during_dispatch && !self.calls("test_agent").is_empty() {
+                        "replacement-config"
+                    } else {
+                        "fixture-route-config"
+                    },
+                })
+            }
+            "bible://config/routing" => {
+                let mut r = rule("fixture", None);
+                r.caller_should_send_brief = self.pull;
+                if self.pull {
+                    r.adapter_kind = "grok".to_string();
+                }
+                json!({"health_checks_enabled":false,"rules":[r]})
+            }
+            "bible://config/agents" => {
+                json!({"health_checks_enabled":false,"agents":[agent("fixture")]})
+            }
+            "bible://skills/scene-writer" => json!(self.writer_skill),
+            "bible://scene:shop" => {
+                let accepted = self.accepted.lock().unwrap();
+                let last = accepted.last();
+                json!({
+                    "id":"scene:shop", "project_id":"project:test", "branch_id":"branch:main",
+                    "book_number":1, "chapter_number":1, "scene_order":1,
+                    "full_text":last.map_or("Prior prose.", |(args, _)| args["full_text"].as_str().unwrap()),
+                    "draft_source_revision":if last.is_some() {"after-save"} else {self.source_revision},
+                })
+            }
+            uri if uri
+                .starts_with("bible://projects/project:test/draft-save-receipts/branch:main/") =>
+            {
+                let id = uri.rsplit('/').next().unwrap();
+                let accepted = self.accepted.lock().unwrap();
+                accepted
+                    .iter()
+                    .find(|(args, _)| args["save_operation"]["id"] == id)
+                    .map_or(Value::Null, |(_, receipt)| receipt.clone())
+            }
+            other => {
+                return Err(ErrorData::internal_error(
+                    format!("unexpected resource {other}"),
+                    None,
+                ));
+            }
+        };
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(
+            data.to_string(),
+            request.uri,
+        )]))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        let args = Value::Object(request.arguments.unwrap_or_default());
+        self.calls
+            .lock()
+            .unwrap()
+            .push((request.name.to_string(), args.clone()));
+        let data = match request.name.as_ref() {
+            "check_consistency" if self.fail_check => {
+                return Err(ErrorData::internal_error("fixture check unavailable", None));
+            }
+            "check_consistency" => {
+                let issues = if !self.clear_check && self.accepted.lock().unwrap().is_empty() {
+                    vec![json!({"severity":"warning","check_type":"style_compliance",
+                            "message":self.finding,"entity_ids":[]})]
+                } else {
+                    Vec::new()
+                };
+                json!({"status":"complete","checks_completed":[],"checks_pending":[],"audit_coverage":[],
+                    "issues":issues,"summary":{"error_count":0,"warning_count":issues.len(),"info_count":0},
+                    "report_sections":[],"semantic_scene_summaries":[]})
+            }
+            "get_chapter_briefing" => {
+                json!({"hard_constraints":[],"canonical_facts":[],"continuity_sheets":[],
+                "briefing_markdown":"Close the shop.","recent_chapter_summaries":[],"active_threads":[],
+                "chapter_plan":self.persisted_plan.map(|synopsis| json!({"synopsis":synopsis,"scenes":[]})),
+                "scene_seed":{"character_ids":[],"missing_fields":[],"scene_context_available":false}})
+            }
+            "research_pack_for_scene" => json!({"sources":[],"notes":[],"claims":[]}),
+            "get_scene_context" => self.context.clone(),
+            "test_agent" if self.refuse_extraction && args["prompt_template_id"] == EXTRACT => {
+                return Err(ErrorData::internal_error(
+                    "fixture extraction unavailable",
+                    None,
+                ));
+            }
+            "test_agent" => {
+                let (output, truncated) = match args["prompt_template_id"].as_str().unwrap() {
+                    PROSE => ("He folded the apron ", true),
+                    EXTRACT => (r#"{"summary":"He closed up."}"#, false),
+                    _ => (r#"{"full_text":"He folded the apron "#, true),
+                };
+                json!({"agent_id":"fixture","route_name":"draft",
+                    "adapter_kind":if self.pull {"grok"} else {"http"},"model_name":"fixture",
+                    "health_checked":false,"truncated":truncated,"output":output})
+            }
+            "continue_generation" if self.interrupt => {
+                return Err(ErrorData::internal_error(
+                    "fixture continuation interrupted",
+                    None,
+                ));
+            }
+            "continue_generation" => {
+                let rest = if args["prompt_template_id"] == PROSE {
+                    "and locked the shop."
+                } else {
+                    r#"and locked the shop.","summary":"He closed up."}"#
+                };
+                json!({"output":rest,"truncated":false})
+            }
+            "save_scene_draft" if self.refuse_save => {
+                return Err(ErrorData::internal_error(
+                    "fixture refused the save before writing",
+                    None,
+                ));
+            }
+            "save_scene_draft" => {
+                let output = json!({"scene_id":"scene:shop","status":"saved","draft_origin":"agent:fixture",
+                "tone_deviation":false,"content_rating_valid":true,"chars_added":40,"chars_deleted":0});
+                let receipt = json!({
+                    "request_digest":crate::artifacts::content_digest(&serde_json::to_vec(&args).unwrap()),
+                    "source_revision_after":"after-save",
+                    "output":output,
+                });
+                self.accepted.lock().unwrap().push((args, receipt));
+                if self.lose_save_response {
+                    return Err(ErrorData::internal_error(
+                        "fixture lost the accepted save response",
+                        None,
+                    ));
+                }
+                output
+            }
+            other => {
+                return Err(ErrorData::internal_error(
+                    format!("unexpected tool {other}"),
+                    None,
+                ));
+            }
+        };
+        Ok(CallToolResult::structured(data))
+    }
+}

@@ -43,6 +43,7 @@ fn knowledge_learned_counts_toward_package_satisfaction() {
         AuthoringSaveSceneDraftInput, ContentRating, KnowledgeLearnedEntry,
     };
     let base = AuthoringSaveSceneDraftInput {
+        handoff_id: None,
         project_id: "project:x".into(),
         run_id: None,
         book_number: 1,

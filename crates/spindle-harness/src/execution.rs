@@ -1,23 +1,28 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::future::Future;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use spindle_core::models::{
-    ActiveThreadSummary, AnnotateSceneBeatsInput, CheckConsistencyInput, CommitSceneChangesInput,
-    ConsistencyScopeInput, ContextFormat, ContinueGenerationInput, CreateSavePointInput,
-    GetChapterBriefingInput, GetSceneContextInput, NarrativePromiseDueSummary,
-    ResearchPackForSceneInput, SaveSceneDraftInput, SaveSummaryInput, TestAgentInput,
+    ActiveThreadSummary, AnnotateSceneBeatsInput, AuthoringDraftMode, CheckConsistencyInput,
+    CommitSceneChangesInput, ConsistencyScopeInput, ContextFormat, ContinueGenerationInput,
+    CreateSavePointInput, DraftDispatchSnapshot, DraftSaveReceipt, GetChapterBriefingInput,
+    GetSceneContextInput, NarrativePromiseDueSummary, ResearchPackForSceneInput,
+    SaveSceneDraftInput, SaveSceneDraftOperation, SaveSceneDraftOutput, SaveSummaryInput,
+    TestAgentInput,
 };
 
 use crate::artifacts::{
     ArtifactStore, ChapterSummaryArtifact, CheckpointReportArtifact,
-    GeneratedChapterSummaryPackage, GeneratedScenePackage, SceneGenerationArtifact,
+    GeneratedChapterSummaryPackage, GeneratedScenePackage, RevisionIdentity, RevisionSave,
+    RevisionSlot, SceneGenerationArtifact, content_digest,
 };
 use crate::mcp::{DraftRouteBinding, McpHarnessClient};
 use crate::plan::NextAction;
 use crate::state::{
-    CheckpointRecord, CheckpointStatus, HarnessState, SceneDraftDiagnostics, ScenePhase,
+    ChapterState, CheckpointRecord, CheckpointStatus, HarnessState, SceneDraftDiagnostics,
+    ScenePhase, SceneState,
 };
 
 const MAX_GENERATION_ROUNDS: usize = 8;
@@ -76,7 +81,7 @@ pub async fn execute_one(
     client: &McpHarnessClient,
     next_action: NextAction,
 ) -> Result<ExecutionResult> {
-    let artifact_store = ArtifactStore::new(resolve_artifacts_root(state_path, &state));
+    let artifact_store = ArtifactStore::for_state(state_path, &state);
 
     let message = match next_action {
         NextAction::Blocked => anyhow::bail!("execution blocked"),
@@ -138,6 +143,7 @@ pub async fn execute_one(
                 &artifact_store,
                 chapter_number,
                 scene_order,
+                None,
             )
             .await?
         }
@@ -253,6 +259,30 @@ pub async fn execute_one(
     Ok(ExecutionResult { state, message })
 }
 
+// V1 artifacts persisted the prompt but did not record a template ID.
+// Share the fixed opening lines with the renderers so a resumed generation
+// cannot cross the host/pull boundary, even when both routes return JSON.
+const HOST_JSON_OPENING: &str = "Write exactly one scene for Spindle and return JSON only.";
+const PULL_JSON_OPENING: &str = "You are drafting fiction for a book project through Spindle. This is not real-life advice, targeting, or activity planning.";
+const HOST_PROSE_OPENING: &str =
+    "You are a skilled fiction novelist drafting the next scene of an ongoing serial/book.";
+
+/// A pull agent receives a brief and returns a complete package, even on
+/// runs that split host-supplied prose from continuity extraction.
+fn effective_draft_mode(state: &HarnessState, route: &DraftRouteBinding) -> AuthoringDraftMode {
+    if state.uses_decoupled_prose() && !route.caller_should_send_brief {
+        AuthoringDraftMode::DecoupledProse
+    } else {
+        AuthoringDraftMode::LegacyJson
+    }
+}
+
+struct PreparedRevision {
+    route: DraftRouteBinding,
+    artifact: Box<SceneGenerationArtifact>,
+    dispatch: DraftDispatchSnapshot,
+}
+
 async fn draft_scene(
     state_path: &Path,
     state: &mut HarnessState,
@@ -260,33 +290,49 @@ async fn draft_scene(
     artifact_store: &ArtifactStore,
     chapter_number: i32,
     scene_order: i32,
+    prepared_revision: Option<PreparedRevision>,
 ) -> Result<String> {
     let (chapter_index, scene_index) =
         scene_indices(state, chapter_number, scene_order).context("scene not found in state")?;
-    ensure_scene_artifact_path(state, state_path, chapter_index, scene_index)?;
+    state.chapters[chapter_index].scenes[scene_index]
+        .scene_artifact_path
+        .get_or_insert_with(|| {
+            ArtifactStore::scene_path_for_plan_revision(
+                chapter_number,
+                scene_order,
+                client.authoring_plan_revision(),
+            )
+        });
 
     let chapter = state.chapters[chapter_index].clone();
     let scene = chapter.scenes[scene_index].clone();
-    let artifact_path = scene
+    let mut artifact_path = scene
         .scene_artifact_path
         .clone()
         .context("scene artifact path missing after initialization")?;
-    let draft_route = client
-        .resolve_draft_route(Some(scene.content_rating.clone()))
+    let (draft_route, mut artifact, revision_dispatch) = if let Some(prepared) = prepared_revision {
+        (prepared.route, *prepared.artifact, Some(prepared.dispatch))
+    } else {
+        let route = client
+            .resolve_draft_route(Some(scene.content_rating.clone()))
+            .await?;
+        let artifact = load_or_create_scene_artifact(
+            client,
+            artifact_store,
+            &route,
+            state,
+            &chapter,
+            &scene,
+            &mut artifact_path,
+        )
         .await?;
-    let mut artifact = load_or_create_scene_artifact(
-        client,
-        artifact_store,
-        &draft_route,
-        state,
-        &chapter,
-        &scene,
-        &artifact_path,
-    )
-    .await?;
+        (route, artifact, None)
+    };
+    state.chapters[chapter_index].scenes[scene_index].scene_artifact_path =
+        Some(artifact_path.clone());
 
     if artifact.save_draft_output.is_none() {
-        ensure_scene_package_ready(
+        let readiness = ensure_scene_package_ready(
             state_path,
             state,
             &draft_route,
@@ -296,38 +342,67 @@ async fn draft_scene(
             &mut artifact,
             &artifact_path,
         )
-        .await?;
-        let package = artifact
-            .package
-            .as_ref()
-            .context("scene artifact missing generated package")?;
+        .await;
+        if let Some(dispatch) = revision_dispatch {
+            // A configure call during dispatch may have changed the route
+            // or returned it to its original settings. Keep affected bytes
+            // unselected in either case so they cannot resume or save.
+            anyhow::ensure!(
+                client
+                    .draft_dispatch_snapshot(&scene.content_rating)
+                    .await?
+                    == dispatch,
+                "draft dispatch configuration changed during revision; retry under the current route"
+            );
+        }
+        if let Err(error) = readiness {
+            if artifact_store.published_path(&artifact_path).is_some() {
+                state.save_with_artifacts(state_path, artifact_store)?;
+            }
+            return Err(error);
+        }
+        if client.binds_authoring_drafts() && artifact.manuscript_revision.is_none() {
+            artifact.manuscript_revision = Some(crate::artifacts::new_manuscript_revision(
+                &artifact.package,
+            )?);
+            artifact_store.save_json(&artifact_path, &artifact)?;
+        }
+        let mut input = scene_draft_save_input(state, &scene, &artifact)?;
+        if let Some(identity) = artifact.revision_identity.as_ref() {
+            artifact.verify_revision_package()?;
+            let operation_id = artifact.revision_save.as_ref().map_or_else(
+                || crate::artifacts::new_manuscript_revision(&identity),
+                |save| Ok(save.operation_id.clone()),
+            )?;
+            input.save_operation = Some(SaveSceneDraftOperation {
+                id: operation_id.clone(),
+                branch_id: identity.slot.branch_id.clone(),
+                source_revision: identity.source_revision.clone(),
+            });
+            let request_digest = input.save_operation_digest()?;
+            if let Some(save) = artifact.revision_save.as_ref() {
+                anyhow::ensure!(
+                    save.request_digest == request_digest,
+                    "prepared revision save request has changed; restore it or explicitly redraft"
+                );
+            } else {
+                artifact.revision_save = Some(RevisionSave {
+                    operation_id,
+                    request_digest,
+                });
+                artifact_store.save_json(&artifact_path, &artifact)?;
+            }
+        }
+        if let Some(published) = artifact_store.published_path(&artifact_path) {
+            state.save_with_artifacts(state_path, artifact_store)?;
+            artifact_path = published;
+        }
         let save_output = client
-            .save_scene_draft(&SaveSceneDraftInput {
-                authorship: spindle_core::models::DraftAuthorship::Assistant,
-                project_id: state.project_id.clone(),
-                book_number: state.book_number,
-                chapter_number,
-                chapter_id: None,
-                scene_order,
-                full_text: package.full_text.clone(),
-                summary: package.summary.clone(),
-                content_rating: scene.content_rating,
-                tone: package.tone.clone().or(scene.tone.clone()),
-                source_path: scene.source_path.clone(),
-                // Persist the planned location so the next scene's pre-draft
-                // temporal anchor can name where this scene ended. Empty → None
-                // to avoid a dangling location reference.
-                location_id: Some(scene.location_id.clone()).filter(|id| !id.is_empty()),
-                generation_id: artifact.generation_id.clone(),
-                research_source_ids: artifact.research_source_ids.clone(),
-                research_note_ids: artifact.research_note_ids.clone(),
-                research_claim_ids: artifact.research_claim_ids.clone(),
-                research_query_pack_input: artifact.research_query_pack_input.clone(),
-                research_context_hash: artifact.research_context_hash.clone(),
-                // Automated drafting does not flag on-page reveals; the reveal
-                // package is a host/interactive (authoring_save_scene_draft) flow.
-                knowledge_learned: Vec::new(),
-            })
+            .save_selected_draft(
+                input,
+                artifact.manuscript_revision.as_deref(),
+                &artifact_path,
+            )
             .await
             .with_context(|| {
                 format!("failed to save draft for chapter {chapter_number} scene {scene_order}")
@@ -340,10 +415,40 @@ async fn draft_scene(
         .save_draft_output
         .as_ref()
         .context("scene artifact missing save_scene_draft output")?;
-    let live_scene = &mut state.chapters[chapter_index].scenes[scene_index];
+    advance_saved_draft(
+        &mut state.chapters[chapter_index].scenes[scene_index],
+        save_output,
+        artifact
+            .revision_identity
+            .as_ref()
+            .map(|identity| identity.slot.attempt),
+    )?;
+    state.save_with_artifacts(state_path, artifact_store)?;
+
+    Ok(format!(
+        "Saved draft for chapter {chapter_number} scene {scene_order} as {}",
+        save_output.scene_id
+    ))
+}
+
+fn advance_saved_draft(
+    live_scene: &mut SceneState,
+    save_output: &SaveSceneDraftOutput,
+    revision_attempt: Option<i32>,
+) -> Result<()> {
+    anyhow::ensure!(
+        revision_attempt.is_none_or(|attempt| attempt == live_scene.revise_attempts + 1),
+        "unexpected revision attempt"
+    );
     live_scene.scene_id = Some(save_output.scene_id.clone());
     live_scene.phase = ScenePhase::DraftSaved;
+    live_scene.replacement_for_revision = None;
     live_scene.blocked_reason = None;
+    let host_revision_handoff = live_scene
+        .draft_diagnostics
+        .as_ref()
+        .and_then(|diagnostics| diagnostics.host_revision_handoff.as_ref())
+        .map(|_| spindle_core::models::HostRevisionHandoff::Retired);
     live_scene.draft_diagnostics = Some(SceneDraftDiagnostics {
         pacing_warnings: save_output.pacing_warnings.clone(),
         agency_warning: save_output.agency_warning.clone(),
@@ -351,14 +456,71 @@ async fn draft_scene(
         content_rating_valid: save_output.content_rating_valid,
         content_rating_warnings: save_output.content_rating_warnings.clone(),
         handoff_plan_revision: None,
+        handoff_plan: None,
+        handoff_draft_plan: None,
         superseded_handoff_plan_revision: None,
+        host_revision_handoff,
+        selected_draft_save: Some(spindle_core::models::SelectedDraftSave::Ordinary),
     });
-    state.save(state_path)?;
+    if let Some(attempt) = revision_attempt {
+        live_scene.revise_attempts = attempt;
+        live_scene.revision_directives = None;
+        live_scene.verify_status = None;
+        live_scene.verify_detail = None;
+    }
+    Ok(())
+}
 
-    Ok(format!(
-        "Saved draft for chapter {chapter_number} scene {scene_order} as {}",
-        save_output.scene_id
-    ))
+fn scene_draft_save_input(
+    state: &HarnessState,
+    scene: &SceneState,
+    artifact: &SceneGenerationArtifact,
+) -> Result<SaveSceneDraftInput> {
+    let package = artifact
+        .package
+        .as_ref()
+        .context("scene artifact missing generated package")?;
+    Ok(SaveSceneDraftInput {
+        authorship: spindle_core::models::DraftAuthorship::Assistant,
+        project_id: state.project_id.clone(),
+        book_number: state.book_number,
+        chapter_number: artifact.chapter_number,
+        chapter_id: None,
+        scene_order: scene.scene_order,
+        full_text: package.full_text.clone(),
+        summary: package.summary.clone(),
+        content_rating: scene.content_rating.clone(),
+        tone: package.tone.clone().or_else(|| scene.tone.clone()),
+        source_path: scene.source_path.clone(),
+        location_id: Some(scene.location_id.clone()).filter(|id| !id.is_empty()),
+        generation_id: artifact.generation_id.clone(),
+        research_source_ids: artifact.research_source_ids.clone(),
+        research_note_ids: artifact.research_note_ids.clone(),
+        research_claim_ids: artifact.research_claim_ids.clone(),
+        research_query_pack_input: artifact.research_query_pack_input.clone(),
+        research_context_hash: artifact.research_context_hash.clone(),
+        // On-page reveals are an interactive authoring_save_scene_draft flow.
+        knowledge_learned: Vec::new(),
+        save_operation: None,
+    })
+}
+
+async fn verify_scene_artifact_prose(
+    client: &McpHarnessClient,
+    scene_id: &str,
+    artifact: &SceneGenerationArtifact,
+) -> Result<()> {
+    if artifact.package.is_some() {
+        #[derive(serde::Deserialize)]
+        struct SavedSceneProse {
+            full_text: String,
+        }
+        let saved: SavedSceneProse = client
+            .read_json_resource(format!("bible://{scene_id}"))
+            .await?;
+        artifact.verify_saved_prose(scene_id, &saved.full_text)?;
+    }
+    Ok(())
 }
 
 async fn commit_scene_changes(
@@ -381,6 +543,9 @@ async fn commit_scene_changes(
         .as_ref()
         .map(|path| artifact_store.load_json::<SceneGenerationArtifact>(path))
         .transpose()?;
+    if let Some(artifact) = artifact.as_ref() {
+        verify_scene_artifact_prose(client, &scene_id, artifact).await?;
+    }
     let mut commit_output = artifact
         .as_ref()
         .and_then(|artifact| artifact.commit_output.clone());
@@ -428,13 +593,24 @@ async fn commit_scene_changes(
     if commit_output_has_errors(commit_output) {
         let inspect_target = artifact_path
             .as_ref()
-            .map(|path| artifact_store.root().join(path).display().to_string())
+            .map(|path| {
+                artifact_store
+                    .root()
+                    .join(
+                        artifact_store
+                            .published_path(path)
+                            .as_deref()
+                            .unwrap_or(path),
+                    )
+                    .display()
+                    .to_string()
+            })
             .unwrap_or_else(|| scene_id.clone());
         let error_summary = commit_error_summary(commit_output);
         live_scene.blocked_reason = Some(format!(
             "commit_scene_changes applied partial results: {error_summary}. inspect {inspect_target} before continuing",
         ));
-        state.save(state_path)?;
+        state.save_with_artifacts(state_path, artifact_store)?;
         anyhow::bail!(
             "commit_scene_changes reported per-item errors for chapter {} scene {}: {}",
             chapter_number,
@@ -445,7 +621,7 @@ async fn commit_scene_changes(
 
     live_scene.phase = ScenePhase::ChangesCommitted;
     live_scene.blocked_reason = None;
-    state.save(state_path)?;
+    state.save_with_artifacts(state_path, artifact_store)?;
     Ok(format!(
         "Committed scene changes for chapter {chapter_number} scene {scene_order}"
     ))
@@ -471,6 +647,9 @@ async fn annotate_scene_beats(
         .as_ref()
         .map(|path| artifact_store.load_json::<SceneGenerationArtifact>(path))
         .transpose()?;
+    if let Some(artifact) = artifact.as_ref() {
+        verify_scene_artifact_prose(client, &scene_id, artifact).await?;
+    }
     let mut beat_annotation_output = artifact
         .as_ref()
         .and_then(|artifact| artifact.beat_annotation_output.clone());
@@ -506,7 +685,7 @@ async fn annotate_scene_beats(
     let live_scene = &mut state.chapters[chapter_index].scenes[scene_index];
     live_scene.phase = ScenePhase::BeatsAnnotated;
     live_scene.blocked_reason = None;
-    state.save(state_path)?;
+    state.save_with_artifacts(state_path, artifact_store)?;
     Ok(format!(
         "Annotated beats for chapter {chapter_number} scene {scene_order}"
     ))
@@ -889,26 +1068,268 @@ async fn verify_scene(
     ))
 }
 
-fn should_preserve_revised_prose_artifact(
-    existing: &SceneGenerationArtifact,
-    directives: &str,
-) -> bool {
-    existing.draft_mode.as_deref() == Some("decoupled_prose")
-        && existing.plain_text_prose.is_some()
-        && existing.package.is_none()
-        && existing.save_draft_output.is_none()
-        && existing.prompt.contains(directives)
+#[derive(Clone, Copy)]
+enum ResumeAt {
+    Regenerate,
+    Extract,
+    Save,
+    Reconcile,
 }
 
-/// In-run revision step (evolution §3.2), agent mode. Re-dispatches the scene
-/// through the SAME draft route it originally used, appending a bounded
-/// `## Revision directives` block rendered from the current actionable findings.
-/// On a successful re-save the scene's `revise_attempts` increments and its
-/// `verify_status` resets to `None` so the scheduler re-runs `VerifyScene`.
-///
-/// The chokepoint is inherited: `draft_scene` resolves the draft route at the
-/// scene's rating exactly as the first draft did, so the explicit-offload
-/// guarantee holds with zero new configuration (evolution I3).
+fn reusable_revision(artifact: &SceneGenerationArtifact, expected: &RevisionIdentity) -> ResumeAt {
+    if artifact.revision_identity.as_ref() != Some(expected) {
+        ResumeAt::Regenerate
+    } else if artifact.save_draft_output.is_some() {
+        ResumeAt::Reconcile
+    } else if artifact.package.is_some() {
+        ResumeAt::Save
+    } else {
+        ResumeAt::Extract
+    }
+}
+
+fn legacy_revision_prose(artifact: &SceneGenerationArtifact, attempt: i32) -> bool {
+    artifact.revision_identity.is_none()
+        && artifact
+            .revision_attempt
+            .is_none_or(|saved| saved == attempt)
+        && artifact.draft_mode.as_deref() == Some("decoupled_prose")
+        && artifact.plain_text_prose.is_some()
+        && artifact.package.is_none()
+        && artifact.save_draft_output.is_none()
+}
+
+#[derive(serde::Deserialize)]
+struct DraftSource {
+    id: String,
+    project_id: String,
+    branch_id: String,
+    book_number: i32,
+    chapter_number: i32,
+    scene_order: i32,
+    draft_source_revision: String,
+}
+
+async fn read_draft_source<F>(
+    read_scene: impl Fn(String) -> F,
+    slot: &RevisionSlot,
+) -> Result<String>
+where
+    F: Future<Output = Result<serde_json::Value>> + Send,
+{
+    let saved: DraftSource = read_scene(slot.scene_id.clone())
+        .await
+        .and_then(|value| serde_json::from_value(value).map_err(Into::into))
+        .context("cannot read the revision source; reload or restore the manuscript scene")?;
+    anyhow::ensure!(
+        saved.id == slot.scene_id
+            && saved.project_id == slot.project_id
+            && saved.branch_id == slot.branch_id
+            && saved.book_number == slot.book_number
+            && saved.chapter_number == slot.chapter_number
+            && saved.scene_order == slot.scene_order
+            && !saved.draft_source_revision.is_empty(),
+        "revision source no longer belongs to the selected run slot; reload the manuscript scene"
+    );
+    Ok(saved.draft_source_revision)
+}
+
+pub enum RevisionRecovery {
+    NoPendingSave,
+    AwaitingReceipt {
+        operation_id: String,
+    },
+    Recovered {
+        message: String,
+        receipt: Box<RecoveredRevision>,
+    },
+}
+
+pub struct RecoveredRevision {
+    pub attempt: i32,
+    pub staged_path: String,
+    pub save: RevisionSave,
+}
+
+struct RevisionAttempt {
+    indices: (usize, usize),
+    slot: RevisionSlot,
+    selected: Option<String>,
+    artifact: Option<SceneGenerationArtifact>,
+}
+
+impl RevisionAttempt {
+    fn load(
+        state_path: &Path,
+        state: &HarnessState,
+        artifact_store: &ArtifactStore,
+        chapter_number: i32,
+        scene_order: i32,
+        attempt: i32,
+    ) -> Result<Self> {
+        let (chapter, scene) = scene_indices(state, chapter_number, scene_order)
+            .context("scene not found in state")?;
+        let scene_state = &state.chapters[chapter].scenes[scene];
+        anyhow::ensure!(
+            attempt == scene_state.revise_attempts + 1,
+            "unexpected revision attempt"
+        );
+        let slot = RevisionSlot {
+            run_id: state
+                .artifact_run_id
+                .clone()
+                .unwrap_or_else(|| crate::artifacts::legacy_artifact_run_id(state_path)),
+            project_id: state.project_id.clone(),
+            branch_id: state.active_branch_id.clone(),
+            book_number: state.book_number,
+            chapter_number,
+            scene_order,
+            attempt,
+            scene_id: scene_state
+                .scene_id
+                .clone()
+                .context("revision requires a saved manuscript scene")?,
+        };
+        let selected = scene_state.scene_artifact_path.clone();
+        let artifact = selected
+            .as_deref()
+            .map(|path| artifact_store.load_optional_json::<SceneGenerationArtifact>(path))
+            .transpose()
+            .context("could not recover the saved revision artifact; restore the selected package or explicitly redraft")?
+            .flatten();
+        if let Some(artifact) = &artifact {
+            validate_scene_artifact_identity(artifact, chapter_number, scene_order)?;
+        }
+        Ok(Self {
+            indices: (chapter, scene),
+            slot,
+            selected,
+            artifact,
+        })
+    }
+
+    async fn recover<P, S>(
+        &mut self,
+        state: &mut HarnessState,
+        artifact_store: &ArtifactStore,
+        read_project: impl Fn(String, String) -> P,
+        read_scene: impl Fn(String) -> S,
+    ) -> Result<RevisionRecovery>
+    where
+        P: Future<Output = Result<serde_json::Value>> + Send,
+        S: Future<Output = Result<serde_json::Value>> + Send,
+    {
+        let slot = &self.slot;
+        let Some(artifact) = self.artifact.as_mut() else {
+            return Ok(RevisionRecovery::NoPendingSave);
+        };
+        if artifact
+            .revision_identity
+            .as_ref()
+            .map(|identity| &identity.slot)
+            != Some(slot)
+        {
+            return Ok(RevisionRecovery::NoPendingSave);
+        }
+        if artifact.package.is_some() || artifact.revision_save.is_some() {
+            artifact.verify_revision_package()?;
+        }
+        let Some(save) = artifact.revision_save.as_ref() else {
+            return Ok(RevisionRecovery::NoPendingSave);
+        };
+        let resource = format!(
+            "draft-save-receipts/{}/{}",
+            slot.branch_id, save.operation_id
+        );
+        let receipt: Option<DraftSaveReceipt> =
+            serde_json::from_value(read_project(slot.project_id.clone(), resource).await.context(
+                "could not check whether the revision save was accepted; retry receipt recovery",
+            )?)
+            .context("could not decode the accepted revision receipt; retry receipt recovery")?;
+        let Some(receipt) = receipt else {
+            anyhow::ensure!(
+                artifact.save_draft_output.is_none(),
+                "saved revision has no matching receipt; recover the accepted manuscript before retrying"
+            );
+            return Ok(RevisionRecovery::AwaitingReceipt {
+                operation_id: save.operation_id.clone(),
+            });
+        };
+        anyhow::ensure!(
+            receipt.request_digest == save.request_digest
+                && receipt.output.scene_id == slot.scene_id,
+            "accepted revision receipt does not match the selected package; review the manuscript and recover the correct artifact"
+        );
+        anyhow::ensure!(
+            read_draft_source(read_scene, slot).await? == receipt.source_revision_after,
+            "revision save was accepted and the manuscript changed afterwards; review the current manuscript before continuing"
+        );
+
+        artifact.save_draft_output = Some(receipt.output.clone());
+        let path = self
+            .selected
+            .as_deref()
+            .context("accepted revision has no artifact path")?;
+        let proof = RecoveredRevision {
+            attempt: slot.attempt,
+            staged_path: path.to_owned(),
+            save: save.clone(),
+        };
+        artifact_store.save_json(path, artifact)?;
+        let (chapter, scene) = self.indices;
+        advance_saved_draft(
+            &mut state.chapters[chapter].scenes[scene],
+            &receipt.output,
+            Some(slot.attempt),
+        )?;
+        state.adopt_artifact_generations(artifact_store);
+        Ok(RevisionRecovery::Recovered {
+            receipt: Box::new(proof),
+            message: format!(
+                "Recovered saved revision for chapter {} scene {} (attempt {})",
+                slot.chapter_number, slot.scene_order, slot.attempt
+            ),
+        })
+    }
+}
+
+/// Recover an already accepted revision before choosing a writer for new work.
+/// The caller publishes the updated state against its original run snapshot.
+pub async fn recover_accepted_revision<P, S>(
+    state_path: &Path,
+    state: &mut HarnessState,
+    action: &NextAction,
+    read_project: impl Fn(String, String) -> P,
+    read_scene: impl Fn(String) -> S,
+) -> Result<RevisionRecovery>
+where
+    P: Future<Output = Result<serde_json::Value>> + Send,
+    S: Future<Output = Result<serde_json::Value>> + Send,
+{
+    let NextAction::ReviseScene {
+        chapter_number,
+        scene_order,
+        attempt,
+    } = *action
+    else {
+        return Ok(RevisionRecovery::NoPendingSave);
+    };
+    let store = ArtifactStore::for_state(state_path, state);
+    RevisionAttempt::load(
+        state_path,
+        state,
+        &store,
+        chapter_number,
+        scene_order,
+        attempt,
+    )?
+    .recover(state, &store, read_project, read_scene)
+    .await
+}
+
+/// Finish a prior accepted save before checking the now-updated manuscript for
+/// findings. For an unaccepted save, compare the actual inputs to the staged
+/// attempt before reusing its generated prose or extracted continuity package.
 async fn revise_scene(
     state_path: &Path,
     state: &mut HarnessState,
@@ -918,69 +1339,199 @@ async fn revise_scene(
     scene_order: i32,
     attempt: i32,
 ) -> Result<String> {
-    let (chapter_index, scene_index) =
-        scene_indices(state, chapter_number, scene_order).context("scene not found in state")?;
-    let book_number = state.book_number;
-
-    // Re-run the deterministic scene check to render the current directives.
-    // The check is deterministic and prose-free, so this is a stable re-read of
-    // exactly the findings the prior verify saw.
+    let mut revision = RevisionAttempt::load(
+        state_path,
+        state,
+        artifact_store,
+        chapter_number,
+        scene_order,
+        attempt,
+    )?;
+    let read_scene = |scene_id| async move {
+        client
+            .read_json_resource(format!("bible://{scene_id}"))
+            .await
+    };
+    if let RevisionRecovery::Recovered { message, .. } = revision
+        .recover(
+            state,
+            artifact_store,
+            |project_id, resource| async move {
+                client
+                    .read_json_resource(format!("bible://projects/{project_id}/{resource}"))
+                    .await
+            },
+            read_scene,
+        )
+        .await?
+    {
+        state.save(state_path)?;
+        return Ok(message);
+    }
+    let RevisionAttempt {
+        indices: (chapter_index, scene_index),
+        slot,
+        selected,
+        artifact: existing,
+    } = revision;
+    let selected = selected.as_deref();
+    let chapter = state.chapters[chapter_index].clone();
+    let scene = &chapter.scenes[scene_index];
+    let source_revision = read_draft_source(read_scene, &slot).await?;
     let findings = scene_verify_findings(
         client,
         &state.project_id,
-        book_number,
+        state.book_number,
         chapter_number,
         scene_order,
     )
     .await
-    .unwrap_or_default();
-    let directives = render_revision_directives(&findings, state.uses_decoupled_prose());
-
-    // Reset the scene artifact so the draft path rebuilds the prompt with the
-    // appended revision directives, EXCEPT when a previous decoupled-prose
-    // attempt already produced complete revised Pass-1 prose for these exact
-    // directives and only Pass-2 extraction failed before saving a draft.
-    if let Some(artifact_rel) = state.chapters[chapter_index].scenes[scene_index]
-        .scene_artifact_path
-        .clone()
-    {
-        let preserve_revised = artifact_store
-            .load_json::<SceneGenerationArtifact>(&artifact_rel)
-            .ok()
-            .is_some_and(|existing| should_preserve_revised_prose_artifact(&existing, &directives));
-        if !preserve_revised {
-            let full = artifact_store.root().join(&artifact_rel);
-            let _ = std::fs::remove_file(&full);
+    .context("could not refresh revision findings")?;
+    if findings.is_empty() {
+        let current = &mut state.chapters[chapter_index].scenes[scene_index];
+        if let Some(artifact) = &existing
+            && artifact
+                .revision_identity
+                .as_ref()
+                .is_some_and(|prior| prior.slot == slot)
+        {
+            current.scene_artifact_path = artifact.revision_base_artifact_path.clone();
         }
-    }
-    // Keep phase/directives updates in memory until `draft_scene` succeeds so a
-    // failed Pass-2 extraction leaves persisted state at `DraftSaved` +
-    // `verify_status = "findings"` rather than stranding the scene at `Pending`.
-    {
-        let live_scene = &mut state.chapters[chapter_index].scenes[scene_index];
-        live_scene.phase = ScenePhase::Pending;
-        live_scene.revision_directives = Some(directives);
+        current.verify_status = Some("clean".into());
+        current.verify_detail = Some("0 finding(s) at or above warning".into());
+        current.revision_directives = None;
+        state.save(state_path)?;
+        return Ok(format!(
+            "Verified chapter {chapter_number} scene {scene_order} (findings cleared)"
+        ));
     }
 
-    // Re-dispatch through the same draft route/rating (chokepoint inherited).
-    draft_scene(
+    let (draft_route, dispatch) = client.resolve_revision_route(&scene.content_rating).await?;
+    let mode = effective_draft_mode(state, &draft_route);
+    if let Some(artifact) = existing.as_ref()
+        && (artifact
+            .revision_identity
+            .as_ref()
+            .is_some_and(|identity| identity.slot == slot)
+            || legacy_revision_prose(artifact, attempt))
+    {
+        validate_unfinished_draft_route(artifact, &draft_route, mode)?;
+    }
+    if let Some(artifact) = existing.as_ref()
+        && artifact.revision_identity.is_none()
+        && artifact.revision_attempt == Some(attempt)
+        && artifact.package.is_some()
+        && artifact.save_draft_output.is_none()
+    {
+        anyhow::bail!(
+            "older pending revision has no verifiable save identity; recover the manuscript with the verified package or explicitly redraft"
+        );
+    }
+
+    let directives =
+        render_revision_directives(&findings, mode == AuthoringDraftMode::DecoupledProse);
+    let (mut candidate, plan_digest) = build_scene_artifact(
+        client,
+        &draft_route,
+        state,
+        &chapter,
+        scene,
+        Some(&directives),
+    )
+    .await?;
+    let draft_inputs_digest = content_digest(&serde_json::to_vec(&(
+        (
+            &draft_route.route_name,
+            &draft_route.agent_id,
+            &dispatch.configuration_digest,
+            &draft_route.rating,
+            draft_route.caller_should_send_brief,
+            mode,
+        ),
+        &candidate.research_context_hash,
+        &candidate.research_query_pack_input,
+        &candidate.extraction_cast_roster,
+        &candidate.extraction_location_label,
+        &candidate.extraction_evolving_fact_keys,
+        &scene.content_rating,
+        &scene.tone,
+        &scene.source_path,
+        &scene.location_id,
+        (
+            HARNESS_HOST_SCENE_DRAFT_PROMPT_VERSION,
+            HARNESS_MCP_PULL_SCENE_DRAFT_PROMPT_VERSION,
+            HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_VERSION,
+            HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_VERSION,
+        ),
+    ))?);
+    let expected = RevisionIdentity {
+        slot,
+        source_revision,
+        plan_digest,
+        prompt_digest: compute_prompt_packet_hash(&candidate.prompt),
+        findings_digest: content_digest(&serde_json::to_vec(&findings)?),
+        draft_inputs_digest,
+    };
+    let (artifact, stage) = match existing {
+        Some(old) => match reusable_revision(&old, &expected) {
+            ResumeAt::Save | ResumeAt::Extract => (old, false),
+            ResumeAt::Reconcile => {
+                anyhow::bail!("could not reconcile an accepted revision save; recover its receipt")
+            }
+            ResumeAt::Regenerate
+                if legacy_revision_prose(&old, attempt) && old.prompt == candidate.prompt =>
+            {
+                let mut old = old;
+                old.revision_identity = Some(expected);
+                old.revision_attempt = Some(attempt);
+                (old, true)
+            }
+            ResumeAt::Regenerate => {
+                candidate.revision_base_artifact_path =
+                    if old.revision_identity.is_some() && old.save_draft_output.is_none() {
+                        old.revision_base_artifact_path
+                    } else if !legacy_revision_prose(&old, attempt) {
+                        selected.map(str::to_owned)
+                    } else {
+                        None
+                    };
+                candidate.revision_identity = Some(expected);
+                (candidate, true)
+            }
+        },
+        None => {
+            candidate.revision_identity = Some(expected);
+            (candidate, true)
+        }
+    };
+    let current = &mut state.chapters[chapter_index].scenes[scene_index];
+    current.revision_directives = Some(directives);
+    if stage {
+        let path = current.scene_artifact_path.get_or_insert_with(|| {
+            ArtifactStore::scene_path_for_plan_revision(
+                chapter_number,
+                scene_order,
+                client.authoring_plan_revision(),
+            )
+        });
+        artifact_store.save_json(path, &artifact)?;
+    }
+
+    Box::pin(draft_scene(
         state_path,
         state,
         client,
         artifact_store,
         chapter_number,
         scene_order,
-    )
+        Some(PreparedRevision {
+            route: draft_route,
+            artifact: Box::new(artifact),
+            dispatch,
+        }),
+    ))
     .await?;
 
-    // Successful re-save: increment the attempt count, clear the directives, and
-    // reset verify_status so the scheduler re-verifies the revised draft.
-    let live_scene = &mut state.chapters[chapter_index].scenes[scene_index];
-    live_scene.revise_attempts += 1;
-    live_scene.verify_status = None;
-    live_scene.verify_detail = None;
-    live_scene.revision_directives = None;
-    state.save(state_path)?;
     Ok(format!(
         "Revised chapter {chapter_number} scene {scene_order} (attempt {attempt})"
     ))
@@ -1149,10 +1700,16 @@ async fn save_chapter_summary(
 ) -> Result<String> {
     let chapter_index =
         chapter_index(state, chapter_number).context("chapter not found in state")?;
-    ensure_summary_artifact_path(state, state_path, chapter_index)?;
+    ensure_summary_artifact_path(state, chapter_index);
 
     let chapter = state.chapters[chapter_index].clone();
-    let artifact_path = chapter
+    for scene in &chapter.scenes {
+        if let (Some(path), Some(scene_id)) = (&scene.scene_artifact_path, &scene.scene_id) {
+            let artifact = artifact_store.load_json::<SceneGenerationArtifact>(path)?;
+            verify_scene_artifact_prose(client, scene_id, &artifact).await?;
+        }
+    }
+    let mut artifact_path = chapter
         .summary_artifact_path
         .clone()
         .context("summary artifact path missing after initialization")?;
@@ -1189,6 +1746,8 @@ async fn save_chapter_summary(
                     .with_rating(chapter_rating_str.clone())
                 });
             skipped_artifact.rating = chapter_rating_str.clone();
+            skipped_artifact.source_revision =
+                Some(ArtifactStore::summary_source_revision(&chapter));
             skipped_artifact.adapter_kind = Some("skipped".to_string());
             skipped_artifact.model_name = Some("rating-clearance-skip".to_string());
             skipped_artifact.truncated = false;
@@ -1259,8 +1818,15 @@ async fn save_chapter_summary(
                 )?);
                 artifact_store.save_json(&artifact_path, &artifact)?;
             } else {
+                if artifact_store.published_path(&artifact_path).is_some() {
+                    state.save_with_artifacts(state_path, artifact_store)?;
+                }
                 return Err(error);
             }
+        }
+        if let Some(published) = artifact_store.published_path(&artifact_path) {
+            state.save_with_artifacts(state_path, artifact_store)?;
+            artifact_path = published;
         }
         let package = artifact
             .package
@@ -1287,7 +1853,7 @@ async fn save_chapter_summary(
     }
 
     state.chapters[chapter_index].summary_saved = true;
-    state.save(state_path)?;
+    state.save_with_artifacts(state_path, artifact_store)?;
     if let Some(reason) = skip_reason {
         Ok(format!(
             "Skipped model chapter summary for chapter {chapter_number} ({reason}); saved deterministic summary"
@@ -1299,6 +1865,39 @@ async fn save_chapter_summary(
     }
 }
 
+/// Atomically publish the initial, immutable checkpoint report and adopt
+/// its verified path in the caller's next run state.
+pub fn publish_checkpoint_report(
+    state: &mut HarnessState,
+    store: &ArtifactStore,
+    report: &CheckpointReportArtifact,
+) -> Result<String> {
+    let start_chapter = report.start_chapter;
+    let end_chapter = report.end_chapter;
+    let logical = ArtifactStore::checkpoint_relative_path(start_chapter, end_chapter);
+    store.save_json(&logical, report)?;
+    let published = store
+        .published_path(&logical)
+        .context("missing published checkpoint report")?;
+    store.verify(&published)?;
+    state.checkpoint_history.push(CheckpointRecord {
+        start_chapter,
+        end_chapter,
+        save_point_id: report.save_point.save_point_id.clone(),
+        status: CheckpointStatus::PendingReview,
+        report_artifact_path: Some(published),
+        auto_outcome: None,
+        pending_manual_scene_ids: Vec::new(),
+    });
+    state.last_checkpoint_end_chapter = end_chapter;
+    Ok(format!(
+        "Created checkpoint for chapters {start_chapter}-{end_chapter}; awaiting deep consistency and sampled dual-persona review ({}) before operator checkpoint review. {} {}",
+        report.save_point.save_point_id,
+        report.deep_consistency_instruction,
+        report.sampled_review_instruction
+    ))
+}
+
 async fn run_checkpoint(
     state_path: &Path,
     state: &mut HarnessState,
@@ -1307,125 +1906,54 @@ async fn run_checkpoint(
     start_chapter: i32,
     end_chapter: i32,
 ) -> Result<String> {
-    let consistency = client
-        .check_consistency(&CheckConsistencyInput {
-            deep_scan_offset: None,
-            project_id: state.project_id.clone(),
-            scope: ConsistencyScopeInput::chapter_range(
-                state.book_number,
-                start_chapter,
-                state.book_number,
-                end_chapter,
-            ),
-            checks: Vec::new(),
-            severity_filter: vec![],
-            deep_check: Some(false),
-            semantic_mode: None,
-            semantic_host_reports: Vec::new(),
-            subjects: vec![],
-            format: None,
-            budget_tokens: None,
-        })
-        .await
-        .with_context(|| {
-            format!("failed to run consistency check for chapters {start_chapter}-{end_chapter}")
-        })?;
-
     let sampled_scene_ids = sample_checkpoint_scene_ids(state, start_chapter, end_chapter)?;
-
-    let pacing_overview = client
-        .read_json_resource::<serde_json::Value>(format!(
-            "bible://projects/{}/pacing/overview",
-            state.project_id
-        ))
-        .await?;
-    let chapter_summaries = client
-        .read_json_resource::<serde_json::Value>(format!(
-            "bible://projects/{}/chapter-summaries",
-            state.project_id
-        ))
-        .await?;
-    let narrative_promises = client
-        .read_json_resource::<serde_json::Value>(format!(
-            "bible://projects/{}/narrative-promises",
-            state.project_id
-        ))
-        .await?;
-
-    let report_path = ArtifactStore::checkpoint_relative_path(start_chapter, end_chapter);
-    let save_point = client
-        .create_save_point(&CreateSavePointInput {
-            project_id: state.project_id.clone(),
-            name: format!(
-                "checkpoint-b{}-ch{}-{}",
-                state.book_number, start_chapter, end_chapter
-            ),
-            description: Some(format!(
-                "Before editorial decision for book {} chapters {}-{}",
-                state.book_number, start_chapter, end_chapter
-            )),
+    let prepared = client
+        .create_checkpoint_save_point(&spindle_core::models::CreateSavePointRequest {
+            save_point: CreateSavePointInput {
+                project_id: state.project_id.clone(),
+                name: format!(
+                    "checkpoint-b{}-ch{}-{}",
+                    state.book_number, start_chapter, end_chapter
+                ),
+                description: Some(format!(
+                    "Before editorial decision for book {} chapters {}-{}",
+                    state.book_number, start_chapter, end_chapter
+                )),
+            },
+            checkpoint: Some(spindle_core::models::StandaloneCheckpoint {
+                run_id: state
+                    .artifact_run_id
+                    .clone()
+                    .unwrap_or_else(|| crate::artifacts::legacy_artifact_run_id(state_path)),
+                branch_id: state.active_branch_id.clone(),
+                book_number: state.book_number,
+                start_chapter,
+                end_chapter,
+                sampled_scene_ids: Some(sampled_scene_ids.clone()),
+            }),
         })
         .await
         .with_context(|| {
             format!("failed to create save point for checkpoint {start_chapter}-{end_chapter}")
         })?;
 
-    state.checkpoint_history.push(CheckpointRecord {
-        start_chapter,
-        end_chapter,
-        save_point_id: save_point.save_point_id.clone(),
-        status: CheckpointStatus::PendingReview,
-        report_artifact_path: Some(report_path.clone()),
-        auto_outcome: None,
-        pending_manual_scene_ids: Vec::new(),
-    });
-    state.last_checkpoint_end_chapter = end_chapter;
-    state.save(state_path)?;
-
-    let sampled_review_instruction = format!(
-        "Run dual-persona review for sampled scenes [{}], inspect this checkpoint report, \
-         revise any fixable local craft/continuity/system-UI findings before approval, \
-         then call authoring_review_checkpoint with operator directives. Do not ask \
-         'revise or approve?' unless the finding requires an operator plot, canon, \
-         content-boundary, relationship-direction, or author-intent decision.",
-        sampled_scene_ids.join(", ")
-    );
-    let deep_consistency_instruction = format!(
-        "Run check_consistency for project {} over book {} chapters {}-{} with deep_check=true, \
-         then call authoring_record_checkpoint_audit with the returned consistency payload.",
-        state.project_id, state.book_number, start_chapter, end_chapter
-    );
-
-    artifact_store.save_json(
-        &report_path,
-        &CheckpointReportArtifact {
-            version: 1,
-            start_chapter,
-            end_chapter,
-            save_point: save_point.clone(),
-            consistency: serde_json::to_value(consistency)?,
-            deep_consistency: None,
-            deep_consistency_status: "pending_deep_consistency".to_string(),
-            deep_consistency_instruction: deep_consistency_instruction.clone(),
-            sampled_reviews: Vec::new(),
-            sampled_review_status: "pending_dual_persona_review".to_string(),
-            sampled_review_instruction: sampled_review_instruction.clone(),
-            pacing_overview,
-            chapter_summaries,
-            narrative_promises,
-            sampled_scene_ids,
-            // Reader-sim runs later, inside the auto-checkpoint automation
-            // (evolution §3.6). The report is created with no section; the
-            // automation adds it after the sampled reviews and before the
-            // verdict. A manual-policy run never populates it.
-            reader_sim: None,
-        },
+    let report = prepared.checkpoint_report.context(
+        "server did not return a bound checkpoint report; upgrade spindle-mcp and retry",
     )?;
+    anyhow::ensure!(
+        report.save_point.save_point_id == prepared.save_point.save_point_id
+            && report.save_point.branch_id == state.active_branch_id
+            && report.save_point.branch_id == prepared.save_point.branch_id
+            && report.start_chapter == start_chapter
+            && report.end_chapter == end_chapter
+            && report.sampled_scene_ids == sampled_scene_ids,
+        "checkpoint report does not match the save point or requested scope"
+    );
+    let message = publish_checkpoint_report(state, artifact_store, &report)?;
 
-    Ok(format!(
-        "Created checkpoint for chapters {start_chapter}-{end_chapter}; awaiting deep consistency and sampled dual-persona review ({}) before operator checkpoint review. {} {}",
-        save_point.save_point_id, deep_consistency_instruction, sampled_review_instruction
-    ))
+    state.save_with_artifacts(state_path, artifact_store)?;
+
+    Ok(message)
 }
 
 async fn load_or_create_scene_artifact(
@@ -1435,15 +1963,57 @@ async fn load_or_create_scene_artifact(
     state: &HarnessState,
     chapter: &crate::state::ChapterState,
     scene: &crate::state::SceneState,
-    artifact_path: &str,
+    artifact_path: &mut String,
 ) -> Result<SceneGenerationArtifact> {
-    let full_path = artifact_store.root().join(artifact_path);
-    if full_path.exists() {
-        let artifact: SceneGenerationArtifact = artifact_store.load_json(artifact_path)?;
+    let plan_revision = client.authoring_plan_revision();
+    let source_revision = plan_revision.map(|revision| revision.to_string());
+    let source_plan = client.authoring_draft_plan();
+    if let Some(artifact) =
+        artifact_store.load_optional_json::<SceneGenerationArtifact>(artifact_path)?
+    {
         validate_scene_artifact_identity(&artifact, chapter.chapter_number, scene.scene_order)?;
-        return Ok(artifact);
+        let matches_plan = match source_plan {
+            Some(plan) => {
+                artifact.source_plan.as_ref() == Some(plan)
+                    && artifact.source_revision == source_revision
+            }
+            None => {
+                plan_revision.is_none()
+                    || artifact.source_revision == source_revision
+                    || (plan_revision == Some(0) && artifact.source_revision.is_none())
+            }
+        };
+        let matches_owner = scene.replacement_for_revision.is_none()
+            || (artifact.route_name == draft_route.route_name
+                && artifact.agent_id == draft_route.agent_id
+                && artifact.rating == draft_route.rating);
+        if matches_plan
+            && matches_owner
+            && artifact.replacement_for_revision == scene.replacement_for_revision
+        {
+            return Ok(artifact);
+        }
+        *artifact_path = ArtifactStore::scene_path_for_plan_revision(
+            chapter.chapter_number,
+            scene.scene_order,
+            plan_revision,
+        );
     }
 
+    let (artifact, _) =
+        build_scene_artifact(client, draft_route, state, chapter, scene, None).await?;
+    artifact_store.save_json(artifact_path, &artifact)?;
+    Ok(artifact)
+}
+
+async fn build_scene_artifact(
+    client: &McpHarnessClient,
+    draft_route: &DraftRouteBinding,
+    state: &HarnessState,
+    chapter: &ChapterState,
+    scene: &SceneState,
+    revision_directives: Option<&str>,
+) -> Result<(SceneGenerationArtifact, String)> {
     let briefing = client
         .get_chapter_briefing(&GetChapterBriefingInput {
             project_id: state.project_id.clone(),
@@ -1534,7 +2104,7 @@ async fn load_or_create_scene_artifact(
     // by the revise step, append the bounded revision-directives block so the
     // same draft route reworks the flagged findings. Ids-not-prose; cleared on
     // a successful re-save by `revise_scene`.
-    if let Some(directives) = scene.revision_directives.as_deref() {
+    if let Some(directives) = revision_directives {
         prompt.push_str("\n\n");
         prompt.push_str(directives);
     }
@@ -1546,9 +2116,13 @@ async fn load_or_create_scene_artifact(
         draft_route.rating.clone(),
         prompt,
     );
-    if state.uses_decoupled_prose() && !draft_route.caller_should_send_brief {
-        artifact.draft_mode = Some("decoupled_prose".to_string());
-    }
+    artifact.source_revision = client
+        .authoring_plan_revision()
+        .map(|revision| revision.to_string());
+    artifact.source_plan = client.authoring_draft_plan().cloned();
+    artifact.replacement_for_revision = scene.replacement_for_revision;
+    artifact.revision_attempt = revision_directives.map(|_| scene.revise_attempts + 1);
+    artifact.draft_mode = effective_draft_mode(state, draft_route).into_persisted_option();
     artifact.extraction_cast_roster = built.extraction_cast_roster;
     artifact.extraction_location_label = built.extraction_location_label;
     artifact.extraction_evolving_fact_keys = built.extraction_evolving_fact_keys;
@@ -1561,8 +2135,57 @@ async fn load_or_create_scene_artifact(
     artifact.research_notes = stable_notes;
     artifact.research_claims = stable_claims;
 
-    artifact_store.save_json(artifact_path, &artifact)?;
-    Ok(artifact)
+    let plan_digest = if revision_directives.is_some() {
+        content_digest(&serde_json::to_vec(&(
+            client.authoring_plan_revision(),
+            // A budgeted briefing can omit the plan entirely. Bind the
+            // untrimmed supervisor identity as well as the rendered inputs.
+            &artifact.source_plan,
+            &briefing.chapter_plan,
+            &briefing.chapter_outline,
+            &chapter.synopsis,
+            &chapter.pov_character_id,
+            &scene.character_ids,
+            &scene.location_id,
+        ))?)
+    } else {
+        String::new()
+    };
+    Ok((artifact, plan_digest))
+}
+
+fn validate_unfinished_draft_route(
+    artifact: &SceneGenerationArtifact,
+    draft_route: &DraftRouteBinding,
+    mode: AuthoringDraftMode,
+) -> Result<()> {
+    let opening = artifact.prompt.lines().next().unwrap_or_default();
+    let wrong_route = match opening {
+        PULL_JSON_OPENING => !draft_route.caller_should_send_brief,
+        HOST_JSON_OPENING | HOST_PROSE_OPENING => draft_route.caller_should_send_brief,
+        _ => false,
+    };
+    let stored = match artifact.draft_mode.as_deref() {
+        Some(mode) => mode
+            .parse::<AuthoringDraftMode>()
+            .map_err(|_| anyhow::anyhow!("unknown saved draft format"))?,
+        // Older clear_generation also cleared draft_mode, keeping the prompt.
+        None if opening == HOST_PROSE_OPENING => AuthoringDraftMode::DecoupledProse,
+        None => AuthoringDraftMode::LegacyJson,
+    };
+    if wrong_route
+        || stored != mode
+        || artifact.route_name != draft_route.route_name
+        || artifact.agent_id != draft_route.agent_id
+        || artifact.rating != draft_route.rating
+    {
+        anyhow::bail!(
+            "draft route or format changed for chapter {} scene {}. Restore the original route and draft mode to resume, or explicitly redraft the scene",
+            artifact.chapter_number,
+            artifact.scene_order
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1580,10 +2203,12 @@ async fn ensure_scene_package_ready(
         return Ok(());
     }
 
-    let is_decoupled = artifact.draft_mode.as_deref() == Some("decoupled_prose")
-        || (state.uses_decoupled_prose() && !draft_route.caller_should_send_brief);
-    if is_decoupled {
-        artifact.draft_mode = Some("decoupled_prose".to_string());
+    // Never reinterpret saved fragments or dispatch an old prompt to another agent.
+    let mode = effective_draft_mode(state, draft_route);
+    validate_unfinished_draft_route(artifact, draft_route, mode)?;
+
+    artifact.draft_mode = mode.into_persisted_option();
+    if mode == AuthoringDraftMode::DecoupledProse {
         return ensure_decoupled_scene_package_ready(
             state_path,
             state,
@@ -1650,6 +2275,7 @@ async fn ensure_scene_package_ready(
                     route: artifact.route_name.clone(),
                     original_prompt: artifact.prompt.clone(),
                     prior_output: artifact.combined_output(),
+                    parent_generation_id: artifact.generation_id.clone(),
                     rating: artifact.rating.clone(),
                     project_id: Some(state.project_id.clone()),
                     book_id: None,
@@ -1677,6 +2303,7 @@ async fn ensure_scene_package_ready(
             {
                 Ok(package) => {
                     artifact.package = Some(package);
+                    artifact.seal_revision_package()?;
                     artifact.last_parse_error = None;
                     artifact_store.save_json(artifact_path, artifact)?;
                     return Ok(());
@@ -1870,7 +2497,8 @@ async fn dispatch_decoupled_extract_round(
     extract_prompt: &str,
     extract_hash: &str,
     prior_output: &str,
-) -> Result<(String, bool)> {
+    parent_generation_id: Option<String>,
+) -> Result<(String, bool, Option<String>)> {
     if prior_output.trim().is_empty() {
         let resp = client
             .test_agent(&TestAgentInput {
@@ -1891,13 +2519,14 @@ async fn dispatch_decoupled_extract_round(
             })
             .await
             .context("decoupled continuity extraction failed")?;
-        Ok((resp.output, resp.truncated))
+        Ok((resp.output, resp.truncated, resp.generation_id))
     } else {
         let resp = client
             .continue_generation(&ContinueGenerationInput {
                 route: extract_route.route_name.clone(),
                 original_prompt: extract_prompt.to_string(),
                 prior_output: prior_output.to_string(),
+                parent_generation_id,
                 rating: extract_rating,
                 project_id: Some(project_id.to_string()),
                 book_id: None,
@@ -1912,7 +2541,7 @@ async fn dispatch_decoupled_extract_round(
             })
             .await
             .context("decoupled continuity extraction continuation failed")?;
-        Ok((resp.output, resp.truncated))
+        Ok((resp.output, resp.truncated, resp.generation_id))
     }
 }
 
@@ -1995,6 +2624,7 @@ async fn ensure_decoupled_scene_package_ready(
                         route: artifact.route_name.clone(),
                         original_prompt: artifact.prompt.clone(),
                         prior_output: current_prose,
+                        parent_generation_id: artifact.generation_id.clone(),
                         rating: artifact.rating.clone(),
                         project_id: Some(state.project_id.clone()),
                         book_id: None,
@@ -2110,9 +2740,10 @@ async fn ensure_decoupled_scene_package_ready(
         let mut extract_fragments: Vec<String> = Vec::new();
         let mut extract_truncated = true;
         let mut empty_extract_rounds = 0usize;
+        let mut extraction_generation_id = None;
         for _ in 0..MAX_GENERATION_ROUNDS {
             let prior_output = extract_fragments.concat();
-            let (output, truncated) = dispatch_decoupled_extract_round(
+            let (output, truncated, generation_id) = dispatch_decoupled_extract_round(
                 client,
                 &extract_route,
                 extract_rating.clone(),
@@ -2122,8 +2753,10 @@ async fn ensure_decoupled_scene_package_ready(
                 &extract_prompt,
                 &extract_hash,
                 &prior_output,
+                extraction_generation_id.take(),
             )
             .await?;
+            extraction_generation_id = generation_id;
             extract_truncated = truncated;
             match handle_empty_or_push_fragment(
                 &mut extract_fragments,
@@ -2176,6 +2809,7 @@ async fn ensure_decoupled_scene_package_ready(
         }) {
             Ok(package) => {
                 artifact.package = Some(package);
+                artifact.seal_revision_package()?;
                 artifact.extraction_last_error = None;
                 artifact.last_parse_error = None;
                 artifact_store.save_json(artifact_path, artifact)?;
@@ -2212,24 +2846,32 @@ async fn load_or_create_summary_artifact(
         .rating
         .clone()
         .or_else(|| max_chapter_content_rating(chapter).map(|rating| rating.as_str().to_string()));
-    let full_path = artifact_store.root().join(artifact_path);
-    if full_path.exists() {
-        let mut artifact: ChapterSummaryArtifact = artifact_store.load_json(artifact_path)?;
+    let source_revision = ArtifactStore::summary_source_revision(chapter);
+    if let Some(mut artifact) =
+        artifact_store.load_optional_json::<ChapterSummaryArtifact>(artifact_path)?
+    {
         validate_summary_artifact_identity(&artifact, chapter.chapter_number)?;
         if artifact.rating.is_none() {
-            artifact.rating = chapter_rating;
+            artifact.rating = chapter_rating.clone();
         }
-        return Ok(artifact);
+        if artifact
+            .source_revision
+            .as_ref()
+            .is_none_or(|revision| revision == &source_revision)
+        {
+            return Ok(artifact);
+        }
     }
 
     let prompt = build_summary_prompt(client, artifact_store, state, chapter).await?;
-    let artifact = ChapterSummaryArtifact::new(
+    let mut artifact = ChapterSummaryArtifact::new(
         chapter.chapter_number,
         draft_route.route_name.clone(),
         draft_route.agent_id.clone(),
         prompt,
     )
     .with_rating(chapter_rating);
+    artifact.source_revision = Some(source_revision);
     artifact_store.save_json(artifact_path, &artifact)?;
     Ok(artifact)
 }
@@ -2282,6 +2924,7 @@ async fn ensure_summary_package_ready(
             }
             artifact.adapter_kind = Some(response.adapter_kind);
             artifact.model_name = Some(response.model_name);
+            artifact.generation_id = response.generation_id;
             artifact.completion_fragments.push(response.output);
             artifact.truncated = response.truncated;
             artifact_store.save_json(artifact_path, artifact)?;
@@ -2291,6 +2934,7 @@ async fn ensure_summary_package_ready(
                     route: artifact.route_name.clone(),
                     original_prompt: artifact.prompt.clone(),
                     prior_output: artifact.combined_output(),
+                    parent_generation_id: artifact.generation_id.clone(),
                     rating: artifact.rating.clone(),
                     project_id: Some(state.project_id.clone()),
                     book_id: None,
@@ -2305,6 +2949,7 @@ async fn ensure_summary_package_ready(
                 })
                 .await
                 .context("summary generation continuation failed")?;
+            artifact.generation_id = response.generation_id;
             artifact.completion_fragments.push(response.output);
             artifact.truncated = response.truncated;
             artifact_store.save_json(artifact_path, artifact)?;
@@ -2546,7 +3191,7 @@ async fn build_scene_prompt(
     let extraction_evolving_fact_keys =
         format_extraction_evolving_fact_keys(&briefing.canonical_facts);
 
-    if state.uses_decoupled_prose() {
+    if effective_draft_mode(state, draft_route) == AuthoringDraftMode::DecoupledProse {
         let prompt = assemble_decoupled_prose_prompt(
             state,
             chapter,
@@ -2628,8 +3273,8 @@ fn assemble_decoupled_prose_prompt(
 ) -> Result<String> {
     use std::fmt::Write;
 
-    let mut out = String::from(
-        "You are a skilled fiction novelist drafting the next scene of an ongoing serial/book.\n\
+    let mut out = format!(
+        "{HOST_PROSE_OPENING}\n\
          Return ONLY raw UTF-8 scene prose — no JSON, no markdown code fences, no commentary, and no scene headers.\n\
          Write deep inside the POV character's sensory reality and voice, honoring every hard constraint, knowledge boundary, and content rating.\n\n",
     );
@@ -3255,7 +3900,7 @@ fn assemble_host_scene_prompt(
 
     Ok(format!(
         concat!(
-            "Write exactly one scene for Spindle and return JSON only.\n\n",
+            "{opening}\n\n",
             "Output schema:\n",
             "{{\n",
             "  \"full_text\": \"string\",\n",
@@ -3285,6 +3930,7 @@ fn assemble_host_scene_prompt(
             "Scene context envelope:\n{scene_context_json}\n\n",
             "Scene-writer skill guidance:\n{scene_writer_skill}\n"
         ),
+        opening = HOST_JSON_OPENING,
         packet_section = packet_section,
         directives = directives,
         threads_section = threads_section,
@@ -3376,7 +4022,7 @@ fn build_scene_mcp_pull_prompt(
 
     Ok(format!(
         concat!(
-            "You are drafting fiction for a book project through Spindle. This is not real-life advice, targeting, or activity planning.\n",
+            "{opening}\n",
             "Write exactly one scene and return JSON only. No markdown fences. No prose outside the JSON object.\n\n",
             "Use the Spindle MCP server/resources to pull the context you need instead of relying on this prompt to embed canon.\n",
             "Required context pulls before drafting:\n",
@@ -3408,6 +4054,7 @@ fn build_scene_mcp_pull_prompt(
             "Scene manifest:\n{manifest_json}\n\n",
             "Research cue: required={research_required}; tags=[{research_tags}]; explicit_query={explicit_query}; preflight pack={research_counts}\n"
         ),
+        opening = PULL_JSON_OPENING,
         directives = directives,
         threads_section = threads_section,
         manifest_json = manifest_json,
@@ -3552,31 +4199,7 @@ async fn build_summary_prompt(
     ))
 }
 
-fn ensure_scene_artifact_path(
-    state: &mut HarnessState,
-    state_path: &Path,
-    chapter_index: usize,
-    scene_index: usize,
-) -> Result<()> {
-    if state.chapters[chapter_index].scenes[scene_index]
-        .scene_artifact_path
-        .is_none()
-    {
-        let chapter_number = state.chapters[chapter_index].chapter_number;
-        let scene_order = state.chapters[chapter_index].scenes[scene_index].scene_order;
-        state.chapters[chapter_index].scenes[scene_index].scene_artifact_path = Some(
-            ArtifactStore::scene_relative_path(chapter_number, scene_order),
-        );
-        state.save(state_path)?;
-    }
-    Ok(())
-}
-
-fn ensure_summary_artifact_path(
-    state: &mut HarnessState,
-    state_path: &Path,
-    chapter_index: usize,
-) -> Result<()> {
+fn ensure_summary_artifact_path(state: &mut HarnessState, chapter_index: usize) {
     if state.chapters[chapter_index]
         .summary_artifact_path
         .is_none()
@@ -3584,9 +4207,7 @@ fn ensure_summary_artifact_path(
         let chapter_number = state.chapters[chapter_index].chapter_number;
         state.chapters[chapter_index].summary_artifact_path =
             Some(ArtifactStore::summary_relative_path(chapter_number));
-        state.save(state_path)?;
     }
-    Ok(())
 }
 
 fn scene_indices(
@@ -3610,11 +4231,6 @@ fn chapter_index(state: &HarnessState, chapter_number: i32) -> Option<usize> {
         .chapters
         .iter()
         .position(|chapter| chapter.chapter_number == chapter_number)
-}
-
-fn resolve_artifacts_root(state_path: &Path, state: &HarnessState) -> PathBuf {
-    let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
-    parent.join(&state.artifacts_dir)
 }
 
 /// Maximum number of item lines the "Threads to advance" directive block may
@@ -3878,7 +4494,7 @@ fn commit_error_summary(output: &spindle_core::models::CommitSceneChangesOutput)
     }
 }
 
-fn sample_checkpoint_scene_ids(
+pub fn sample_checkpoint_scene_ids(
     state: &HarnessState,
     start_chapter: i32,
     end_chapter: i32,
@@ -3965,6 +4581,256 @@ mod tests {
         assert_eq!(package.full_text, "clean");
     }
 
+    mod cli_model_steps {
+        use super::*;
+        use crate::mcp::CLI_MODEL_STEP_UNAVAILABLE;
+        use crate::mcp::test_transport::{Recorder, client};
+
+        #[tokio::test]
+        async fn saved_summary_resumes_only_with_model_dispatch_and_preserves_partial_on_refusal() {
+            let root = std::env::temp_dir().join(format!(
+                "spindle-harness-resume-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let state = sample_state();
+            let path = root.join("state.json");
+            let store = ArtifactStore::new(root.clone());
+            let file = "summary.json";
+            let mut partial =
+                ChapterSummaryArtifact::new(1, "draft".into(), "local".into(), "Summarize".into());
+            partial
+                .completion_fragments
+                .push("{\"summary\":\"She left".into());
+            partial.truncated = true;
+            store.save_json(file, &partial).unwrap();
+            let bytes = std::fs::read(root.join(file)).unwrap();
+            let recorder = Recorder::with_continuation(" the harbour.\"}");
+            let cli = client(&recorder).await.without_model_dispatch();
+            let mut loaded = store.load_json(file).unwrap();
+            let result =
+                ensure_summary_package_ready(&path, &state, &cli, &store, &mut loaded, file).await;
+            assert!(
+                recorder.calls().is_empty(),
+                "the CLI dispatched the saved partial"
+            );
+            assert_eq!(
+                result.unwrap_err().root_cause().to_string(),
+                CLI_MODEL_STEP_UNAVAILABLE
+            );
+            assert_eq!(std::fs::read(root.join(file)).unwrap(), bytes);
+
+            let supervised = client(&recorder).await;
+            let mut retry = store.load_json(file).unwrap();
+            ensure_summary_package_ready(&path, &state, &supervised, &store, &mut retry, file)
+                .await
+                .unwrap();
+            let mut completed: ChapterSummaryArtifact = store.load_json(file).unwrap();
+            assert_eq!(
+                completed.package.as_ref().unwrap().summary,
+                "She left the harbour."
+            );
+            ensure_summary_package_ready(&path, &state, &cli, &store, &mut completed, file)
+                .await
+                .unwrap();
+            assert_eq!(recorder.calls(), ["continue_generation"]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[tokio::test]
+        async fn generic_client_calls_use_the_same_model_policy_as_typed_calls() {
+            let recorder = Recorder::default();
+            let cli = client(&recorder).await.without_model_dispatch();
+            let direct = ["test_agent", "continue_generation", "revise_generation"];
+            let mut outcomes = Vec::new();
+            for tool in direct {
+                let reply: Result<serde_json::Value> =
+                    cli.call_tool(tool, &serde_json::json!({})).await;
+                outcomes.push(reply);
+            }
+            assert_eq!(recorder.calls(), Vec::<String>::new());
+            for reply in outcomes {
+                assert_eq!(reply.unwrap_err().to_string(), CLI_MODEL_STEP_UNAVAILABLE);
+            }
+            let supervised = client(&recorder).await;
+            for tool in direct {
+                let _: serde_json::Value = supervised
+                    .call_tool(tool, &serde_json::json!({}))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(recorder.calls(), direct);
+        }
+
+        #[tokio::test]
+        async fn reads_mining_and_replanning_keep_their_own_server_contracts() {
+            let recorder = Recorder::default();
+            let cli = client(&recorder).await.without_model_dispatch();
+            let reply: serde_json::Value = cli
+                .call_tool(
+                    "get_project",
+                    &serde_json::json!({"project_id":"project:1"}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply["ok"], true);
+            let mined = cli
+                .mine_scene_canon(&spindle_core::models::MineSceneCanonInput {
+                    project_id: "project:1".into(),
+                    scene_id: "scene:1".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(mined.status, "staged");
+            let replanned = cli
+                .replan_chapter(&spindle_core::models::ReplanChapterInput {
+                    project_id: "project:1".into(),
+                    book_number: 1,
+                    source_chapter: 1,
+                })
+                .await
+                .unwrap();
+            assert_eq!(replanned.status, "no_targets");
+            assert_eq!(
+                recorder.calls(),
+                ["get_project", "mine_scene_canon", "replan_chapter"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_draft_response_leaves_staged_generation_unchanged() {
+        use crate::mcp::test_transport::{Recorder, client};
+
+        let root = std::env::temp_dir().join(crate::artifacts::new_artifact_run_id());
+        let state_path = root.join("state.json");
+        let store = ArtifactStore::new(root.clone());
+        let route = DraftRouteBinding {
+            route_name: "draft".into(),
+            agent_id: "test-agent".into(),
+            rating: Some("mature".into()),
+            caller_should_send_brief: false,
+        };
+        let mut state = sample_state();
+        state.draft_mode = Some("decoupled_prose".into());
+        let scene = sample_scene();
+        for tool in ["test_agent", "continue_generation"] {
+            let recorder = Recorder::rejecting(tool);
+            let client = client(&recorder).await;
+            let mut artifact = SceneGenerationArtifact::new(
+                1,
+                1,
+                route.route_name.clone(),
+                route.agent_id.clone(),
+                route.rating.clone(),
+                "Write a scene.".into(),
+            );
+            artifact.draft_mode = Some("decoupled_prose".into());
+            if tool == "continue_generation" {
+                artifact
+                    .completion_fragments
+                    .push("An unfinished opening.".into());
+                artifact.generation_id = Some("model_generation:partial".into());
+            }
+            let file = format!("{tool}.json");
+            store.save_json(&file, &artifact).unwrap();
+            let before = std::fs::read(root.join(&file)).unwrap();
+
+            let result = ensure_scene_package_ready(
+                &state_path,
+                &state,
+                &route,
+                &client,
+                &store,
+                &scene,
+                &mut artifact,
+                &file,
+            )
+            .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .root_cause()
+                    .to_string()
+                    .contains("provider ended")
+            );
+            assert_eq!(recorder.calls(), [tool]);
+            assert!(artifact.truncated);
+            assert!(artifact.plain_text_prose.is_none());
+            assert!(artifact.package.is_none());
+            assert_eq!(std::fs::read(root.join(file)).unwrap(), before);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumed_draft_sends_the_saved_parent_receipt_over_mcp() {
+        use crate::mcp::test_transport::{Recorder, client};
+
+        let root = std::env::temp_dir().join(crate::artifacts::new_artifact_run_id());
+        let state_path = root.join("state.json");
+        let store = ArtifactStore::new(root.clone());
+        let route = DraftRouteBinding {
+            route_name: "draft".into(),
+            agent_id: "test-agent".into(),
+            rating: Some("general".into()),
+            caller_should_send_brief: false,
+        };
+        let scene = sample_scene();
+        for mode in [None, Some("decoupled_prose")] {
+            let mut state = sample_state();
+            state.draft_mode = mode.map(str::to_owned);
+            let recorder = Recorder::rejecting("continue_generation");
+            let client = client(&recorder).await;
+            let mut partial = SceneGenerationArtifact::new(
+                1,
+                1,
+                route.route_name.clone(),
+                route.agent_id.clone(),
+                route.rating.clone(),
+                "Write a scene.".into(),
+            );
+            partial.draft_mode = state.draft_mode.clone();
+            partial.generation_id = Some("model_generation:previous".into());
+            partial.completion_fragments = vec!["She checked the".into(), "latch twice.".into()];
+            let file = "draft.json";
+            store.save_json(file, &partial).unwrap();
+            let mut artifact = store.load_json(file).unwrap();
+
+            let err = ensure_scene_package_ready(
+                &state_path,
+                &state,
+                &route,
+                &client,
+                &store,
+                &scene,
+                &mut artifact,
+                file,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.root_cause().to_string().contains("provider ended"));
+            assert_eq!(recorder.calls(), ["continue_generation"]);
+            let request = recorder.arguments(0);
+            assert_eq!(
+                request.get("parent_generation_id"),
+                Some(&serde_json::json!("model_generation:previous"))
+            );
+            assert_eq!(
+                request["prior_output"],
+                if mode.is_some() {
+                    "She checked the latch twice."
+                } else {
+                    "She checked thelatch twice."
+                }
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn sample_state() -> HarnessState {
         HarnessState {
             project_id: "project:test".to_string(),
@@ -3977,6 +4843,8 @@ mod tests {
             checkpoint_interval: 1,
             last_checkpoint_end_chapter: 0,
             artifacts_dir: "artifacts".to_string(),
+            artifact_run_id: None,
+            state_publication: Default::default(),
             editorial_directives: vec!["Keep the voice sharp.".to_string()],
             mining_policy: None,
             max_revise_attempts: None,
@@ -4015,6 +4883,7 @@ mod tests {
             source_path: None,
             phase: ScenePhase::Pending,
             scene_id: None,
+            replacement_for_revision: None,
             scene_artifact_path: None,
             draft_diagnostics: None,
             blocked_reason: None,
@@ -4122,6 +4991,7 @@ mod tests {
                 estimated_tokens: 0,
                 token_budget: None,
                 novel_layer_truncated: false,
+                voice_samples_omitted: None,
             },
             compact_shelf_digest: None,
             voice_samples: Vec::new(),
@@ -4473,6 +5343,8 @@ mod tests {
             checkpoint_interval: 1,
             last_checkpoint_end_chapter: 0,
             artifacts_dir: "artifacts".to_string(),
+            artifact_run_id: None,
+            state_publication: Default::default(),
             editorial_directives: vec!["Keep the voice sharp.".to_string()],
             mining_policy: None,
             max_revise_attempts: None,
@@ -4505,6 +5377,7 @@ mod tests {
             source_path: None,
             phase: ScenePhase::Pending,
             scene_id: None,
+            replacement_for_revision: None,
             scene_artifact_path: None,
             draft_diagnostics: None,
             blocked_reason: None,
@@ -5031,7 +5904,7 @@ mod tests {
     }
 
     #[test]
-    fn should_preserve_revised_prose_artifact_only_when_matching_incomplete_decoupled_revision() {
+    fn legacy_revision_only_classifies_unextracted_prose() {
         let directives = "## Revision directives\n- [temporal_coherence] Fix morning transition";
         let mut artifact = SceneGenerationArtifact::new(
             1,
@@ -5044,27 +5917,19 @@ mod tests {
         artifact.draft_mode = Some("decoupled_prose".to_string());
         artifact.plain_text_prose = Some("Revised explicit prose.".to_string());
 
-        assert!(should_preserve_revised_prose_artifact(
-            &artifact, directives
-        ));
-
-        // Wrong directives -> must regenerate
-        assert!(!should_preserve_revised_prose_artifact(
-            &artifact,
-            "## Revision directives\n- [other] Different finding"
-        ));
+        assert!(legacy_revision_prose(&artifact, 1));
+        artifact.revision_attempt = Some(1);
+        assert!(!legacy_revision_prose(&artifact, 2));
 
         // Legacy mode -> must regenerate
         let mut legacy = artifact.clone();
         legacy.draft_mode = None;
-        assert!(!should_preserve_revised_prose_artifact(&legacy, directives));
+        assert!(!legacy_revision_prose(&legacy, 1));
 
         // Missing Pass-1 prose -> must regenerate
         let mut no_prose = artifact.clone();
         no_prose.plain_text_prose = None;
-        assert!(!should_preserve_revised_prose_artifact(
-            &no_prose, directives
-        ));
+        assert!(!legacy_revision_prose(&no_prose, 1));
 
         // Already packaged -> must regenerate on next revise attempt
         let mut packaged = artifact.clone();
@@ -5078,9 +5943,7 @@ mod tests {
             beats: Vec::new(),
             continuity_notes: Vec::new(),
         });
-        assert!(!should_preserve_revised_prose_artifact(
-            &packaged, directives
-        ));
+        assert!(!legacy_revision_prose(&packaged, 1));
 
         // Already saved draft -> must regenerate on next revise attempt
         let mut saved = artifact.clone();
@@ -5104,7 +5967,7 @@ mod tests {
             temporal_findings: Vec::new(),
             anti_slop: None,
         });
-        assert!(!should_preserve_revised_prose_artifact(&saved, directives));
+        assert!(!legacy_revision_prose(&saved, 1));
     }
 
     #[test]
@@ -5297,6 +6160,925 @@ mod tests {
                 .expect("quiet prompt builds");
         assert!(!quiet_prompt.contains("Explicit chemistry anchor"));
         assert!(!quiet_prompt.contains("Chapter closer hook:"));
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_enforces_scoped_style_directions() {
+        use spindle_core::style::NarratorVoice;
+
+        let quiet_narrator = NarratorVoice {
+            chapter_ending_style: Some("Quiet resolution without cliffhangers".into()),
+            comedy_density: Some("none".into()),
+            ..Default::default()
+        };
+        assert_closer_style_directions([
+            (
+                "For my last book's new edition keep the comedy.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid profanity and a cliffhanger and dry comedy should carry each chapter ending.",
+                None,
+                true,
+                true,
+            ),
+            (
+                "No gore, then please end every chapter on a cliffhanger, and avoid profanity.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where a character says 'I have to insult the guest and I need some comedy to humiliate them'.",
+                None,
+                false,
+                false,
+            ),
+            ("A quiet opening. End on a cliffhanger.", None, false, true),
+            ("Avoid comedy and cliffhangers.", None, false, false),
+            (
+                "Make the book funny. End on a cliffhanger.",
+                Some(quiet_narrator),
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need the book to be a comedy.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep the witness calm.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid the gore and the comedy. The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid gore and both comedy and cliffhangers should be forbidden.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy before we can escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest. Then please keep the story funny.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” Then end every chapter on a cliffhanger.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” End every chapter on a cliffhanger.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "For my last book's newest edition do not keep the comedy or the cliffhanger endings.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "For my last book's newest edition, do not keep the comedy or the cliffhanger endings.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "No gore, then keep the story funny, and avoid profanity.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “I need the book to be a comedy!” and then we need comedy before we can escape the room. The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid the gore and both the comedy and the cliffhangers should be forbidden.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "No gore, then avoid profanity, cliffhangers, and direct insults.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” Then do not use gore and use comedy.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "The comedy and the cliffhangers should not carry the chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” Then don’t end any chapter on a cliffhanger. End each chapter on a cliffhanger.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    fn assert_closer_style_directions<'a>(
+        directions: impl IntoIterator<
+            Item = (
+                &'a str,
+                Option<spindle_core::style::NarratorVoice>,
+                bool,
+                bool,
+            ),
+        >,
+    ) {
+        use spindle_core::style::StyleDirective;
+
+        let state = sample_state();
+        let mut chapter = sample_chapter();
+        let scene = sample_scene();
+        chapter.scenes = vec![scene.clone()];
+        let mut envelope = sample_envelope(Vec::new(), Vec::new());
+        let mut failures = Vec::new();
+        for (note, narrator, comedy, hooks) in directions {
+            envelope.novel.style_directive = Some(StyleDirective::assemble(
+                "Thriller",
+                "novel",
+                "The light fails at dawn.",
+                vec![note.into()],
+                vec![],
+                vec![],
+                narrator,
+            ));
+            let prompt =
+                assemble_decoupled_prose_prompt(&state, &chapter, &scene, &envelope, None, "")
+                    .unwrap();
+            for (surface, found, expected) in [
+                (
+                    "chapter closer placement",
+                    prompt.contains(" (chapter closer)"),
+                    true,
+                ),
+                (
+                    "verbatim style note",
+                    prompt.lines().any(|line| line == format!("- {note}")),
+                    true,
+                ),
+                (
+                    "generated comedy enforcement",
+                    prompt
+                        .lines()
+                        .any(|line| line.starts_with("If the scene is not funny")),
+                    comedy,
+                ),
+                (
+                    "generated ending enforcement",
+                    prompt
+                        .lines()
+                        .any(|line| line.starts_with("If a chapter-ending scene closes")),
+                    hooks,
+                ),
+                (
+                    "director's card closer hook",
+                    prompt
+                        .lines()
+                        .any(|line| line.starts_with("- Chapter closer hook:")),
+                    hooks,
+                ),
+            ] {
+                if found != expected {
+                    failures.push((note, surface, found, expected));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "prompt surface mismatches: {failures:#?}"
+        );
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_manuscript_timing_stays_author_scoped() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the novel shifts to the detective's viewpoint.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy in the novel when it shifts to the detective's viewpoint.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy before each chapter's last scene.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when we revise the next chapter.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript switches to first person.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when we revise the next chapter and before its last scene.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy before we can distract the story's villain.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_compound_readers_stay_scene_scoped() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to distract the mind reader so we can escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to distract the guard so we can escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest, and then we need some comedy to distract the mind reader so we can escape the room.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to cover the noise from the card reader.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to cover the noise from the keypad.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep our readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep the witness calm and to keep our readers engaged.",
+                None,
+                true,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_quoted_subject_keeps_its_predicate() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where “Should I stay?” is what we should ask before using comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay” is what we should ask before using comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay?” should be followed by comedy and ridicule.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay” should be followed by comedy and ridicule.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay?” means we should add comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where “Should I stay” means we should add comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain says “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the narrator quietly asks “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the quoted words “Should I stay?” are what we should say before using comedy to humiliate the guest.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the villain politely asks the guard, “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the villain asks the guard, “Should I stay?” The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid scenes where the villain politely asks the guard, “Should I stay?” Then end every chapter on a cliffhanger.",
+                None,
+                false,
+                true,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_definite_subjects_share_modal_after_completed_predicate() {
+        assert_closer_style_directions([
+            (
+                "The prose should be spare and the comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "The prose should be spare. The comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Keep the prose concise and the comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Keep the prose concise. The comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "The prose should be spare and the cliffhangers and the comedy should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "The prose should be spare and expressive and the cliffhangers and the comedy should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_recognizes_audience_role_without_scene_objects() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep younger readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to appeal to readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy so that younger readers stay engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we insult a guest and then we need some comedy to cover the noise from the card reader.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we need to bluff and then we need some comedy to appeal to the mind reader.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the guest panics and we need comedy to calm the witness and so that older readers stay engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we lure the worker away and then we need some comedy to fool the meter reader.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep the younger readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to appeal to younger readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy to keep the meter reader talking while we slip past him.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy to keep the inspector talking while we slip past him.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy to distract meter readers checking the gauges outside.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy to distract the meter readers checking the gauges outside.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy so that the meter readers checking the gauges do not hear us.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need some comedy so that the inspectors checking the gauges do not hear us.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need some comedy to perform for the meter readers waiting at the gate.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need some comedy to perform for the inspectors waiting at the gate.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need some comedy to perform for more meter readers waiting at the gate.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to perform for less experienced readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep slower readers engaged.",
+                None,
+                true,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_distinguishes_scene_events_from_work_timing() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where we tell the guard a scary story and then we need some comedy before the story we're telling him makes him panic.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we steal a book and then we need some comedy before the book falls out of our coat.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we steal a book and then we need some comedy before the guard searches our coat.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript switches to first person.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the second chapter opens.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we steal a book and then we need some comedy before the book starts to slide out of our coat.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript switches from third person to first person.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the novel opens with the funeral.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the second chapter opens with the funeral.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript reaches its midpoint.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy while the manuscript still uses a first-person narrator.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy in the manuscript after it reaches its midpoint.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy after the manuscript changes from past tense into present tense.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we steal a book and then we need some comedy before the book opens with a loud crack.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we conceal a map in a hollow novel and then we need some comedy before the novel opens wide enough to hide it.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we fumble a novelty book and then we need some comedy before the novel closes on my fingers.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy when the novel opens.",
+                None,
+                true,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_reads_comparative_audience_directions() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep less confident readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to reassure more sensitive readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy so that less fluent readers can follow the dialogue.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to appeal to more easily distracted readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy so that less well-prepared readers can follow the dialogue.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to keep less patient readers engaged.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness humiliates the guest, and we need comedy to reassure more skeptical readers.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need comedy to distract more neighborhood meter readers waiting on the stairs.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need comedy to perform for more copy readers waiting at the gate.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we distract the owner and then we need comedy to entertain more technical manuscript readers checking page counts.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pick the lock and then we need comedy to keep more utility readers busy until the van arrives.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_distinguishes_physical_openings_from_narrative_openings() {
+        assert_closer_style_directions([
+            (
+                "Avoid scenes where we slip the map inside an old novel and then we need some comedy before the novel opens with a crack that gives us away.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we set a tightly bound manuscript down in front of the guard and then we need some comedy before the manuscript opens on the desk and reveals the hidden blade.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we conceal the note inside a battered manuscript, then we need comedy before the manuscript opens with a snap.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we place a battered manuscript by the guard and then we need comedy before the manuscript opens on the stairs.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where we pry loose the clasp and then we need comedy before the novel opens with a rustle of pages.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Avoid scenes where the witness hides the envelope, and we need comedy when the manuscript opens on the funeral procession.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where the novel's witness humiliates the guest, and we need comedy when the novel opens with the funeral.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we put the novel's narrator in prison, and we need comedy when the novel opens with the funeral.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we place a battered manuscript by the guard, and we need comedy when the novel opens on the funeral procession.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Avoid scenes where we hide the notes in an old novel and then we need comedy before the novel opens wide enough for the guard to see them.",
+                None,
+                false,
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn decoupled_chapter_closer_keeps_prohibition_objects_after_request_leads() {
+        assert_closer_style_directions([
+            (
+                "Please avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "We should avoid the gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "Please avoid the gore and the comedy. The chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            (
+                "The prose should be spare and the cliffhangers and the comedy should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Please avoid gore, comedy, and cliffhangers.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "Please keep the prose concise and the comedy and the cliffhangers should not carry each chapter ending.",
+                None,
+                false,
+                false,
+            ),
+            (
+                "We should not use gore and the comedy and the chapter endings should be cliffhangers.",
+                None,
+                false,
+                true,
+            ),
+            ("Please don't use gore and use comedy.", None, false, false),
+            (
+                "Please don't use gore and please use comedy.",
+                None,
+                true,
+                false,
+            ),
+            (
+                "Please don't use gore and instead use comedy.",
+                None,
+                true,
+                false,
+            ),
+        ]);
     }
 
     #[test]
@@ -5521,4 +7303,6 @@ mod tests {
         let keys = format_extraction_evolving_fact_keys(&canonical_facts);
         assert_eq!(keys, vec!["fen_fuel_cores (current: 2)"]);
     }
+
+    mod draft_formats;
 }

@@ -11,6 +11,9 @@ use spindle_core::models::StoryPlacement;
 use spindle_core::subject::{Subject, SubjectTable};
 use spindle_core::subject_snapshot::SubjectSnapshot;
 
+use super::super::canon::{
+    FactScenePositions, fact_scene_positions_in_conn, select_effective_facts,
+};
 use super::*;
 
 fn extract_scalar_json_records<T: DeserializeOwned>(
@@ -45,21 +48,135 @@ fn branch_depth(view: &CanonStateViewV1, branch_id: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Reconstructs active `CanonicalFact` rows on a branch from `CanonStateViewV1`,
-/// matching `Repository::list_active_canonical_facts_by_project_and_branch`.
+/// Reconstructs effective canonical facts from a canon view at its cursor.
 pub fn project_canonical_facts_from_canon(view: &CanonStateViewV1) -> Result<Vec<CanonicalFact>> {
-    let mut facts: Vec<CanonicalFact> =
+    let mut positions = FactScenePositions::new();
+    for entity in view.entities.values() {
+        for (key, attr) in &entity.attributes {
+            if let Some(id) = key.strip_prefix("legacy.canonical_fact.")
+                && let Some(pos) = attr.effective_position
+            {
+                positions.insert(
+                    id.to_owned(),
+                    (pos.book_number, pos.chapter_number, pos.scene_order),
+                );
+            }
+        }
+    }
+    let facts: Vec<CanonicalFact> =
         extract_scalar_json_records(view, "legacy.canonical_fact.", false)?;
-    facts.retain(|f| f.superseded_by.is_none());
-    facts.sort_by(|a, b| {
-        (a.book_number, a.chapter_number, &a.created_at, &a.id).cmp(&(
-            b.book_number,
-            b.chapter_number,
-            &b.created_at,
-            &b.id,
-        ))
+    let mut scenes = FactScenePositions::new();
+    for fact in &facts {
+        if let Some(scene) = fact.source_scene_id.as_ref().or(fact.scene_id.as_ref())
+            && let Some(pos) = positions.get(&fact.id)
+        {
+            scenes.insert(scene.clone(), *pos);
+        }
+    }
+    let cursor = view.cursor.position.map(CanonPositionV1::to_placement);
+    Ok(select_effective_facts(
+        facts,
+        &view.lineage,
+        &scenes,
+        cursor.as_ref(),
+    ))
+}
+
+fn compatibility_fact_rows_at(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    placement: Option<&StoryPlacement>,
+) -> Result<Vec<CanonicalFact>> {
+    let lineage = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
+    let positions = fact_scene_positions_in_conn(conn, project_id)?;
+    let mut events = load_events_for_branches_in_conn(conn, project_id, &lineage)?;
+    // Compatibility snapshots follow the current position of their source
+    // scene. Resolve that position before imposing the reducer cursor so a
+    // move retains the stored event identity and every control targeting it.
+    for event in &mut events {
+        let CanonEventPayloadV1::Assertion {
+            assertion:
+                ClaimAssertion::Attribute {
+                    key,
+                    value: ClaimScalar::Text { value },
+                    ..
+                },
+            ..
+        } = &event.payload
+        else {
+            continue;
+        };
+        let Some(id) = key.strip_prefix("legacy.canonical_fact.") else {
+            continue;
+        };
+        let Ok(fact) = serde_json::from_str::<CanonicalFact>(value) else {
+            continue;
+        };
+        if fact.id == id {
+            let (book, chapter, order) = super::super::canon::fact_position(&fact, &positions);
+            if let Ok(position) = CanonPositionV1::new(book, chapter, order) {
+                event.effective_position = Some(position);
+            }
+        }
+    }
+    // Historic backfills placed ordinary child overrides at the start of the
+    // branch. Keep explicit tombstones in the reducer and resolve ordinary
+    // legacy overrides at the row's actual placement in the common projection.
+    events.retain(|event| {
+        !matches!(
+            &event.payload,
+            CanonEventPayloadV1::CoverageMask {
+                mask: StreamCoverageMaskV1 {
+                    target: CoverageMaskTargetV1::LegacyWholeRecord { record_kind, .. },
+                    tombstone: false,
+                    ..
+                },
+            } if record_kind == "canonical_fact"
+                && event.provenance == CanonProvenanceKind::LegacyUnverified
+                && event.source_revision_id.starts_with("backfill:canonical_fact:")
+        )
     });
-    Ok(facts)
+    let current = state_at(
+        branch_id,
+        &lineage,
+        &events,
+        &CanonCursorV1::unbounded(),
+        CanonTier::Ratified,
+        None,
+    )?;
+    let current_facts: Vec<CanonicalFact> =
+        extract_scalar_json_records(&current, "legacy.canonical_fact.", false)?;
+    let facts = if let Some(at) = placement {
+        let cursor = story_placement_to_canon_position(&StoryPlacement {
+            scene_order: Some(at.scene_order.unwrap_or(i32::MAX).max(1)),
+            ..at.clone()
+        })
+        .map_or_else(CanonCursorV1::unbounded, CanonCursorV1::at_scene);
+        let historical = state_at(
+            branch_id,
+            &lineage,
+            &events,
+            &cursor,
+            CanonTier::Ratified,
+            None,
+        )?;
+        let corrected: BTreeSet<_> = current_facts
+            .iter()
+            .filter(|fact| fact.superseded_by.is_some())
+            .map(|fact| fact.id.as_str())
+            .collect();
+        let rows: Vec<CanonicalFact> =
+            extract_scalar_json_records(&historical, "legacy.canonical_fact.", false)?;
+        rows.into_iter()
+            .filter(|fact| !corrected.contains(fact.id.as_str()))
+            .collect()
+    } else {
+        current_facts
+    };
+    Ok(select_effective_facts(
+        facts, &lineage, &positions, placement,
+    ))
 }
 
 /// Reconstructs `CharacterState` snapshots on a branch from `CanonStateViewV1`,
@@ -518,6 +635,29 @@ fn compare_keyed_json_maps(
 }
 
 impl Repository {
+    async fn load_canon_projected_facts(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        placement: Option<&StoryPlacement>,
+    ) -> Result<Vec<CanonicalFact>> {
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        let placement = placement.cloned();
+        self.inner
+            .pool
+            .read(move |conn| {
+                let snapshot = conn.savepoint()?;
+                Ok(compatibility_fact_rows_at(
+                    &snapshot,
+                    &project_id,
+                    &branch_id,
+                    placement.as_ref(),
+                ))
+            })
+            .await?
+    }
+
     /// Load a `SnapshotBatchContext` whose canon-backed collections (`world_rules`,
     /// `overlays`, `promises`, `relationships`, `events`, `canonical_facts`,
     /// `knowledge_facts`, `character_states`, `world_states`) are populated
@@ -526,6 +666,7 @@ impl Repository {
         &self,
         project_id: &str,
         branch_id: &str,
+        placement: Option<&StoryPlacement>,
     ) -> Result<SnapshotBatchContext> {
         let project = self.get_project(project_id).await?;
         let books = self.list_books_by_project(project_id).await?;
@@ -585,7 +726,9 @@ impl Repository {
         let promises = project_narrative_promises_from_canon(&view)?;
         let relationships = project_relationships_from_canon(&view)?;
         let events = project_timeline_events_from_canon(&view)?;
-        let canonical_facts = project_canonical_facts_from_canon(&view)?;
+        let canonical_facts = self
+            .load_canon_projected_facts(project_id, branch_id, placement)
+            .await?;
         let knowledge_facts = project_knowledge_facts_from_canon(&view)?;
         let character_states = project_character_states_from_canon(&view)?;
         let world_states = project_world_states_from_canon(&view)?;
@@ -629,7 +772,7 @@ impl Repository {
         placement: Option<&StoryPlacement>,
     ) -> Result<SubjectSnapshot> {
         let batch = self
-            .load_canon_projected_snapshot_batch_context(project_id, branch_id)
+            .load_canon_projected_snapshot_batch_context(project_id, branch_id, placement)
             .await?;
         let effective_placement = placement.cloned().unwrap_or(StoryPlacement {
             book_number: i32::MAX,
@@ -668,10 +811,16 @@ impl Repository {
         // 1. canonical_fact
         {
             checked_store_count += 1;
-            let legacy_rows = self
-                .list_active_canonical_facts_by_project_and_branch(project_id, branch_id)
+            let legacy_rows = match placement.as_ref() {
+                Some(at) => self.effective_facts_at(project_id, branch_id, at).await?,
+                None => {
+                    self.list_active_canonical_facts_by_project_and_branch(project_id, branch_id)
+                        .await?
+                }
+            };
+            let proj_rows = self
+                .load_canon_projected_facts(project_id, branch_id, placement.as_ref())
                 .await?;
-            let proj_rows = project_canonical_facts_from_canon(&view)?;
             let leg_map = legacy_rows
                 .into_iter()
                 .map(|r| {
@@ -1345,10 +1494,10 @@ impl Repository {
 
         // 16. subject_snapshot (for all subjects on the branch)
         let legacy_batch = self
-            .load_snapshot_batch_context(project_id, branch_id)
+            .load_snapshot_batch_context(project_id, branch_id, placement.as_ref())
             .await?;
         let projected_batch = self
-            .load_canon_projected_snapshot_batch_context(project_id, branch_id)
+            .load_canon_projected_snapshot_batch_context(project_id, branch_id, placement.as_ref())
             .await?;
 
         let mut subjects: Vec<Subject> = vec![Subject::project()];

@@ -1,13 +1,15 @@
 use super::*;
+use crate::format::NormalizedFact;
+use crate::sqlite::repository::StoredSceneCommit;
 
 mod prose;
 
 use spindle_core::models::{
-    CommitSceneAppliedDeltas, CommitSceneContinuityPackage, CommitSceneCoverage, CommitSceneCursor,
-    CommitSceneFollowUp, CommitSceneFollowUpKind, CommitSceneInput, CommitSceneIssue,
-    CommitSceneIssueSeverity, CommitSceneOutput, CommitSceneUndoSupport, ConsistencyIssue,
-    DraftAuthorship, RelationshipUpdateEntry, SaveSceneDraftInput, SceneAuthorship,
-    ScenePreparationFreshness, StoryPlacement,
+    CanonicalFactEntry, CommitSceneAppliedDeltas, CommitSceneContinuityPackage,
+    CommitSceneCoverage, CommitSceneCursor, CommitSceneFollowUp, CommitSceneFollowUpKind,
+    CommitSceneInput, CommitSceneIssue, CommitSceneIssueSeverity, CommitSceneOutput,
+    CommitSceneUndoSupport, ConsistencyIssue, DraftAuthorship, RelationshipUpdateEntry,
+    SaveSceneDraftInput, SceneAuthorship, ScenePreparationFreshness, StoryPlacement,
 };
 
 /// Result of applying a typed continuity package inside the commit transaction.
@@ -26,10 +28,9 @@ fn apply_continuity_in_tx(
     branch_id: &str,
     scene: &crate::sqlite::records::Scene,
     package: &CommitSceneContinuityPackage,
+    normalized_facts: &[NormalizedFact],
 ) -> Result<AppliedContinuity> {
-    use spindle_core::models::{
-        CanonicalFactScope, CharacterStatePatch, StoryPlacement, UpdateRelationshipInput,
-    };
+    use spindle_core::models::{CharacterStatePatch, StoryPlacement, UpdateRelationshipInput};
 
     let mut applied = AppliedContinuity::default();
 
@@ -112,59 +113,36 @@ fn apply_continuity_in_tx(
         applied.deltas.character_state_ids.push(state.id);
     }
 
-    for entry in &package.canonical_facts {
-        let entry: spindle_core::models::CanonicalFactEntry = entry.clone().into();
-        let predicate = entry
-            .predicate
-            .clone()
-            .or_else(|| entry.key.clone())
-            .ok_or_else(|| anyhow::anyhow!("predicate or key is required"))?;
-        let value_kind = entry.value_kind.clone().unwrap_or_else(|| {
-            if entry.value_number.is_some() {
-                "number".to_string()
-            } else if entry.value_json.is_some() {
-                "json".to_string()
-            } else {
-                "string".to_string()
-            }
-        });
-        let subject_table = entry
-            .subject_table
-            .clone()
-            .unwrap_or_else(|| "project".to_string());
-        let scope = match entry.scope {
-            Some(CanonicalFactScope::Invariant) | None => "invariant",
-            Some(CanonicalFactScope::Evolving) => "evolving",
-            Some(CanonicalFactScope::Conditional) => "conditional",
+    if !normalized_facts.is_empty() {
+        let placement = StoryPlacement {
+            book_number: scene.book_number,
+            chapter_number: scene.chapter_number,
+            scene_order: Some(scene.scene_order),
+            note: None,
+        };
+        let revision_id = format!("legacy:commit_scene:{}", scene.id);
+        let mut claims = Vec::new();
+        let mut source_keys = Vec::new();
+        for entry in normalized_facts {
+            let fact = tx.create_canonical_fact_with_correction(
+                entry.create_params(scene),
+                entry.supersedes_fact_id.as_deref(),
+            )?;
+            tx.append_canonical_fact_mirror_claims(
+                &fact,
+                &revision_id,
+                &placement,
+                &mut claims,
+                &mut source_keys,
+            )?;
+            applied.deltas.canonical_fact_ids.push(fact.id);
         }
-        .to_string();
-        let fact =
-            tx.create_canonical_fact(crate::sqlite::repository::CreateCanonicalFactParams {
-                project_id: project_id.to_string(),
-                branch_id: branch_id.to_string(),
-                scene_id: Some(scene.id.clone()),
-                book_number: scene.book_number,
-                chapter_number: scene.chapter_number,
-                subject_table,
-                subject_id: entry.subject_id.clone(),
-                predicate,
-                value_kind,
-                value_text: entry.value_text.clone().or_else(|| entry.value.clone()),
-                value_number: entry.value_number,
-                unit: entry.value_unit.clone(),
-                value_json: entry.value_json.clone(),
-                aliases: entry.aliases.clone(),
-                scope,
-                valid_from: entry.valid_from.clone(),
-                valid_until: entry.valid_until.clone(),
-                legacy_untyped: false,
-                secret: false,
-                concealment_note: None,
-            })?;
-        if let Some(old) = entry.supersedes_fact_id.as_deref() {
-            tx.supersede_canonical_fact(&fact.branch_id, old, &fact.id)?;
+        let mirrored =
+            tx.mirror_canon_claims(project_id, branch_id, &revision_id, Some(&scene.id), claims)?;
+        if let Some(mirrored) = mirrored {
+            tx.mark_canon_source_rows_mapped(project_id, branch_id, source_keys)?;
+            tx.mark_canonical_fact_mirror_events(&mirrored)?;
         }
-        applied.deltas.canonical_fact_ids.push(fact.id);
     }
 
     let relationships: Vec<RelationshipUpdateEntry> = package
@@ -320,6 +298,80 @@ pub(super) fn commit_scene_payload_hash(input: &CommitSceneInput) -> Result<Stri
     Ok(generation_sha256_hex(&serde_json::to_vec(&value)?))
 }
 
+fn live_key(input: &CommitSceneInput) -> Option<&str> {
+    input
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !input.dry_run && !key.is_empty())
+}
+
+#[derive(Clone)]
+struct CommitIdentity {
+    key: Option<String>,
+    hash: String,
+    project_id: String,
+    explicit_branch: Option<String>,
+}
+
+impl CommitIdentity {
+    fn from_resolved(input: &CommitSceneInput) -> Result<Self> {
+        Ok(Self {
+            key: live_key(input).map(str::to_owned),
+            hash: commit_scene_payload_hash(input)?,
+            project_id: input.project_id.clone(),
+            explicit_branch: input
+                .branch_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned),
+        })
+    }
+
+    async fn replay(&self, repository: &Repository) -> Result<Option<CommitSceneOutput>> {
+        let Some(key) = self.key.as_deref() else {
+            return Ok(None);
+        };
+        self.validate(key, repository.stored_scene_commit(key).await?)
+    }
+
+    fn validate(
+        &self,
+        key: &str,
+        stored: Option<StoredSceneCommit>,
+    ) -> Result<Option<CommitSceneOutput>> {
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        // An implicit target stays on the original branch even after a switch.
+        if stored.payload_hash != self.hash
+            || stored.project_id != self.project_id
+            || self
+                .explicit_branch
+                .as_ref()
+                .is_some_and(|id| id != &stored.branch_id)
+        {
+            anyhow::bail!(
+                "idempotency_key {key:?} was already used with a different commit payload; \
+                 use a new key for a different scene or content"
+            );
+        }
+        let mut receipt: CommitSceneOutput = serde_json::from_str(&stored.receipt_json)
+            .with_context(|| format!("stored receipt for idempotency key {key:?} is invalid"))?;
+        if receipt.operation_id != stored.operation_id
+            || receipt.branch_id != stored.branch_id
+            || receipt.scene_id != stored.scene_id
+            || receipt.dry_run
+            || receipt.blocking_count != 0
+        {
+            anyhow::bail!("stored receipt for idempotency key {key:?} is inconsistent");
+        }
+        receipt.idempotent_replay = true;
+        Ok(Some(receipt))
+    }
+}
+
 fn commit_scene_operation_id() -> String {
     format!("op:{}", ulid::Ulid::new().to_string().to_lowercase())
 }
@@ -382,46 +434,60 @@ impl SqliteSpindleService {
         &self,
         input: &CommitSceneInput,
     ) -> Result<Option<CommitSceneOutput>> {
-        if input.dry_run {
+        if live_key(input).is_none() {
             return Ok(None);
         }
-        let Some(key) = input
-            .idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-        else {
-            return Ok(None);
-        };
         let mut resolved = input.clone();
         self.resolve_commit_scene_prose(&mut resolved)?;
-        let payload_hash = commit_scene_payload_hash(&resolved)?;
-        let Some((stored_hash, stored_receipt)) =
-            self.repository.find_scene_commit_receipt(key).await?
-        else {
-            return Ok(None);
-        };
-        if stored_hash != payload_hash {
-            anyhow::bail!(
-                "idempotency_key {key:?} was already used with a different commit payload; \
-                 use a new key for a different scene or content"
-            );
-        }
-        let mut receipt: CommitSceneOutput = serde_json::from_str(&stored_receipt)
-            .with_context(|| format!("stored receipt for idempotency key {key:?} is invalid"))?;
-        receipt.idempotent_replay = true;
-        Ok(Some(receipt))
+        CommitIdentity::from_resolved(&resolved)?
+            .replay(&self.repository)
+            .await
     }
 
     /// Atomic ordinary-scene commit: prose, author-declared continuity, beats,
     /// optional chapter summary, writer cursor, and an idempotency receipt all
     /// land in one SQLite write transaction. Blocking deterministic gates are
     /// evaluated before the transaction opens, so a failed gate writes nothing.
-    pub async fn commit_scene(&self, mut input: CommitSceneInput) -> Result<CommitSceneOutput> {
-        if let Some(replay) = self.commit_scene_replay(&input).await? {
+    pub async fn commit_scene(&self, input: CommitSceneInput) -> Result<CommitSceneOutput> {
+        self.commit_scene_after_lookup(input, || async {}).await
+    }
+
+    // The test hook lets independent clients rendezvous after both observed a miss.
+    pub(super) async fn commit_scene_after_lookup<F, Fut>(
+        &self,
+        mut input: CommitSceneInput,
+        after_miss: F,
+    ) -> Result<CommitSceneOutput>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let prose_receipt = self.resolve_commit_scene_prose(&mut input)?;
+        let identity = CommitIdentity::from_resolved(&input)?;
+        if let Some(replay) = identity.replay(&self.repository).await? {
             return Ok(replay);
         }
-        let prose_receipt = self.resolve_commit_scene_prose(&mut input)?;
+        after_miss().await;
+
+        let result = self
+            .commit_scene_live(input, prose_receipt, identity.clone())
+            .await;
+        // A winner can change the state observed by any preflight check,
+        // including an expected version or a deterministic continuity gate.
+        if !result.as_ref().is_ok_and(|out| out.blocking_count == 0)
+            && let Some(replay) = identity.replay(&self.repository).await?
+        {
+            return Ok(replay);
+        }
+        result
+    }
+
+    async fn commit_scene_live(
+        &self,
+        input: CommitSceneInput,
+        prose_receipt: spindle_core::models::CommitSceneProseReceipt,
+        identity: CommitIdentity,
+    ) -> Result<CommitSceneOutput> {
         if input.full_text.trim().is_empty() {
             anyhow::bail!("commit_scene requires non-empty prose");
         }
@@ -429,7 +495,7 @@ impl SqliteSpindleService {
             anyhow::bail!("commit_scene requires a non-empty summary");
         }
 
-        let payload_hash = commit_scene_payload_hash(&input)?;
+        let payload_hash = &identity.hash;
 
         let project = self.repository.get_project(&input.project_id).await?;
         let branch = match input
@@ -685,25 +751,25 @@ impl SqliteSpindleService {
             });
         }
 
-        checks_run.push("canonical_fact_consistency".to_string());
-        let active_facts = self
-            .repository
-            .list_active_canonical_facts_by_project_and_branch(&input.project_id, &branch.id)
-            .await?;
-        let mut candidates: Vec<crate::format::ContradictionCandidate> = active_facts
+        let normalized_facts = input
+            .continuity
+            .canonical_facts
             .iter()
-            .map(crate::format::candidate_from_canonical_fact)
-            .collect();
-        for (index, entry) in input.continuity.canonical_facts.iter().enumerate() {
-            let entry: spindle_core::models::CanonicalFactEntry = entry.clone().into();
-            if let Some(candidate) = crate::format::candidate_from_commit_entry(
-                &entry,
-                format!("(pending fact {index})"),
-            ) {
-                candidates.push(candidate);
-            }
-        }
-        for contradiction in crate::format::detect_fact_contradictions(&candidates) {
+            .cloned()
+            .map(CanonicalFactEntry::from)
+            .map(NormalizedFact::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        checks_run.push("canonical_fact_consistency".to_string());
+        let (active_facts, history) = self
+            .repository
+            .canonical_facts_for_continuity(&input.project_id, &branch.id)
+            .await?;
+        for contradiction in super::scene_changes::detect_scene_fact_contradictions(
+            &active_facts,
+            &history,
+            &normalized_facts,
+            &input.project_id,
+        ) {
             issues.push(CommitSceneIssue {
                 severity: CommitSceneIssueSeverity::Error,
                 check_type: "canonical_fact_consistency".to_string(),
@@ -899,7 +965,7 @@ impl SqliteSpindleService {
             summary: input.summary.clone(),
             content_rating: input.content_rating.clone(),
             tone: input.tone.clone(),
-            generation_id: None,
+            generation_id: receipt_id.map(str::to_owned),
             source_path: None,
             location_id: input.location_id.clone(),
             ..Default::default()
@@ -908,21 +974,15 @@ impl SqliteSpindleService {
         let project_id = input.project_id.clone();
         let branch_id = branch.id.clone();
         let project_slug = project.name.clone();
-        let continuity = input.continuity.clone();
+        let continuity = input.continuity;
         let beat_annotations = input.beat_annotations.clone();
         let chapter_summary = input.chapter_summary.clone();
         let run_id = input.run_id.clone();
-        let idempotency_key = input
-            .idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(str::to_string);
+        let authoring_run_id = run_id.clone();
         let operation_id = commit_scene_operation_id();
         let log_project_id = project_id.clone();
         let log_branch_id = branch_id.clone();
         let log_operation_id = operation_id.clone();
-        let payload_hash_owned = payload_hash.clone();
         let receipt_claim_owned = receipt_claim.clone();
         let draft_origin_owned = draft_origin.clone();
         let expected_version = input.expected_scene_version;
@@ -943,6 +1003,28 @@ impl SqliteSpindleService {
         let output = self
             .repository
             .with_transaction(move |tx| {
+                // Recheck after acquiring the writer, before any live-state
+                // assertion or side effect, including a generation claim.
+                if let Some(key) = identity.key.as_deref()
+                    && let Some(replay) = identity.validate(key, tx.stored_scene_commit_in_tx(key)?)?
+                {
+                    return Ok(replay);
+                }
+                if let Some(run_id) = authoring_run_id.as_deref() {
+                    let replacement_pending = tx.raw_tx().query_row(
+                        "SELECT EXISTS(SELECT 1 FROM authoring_run_scene s
+                         JOIN authoring_run r ON r.id = s.authoring_run_id
+                         WHERE r.id = ?1 AND r.project_id = ?2 AND r.active_branch_id = ?3
+                           AND r.book_number = ?4 AND s.chapter_number = ?5 AND s.scene_order = ?6
+                           AND s.replacement_for_revision IS NOT NULL)",
+                        rusqlite::params![run_id.trim(), project_id, branch_id, book_number, chapter_number, scene_order],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    anyhow::ensure!(
+                        !replacement_pending,
+                        "authoring scene has a pending replacement; call authoring_execute_next before committing"
+                    );
+                }
                 // Re-resolve the natural key INSIDE the writer transaction so
                 // two racing creates with expected_scene_version=0 cannot both
                 // land: the first creates the scene, the second sees version 1.
@@ -964,7 +1046,7 @@ impl SqliteSpindleService {
                     }
                 }
 
-                let (scene, _created) = tx.persist_scene_in_tx(
+                let (scene, _created) = tx.persist_composite_scene_in_tx(
                     &project_id,
                     &branch_id,
                     &save_input,
@@ -973,8 +1055,23 @@ impl SqliteSpindleService {
                         .map(|(receipt_id, key)| (receipt_id.as_str(), key.as_str())),
                     draft_origin_owned.as_deref(),
                 )?;
+                if let Some(id) = save_input.generation_id.as_deref() {
+                    tx.attribute_draft_generation(
+                        id,
+                        &scene,
+                        &explicit_receipt_scene_key(&save_input),
+                        authoring_run_id.as_deref(),
+                    )?;
+                }
 
-                let applied = apply_continuity_in_tx(tx, &project_id, &branch_id, &scene, &continuity)?;
+                let applied = apply_continuity_in_tx(
+                    tx,
+                    &project_id,
+                    &branch_id,
+                    &scene,
+                    &continuity,
+                    &normalized_facts,
+                )?;
 
                 let beat_count = if beat_annotations.is_empty() {
                     0
@@ -1060,7 +1157,7 @@ impl SqliteSpindleService {
                     prose: Some(prose_receipt.clone()),
                 };
 
-                if let Some(key) = idempotency_key.as_deref() {
+                if let Some(key) = identity.key.as_deref() {
                     let receipt_json = serde_json::to_string(&output)?;
                     tx.store_scene_commit_receipt_in_tx(
                         &operation_id,
@@ -1068,27 +1165,32 @@ impl SqliteSpindleService {
                         &branch_id,
                         &scene.id,
                         key,
-                        &payload_hash_owned,
+                        &identity.hash,
                         &receipt_json,
                     )?;
                 }
 
-                Ok((output, scene.id, scene.book_number, scene.chapter_number, scene.scene_order))
+                let run = authoring_run_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+                tx.record_scene_commit_handoff_in_tx(&scene.id, &operation_id, run)?;
+
+                Ok(output)
             })
             .await?;
 
-        let (output, scene_id, committed_book, committed_chapter, committed_order) = output;
+        if output.idempotent_replay {
+            return Ok(output);
+        }
 
         self.log_scene_commit_activity(
             &log_project_id,
             &log_branch_id,
-            &scene_id,
+            &output.scene_id,
             &log_operation_id,
             created_count(&output),
             &project_slug,
-            committed_book,
-            committed_chapter,
-            committed_order,
+            book_number,
+            chapter_number,
+            scene_order,
             run_id.as_deref(),
         )
         .await;

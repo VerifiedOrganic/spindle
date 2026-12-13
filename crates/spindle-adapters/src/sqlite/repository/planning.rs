@@ -15,6 +15,37 @@ fn session(conn: &rusqlite::Connection, id: &str) -> Result<PlanningSession> {
         })?;
     Ok(serde_json::from_str(&data)?)
 }
+
+fn planning_settings_revision(conn: &rusqlite::Connection, id: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT settings_revision FROM planning_session WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+fn update_generation_session(
+    conn: &rusqlite::Connection,
+    session: &PlanningSession,
+    revision: i64,
+    changes_settings: bool,
+) -> Result<()> {
+    let updated = conn.execute(
+        "UPDATE planning_session SET data=?2, settings_revision=settings_revision+?3
+         WHERE id=?1 AND settings_revision=?4",
+        rusqlite::params![
+            session.id,
+            serde_json::to_string(session)?,
+            changes_settings,
+            revision
+        ],
+    )?;
+    anyhow::ensure!(
+        updated == 1,
+        "planning session settings changed during admission"
+    );
+    Ok(())
+}
 fn proposals(conn: &rusqlite::Connection, id: &str) -> Result<Vec<PlanningProposal>> {
     let mut stmt = conn
         .prepare("SELECT data FROM planning_proposal WHERE session_id=?1 ORDER BY created_at,id")?;
@@ -191,6 +222,7 @@ impl Repository {
                                 &p.artifact,
                                 None,
                                 Some(&p.id),
+                                None,
                             )?;
                             save(&tx, p)?;
                         }
@@ -205,6 +237,25 @@ impl Repository {
     pub async fn get_planning_session(&self, id: &str) -> Result<PlanningSession> {
         let id = id.to_owned();
         self.pool().read(move |conn| Ok(session(conn, &id))).await?
+    }
+
+    pub(crate) async fn get_planning_session_with_settings_revision(
+        &self,
+        id: &str,
+    ) -> Result<(PlanningSession, i64)> {
+        let id = id.to_owned();
+        self.pool()
+            .read(move |conn| {
+                Ok((|| -> Result<_> {
+                    let (data, revision): (String, i64) = conn.query_row(
+                        "SELECT data, settings_revision FROM planning_session WHERE id=?1",
+                        [&id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    Ok((serde_json::from_str(&data)?, revision))
+                })())
+            })
+            .await?
     }
 
     /// List recent planning sessions for reconnect discovery. Passing no
@@ -284,19 +335,24 @@ impl Repository {
                 "invalid planning target_range"
             );
         }
+        let changes_settings = input.horizon.is_some()
+            || input.budget.is_some()
+            || input.rating_ceiling.is_some()
+            || input.allow_review_backend.is_some();
         self.pool()
             .write(move |conn| {
                 Ok((|| -> Result<PlanningSession> {
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     let mut s = match input.scope.as_ref() {
-                        Some(scope) => {
-                            check_session(conn, &input.session_id, &Some(scope.clone()))?
-                        }
+                        Some(scope) => check_session(&tx, &input.session_id, &Some(scope.clone()))?,
                         None => {
-                            let s = session(conn, &input.session_id)?;
-                            check_scope(conn, &s.scope)?;
+                            let s = session(&tx, &input.session_id)?;
+                            check_scope(&tx, &s.scope)?;
                             s
                         }
                     };
+                    let revision = planning_settings_revision(&tx, &s.id)?;
                     if let Some(horizon) = input.horizon {
                         s.horizon = horizon;
                     }
@@ -309,10 +365,8 @@ impl Repository {
                     if let Some(allow_review_backend) = input.allow_review_backend {
                         s.allow_review_backend = allow_review_backend;
                     }
-                    conn.execute(
-                        "UPDATE planning_session SET data=?2 WHERE id=?1",
-                        rusqlite::params![s.id, serde_json::to_string(&s)?],
-                    )?;
+                    update_generation_session(&tx, &s, revision, changes_settings)?;
+                    tx.commit()?;
                     Ok(s)
                 })())
             })
@@ -473,6 +527,7 @@ impl Repository {
                             &p.artifact,
                             s.rating_ceiling.clone(),
                             Some(&p.id),
+                            None,
                         )?;
                         let blocking: Vec<String> = findings
                             .iter()
@@ -1732,7 +1787,7 @@ fn validate_stage_input_in_conn(
     input: &StagePlanningInput,
     rating_ceiling: Option<spindle_core::models::ContentRating>,
 ) -> Result<Vec<PlanningFinding>> {
-    validate_stage_input_in_conn_excluding(conn, input, rating_ceiling, None)
+    validate_stage_input_in_conn_excluding(conn, input, rating_ceiling, None, None)
 }
 
 fn validate_stage_input_in_conn_excluding(
@@ -1740,6 +1795,7 @@ fn validate_stage_input_in_conn_excluding(
     input: &StagePlanningInput,
     rating_ceiling: Option<spindle_core::models::ContentRating>,
     exclude_proposal_id: Option<&str>,
+    horizon: Option<PlanningTargetRange>,
 ) -> Result<Vec<PlanningFinding>> {
     let s = if exclude_proposal_id.is_some() {
         let s = session(conn, &input.session_id)?;
@@ -2014,6 +2070,7 @@ fn validate_stage_input_in_conn_excluding(
     let effective_horizon = input
         .target_range
         .clone()
+        .or(horizon)
         .unwrap_or_else(|| s.horizon.clone());
 
     for (idx, item) in input.operations.iter().enumerate() {
@@ -3390,26 +3447,113 @@ pub(crate) enum PlanningAttemptClaim {
         active_guard: PlanningActiveAttemptGuard,
         created_at: i64,
         session: Box<PlanningSession>,
+        settings_revision: i64,
     },
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlanningCallReservation {
+    pub id: String,
     pub estimated_input_tokens: u64,
     pub reserved_output_tokens: u64,
-    pub reserved_total_tokens: u64,
-    pub reserved_cost_usd: Option<f64>,
+    reserved_cost_usd: Option<f64>,
+}
+
+impl PlanningCallReservation {
+    fn total_tokens(&self) -> u64 {
+        self.estimated_input_tokens
+            .saturating_add(self.reserved_output_tokens)
+    }
+}
+
+pub(crate) struct PlanningCallCompletion {
+    pub reservation: PlanningCallReservation,
+    pub settlement: PlanningCallSettlement,
+}
+
+pub(crate) enum PlanningCallSettlement {
+    Unsent,
+    Unknown(crate::ai::DeliveryState),
+    Measured {
+        input_tokens: u64,
+        output_tokens: u64,
+        total_tokens: u64,
+        estimated_cost_usd: Option<f64>,
+        conservative_cost_usd: Option<f64>,
+        cost_status: PlanningCostStatus,
+    },
+}
+
+impl PlanningCallSettlement {
+    pub(crate) fn measured(
+        receipt: &PlanningModelCallReceipt,
+        conservative_cost_usd: Option<f64>,
+    ) -> Self {
+        Self::Measured {
+            input_tokens: receipt.input_tokens,
+            output_tokens: receipt.output_tokens,
+            total_tokens: receipt.total_tokens,
+            estimated_cost_usd: receipt.estimated_cost_usd,
+            conservative_cost_usd,
+            cost_status: receipt.cost_status,
+        }
+    }
+
+    fn delivery(&self) -> crate::ai::DeliveryState {
+        match self {
+            Self::Unsent => crate::ai::DeliveryState::Unsent,
+            Self::Unknown(delivery) => *delivery,
+            Self::Measured { .. } => crate::ai::DeliveryState::Responded,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlanningSessionMetadataUpdate {
-    pub session_id: String,
     pub scope: Option<PlanningScope>,
-    pub horizon: PlanningTargetRange,
-    pub budget: PlanningBudget,
-    pub rating_ceiling: Option<spindle_core::models::ContentRating>,
-    pub allow_review_backend: bool,
-    pub last_outcome: PlanningSessionOutcome,
+    pub intent_hash: String,
+    pub expected_revision: i64,
+    pub expected: PlanningDispatchConfiguration,
+    pub proposed: PlanningDispatchConfiguration,
+    pub override_budget: bool,
+    pub override_other_settings: bool,
+}
+
+impl PlanningSessionMetadataUpdate {
+    pub(crate) fn unchanged(session: &PlanningSession, settings_revision: i64) -> Self {
+        let settings = PlanningDispatchConfiguration::from(session);
+        Self {
+            scope: session.scope.clone(),
+            intent_hash: session.intent_hash.clone(),
+            expected_revision: settings_revision,
+            expected: settings.clone(),
+            proposed: settings,
+            override_budget: false,
+            override_other_settings: false,
+        }
+    }
+
+    fn has_override(&self) -> bool {
+        self.override_budget || self.override_other_settings
+    }
+
+    fn can_apply_override(&self, live: &PlanningDispatchConfiguration, revision: i64) -> bool {
+        self.has_override() && revision == self.expected_revision && live == &self.expected
+    }
+}
+
+fn apply_planning_settings(session: &mut PlanningSession, settings: PlanningDispatchConfiguration) {
+    session.horizon = settings.horizon;
+    session.budget = settings.budget;
+    session.rating_ceiling = settings.rating_ceiling;
+    session.allow_review_backend = settings.allow_review_backend;
+}
+
+#[derive(Debug)]
+pub(crate) struct PlanningReservationFailure {
+    pub outcome: PlanningSessionOutcome,
+    pub reason: String,
+    pub live_session: Box<PlanningSession>,
 }
 
 #[derive(Debug, Clone)]
@@ -3418,6 +3562,49 @@ pub(crate) struct PlanningStagedCommitCandidate {
     pub receipt: PlanningGenerationReceipt,
     pub findings: Vec<PlanningFinding>,
     pub fallback_host_request: PlanningHostRequest,
+    pub admitted_backend: Option<crate::ai::PlanningBackendBinding>,
+}
+
+fn staging_settings_conflict(
+    router: &crate::ai::ModelRouter,
+    candidate: &PlanningStagedCommitCandidate,
+    submitted: &PlanningDispatchConfiguration,
+    effective: &PlanningDispatchConfiguration,
+    conflicting_override: bool,
+) -> Result<Option<PlanningFinding>> {
+    let path = if conflicting_override {
+        "/"
+    // SeriesArc and later validate schedules against the requested horizon.
+    } else if candidate.input.level >= PlanningLevel::SeriesArc
+        && submitted.horizon != effective.horizon
+    {
+        "/target_range"
+    } else if candidate.receipt.source == PlanningOutputSource::Model {
+        let current = router.planning_backend_preflight(
+            candidate.input.level.route_task(),
+            effective.allow_review_backend,
+            effective.rating_ceiling.clone(),
+        )?;
+        if candidate
+            .admitted_backend
+            .as_ref()
+            .is_some_and(|admitted| current.as_ref().ok() == Some(admitted))
+        {
+            return Ok(None);
+        }
+        "/route"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(PlanningFinding {
+        code: "planning_settings_changed".into(),
+        severity: PlanningFindingSeverity::Blocking,
+        path: path.into(),
+        related_refs: Vec::new(),
+        expected: "compatible current planning settings".into(),
+        actual: "the session settings or eligible backend changed during planning".into(),
+        repair_hint: "Start a new planning attempt using the current session settings.".into(),
+    }))
 }
 
 fn is_predispatch_noop(report: &PlanningAdvanceReport) -> bool {
@@ -3430,13 +3617,16 @@ fn is_predispatch_noop(report: &PlanningAdvanceReport) -> bool {
 fn check_budget_in_conn(
     budget: &PlanningBudget,
     usage: &PlanningBudgetUsage,
-    estimated_input_tokens: u64,
+    estimated_input: Option<u64>,
 ) -> std::result::Result<PlanningCallReservation, String> {
-    if budget.max_output_tokens_per_call == 0 {
+    let reserves_call = estimated_input.is_some();
+    let estimated_input_tokens = estimated_input.unwrap_or_default();
+    if reserves_call && budget.max_output_tokens_per_call == 0 {
         return Err("max_output_tokens_per_call is 0".to_string());
     }
     if let Some(max_model_calls) = budget.max_model_calls
-        && usage.model_calls.saturating_add(1) > max_model_calls
+        && (usage.model_calls > max_model_calls
+            || (reserves_call && usage.model_calls == max_model_calls))
     {
         return Err(format!(
             "call ceiling reached ({}/{} session-wide model calls used; PlanningBudget caps apply across the whole session — raise max_model_calls above {} or pass budget={{}} to clear caps)",
@@ -3452,7 +3642,8 @@ fn check_budget_in_conn(
             next_input, max_input_tokens
         ));
     }
-    let reserved_output = u64::from(budget.max_output_tokens_per_call);
+    let per_call_output = u64::from(budget.max_output_tokens_per_call);
+    let reserved_output = if reserves_call { per_call_output } else { 0 };
     let next_output = usage.output_tokens.saturating_add(reserved_output);
     if let Some(max_output_tokens) = budget.max_output_tokens
         && next_output > max_output_tokens
@@ -3497,18 +3688,19 @@ fn check_budget_in_conn(
             if usage.cost_status == PlanningCostStatus::UnknownMissingProviderUsage {
                 usage
                     .output_tokens
-                    .max(u64::from(usage.model_calls).saturating_mul(reserved_output))
+                    .max(u64::from(usage.model_calls).saturating_mul(per_call_output))
             } else {
                 usage.output_tokens
             };
         let token_floor_cost = ((usage.input_tokens as f64) * in_price
             + (conservative_prior_output as f64) * out_price)
             / 1_000_000.0;
-        let current_cost = usage
-            .reserved_cost_usd
+        let settled_cost = usage
+            .conservative_cost_usd
             .or(usage.estimated_cost_usd)
-            .unwrap_or(0.0)
-            .max(token_floor_cost);
+            .unwrap_or(0.0);
+        let current_cost =
+            (settled_cost + usage.reserved_cost_usd.unwrap_or(0.0)).max(token_floor_cost);
         if current_cost + call_reserve_cost > max_cost_usd + 1e-12 {
             return Err(format!(
                 "USD cost ceiling cannot cover call (used ${current_cost:.6} + reserve ${call_reserve_cost:.6} > max ${max_cost_usd:.6})"
@@ -3516,11 +3708,144 @@ fn check_budget_in_conn(
         }
     }
     Ok(PlanningCallReservation {
+        id: mint_id("planning_wire_call"),
         estimated_input_tokens,
         reserved_output_tokens: reserved_output,
-        reserved_total_tokens: reserved_total,
         reserved_cost_usd,
     })
+}
+
+fn has_counted_planning_call(conn: &rusqlite::Connection, attempt_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM planning_wire_call WHERE attempt_id=?1 AND delivery!='unsent')",
+        [attempt_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn pending_planning_call(
+    conn: &rusqlite::Connection,
+    attempt_id: &str,
+) -> Result<Option<PlanningCallReservation>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, reserved_input_tokens, reserved_output_tokens, reserved_cost_usd
+         FROM planning_wire_call WHERE attempt_id=?1 AND settled_at IS NULL",
+            [attempt_id],
+            |row| {
+                Ok(PlanningCallReservation {
+                    id: row.get(0)?,
+                    estimated_input_tokens: row.get(1)?,
+                    reserved_output_tokens: row.get(2)?,
+                    reserved_cost_usd: row.get(3)?,
+                })
+            },
+        )
+        .optional_inner()?)
+}
+
+fn settle_planning_call(
+    conn: &rusqlite::Connection,
+    usage: &mut PlanningBudgetUsage,
+    attempt_id: &str,
+    claim_token: &str,
+    completion: PlanningCallCompletion,
+) -> Result<()> {
+    let PlanningCallCompletion {
+        reservation,
+        settlement,
+    } = completion;
+    let updated = conn.execute(
+        "UPDATE planning_wire_call SET delivery=?2, settled_at=?3
+         WHERE id=?1 AND attempt_id=?4 AND claim_token=?5 AND settled_at IS NULL",
+        rusqlite::params![
+            reservation.id,
+            settlement.delivery().as_str(),
+            timestamp_to_micros(chrono::Utc::now()),
+            attempt_id,
+            claim_token,
+        ],
+    )?;
+    anyhow::ensure!(updated == 1, "planning wire reservation already settled");
+    let previously_settled = usage.model_calls.saturating_sub(usage.pending_model_calls);
+    usage.pending_model_calls = usage.pending_model_calls.saturating_sub(1);
+    if let Some(cost) = reservation.reserved_cost_usd {
+        let remaining = (usage.reserved_cost_usd.unwrap_or(0.0) - cost).max(0.0);
+        usage.reserved_cost_usd =
+            (remaining > 0.0 && usage.pending_model_calls > 0).then_some(remaining);
+    }
+    let was_unsent = matches!(&settlement, PlanningCallSettlement::Unsent);
+    let (input, output, total, estimate, allowance, status) = match settlement {
+        PlanningCallSettlement::Unsent => {
+            usage.model_calls = usage.model_calls.saturating_sub(1);
+            (0, 0, 0, None, None, usage.cost_status)
+        }
+        PlanningCallSettlement::Unknown(_) => (
+            reservation.estimated_input_tokens,
+            reservation.reserved_output_tokens,
+            reservation.total_tokens(),
+            None,
+            reservation.reserved_cost_usd,
+            PlanningCostStatus::UnknownMissingProviderUsage,
+        ),
+        PlanningCallSettlement::Measured {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            estimated_cost_usd,
+            conservative_cost_usd,
+            cost_status,
+        } => (
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            estimated_cost_usd,
+            conservative_cost_usd,
+            cost_status,
+        ),
+    };
+    usage.input_tokens = usage
+        .input_tokens
+        .saturating_sub(reservation.estimated_input_tokens)
+        .saturating_add(input);
+    usage.output_tokens = usage
+        .output_tokens
+        .saturating_sub(reservation.reserved_output_tokens)
+        .saturating_add(output);
+    usage.total_tokens = usage
+        .total_tokens
+        .saturating_sub(reservation.total_tokens())
+        .saturating_add(total);
+    if let Some(allowance) = allowance {
+        usage.conservative_cost_usd = Some(
+            usage
+                .conservative_cost_usd
+                .or(usage.estimated_cost_usd)
+                .unwrap_or(0.0)
+                + allowance,
+        );
+    }
+    if was_unsent {
+        return Ok(());
+    }
+    match (usage.cost_status, status) {
+        (PlanningCostStatus::UnknownMissingProviderUsage, _)
+        | (_, PlanningCostStatus::UnknownMissingProviderUsage) => {
+            usage.estimated_cost_usd = None;
+            usage.cost_status = PlanningCostStatus::UnknownMissingProviderUsage;
+        }
+        (_, PlanningCostStatus::UnknownUnpriced) => {
+            usage.estimated_cost_usd = None;
+            usage.cost_status = PlanningCostStatus::UnknownUnpriced;
+        }
+        (PlanningCostStatus::UnknownUnpriced, _) if previously_settled > 0 => {}
+        (_, PlanningCostStatus::EstimatedFromConfiguredPrices) => {
+            usage.estimated_cost_usd =
+                estimate.map(|cost| usage.estimated_cost_usd.unwrap_or(0.0) + cost);
+            usage.cost_status = PlanningCostStatus::EstimatedFromConfiguredPrices;
+        }
+    }
+    Ok(())
 }
 
 impl Repository {
@@ -3531,6 +3856,24 @@ impl Repository {
     ) -> Result<Vec<PlanningFinding>> {
         self.pool()
             .read(move |conn| Ok(validate_stage_input_in_conn(conn, &input, rating_ceiling)))
+            .await?
+    }
+
+    pub(crate) async fn validate_planning_generation_stage_input(
+        &self,
+        input: StagePlanningInput,
+        settings: PlanningDispatchConfiguration,
+    ) -> Result<Vec<PlanningFinding>> {
+        self.pool()
+            .read(move |conn| {
+                Ok(validate_stage_input_in_conn_excluding(
+                    conn,
+                    &input,
+                    settings.rating_ceiling,
+                    None,
+                    Some(settings.horizon),
+                ))
+            })
             .await?
     }
 
@@ -3563,6 +3906,7 @@ impl Repository {
                         &p.artifact,
                         None,
                         Some(&p.id),
+                        None,
                     )
                 })())
             })
@@ -4250,8 +4594,9 @@ impl Repository {
         self.pool()
             .write(move |conn| {
                 Ok((|| -> Result<PlanningAttemptClaim> {
-                    let tx = conn.transaction()?;
-                    let s = check_session(&tx, &session_id, &scope)?;
+                    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let mut s = check_session(&tx, &session_id, &scope)?;
+                    let settings_revision = planning_settings_revision(&tx, &session_id)?;
                     let now = timestamp_to_micros(chrono::Utc::now());
                     let lease_ttl_micros: i64 = 300_000_000;
                     if let Some(rk) = retry_key.as_deref() {
@@ -4267,7 +4612,9 @@ impl Repository {
                         if let Some((existing_id, outcome, existing_token, lease_expires_at, data)) = existing {
                             if outcome != "in_progress" {
                                 let report: PlanningAdvanceReport = serde_json::from_str(&data)?;
-                                if is_predispatch_noop(&report) {
+                                if is_predispatch_noop(&report)
+                                    && !has_counted_planning_call(&tx, &existing_id)?
+                                {
                                     // Pre-dispatch no-ops never called a model, so release any
                                     // legacy retry_key lock and fall through to a fresh attempt.
                                     tx.execute(
@@ -4284,6 +4631,20 @@ impl Repository {
                                     !(lease_unexpired && super::is_planning_attempt_lock_held(&db_path, existing_token.as_deref())?),
                                     "planning generation attempt for retry_key '{rk}' is already in progress"
                                 );
+                                if let Some(pending) = pending_planning_call(&tx, &existing_id)? {
+                                    settle_planning_call(
+                                        &tx,
+                                        &mut s.usage,
+                                        &existing_id,
+                                        existing_token.as_deref().context("pending planning call has no claim")?,
+                                        PlanningCallCompletion {
+                                            reservation: pending,
+                                            settlement: PlanningCallSettlement::Unknown(crate::ai::DeliveryState::PossiblySent),
+                                        },
+                                    )?;
+                                    update_generation_session(&tx, &s, settings_revision, false)?;
+                                }
+                                let previous: PlanningAdvanceReport = serde_json::from_str(&data)?;
                                 let claim_token = mint_id("planning_claim");
                                 let active_guard = super::acquire_planning_attempt_lock(&db_path, &claim_token)?;
                                 let created_at = now;
@@ -4291,7 +4652,7 @@ impl Repository {
                                 let recovered_report = PlanningAdvanceReport {
                                     attempt_id: existing_id.clone(),
                                     session_id: session_id.clone(),
-                                    level: PlanningLevel::Contract,
+                                    level: previous.level,
                                     retry_key: retry_key.clone(),
                                     outcome: PlanningSessionOutcome::NeedsRoute,
                                     proposal: None,
@@ -4325,6 +4686,7 @@ impl Repository {
                                     active_guard,
                                     created_at,
                                     session: Box::new(s),
+                                    settings_revision,
                                 });
                             }
                         }
@@ -4373,6 +4735,7 @@ impl Repository {
                         active_guard,
                         created_at,
                         session: Box::new(s),
+                        settings_revision,
                     })
                 })())
             })
@@ -4389,7 +4752,10 @@ impl Repository {
         self.pool()
             .write(move |conn| {
                 conn.execute(
-                    "DELETE FROM planning_generation_attempt WHERE id=?1 AND outcome='in_progress' AND claim_token=?2",
+                    "DELETE FROM planning_generation_attempt
+                     WHERE id=?1 AND outcome='in_progress' AND claim_token=?2
+                       AND legacy_interrupted=0
+                       AND NOT EXISTS (SELECT 1 FROM planning_wire_call WHERE attempt_id=?1 AND delivery!='unsent')",
                     rusqlite::params![attempt_id, claim_token],
                 )?;
                 Ok(())
@@ -4404,30 +4770,34 @@ impl Repository {
         claim_token: &str,
         level: PlanningLevel,
         session_id: &str,
-        scope: Option<PlanningScope>,
-        budget: PlanningBudget,
+        meta: PlanningSessionMetadataUpdate,
+        expected_backend: &crate::ai::PlanningBackendBinding,
+        repair_horizon: Option<&PlanningTargetRange>,
         estimated_input_tokens: u64,
     ) -> Result<
         std::result::Result<
             (
                 PlanningCallReservation,
-                PlanningBudgetUsage,
-                PlanningBudgetUsage,
+                Box<PlanningSession>,
+                Box<crate::ai::PlanningDispatch>,
             ),
-            (String, PlanningBudgetUsage),
+            PlanningReservationFailure,
         >,
     > {
         let attempt_id = attempt_id.to_owned();
         let claim_token = claim_token.to_owned();
         let session_id = session_id.to_owned();
+        let expected_backend = expected_backend.clone();
+        let repair_horizon = repair_horizon.cloned();
+        let model_router = self.model_router().clone();
         self.pool()
             .write(move |conn| {
                 Ok((|| -> Result<_> {
-                    let tx = conn.transaction()?;
+                    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     let existing_attempt: Option<(String, Option<String>, String)> = tx
                         .query_row(
-                            "SELECT outcome, claim_token, data FROM planning_generation_attempt WHERE id=?1",
-                            [&attempt_id],
+                            "SELECT outcome, claim_token, data FROM planning_generation_attempt WHERE id=?1 AND session_id=?2",
+                            rusqlite::params![attempt_id, session_id],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
                         .optional_inner()?;
@@ -4440,12 +4810,52 @@ impl Repository {
                             && existing_token.as_deref() == Some(claim_token.as_str()),
                         "stale or already finalized planning generation claim"
                     );
-                    let mut s = check_session(&tx, &session_id, &scope)?;
-                    let usage_before = s.usage.clone();
-                    match check_budget_in_conn(&budget, &s.usage, estimated_input_tokens) {
-                        Err(reason) => Ok(Err((reason, s.usage))),
+                    let mut s = check_session(&tx, &session_id, &meta.scope)?;
+                    let revision = planning_settings_revision(&tx, &session_id)?;
+                    let live_settings = PlanningDispatchConfiguration::from(&s);
+                    let apply_override = meta.can_apply_override(&live_settings, revision);
+                    let effective_settings = if apply_override { &meta.proposed } else { &live_settings };
+                    let stale = (!apply_override && meta.proposed != live_settings)
+                        || s.intent_hash != meta.intent_hash
+                        || repair_horizon.as_ref().is_some_and(|horizon| horizon != &s.horizon);
+                    match check_budget_in_conn(&effective_settings.budget, &s.usage, Some(estimated_input_tokens)) {
+                        Err(reason) => Ok(Err(PlanningReservationFailure {
+                            outcome: PlanningSessionOutcome::BudgetExhausted,
+                            reason,
+                            live_session: Box::new(s),
+                        })),
                         Ok(res) => {
+                            let dispatch = if stale {
+                                None
+                            } else {
+                                model_router.prepare_planning_dispatch(
+                                    &expected_backend.resolved.route_task,
+                                    effective_settings.allow_review_backend,
+                                    effective_settings.rating_ceiling.clone(),
+                                )?.ok().filter(|dispatch| dispatch.backend == expected_backend)
+                            };
+                            let Some(dispatch) = dispatch else {
+                                return Ok(Err(PlanningReservationFailure {
+                                    outcome: if repair_horizon.is_some() {
+                                        PlanningSessionOutcome::ModelOutputRejected
+                                    } else {
+                                        PlanningSessionOutcome::NeedsRoute
+                                    },
+                                    reason: "Planning settings, intent, or the eligible backend changed before dispatch. Retry using the current session.".to_string(),
+                                    live_session: Box::new(s),
+                                }));
+                            };
+                            tx.execute(
+                                "INSERT INTO planning_wire_call
+                                 (id, attempt_id, claim_token, delivery, reserved_input_tokens, reserved_output_tokens, reserved_cost_usd)
+                                 VALUES (?1, ?2, ?3, 'possibly_sent', ?4, ?5, ?6)",
+                                rusqlite::params![
+                                    res.id, attempt_id, claim_token, res.estimated_input_tokens,
+                                    res.reserved_output_tokens, res.reserved_cost_usd,
+                                ],
+                            )?;
                             s.usage.model_calls = s.usage.model_calls.saturating_add(1);
+                            s.usage.pending_model_calls = s.usage.pending_model_calls.saturating_add(1);
                             s.usage.input_tokens = s
                                 .usage
                                 .input_tokens
@@ -4457,40 +4867,36 @@ impl Repository {
                             s.usage.total_tokens = s
                                 .usage
                                 .total_tokens
-                                .saturating_add(res.reserved_total_tokens);
+                                .saturating_add(res.total_tokens());
                             if let Some(rc) = res.reserved_cost_usd {
                                 s.usage.reserved_cost_usd =
                                     Some(s.usage.reserved_cost_usd.unwrap_or(0.0) + rc);
                             }
-                            s.budget = budget;
-                            tx.execute(
-                                "UPDATE planning_session SET data=?2 WHERE id=?1",
-                                rusqlite::params![s.id, serde_json::to_string(&s)?],
-                            )?;
-                            if let Ok(mut pending_report) =
-                                serde_json::from_str::<PlanningAdvanceReport>(&existing_data)
-                            {
-                                pending_report.level = level;
-                                pending_report.usage = s.usage.clone();
-                                pending_report.budget = s.budget.clone();
-                                let level_str = serde_json::to_value(level)?
-                                    .as_str()
-                                    .unwrap_or("contract")
-                                    .to_string();
-                                let next_lease = timestamp_to_micros(chrono::Utc::now()) + 300_000_000;
-                                tx.execute(
-                                    "UPDATE planning_generation_attempt SET level=?2, lease_expires_at=?3, data=?4 WHERE id=?1 AND outcome='in_progress' AND claim_token=?5",
-                                    rusqlite::params![
-                                        attempt_id,
-                                        level_str,
-                                        next_lease,
-                                        serde_json::to_string(&pending_report)?,
-                                        claim_token
-                                    ],
-                                )?;
+                            if apply_override {
+                                apply_planning_settings(&mut s, meta.proposed);
                             }
+                            update_generation_session(&tx, &s, revision, apply_override)?;
+                            let mut pending_report: PlanningAdvanceReport = serde_json::from_str(&existing_data)?;
+                            pending_report.level = level;
+                            pending_report.usage = s.usage.clone();
+                            pending_report.budget = s.budget.clone();
+                            let level_str = serde_json::to_value(level)?
+                                .as_str()
+                                .unwrap_or("contract")
+                                .to_string();
+                            let next_lease = timestamp_to_micros(chrono::Utc::now()) + 300_000_000;
+                            tx.execute(
+                                "UPDATE planning_generation_attempt SET level=?2, lease_expires_at=?3, data=?4 WHERE id=?1 AND outcome='in_progress' AND claim_token=?5",
+                                rusqlite::params![
+                                    attempt_id,
+                                    level_str,
+                                    next_lease,
+                                    serde_json::to_string(&pending_report)?,
+                                    claim_token
+                                ],
+                            )?;
                             tx.commit()?;
-                            Ok(Ok((res, usage_before, s.usage)))
+                            Ok(Ok((res, Box::new(s), Box::new(dispatch))))
                         }
                     }
                 })())
@@ -4498,115 +4904,39 @@ impl Repository {
             .await?
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn reconcile_planning_model_call(
+    pub(crate) async fn settle_planning_model_call(
         &self,
+        attempt_id: &str,
+        claim_token: &str,
         session_id: &str,
-        scope: Option<PlanningScope>,
-        reservation: PlanningCallReservation,
-        actual_input_tokens: u64,
-        actual_output_tokens: u64,
-        actual_total_tokens: u64,
-        call_estimated_cost_usd: Option<f64>,
-        conservative_call_cost_usd: Option<f64>,
-        call_cost_status: PlanningCostStatus,
+        completion: PlanningCallCompletion,
     ) -> Result<PlanningBudgetUsage> {
+        let attempt_id = attempt_id.to_owned();
+        let claim_token = claim_token.to_owned();
         let session_id = session_id.to_owned();
         self.pool()
             .write(move |conn| {
                 Ok((|| -> Result<PlanningBudgetUsage> {
-                    let tx = conn.transaction()?;
-                    let mut s = check_session(&tx, &session_id, &scope)?;
-                    s.usage.input_tokens = s
-                        .usage
-                        .input_tokens
-                        .saturating_sub(reservation.estimated_input_tokens)
-                        .saturating_add(actual_input_tokens);
-                    s.usage.output_tokens = s
-                        .usage
-                        .output_tokens
-                        .saturating_sub(reservation.reserved_output_tokens)
-                        .saturating_add(actual_output_tokens);
-                    s.usage.total_tokens = s
-                        .usage
-                        .total_tokens
-                        .saturating_sub(reservation.reserved_total_tokens)
-                        .saturating_add(actual_total_tokens);
-                    if let Some(rc) = reservation.reserved_cost_usd {
-                        let base = (s.usage.reserved_cost_usd.unwrap_or(0.0) - rc).max(0.0);
-                        s.usage.reserved_cost_usd = if base > 0.0 { Some(base) } else { None };
-                    }
-                    if let Some(cc) = conservative_call_cost_usd {
-                        s.usage.reserved_cost_usd =
-                            Some(s.usage.reserved_cost_usd.unwrap_or(0.0) + cc);
-                    }
-                    match (
-                        s.usage.cost_status,
-                        call_cost_status,
-                        call_estimated_cost_usd,
-                    ) {
-                        (_, PlanningCostStatus::UnknownMissingProviderUsage, _)
-                        | (PlanningCostStatus::UnknownMissingProviderUsage, _, _) => {
-                            s.usage.estimated_cost_usd = None;
-                            s.usage.cost_status = PlanningCostStatus::UnknownMissingProviderUsage;
-                        }
-                        (_, PlanningCostStatus::UnknownUnpriced, _) => {
-                            s.usage.estimated_cost_usd = None;
-                            s.usage.cost_status = PlanningCostStatus::UnknownUnpriced;
-                        }
-                        (_, PlanningCostStatus::EstimatedFromConfiguredPrices, Some(c)) => {
-                            s.usage.estimated_cost_usd =
-                                Some(s.usage.estimated_cost_usd.unwrap_or(0.0) + c);
-                            s.usage.cost_status = PlanningCostStatus::EstimatedFromConfiguredPrices;
-                        }
-                        _ => {}
-                    }
+                    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let data: String = tx.query_row(
+                        "SELECT data FROM planning_generation_attempt
+                         WHERE id=?1 AND session_id=?2 AND claim_token=?3 AND outcome='in_progress'",
+                        rusqlite::params![attempt_id, session_id, claim_token],
+                        |row| row.get(0),
+                    ).context("stale or already finalized planning generation claim")?;
+                    let mut s = session(&tx, &session_id)?;
+                    settle_planning_call(&tx, &mut s.usage, &attempt_id, &claim_token, completion)?;
+                    update_generation_session(
+                        &tx, &s, planning_settings_revision(&tx, &session_id)?, false
+                    )?;
+                    let mut report: PlanningAdvanceReport = serde_json::from_str(&data)?;
+                    report.usage = s.usage.clone();
                     tx.execute(
-                        "UPDATE planning_session SET data=?2 WHERE id=?1",
-                        rusqlite::params![s.id, serde_json::to_string(&s)?],
+                        "UPDATE planning_generation_attempt SET data=?2 WHERE id=?1",
+                        rusqlite::params![attempt_id, serde_json::to_string(&report)?],
                     )?;
                     tx.commit()?;
                     Ok(s.usage)
-                })())
-            })
-            .await?
-    }
-
-    pub(crate) async fn release_planning_model_call_reservation(
-        &self,
-        session_id: &str,
-        scope: Option<PlanningScope>,
-        reservation: PlanningCallReservation,
-    ) -> Result<()> {
-        let session_id = session_id.to_owned();
-        self.pool()
-            .write(move |conn| {
-                Ok((|| -> Result<()> {
-                    let tx = conn.transaction()?;
-                    let mut s = check_session(&tx, &session_id, &scope)?;
-                    s.usage.model_calls = s.usage.model_calls.saturating_sub(1);
-                    s.usage.input_tokens = s
-                        .usage
-                        .input_tokens
-                        .saturating_sub(reservation.estimated_input_tokens);
-                    s.usage.output_tokens = s
-                        .usage
-                        .output_tokens
-                        .saturating_sub(reservation.reserved_output_tokens);
-                    s.usage.total_tokens = s
-                        .usage
-                        .total_tokens
-                        .saturating_sub(reservation.reserved_total_tokens);
-                    if let Some(rc) = reservation.reserved_cost_usd {
-                        let base = (s.usage.reserved_cost_usd.unwrap_or(0.0) - rc).max(0.0);
-                        s.usage.reserved_cost_usd = if base > 0.0 { Some(base) } else { None };
-                    }
-                    tx.execute(
-                        "UPDATE planning_session SET data=?2 WHERE id=?1",
-                        rusqlite::params![s.id, serde_json::to_string(&s)?],
-                    )?;
-                    tx.commit()?;
-                    Ok(())
                 })())
             })
             .await?
@@ -4759,21 +5089,38 @@ impl Repository {
         claim_token: &str,
         meta: PlanningSessionMetadataUpdate,
         staged: Option<PlanningStagedCommitCandidate>,
-        mut report: PlanningAdvanceReport,
+        report: PlanningAdvanceReport,
+    ) -> Result<PlanningAdvanceReport> {
+        self.commit_planning_generation_with_call(claim_token, meta, staged, report, None)
+            .await
+    }
+
+    pub(crate) async fn commit_planning_generation_with_call(
+        &self,
+        claim_token: &str,
+        meta: PlanningSessionMetadataUpdate,
+        staged: Option<PlanningStagedCommitCandidate>,
+        report: PlanningAdvanceReport,
+        completion: Option<PlanningCallCompletion>,
     ) -> Result<PlanningAdvanceReport> {
         let claim_token = claim_token.to_owned();
+        let model_router = self.model_router().clone();
+        // Keep the report behind a pointer while moving it through the SQLite
+        // writer and its reply channel. The inline value makes the planning
+        // futures and the channel's poll frames exceed an ordinary stack.
+        let mut report = Box::new(report);
         self.pool()
             .write(move |conn| {
-                Ok((|| -> Result<PlanningAdvanceReport> {
-                    let tx = conn.transaction()?;
-                    let existing_attempt: Option<(String, Option<String>)> = tx
+                Ok((|| -> Result<Box<PlanningAdvanceReport>> {
+                    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let existing_attempt: Option<(String, Option<String>, bool)> = tx
                         .query_row(
-                            "SELECT outcome, claim_token FROM planning_generation_attempt WHERE id=?1",
-                            [&report.attempt_id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            "SELECT outcome, claim_token, legacy_interrupted FROM planning_generation_attempt WHERE id=?1 AND session_id=?2",
+                            rusqlite::params![report.attempt_id, report.session_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
                         .optional_inner()?;
-                    let Some((existing_outcome, existing_token)) = existing_attempt else {
+                    let Some((existing_outcome, existing_token, legacy_interrupted)) = existing_attempt else {
                         anyhow::bail!(
                             "planning generation claim '{}' does not exist",
                             report.attempt_id
@@ -4784,36 +5131,77 @@ impl Repository {
                             && existing_token.as_deref() == Some(claim_token.as_str()),
                         "stale or already finalized planning generation claim"
                     );
-                    let mut live_session = check_session(&tx, &meta.session_id, &meta.scope)?;
-                    live_session.horizon = meta.horizon;
-                    live_session.budget = meta.budget;
-                    live_session.rating_ceiling = meta.rating_ceiling;
-                    live_session.allow_review_backend = meta.allow_review_backend;
-                    live_session.last_outcome = Some(meta.last_outcome);
-                    report.usage = live_session.usage.clone();
-                    report.budget = live_session.budget.clone();
+                    let mut live_session = if completion.is_some() && staged.is_none() {
+                        // The claim authorizes settlement even if this session
+                        // was attached to a project while the call was in flight.
+                        let session = session(&tx, &report.session_id)?;
+                        if session.scope != meta.scope {
+                            report.host_request = None;
+                        }
+                        session
+                    } else {
+                        check_session(&tx, &report.session_id, &meta.scope)?
+                    };
+                    if let Some(completion) = completion {
+                        settle_planning_call(
+                            &tx, &mut live_session.usage, &report.attempt_id, &claim_token, completion,
+                        )?;
+                    }
+                    let revision = planning_settings_revision(&tx, &live_session.id)?;
+                    let mut settings_changed = false;
                     let proposal_id = if let Some(mut candidate) = staged {
-                        let tx_findings = validate_stage_input_in_conn(
+                        let live = PlanningDispatchConfiguration::from(&live_session);
+                        let is_host_stage = candidate.receipt.source != PlanningOutputSource::Model;
+                        let admit_override = is_host_stage && meta.can_apply_override(&live, revision);
+                        let effective = if admit_override { &meta.proposed } else { &live };
+                        let submitted = candidate.receipt.calls.last()
+                            .and_then(|call| call.configuration.as_ref())
+                            .unwrap_or(&meta.proposed);
+                        let settings_conflict = staging_settings_conflict(
+                            &model_router,
+                            &candidate,
+                            submitted,
+                            effective,
+                            is_host_stage && meta.has_override() && !admit_override && meta.proposed != live,
+                        )?;
+                        let mut tx_findings = validate_stage_input_in_conn_excluding(
                             &tx,
                             &candidate.input,
-                            live_session.rating_ceiling.clone(),
+                            effective.rating_ceiling.clone(),
+                            None,
+                            Some(effective.horizon.clone()),
                         )?;
+                        let use_fallback = settings_conflict.is_none()
+                            && submitted.horizon == effective.horizon
+                            && submitted.rating_ceiling == effective.rating_ceiling;
+                        tx_findings.extend(settings_conflict);
                         let has_blocking = tx_findings
                             .iter()
                             .any(|f| f.severity == PlanningFindingSeverity::Blocking);
-                        if has_blocking {
+                        let stage_budget_error = if is_host_stage && meta.override_budget
+                            && (admit_override || meta.proposed == live)
+                        {
+                            check_budget_in_conn(&effective.budget, &live_session.usage, None).err()
+                        } else {
+                            None
+                        };
+                        if has_blocking || stage_budget_error.is_some() {
                             candidate.receipt.repaired = false;
                             candidate.fallback_host_request.prior_findings = tx_findings.clone();
-                            live_session.last_outcome =
-                                Some(PlanningSessionOutcome::ModelOutputRejected);
-                            report.outcome = PlanningSessionOutcome::ModelOutputRejected;
+                            report.outcome = if has_blocking {
+                                PlanningSessionOutcome::ModelOutputRejected
+                            } else {
+                                PlanningSessionOutcome::BudgetExhausted
+                            };
                             report.proposal = None;
                             report.generation_receipt = Some(candidate.receipt);
                             report.findings = tx_findings;
                             report.author_questions = Vec::new();
-                            report.host_request = Some(candidate.fallback_host_request);
+                            report.host_request = use_fallback.then_some(candidate.fallback_host_request);
                             report.message = Some(
-                                "staging invariants failed during transactional commit".to_string(),
+                                stage_budget_error.filter(|_| !has_blocking).unwrap_or_else(||
+                                    "staging invariants failed during transactional commit".to_string()
+                                ),
                             );
                             None
                         } else {
@@ -4851,18 +5239,19 @@ impl Repository {
                             let pid = p.id.clone();
                             report.findings = merged_findings;
                             report.proposal = Some(p);
+                            if admit_override {
+                                apply_planning_settings(&mut live_session, meta.proposed);
+                                settings_changed = true;
+                            }
                             Some(pid)
                         }
                     } else {
                         None
                     };
-                    tx.execute(
-                        "UPDATE planning_session SET data=?2 WHERE id=?1",
-                        rusqlite::params![
-                            live_session.id,
-                            serde_json::to_string(&live_session)?
-                        ],
-                    )?;
+                    live_session.last_outcome = Some(report.outcome);
+                    report.usage = live_session.usage.clone();
+                    report.budget = live_session.budget.clone();
+                    update_generation_session(&tx, &live_session, revision, settings_changed)?;
                     let level_str = serde_json::to_value(report.level)?
                         .as_str()
                         .unwrap_or("contract")
@@ -4871,18 +5260,26 @@ impl Repository {
                         .as_str()
                         .unwrap_or("staged")
                         .to_string();
-                    let persisted_retry_key: Option<&str> = if is_predispatch_noop(&report) {
+                    let predispatch_noop = is_predispatch_noop(&report);
+                    // A recovered attempt can run out of capacity before its next
+                    // dispatch. Keep its identity available for an explicit retry
+                    // when the session can admit another call.
+                    let interrupted = predispatch_noop
+                        && report.retry_key.is_some()
+                        && (legacy_interrupted || has_counted_planning_call(&tx, &report.attempt_id)?);
+                    let persisted_retry_key = if predispatch_noop && !interrupted {
                         None
                     } else {
                         report.retry_key.as_deref()
                     };
+                    let persisted_outcome = if interrupted { "in_progress" } else { &outcome_str };
                     let updated = tx.execute(
                         "UPDATE planning_generation_attempt SET level=?2, retry_key=?3, outcome=?4, proposal_id=?5, claim_token=NULL, lease_expires_at=NULL, data=?6, created_at=?7 WHERE id=?1 AND outcome='in_progress' AND claim_token=?8",
                         rusqlite::params![
                             report.attempt_id,
                             level_str,
                             persisted_retry_key,
-                            outcome_str,
+                            persisted_outcome,
                             proposal_id,
                             serde_json::to_string(&report)?,
                             report.created_at,
@@ -4898,5 +5295,6 @@ impl Repository {
                 })())
             })
             .await?
+            .map(|report| *report)
     }
 }

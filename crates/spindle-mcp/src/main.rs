@@ -1698,6 +1698,140 @@ mod tests {
         let _ = primary_task.await;
     }
 
+    #[tokio::test]
+    async fn secondary_profile_can_expand_after_restarting_with_the_requested_profile() {
+        use rmcp::model::CallToolRequestParams;
+        use spindle_core::{models::UseProfileOutput, planning::PlanningBeginOutput};
+        use tokio::time::{Duration, timeout};
+
+        async fn connect_secondary(
+            data_dir: &Path,
+            profile: &str,
+        ) -> (
+            rmcp::service::RunningService<rmcp::RoleClient, ()>,
+            tokio::task::JoinHandle<anyhow::Result<()>>,
+        ) {
+            let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+            let data_dir = data_dir.to_path_buf();
+            let profile = profile.to_owned();
+            let task = tokio::spawn(async move {
+                run_secondary_with_io_profile(&data_dir, server_io, Some(profile)).await
+            });
+            let client = timeout(Duration::from_secs(20), ().serve(client_io))
+                .await
+                .expect("secondary handshake deadline")
+                .expect("secondary handshake");
+            (client, task)
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join(".spindle");
+        let db_path = data_dir.join("spindle.db");
+        let primary_lock = try_acquire_primary_lock(&data_dir).unwrap().unwrap();
+        let db = init_sqlite(&db_path).await.unwrap();
+        let service = build_service(db, &data_dir, None);
+        let listener = internal_listener::spawn_internal_listener(service.clone())
+            .await
+            .unwrap();
+        let addr = listener.addr();
+        write_addr_file(&data_dir, addr).unwrap();
+        let _addr_guard = AddrFileGuard::new(data_dir.clone(), addr);
+        let primary = proxy::connect_to_primary_with_profile(addr, Some("full"))
+            .await
+            .unwrap();
+        assert!(
+            primary
+                .list_all_tools()
+                .await
+                .unwrap()
+                .iter()
+                .any(|tool| tool.name == "planning_begin")
+        );
+
+        let switch_request = CallToolRequestParams::new("use_profile").with_arguments(
+            serde_json::json!({"profile": "new-book"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let planning_request = CallToolRequestParams::new("planning_begin").with_arguments(
+            serde_json::json!({"premise": "A cartographer maps a town that moves."})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+
+        let (secondary, task) = connect_secondary(&data_dir, "workflow-write").await;
+        let before = secondary.list_all_tools().await.unwrap();
+        assert!(before.iter().any(|tool| tool.name == "prepare_scene"));
+        assert!(!before.iter().any(|tool| tool.name == "planning_begin"));
+        let rejected = secondary.call_tool(switch_request.clone()).await.unwrap();
+        assert_eq!(rejected.is_error, Some(true));
+        assert_eq!(
+            rejected.structured_content.unwrap()["error"]["code"],
+            "profile_not_available"
+        );
+        assert_eq!(secondary.list_all_tools().await.unwrap(), before);
+        let denied = secondary.call_tool(planning_request.clone()).await.unwrap();
+        assert_eq!(denied.is_error, Some(true));
+        assert!(format!("{:?}", denied.content).contains("unknown tool: planning_begin"));
+        let reopened = build_service(init_sqlite(&db_path).await.unwrap(), &data_dir, None);
+        assert!(
+            reopened
+                .repository()
+                .list_planning_sessions(None, None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(reopened.list_projects().await.unwrap().projects.is_empty());
+        secondary.cancel().await.unwrap();
+        task.await.unwrap().unwrap();
+
+        let (secondary, task) = connect_secondary(&data_dir, "new-book").await;
+        let switched = secondary.call_tool(switch_request).await.unwrap();
+        assert_eq!(switched.is_error, Some(false), "{switched:?}");
+        let receipt: UseProfileOutput =
+            serde_json::from_value(switched.structured_content.unwrap()).unwrap();
+        let discovered: Vec<_> = secondary
+            .list_all_tools()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(discovered.iter().any(|name| name == "planning_begin"));
+        assert_eq!(receipt.profile, "new-book");
+        assert_eq!(receipt.tool_count, discovered.len());
+        assert_eq!(receipt.tools, discovered);
+        let accepted = secondary.call_tool(planning_request).await.unwrap();
+        assert_eq!(accepted.is_error, Some(false), "{accepted:?}");
+        let result: PlanningBeginOutput =
+            serde_json::from_value(accepted.structured_content.unwrap()).unwrap();
+        assert!(!result.resumed);
+        secondary.cancel().await.unwrap();
+        task.await.unwrap().unwrap();
+        primary.cancel().await.unwrap();
+        listener.shutdown();
+        drop(service);
+        drop(reopened);
+        drop(primary_lock);
+
+        let reopened = build_service(init_sqlite(&db_path).await.unwrap(), &data_dir, None);
+        let sessions = reopened
+            .repository()
+            .list_planning_sessions(None, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, result.session.session_id);
+        assert_eq!(
+            sessions[0].premise,
+            "A cartographer maps a town that moves."
+        );
+        assert!(reopened.list_projects().await.unwrap().projects.is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn http_mode_requires_primary_lock_and_cooperates_with_stdio_and_http_peers() {
         let temp = tempfile::tempdir().expect("temp dir");

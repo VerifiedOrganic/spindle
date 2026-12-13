@@ -43,6 +43,130 @@ mod ratify {
         stored.id
     }
 
+    #[tokio::test]
+    async fn remine_cannot_advance_a_foreign_conflict() {
+        let (_tmp, svc) = fresh_service_local().await;
+        let (project, _, _) = project_with_scene(&svc, "Ratify Escalation").await;
+        let conflict = svc
+            .create_conflict(CreateConflictInput {
+                project_id: project.project_id.clone(),
+                name: "The Siege".to_string(),
+                conflict_type: "external".to_string(),
+                stakes: "the city".to_string(),
+                escalation_stages: vec!["walls breached".to_string(), "keep falls".to_string()],
+                expected_total_cycles: None,
+                try_fail_cycles: Vec::new(),
+                stated_consequences: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let (project, scene_id, _) = project_with_scene(&svc, "Foreign target").await;
+        let delta_id = stage(
+            &svc,
+            &project.project_id,
+            &scene_id,
+            "escalation_demonstrated",
+            Some(&conflict.conflict_id),
+            serde_json::json!({ "conflict_id": conflict.conflict_id, "stage_index": 1 }),
+        )
+        .await;
+
+        let result = svc
+            .decide_canon_deltas(DecideCanonDeltasInput {
+                project_id: project.project_id.clone(),
+                decisions: vec![CanonDeltaDecisionInput {
+                    delta_id,
+                    action: "apply".to_string(),
+                    edit: None,
+                    note: None,
+                }],
+                decided_by: None,
+            })
+            .await;
+        let updated = svc
+            .repository()
+            .get_conflict(&conflict.conflict_id)
+            .await
+            .unwrap();
+        assert!(
+            updated.escalation_demonstrated.iter().all(Option::is_none),
+            "{result:?}"
+        );
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn remine_cannot_advance_a_foreign_arc() {
+        let (_tmp, svc) = fresh_service_local().await;
+        let (project, _, _) = project_with_scene(&svc, "Ratify Arc").await;
+        let hero = make_character(&svc, &project.project_id, "Kael").await;
+        let arc = svc
+            .create_character_arc(CreateCharacterArcInput {
+                project_id: project.project_id.clone(),
+                character_id: hero,
+                arc_type: "growth".to_string(),
+                starting_state: "naive".to_string(),
+                ending_state: "wise".to_string(),
+                milestones: vec![
+                    spindle_core::models::CharacterArcMilestone {
+                        label: "first blood".to_string(),
+                        placement: None,
+                        description: "kills for the first time".to_string(),
+                        unlocks: Vec::new(),
+                        reached_at: None,
+                    },
+                    spindle_core::models::CharacterArcMilestone {
+                        label: "the reckoning".to_string(),
+                        placement: None,
+                        description: "faces the villain".to_string(),
+                        unlocks: Vec::new(),
+                        reached_at: None,
+                    },
+                ],
+                thematic_purpose: "coming of age".to_string(),
+                connected_theme_ids: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let (project, scene_id, _) = project_with_scene(&svc, "Foreign target").await;
+        let delta_id = stage(
+            &svc,
+            &project.project_id,
+            &scene_id,
+            "arc_milestone_reached",
+            Some(&arc.character_arc_id),
+            serde_json::json!({
+                "character_arc_id": arc.character_arc_id,
+                "milestone_label": "the reckoning"
+            }),
+        )
+        .await;
+
+        let result = svc
+            .decide_canon_deltas(DecideCanonDeltasInput {
+                project_id: project.project_id.clone(),
+                decisions: vec![CanonDeltaDecisionInput {
+                    delta_id,
+                    action: "apply".to_string(),
+                    edit: None,
+                    note: None,
+                }],
+                decided_by: None,
+            })
+            .await;
+        let updated = svc
+            .repository()
+            .get_character_arc(&arc.character_arc_id)
+            .await
+            .unwrap();
+        assert!(
+            updated.milestones.iter().all(|m| m.reached_at.is_none()),
+            "{result:?}"
+        );
+        assert!(result.is_err());
+    }
     fn voice() -> spindle_core::models::CharacterVoiceProfileData {
         spindle_core::models::CharacterVoiceProfileData {
             tone: None,
@@ -89,6 +213,190 @@ mod ratify {
     // of `summary`, missing role, null voice/emotional profiles, and a
     // free-string planted_at. The dispatcher normalizes these so already-
     // staged rows stay ratifiable.
+
+    async fn apply_staged(
+        svc: &SqliteSpindleService,
+        project_id: &str,
+        delta_id: &str,
+    ) -> anyhow::Result<spindle_core::models::DecideCanonDeltasOutput> {
+        svc.decide_canon_deltas(DecideCanonDeltasInput {
+            project_id: project_id.to_owned(),
+            decisions: vec![CanonDeltaDecisionInput {
+                delta_id: delta_id.to_owned(),
+                action: "apply".into(),
+                edit: None,
+                note: None,
+            }],
+            decided_by: None,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn remine_null_scene_fact_retains_source() {
+        let (tmp, svc) = fresh_service_local().await;
+        let (project, scene, _) = project_with_scene(&svc, "Null scene fact").await;
+        let delta = stage(&svc, &project.project_id, &scene, "canonical_fact", None,
+            serde_json::json!({"subject_table":"project", "predicate":"tower_colour", "value_text":"grey", "scene_id":null})).await;
+        let result = apply_staged(&svc, &project.project_id, &delta)
+            .await
+            .unwrap();
+        assert_eq!(result.applied_count, 1, "{result:?}");
+        let id = result.results[0].applied_record_id.as_deref().unwrap();
+        let conn = rusqlite::Connection::open(tmp.path().join("svc.db")).unwrap();
+        let sources: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT scene_id, source_scene_id FROM canonical_fact WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sources, (Some(scene.clone()), Some(scene)));
+    }
+
+    #[tokio::test]
+    async fn remine_null_scene_quantity_retains_source() {
+        let (tmp, svc) = fresh_service_local().await;
+        let (project, scene, _) = project_with_scene(&svc, "Null scene quantity").await;
+        let character = make_character(&svc, &project.project_id, "Keeper").await;
+        let delta = stage(
+            &svc,
+            &project.project_id,
+            &scene,
+            "quantity_change",
+            Some(&character),
+            serde_json::json!({"subject_table":"character", "subject_id":character,
+                "measure":"wealth", "state":{"band":"poor"}, "scene_id":null}),
+        )
+        .await;
+        let result = apply_staged(&svc, &project.project_id, &delta)
+            .await
+            .unwrap();
+        assert_eq!(result.applied_count, 1, "{result:?}");
+        let id = result.results[0].applied_record_id.as_deref().unwrap();
+        let conn = rusqlite::Connection::open(tmp.path().join("svc.db")).unwrap();
+        let source: Option<String> = conn
+            .query_row(
+                "SELECT scene_id FROM quantity_state WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(source, Some(scene));
+    }
+
+    #[tokio::test]
+    async fn remine_null_scene_character_state_cannot_write_to_foreign_project() {
+        let (tmp, svc) = fresh_service_local().await;
+        let (project, scene, _) = project_with_scene(&svc, "Null scene state").await;
+        let (other, _, _) = project_with_scene(&svc, "Foreign state").await;
+        let character = make_character(&svc, &other.project_id, "Foreign keeper").await;
+        let delta = stage(
+            &svc,
+            &project.project_id,
+            &scene,
+            "character_state",
+            Some(&character),
+            serde_json::json!({"character_id":character, "scene_id":null, "anchor":"story_start",
+                "changes":{"notes":["stepped into the tower"]}}),
+        )
+        .await;
+        let counts = || {
+            let conn = rusqlite::Connection::open(tmp.path().join("svc.db")).unwrap();
+            conn.query_row(
+                "SELECT SUM(project_id = ?1), SUM(project_id = ?2),
+                    (SELECT status FROM canon_delta WHERE id = ?3)
+                FROM character_state",
+                rusqlite::params![project.project_id, other.project_id, delta],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let initial = counts();
+        assert_eq!(initial.2, "staged");
+        let result = apply_staged(&svc, &project.project_id, &delta).await;
+        assert_eq!(
+            counts(),
+            initial,
+            "foreign story-start approval had side effects: {result:?}"
+        );
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn remine_null_scene_relationship_cannot_relabel_foreign_project() {
+        use spindle_core::models::CreateRelationshipInput;
+        let (tmp, svc) = fresh_service_local().await;
+        let (project, scene, _) = project_with_scene(&svc, "Null scene relationship").await;
+        let (other, _, _) = project_with_scene(&svc, "Foreign relationship").await;
+        let a = make_character(&svc, &other.project_id, "Foreign keeper").await;
+        let b = make_character(&svc, &other.project_id, "Foreign archivist").await;
+        svc.create_relationship(CreateRelationshipInput {
+            character_a_id: a.clone(),
+            character_b_id: b.clone(),
+            relationship_type: "allies".into(),
+            initial_trust: 50,
+            initial_tension: 10,
+            dynamics: vec![],
+        })
+        .await
+        .unwrap();
+        let delta = stage(
+            &svc,
+            &project.project_id,
+            &scene,
+            "relationship_shift",
+            None,
+            serde_json::json!({"character_a_id":a, "character_b_id":b, "scene_id":null,
+                "reason":"Argued at the tower.", "relationship_type":"rivals"}),
+        )
+        .await;
+        let result = apply_staged(&svc, &project.project_id, &delta).await;
+        let conn = rusqlite::Connection::open(tmp.path().join("svc.db")).unwrap();
+        let actual: (String, i64, String) = conn.query_row(
+            "SELECT (SELECT relationship_type FROM relates_to WHERE branch_id = ?1 AND in_id = ?2 AND out_id = ?3),
+                (SELECT COUNT(*) FROM relates_to WHERE branch_id = ?4),
+                (SELECT status FROM canon_delta WHERE id = ?5)",
+            rusqlite::params![other.branch_id, a, b, project.branch_id, delta],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(
+            actual,
+            ("allies".into(), 0, "staged".into()),
+            "foreign relationship approval had side effects: {result:?}"
+        );
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn remine_null_knowledge_branch_keeps_active_branch_default() {
+        let (tmp, svc) = fresh_service_local().await;
+        let (project, scene, _) = project_with_scene(&svc, "Knowledge branch default").await;
+        let character = make_character(&svc, &project.project_id, "Keeper").await;
+        let delta = stage(&svc, &project.project_id, &scene, "knowledge_learned", None,
+            serde_json::json!({"character_id":character, "branch_id":null, "fact":"The tower is grey.",
+                "source_summary":"Saw the tower", "reader_visible":true, "secret_of_fact_id":null})).await;
+        let result = apply_staged(&svc, &project.project_id, &delta)
+            .await
+            .unwrap();
+        assert_eq!(result.applied_count, 1, "{result:?}");
+        let retained: (String, Option<String>) =
+            rusqlite::Connection::open(tmp.path().join("svc.db"))
+                .unwrap()
+                .query_row(
+                    "SELECT branch_id, secret_of_fact_id FROM knowledge_fact WHERE id = ?1",
+                    [result.results[0].applied_record_id.as_deref().unwrap()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+        assert_eq!(retained, (project.branch_id, None));
+    }
 
     #[tokio::test]
     async fn bare_ulid_promise_id_is_prefixed_and_applies() {
@@ -260,8 +568,12 @@ mod ratify {
         // profiles. The dispatcher maps description→summary, defaults
         // role to "minor", and tolerates null/missing voice_profile and
         // emotional_profile.
-        let (_tmp, svc) = fresh_service_local().await;
+        let (tmp, svc) = fresh_service_local().await;
         let (project, scene_id, _) = project_with_scene(&svc, "Ratify Miner Entity").await;
+        let conn = rusqlite::Connection::open(tmp.path().join("svc.db")).unwrap();
+        conn.execute("INSERT INTO planning_embedding_refresh(project_id,branch_id,entity_id,entity_table,title,excerpt,content)
+            VALUES (?1, ?2, 'character:other', 'character', 'Other', '', 'Other')",
+            rusqlite::params![project.project_id, project.branch_id]).unwrap();
         let delta_id = stage(
             &svc,
             &project.project_id,
@@ -303,6 +615,108 @@ mod ratify {
             "A stranger with grey eyes seen at the door."
         );
         assert_eq!(character.role, "minor");
+        let pending: String = conn
+            .query_row(
+                "SELECT group_concat(entity_id) FROM planning_embedding_refresh",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            pending, "character:other",
+            "only the current decision's search entry is published"
+        );
+        let indexed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM search_embedding WHERE project_id=?1 AND entity_id=?2",
+                rusqlite::params![project.project_id, character_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            indexed, 1,
+            "applied character must be searchable after commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn canon_created_documents_only_flush_their_own_table() {
+        let (tmp, svc) = fresh_service_local().await;
+        let (project, scene_id, _) = project_with_scene(&svc, "Ratify Search Scope").await;
+        let conn = rusqlite::Connection::open(tmp.path().join("svc.db")).unwrap();
+        // Capture the opaque ID at the point each authored document is queued.
+        conn.execute_batch(
+            "CREATE TRIGGER queue_independent_note AFTER INSERT ON planning_embedding_refresh
+             WHEN NEW.source_kind = 'authored' BEGIN
+                 INSERT INTO planning_embedding_refresh
+                     (project_id, branch_id, entity_id, entity_table, title, excerpt, content,
+                      source_kind)
+                 VALUES (NEW.project_id, NEW.branch_id, NEW.entity_id,
+                         'field_notes', 'Signal log', 'A note', 'Independent note', 'independent');
+             END;",
+        )
+        .unwrap();
+
+        let mut observed = Vec::new();
+        for (delta_class, table, payload) in [
+            (
+                "entity_candidate",
+                "character",
+                serde_json::json!({"kind": "characters", "name": "The Watcher", "description": "A lookout."}),
+            ),
+            (
+                "entity_candidate",
+                "location",
+                serde_json::json!({"kind": "locations", "name": "The Old Tower", "description": "A watchtower."}),
+            ),
+            (
+                "entity_candidate",
+                "term",
+                serde_json::json!({"kind": "terms", "name": "Red Signal", "description": "A warning."}),
+            ),
+            (
+                "promise_planted",
+                "narrative_promise",
+                serde_json::json!({"promise_type": "vow", "description": "She will light the lamp.", "planted_at": "At dusk."}),
+            ),
+        ] {
+            let delta = stage(
+                &svc,
+                &project.project_id,
+                &scene_id,
+                delta_class,
+                None,
+                payload,
+            )
+            .await;
+            let out = apply_staged(&svc, &project.project_id, &delta)
+                .await
+                .unwrap();
+            assert_eq!(out.applied_count, 1, "{out:?}");
+            let id = out.results[0].applied_record_id.as_deref().unwrap();
+            let (published, pending): (i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM search_embedding
+                             WHERE project_id = ?1 AND branch_id = ?2 AND entity_id = ?3
+                               AND entity_table = ?4 AND source_kind = 'authored'),
+                            (SELECT COUNT(*) FROM planning_embedding_refresh
+                             WHERE project_id = ?1 AND branch_id = ?2 AND entity_id = ?3
+                               AND entity_table = 'field_notes' AND source_kind = 'independent')",
+                    rusqlite::params![project.project_id, project.branch_id, id, table],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            observed.push((table, published, pending));
+        }
+        assert_eq!(
+            observed,
+            [
+                ("character", 1, 1),
+                ("location", 1, 1),
+                ("term", 1, 1),
+                ("narrative_promise", 1, 1),
+            ]
+        );
     }
 
     #[tokio::test]

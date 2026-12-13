@@ -122,7 +122,7 @@ fn generated_tool(mut tool: Tool) -> Tool {
 }
 
 pub(crate) fn project_tool_discovery(profile: Option<&str>, tool: Tool) -> Tool {
-    if profile.is_some_and(|name| {
+    let tool = if profile.is_some_and(|name| {
         spindle_adapters::guidance::list_profiles()
             .iter()
             .any(|p| p.name == name)
@@ -130,7 +130,39 @@ pub(crate) fn project_tool_discovery(profile: Option<&str>, tool: Tool) -> Tool 
         generated_tool(tool)
     } else {
         tool
+    };
+    scope_editorial_preview(profile, tool)
+}
+
+pub(super) fn scope_editorial_preview(profile: Option<&str>, mut tool: Tool) -> Tool {
+    if tool.name != "get_editorial_queue"
+        || !profile_has_tool(profile, &tool.name)
+        || profile_has_tool(profile, "decide_editorial_item")
+    {
+        return tool;
     }
+    if let Some(properties) = Arc::make_mut(&mut tool.input_schema)
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        properties.remove("preview_item_id");
+    }
+    if let Some(definitions) = tool
+        .output_schema
+        .as_mut()
+        .and_then(|schema| Arc::make_mut(schema).get_mut("$defs"))
+        .and_then(Value::as_object_mut)
+    {
+        definitions.remove("EditorialChapterPreview");
+        if let Some(properties) = definitions
+            .get_mut("EditorialItemView")
+            .and_then(|item| item.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        {
+            properties.remove("chapter_preview");
+        }
+    }
+    tool
 }
 
 pub(super) fn generated_tool_schemas() -> &'static [Tool] {

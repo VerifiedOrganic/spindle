@@ -1,4 +1,27 @@
 use super::*;
+use crate::sqlite::records::{
+    CharacterState, PacingTracker, RelatesTo, Scene, StoredQuantityScheme,
+};
+use spindle_core::models::{MergeBranchInput, MergeBranchOutput};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy)]
+pub(super) enum MergePolicy {
+    RequireClean,
+    AllowReportedSceneConflicts,
+}
+
+struct MergePlan {
+    output: MergeBranchOutput,
+    scenes: Vec<Scene>,
+    states: Vec<CharacterState>,
+    relationships: Vec<RelatesTo>,
+    pacing: Vec<PacingTracker>,
+    world_rule_ids: Vec<String>,
+    canon_ids: [(&'static str, Vec<String>); 5],
+    quantity_schemes: Vec<StoredQuantityScheme>,
+    quantity_state_ids: Vec<String>,
+}
 
 impl SqliteSpindleService {
     /// Project-scoped diff between two branches' scenes, character
@@ -296,31 +319,55 @@ impl SqliteSpindleService {
         })
     }
 
-    /// Merge a feature branch into a target branch. In the per-project
-    /// design the default target is the project's `main` branch (looked
-    /// up by name, not via a singleton record-id). Mirrors
-    /// services/mod.rs:7363..7502 in 705b835^.
-    ///
-    /// Per-project main branches (Risk #6): the SurrealDB reference
-    /// defaulted `target_branch_id` to the singleton `bible_branch:main`.
-    /// Here we resolve "the project's main branch" by listing branches
-    /// for the project and matching on `name == "main"`. This keeps the
-    /// per-project main-branch design (cleaner FK semantics, no shared
-    /// singleton) without breaking callers that didn't pass an explicit
-    /// `target_branch_id`.
-    ///
-    /// Conflict detection runs purely in-process via
-    /// `detect_merge_scene_conflicts`. Once conflicts are identified, the
-    /// scene/character_state slices are filtered to drop conflicting
-    /// positions, and the mergeable slice is committed via
-    /// `Repository::merge_branch_snapshot`.
-    pub async fn merge_branch(
-        &self,
-        input: spindle_core::models::MergeBranchInput,
-    ) -> Result<spindle_core::models::MergeBranchOutput> {
-        use spindle_core::models::MergeBranchOutput;
-        use std::collections::{BTreeMap, BTreeSet};
+    /// Merge a feature branch into the target, defaulting to this project's
+    /// main branch. Direct merges report and skip conflicting scene positions
+    /// while applying the remaining changes.
+    pub async fn merge_branch(&self, input: MergeBranchInput) -> Result<MergeBranchOutput> {
+        self.merge_branch_with_policy(input, MergePolicy::AllowReportedSceneConflicts)
+            .await
+    }
 
+    pub(super) async fn merge_branch_with_policy(
+        &self,
+        input: MergeBranchInput,
+        policy: MergePolicy,
+    ) -> Result<MergeBranchOutput> {
+        let project_id = input.project_id.clone();
+        let (output, accepted_revisions) = self
+            .repository
+            .pool()
+            .application_transaction(true, || async {
+                let plan = self.plan_branch_merge(input, policy).await?;
+                let accepted_revisions = self.apply_branch_merge(&project_id, &plan).await?;
+                if matches!(policy, MergePolicy::RequireClean) {
+                    let target = &plan.output.target_branch_id;
+                    let project = self
+                        .repository
+                        .switch_active_branch(&project_id, target)
+                        .await?;
+                    anyhow::ensure!(
+                        project.active_branch_id.as_deref() == Some(target.as_str()),
+                        "selected alternative did not switch the active branch to {target}"
+                    );
+                }
+                self.verify_merged_scenes(&project_id, &plan).await?;
+                self.verify_merged_canon(&project_id, &plan).await?;
+                Ok((plan.output, accepted_revisions))
+            })
+            .await?;
+
+        // Use the accepted writer snapshots even if a later edit is already live.
+        for scene in &accepted_revisions {
+            self.publish_accepted_scene_revision(scene).await;
+        }
+        Ok(output)
+    }
+
+    async fn plan_branch_merge(
+        &self,
+        input: MergeBranchInput,
+        policy: MergePolicy,
+    ) -> Result<MergePlan> {
         let project = self.repository.get_project(&input.project_id).await?;
 
         // Per-project main lookup. We need this for both:
@@ -365,7 +412,7 @@ impl SqliteSpindleService {
             }
         }
 
-        let source_scenes = self
+        let mut source_scenes = self
             .repository
             .list_scenes_by_project_and_branch(&project.id, &input.source_branch_id)
             .await?;
@@ -381,7 +428,46 @@ impl SqliteSpindleService {
                 .list_scenes_by_project_and_branch(&project.id, &main_branch.id)
                 .await?
         };
-        let source_states: Vec<_> = self
+        let target_local_scene_map: BTreeMap<(i32, i32, i32), &_> = target_local_scenes
+            .iter()
+            .map(|s| ((s.book_number, s.chapter_number, s.scene_order), s))
+            .collect();
+        let main_scene_map: BTreeMap<(i32, i32, i32), &_> = main_scenes
+            .iter()
+            .map(|s| ((s.book_number, s.chapter_number, s.scene_order), s))
+            .collect();
+
+        let conflicts = detect_merge_scene_conflicts(
+            &source_scenes,
+            &source_branch,
+            &target_branch_id,
+            &main_branch.id,
+            &target_local_scene_map,
+            &main_scene_map,
+        );
+        if matches!(policy, MergePolicy::RequireClean)
+            && let Some(conflict) = conflicts.first()
+        {
+            anyhow::bail!(
+                "select_alternative is blocked by an unresolved scene conflict at {}:{}:{}",
+                conflict.book_number,
+                conflict.chapter_number,
+                conflict.scene_order,
+            );
+        }
+        let conflict_positions: BTreeSet<(i32, i32, i32)> = conflicts
+            .iter()
+            .map(|c| (c.book_number, c.chapter_number, c.scene_order))
+            .collect();
+
+        source_scenes.retain(|scene| {
+            !conflict_positions.contains(&(
+                scene.book_number,
+                scene.chapter_number,
+                scene.scene_order,
+            ))
+        });
+        let mut source_states: Vec<_> = self
             .repository
             .list_character_states_by_project_and_branch(&project.id, &input.source_branch_id)
             .await?
@@ -403,56 +489,15 @@ impl SqliteSpindleService {
             .filter(|p| p.branch_id == input.source_branch_id)
             .collect();
 
-        let target_local_scene_map: BTreeMap<(i32, i32, i32), &_> = target_local_scenes
-            .iter()
-            .map(|s| ((s.book_number, s.chapter_number, s.scene_order), s))
-            .collect();
-        let main_scene_map: BTreeMap<(i32, i32, i32), &_> = main_scenes
-            .iter()
-            .map(|s| ((s.book_number, s.chapter_number, s.scene_order), s))
-            .collect();
+        source_states.retain(|state| {
+            !conflict_positions.contains(&(
+                state.book_number,
+                state.chapter_number,
+                state.scene_order,
+            ))
+        });
 
-        let conflicts = detect_merge_scene_conflicts(
-            &source_scenes,
-            &source_branch,
-            &target_branch_id,
-            &main_branch.id,
-            &target_local_scene_map,
-            &main_scene_map,
-        );
-        let conflict_positions: BTreeSet<(i32, i32, i32)> = conflicts
-            .iter()
-            .map(|c| (c.book_number, c.chapter_number, c.scene_order))
-            .collect();
-
-        let mergeable_scenes: Vec<_> = source_scenes
-            .iter()
-            .filter(|s| {
-                !conflict_positions.contains(&(s.book_number, s.chapter_number, s.scene_order))
-            })
-            .cloned()
-            .collect();
-        let mergeable_states: Vec<_> = source_states
-            .iter()
-            .filter(|s| {
-                !conflict_positions.contains(&(s.book_number, s.chapter_number, s.scene_order))
-            })
-            .cloned()
-            .collect();
-
-        self.repository
-            .merge_branch_snapshot(
-                &project.id,
-                &target_branch_id,
-                &mergeable_scenes,
-                &mergeable_states,
-                &source_relationships,
-                &source_pacing,
-            )
-            .await?;
-
-        // Carry branch-local world-rule canon, which the snapshot above silently
-        // drops. Only rules created ON the source branch are re-homed to target.
+        // Rehome physical local canon, keeping inherited rows in place.
         let source_local_rule_ids: Vec<String> = self
             .repository
             .list_world_rules_by_project_and_branch(&project.id, &input.source_branch_id)
@@ -461,24 +506,20 @@ impl SqliteSpindleService {
             .filter(|rule| rule.branch_id == input.source_branch_id)
             .map(|rule| rule.id)
             .collect();
-        self.repository
-            .merge_world_rules_to_branch(&target_branch_id, &source_local_rule_ids)
-            .await?;
 
-        // Re-home the remaining branch-local canon (also dropped by the
-        // scene-only snapshot): canonical facts, promises, timeline events,
-        // knowledge facts, and character arcs created on the source branch.
+        // Effective fact reads can collapse evolution to the latest value.
+        // Include the history and keep explicit supersession links intact.
         let canonical_fact_ids: Vec<String> = self
             .repository
-            .list_active_canonical_facts_by_project_and_branch(&project.id, &input.source_branch_id)
+            .list_canonical_facts_by_project_and_branch(&project.id, &input.source_branch_id)
             .await?
             .into_iter()
-            .filter(|f| f.branch_id == input.source_branch_id)
+            .filter(|fact| {
+                fact.branch_id == input.source_branch_id
+                    && (fact.superseded_by.is_none() || fact.scope == "evolving")
+            })
             .map(|f| f.id)
             .collect();
-        self.repository
-            .rehome_rows_to_branch("canonical_fact", &target_branch_id, &canonical_fact_ids)
-            .await?;
 
         let promise_ids: Vec<String> = self
             .repository
@@ -488,9 +529,6 @@ impl SqliteSpindleService {
             .filter(|p| p.branch_id == input.source_branch_id)
             .map(|p| p.id)
             .collect();
-        self.repository
-            .rehome_rows_to_branch("narrative_promise", &target_branch_id, &promise_ids)
-            .await?;
 
         let timeline_ids: Vec<String> = self
             .repository
@@ -500,9 +538,6 @@ impl SqliteSpindleService {
             .filter(|e| e.branch_id == input.source_branch_id)
             .map(|e| e.id)
             .collect();
-        self.repository
-            .rehome_rows_to_branch("timeline_event", &target_branch_id, &timeline_ids)
-            .await?;
 
         let knowledge_ids: Vec<String> = self
             .repository
@@ -512,9 +547,6 @@ impl SqliteSpindleService {
             .filter(|k| k.branch_id == input.source_branch_id)
             .map(|k| k.id)
             .collect();
-        self.repository
-            .rehome_rows_to_branch("knowledge_fact", &target_branch_id, &knowledge_ids)
-            .await?;
 
         let arc_ids: Vec<String> = self
             .repository
@@ -524,24 +556,15 @@ impl SqliteSpindleService {
             .filter(|a| a.branch_id == input.source_branch_id)
             .map(|a| a.id)
             .collect();
-        self.repository
-            .rehome_rows_to_branch("character_arc", &target_branch_id, &arc_ids)
-            .await?;
 
-        // Carry branch-local quantity schemes + stamped quantity state, also
-        // dropped by the scene-only snapshot. Schemes upsert by (project,
-        // measure) into the target; state rows re-home by id.
-        for stored in self
+        // Copy schemes by measure and rehome quantity states by ID.
+        let quantity_schemes = self
             .repository
             .list_project_quantity_schemes(&project.id, &input.source_branch_id)
             .await?
             .into_iter()
             .filter(|s| s.branch_id == input.source_branch_id)
-        {
-            self.repository
-                .upsert_project_quantity_scheme(&project.id, &target_branch_id, &stored.scheme)
-                .await?;
-        }
+            .collect();
         let quantity_state_ids: Vec<String> = self
             .repository
             .list_quantity_states_by_project_and_branch(&project.id, &input.source_branch_id)
@@ -550,140 +573,214 @@ impl SqliteSpindleService {
             .filter(|state| state.branch_id == input.source_branch_id)
             .map(|state| state.id)
             .collect();
-        self.repository
-            .rehome_rows_to_branch("quantity_state", &target_branch_id, &quantity_state_ids)
-            .await?;
 
-        Ok(MergeBranchOutput {
-            source_branch_id: input.source_branch_id,
-            target_branch_id,
-            merge_type: input.merge_type,
-            applied_scenes: mergeable_scenes.len(),
-            applied_character_states: mergeable_states.len(),
-            applied_relationships: source_relationships.len(),
-            applied_pacing_trackers: source_pacing.len(),
-            has_conflicts: !conflicts.is_empty(),
-            conflicts,
+        Ok(MergePlan {
+            output: MergeBranchOutput {
+                source_branch_id: input.source_branch_id,
+                target_branch_id,
+                merge_type: input.merge_type,
+                applied_scenes: source_scenes.len(),
+                applied_character_states: source_states.len(),
+                applied_relationships: source_relationships.len(),
+                applied_pacing_trackers: source_pacing.len(),
+                has_conflicts: !conflicts.is_empty(),
+                conflicts,
+            },
+            scenes: source_scenes,
+            states: source_states,
+            relationships: source_relationships,
+            pacing: source_pacing,
+            world_rule_ids: source_local_rule_ids,
+            canon_ids: [
+                ("canonical_fact", canonical_fact_ids),
+                ("narrative_promise", promise_ids),
+                ("timeline_event", timeline_ids),
+                ("knowledge_fact", knowledge_ids),
+                ("character_arc", arc_ids),
+            ],
+            quantity_schemes,
+            quantity_state_ids,
         })
     }
 
-    /// Rewind the project's active branch to the state captured by
-    /// `save_point_id`. Mirrors `restore_save_point` (`services/mod.rs:
-    /// 3125..3216` in 705b835^):
-    ///
-    ///   1. Validate the save_point belongs to the project and to the
-    ///      active branch.
-    ///   2. Read its snapshot file, verify the recorded sha256.
-    ///   3. Parse + validate the JSON payload (`spindle-save-point-v1`).
-    ///   4. Build the per-table restore set filtered to the active branch.
-    ///   5. Auto-create a `pre-restore-…` backup save_point so the operator
-    ///      can undo the restore.
-    ///   6. Call `Repository::restore_branch_snapshot`.
-    ///   7. Rebuild the project's search index.
+    async fn apply_branch_merge(&self, project_id: &str, plan: &MergePlan) -> Result<Vec<Scene>> {
+        let target = &plan.output.target_branch_id;
+        let accepted_revisions = self
+            .repository
+            .merge_branch_snapshot_with_revisions(
+                project_id,
+                target,
+                &plan.scenes,
+                &plan.states,
+                &plan.relationships,
+                &plan.pacing,
+            )
+            .await?;
+        self.repository
+            .merge_world_rules_to_branch(target, &plan.world_rule_ids)
+            .await?;
+        for (table, ids) in &plan.canon_ids {
+            self.repository
+                .rehome_rows_to_branch(table, target, ids)
+                .await?;
+        }
+        for stored in &plan.quantity_schemes {
+            self.repository
+                .upsert_project_quantity_scheme(project_id, target, &stored.scheme)
+                .await?;
+        }
+        self.repository
+            .rehome_rows_to_branch("quantity_state", target, &plan.quantity_state_ids)
+            .await?;
+        Ok(accepted_revisions)
+    }
+
+    async fn verify_merged_canon(&self, project_id: &str, plan: &MergePlan) -> Result<()> {
+        let target = &plan.output.target_branch_id;
+        for (table, ids) in plan
+            .canon_ids
+            .iter()
+            .map(|(table, ids)| (*table, ids))
+            .chain([
+                ("world_rule", &plan.world_rule_ids),
+                ("quantity_state", &plan.quantity_state_ids),
+            ])
+        {
+            self.repository
+                .verify_merge_owners(project_id, target, table, ids)
+                .await?;
+        }
+        for expected in &plan.quantity_schemes {
+            let actual = self
+                .repository
+                .get_project_quantity_scheme(project_id, target, &expected.scheme.measure)
+                .await?;
+            anyhow::ensure!(
+                actual.is_some_and(
+                    |actual| actual.branch_id == *target && actual.scheme == expected.scheme
+                ),
+                "merge could not verify the target quantity scheme {}",
+                expected.scheme.measure,
+            );
+        }
+        Ok(())
+    }
+
+    async fn verify_merged_scenes(&self, project_id: &str, plan: &MergePlan) -> Result<()> {
+        if plan.scenes.is_empty() {
+            return Ok(());
+        }
+        let target_scenes = self
+            .repository
+            .list_scenes_by_project_and_branch(project_id, &plan.output.target_branch_id)
+            .await?;
+        let by_position: BTreeMap<_, _> = target_scenes
+            .iter()
+            .map(|scene| {
+                (
+                    (scene.book_number, scene.chapter_number, scene.scene_order),
+                    scene,
+                )
+            })
+            .collect();
+        for expected in &plan.scenes {
+            let position = (
+                expected.book_number,
+                expected.chapter_number,
+                expected.scene_order,
+            );
+            anyhow::ensure!(
+                by_position.get(&position).is_some_and(|actual| {
+                    actual.full_text == expected.full_text
+                        && actual.summary == expected.summary
+                        && actual.content_rating == expected.content_rating
+                        && actual.tone == expected.tone
+                }),
+                "merge could not verify the target scene at {}:{}:{}",
+                position.0,
+                position.1,
+                position.2,
+            );
+        }
+        Ok(())
+    }
+
+    /// Rewind the active branch after publishing a verified pre-restore
+    /// checkpoint. Search index maintenance follows the authoritative commit.
     pub async fn restore_save_point(
         &self,
         input: spindle_core::models::RestoreSavePointInput,
     ) -> Result<spindle_core::models::RestoreSavePointOutput> {
-        use spindle_core::models::{CreateSavePointInput, RestoreSavePointOutput};
-
-        // 1. Resolve project + active branch + save_point identity.
-        let project = self.repository.get_project(&input.project_id).await?;
-        let active_branch_id = project
-            .active_branch_id
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("project has no active branch"))?
-            .to_string();
+        use spindle_core::models::RestoreSavePointOutput;
 
         let save_point = self.repository.get_save_point(&input.save_point_id).await?;
-        if save_point.project_id != input.project_id {
-            anyhow::bail!(
-                "save point {} does not belong to project {}",
-                save_point.id,
-                input.project_id
-            );
-        }
-        if save_point.branch_id != active_branch_id {
-            anyhow::bail!(
-                "save point belongs to branch {}, but active branch is {}",
-                save_point.branch_id,
-                active_branch_id
-            );
-        }
-
-        // 2. Read snapshot bytes and verify sha256.
-        let snapshot_relative_path = save_point
-            .snapshot_file_path
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("save point does not have a persisted snapshot file"))?;
-        if save_point.snapshot_format.as_deref() != Some("spindle-save-point-v1") {
-            anyhow::bail!("save point snapshot format is missing or unsupported");
-        }
-        let snapshot_path = self.repository.data_dir().join(&snapshot_relative_path);
-        let snapshot_bytes = std::fs::read(&snapshot_path).with_context(|| {
-            format!(
-                "failed to read save point snapshot {}",
-                snapshot_path.display()
-            )
-        })?;
-        let snapshot_sha256 = crate::sqlite::import::sha256_hex(&snapshot_bytes);
-        if save_point.snapshot_sha256.as_deref() != Some(snapshot_sha256.as_str()) {
-            anyhow::bail!("save point snapshot hash does not match persisted metadata");
-        }
-
-        // 3. Parse + validate payload.
-        let payload: serde_json::Value = serde_json::from_slice(&snapshot_bytes)
-            .context("failed to parse save point snapshot json")?;
-        validate_save_point_snapshot_payload(
-            &payload,
-            &input.project_id,
-            &input.save_point_id,
-            &active_branch_id,
-        )?;
-
-        // 4. Build the branch-filtered restore snapshot.
-        let restore_snapshot = build_branch_restore_snapshot(
+        anyhow::ensure!(
+            save_point.project_id == input.project_id,
+            "save point {} does not belong to project {}",
+            save_point.id,
+            input.project_id
+        );
+        let (_, payload) = self.read_save_point_file(&save_point)?;
+        let snapshot = build_branch_restore_snapshot(
             &self.repository,
             &input.project_id,
-            &active_branch_id,
+            &save_point.branch_id,
             &payload,
         )
         .await?;
-        let restored_tables = count_restore_tables(&restore_snapshot);
-        let restored_records = count_restore_records(&restore_snapshot);
-
-        // 5. Auto-create a pre-restore backup save_point.
-        let backup = self
-            .create_save_point(CreateSavePointInput {
-                project_id: input.project_id.clone(),
-                name: format!(
-                    "pre-restore-{}-{}",
-                    slugify_filename_component(&save_point.name),
-                    chrono::Utc::now().format("%Y%m%d%H%M%S")
-                ),
-                description: Some(format!(
-                    "Automatic backup before restoring save point {}",
-                    save_point.name
-                )),
-            })
+        let pre_image = self
+            .repository
+            .capture_branch_pre_image(
+                &input.project_id,
+                Some(&save_point.branch_id),
+                Some(&snapshot),
+            )
             .await?;
 
-        // 6. Apply the restore.
+        let backup_save_point_id = format!("save_point:{}", ulid::Ulid::new());
+        let publication = self.publish_save_point_file(
+            &pre_image,
+            &backup_save_point_id,
+            format!(
+                "pre-restore-{}-{}",
+                slugify_filename_component(&save_point.name),
+                chrono::Utc::now().format("%Y%m%d%H%M%S")
+            ),
+            Some(format!(
+                "Automatic backup before restoring save point {}",
+                save_point.name
+            )),
+        )?;
         self.repository
-            .restore_branch_snapshot(&input.project_id, &active_branch_id, &restore_snapshot)
+            .register_save_point_publication(&pre_image, &publication)
             .await?;
-
-        // 7. Rebuild the search index for the project so the restored
-        //    branch's characters/scenes/etc. are reachable via FTS/vec0.
-        self.rebuild_search_index(spindle_core::models::RebuildSearchIndexInput {
-            project_id: input.project_id.clone(),
-        })
-        .await?;
-
+        let project_id = input.project_id;
+        let branch_id = save_point.branch_id;
+        let restored_tables = count_restore_tables(&snapshot);
+        let restored_records = count_restore_records(&snapshot);
+        let repo = self.repository.clone();
+        let rewind_project = project_id.clone();
+        let rewind_branch = branch_id.clone();
+        let backup_id = backup_save_point_id.clone();
+        // Once queued, the SQLite writer can commit even if this request is
+        // cancelled. Keep its post-commit refresh with the owned task.
+        let status = tokio::spawn(async move {
+            let documents = repo.apply_branch_restore(&pre_image, &snapshot, Some(&publication)).await?;
+            let status = match repo.refresh_rewound_search(&rewind_project, &rewind_branch, documents).await {
+                Ok(()) => "restored",
+                Err(error) => {
+                    tracing::warn!(project_id = %rewind_project, branch_id = %rewind_branch, backup_save_point_id = %backup_id,
+                        %error, "restored branch but could not rebuild its search index");
+                    "restored_index_rebuild_failed"
+                }
+            };
+            anyhow::Ok(status)
+        }).await.context("wait for branch restore worker")??;
         Ok(RestoreSavePointOutput {
             save_point_id: input.save_point_id,
-            branch_id: active_branch_id,
-            backup_save_point_id: backup.save_point_id,
-            status: "restored".to_string(),
+            branch_id,
+            backup_save_point_id,
+            status: status.into(),
             restored_tables,
             restored_records,
         })

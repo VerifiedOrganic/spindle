@@ -677,8 +677,298 @@ async fn secondary_proxy_keeps_its_profile_and_denies_mutations_by_name() {
     .unwrap();
     assert_eq!(result.is_error, Some(true));
     assert!(service.list_project_ids().await.unwrap().is_empty());
+
+    let narrowed = client
+        .call_tool(
+            CallToolRequestParams::new("use_profile").with_arguments(profile_args("planning")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(narrowed.is_error, Some(false));
+    let projected_queue = client
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|tool| tool.name == "get_editorial_queue")
+        .unwrap();
+    assert!(
+        !projected_queue.input_schema["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("preview_item_id")
+    );
+    let denied = client.call_tool(CallToolRequestParams::new("get_editorial_queue").with_arguments(
+        serde_json::json!({"project_id": "project:test", "preview_item_id": "editorial_item:test"})
+            .as_object().unwrap().clone(),
+    )).await.unwrap();
+    assert_eq!(denied.is_error, Some(true));
+    assert!(
+        format!("{:?}", denied.content)
+            .contains("chapter previews require a profile with decide_editorial_item")
+    );
     client.cancel().await.unwrap();
     proxy_server.cancel().await.unwrap();
     primary_client.cancel().await.unwrap();
     primary_server.cancel().await.unwrap();
+}
+#[tokio::test(flavor = "current_thread")]
+async fn secondary_profile_receipt_follows_discovery_order() {
+    use rmcp::ServiceExt as _;
+
+    let registry = router().await;
+    let primary = crate::server::SpindleMcpServer::with_tool_profile(
+        registry.service().clone(),
+        Some("workflow-write".to_owned()),
+    );
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let primary_task = tokio::spawn(primary.serve(server_io));
+    let primary_client = timeout(Duration::from_secs(20), ().serve(client_io))
+        .await
+        .unwrap()
+        .unwrap();
+    let proxy = crate::proxy::ProxyHandler::new(
+        primary_client.peer().clone(),
+        tokio_util::sync::CancellationToken::new(),
+        Some("workflow-write".to_owned()),
+    );
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let proxy_task = tokio::spawn(proxy.serve(server_io));
+    let (handler, _changes, _) = notification_client();
+    let client = timeout(Duration::from_secs(20), handler.serve(client_io))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let result = switch_profile(&client, "setup").await;
+    assert_eq!(result.is_error, Some(false));
+    let receipt: UseProfileOutput =
+        serde_json::from_value(result.structured_content.unwrap()).unwrap();
+    let advertised: Vec<String> = client
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    client.cancel().await.unwrap();
+    proxy_task.await.unwrap().unwrap();
+    primary_client.cancel().await.unwrap();
+    primary_task.await.unwrap().unwrap();
+    assert_eq!(receipt.profile, "setup");
+    assert_eq!(receipt.tool_count, 10);
+    assert_eq!(
+        advertised.first().map(String::as_str),
+        Some("create_project")
+    );
+    assert_eq!(receipt.tools, advertised);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn profile_receipts_match_local_and_proxy_discovery() {
+    use rmcp::ServiceExt as _;
+
+    let registry = router().await;
+    let service = registry.service();
+    let full = crate::server::SpindleMcpServer::with_tool_profile(
+        service.clone(),
+        Some("full".to_owned()),
+    );
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let full_task = tokio::spawn(full.serve(server_io));
+    let upstream = ().serve(client_io).await.unwrap();
+
+    let local = crate::server::SpindleMcpServer::with_tool_profile(
+        service.clone(),
+        Some("workflow-write".to_owned()),
+    );
+    let proxy = crate::proxy::ProxyHandler::new(
+        upstream.peer().clone(),
+        tokio_util::sync::CancellationToken::new(),
+        Some("workflow-write".to_owned()),
+    );
+    let (local_io, client_io) = tokio::io::duplex(64 * 1024);
+    let local_task = tokio::spawn(local.serve(local_io));
+    let local_client = notification_client().0.serve(client_io).await.unwrap();
+    let (proxy_io, client_io) = tokio::io::duplex(64 * 1024);
+    let proxy_task = tokio::spawn(proxy.serve(proxy_io));
+    let proxy_client = notification_client().0.serve(client_io).await.unwrap();
+
+    let profiles = spindle_adapters::guidance::list_profiles();
+    let checks = std::iter::once(("default", generated_profile("workflow-write")))
+        .chain(profiles.iter().map(|profile| (profile.name, profile)));
+    let mut verified = 0;
+    for (label, profile) in checks {
+        let mut discovered = Vec::new();
+        for (transport, client) in [("local", &local_client), ("proxy", &proxy_client)] {
+            let startup = if label == "default" {
+                Some(client.list_all_tools().await.unwrap())
+            } else {
+                None
+            };
+            let switched = switch_profile(client, profile.name).await;
+            assert_eq!(switched.is_error, Some(false), "{label} over {transport}");
+            let receipt: UseProfileOutput =
+                serde_json::from_value(switched.structured_content.unwrap()).unwrap();
+            let tools = client.list_all_tools().await.unwrap();
+            if let Some(startup) = startup {
+                assert_eq!(tools, startup, "{transport} startup profile");
+            }
+            let names: Vec<_> = tools
+                .into_iter()
+                .map(|tool| tool.name.into_owned())
+                .collect();
+            assert_eq!(receipt.profile, profile.name, "{label} over {transport}");
+            assert_eq!(
+                receipt.tool_count,
+                profile.tools.len(),
+                "{label} over {transport}"
+            );
+            assert_eq!(receipt.tool_count, names.len(), "{label} over {transport}");
+            assert_eq!(receipt.tools, names, "{label} over {transport}");
+            assert_eq!(
+                names
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                profile.tools.iter().copied().collect(),
+                "{label} over {transport}",
+            );
+            discovered.push(names);
+        }
+        assert_eq!(discovered[0], discovered[1], "{label} transport order");
+        verified += 1;
+    }
+    assert_eq!(verified, profiles.len() + 1);
+
+    local_client.cancel().await.unwrap();
+    local_task.await.unwrap().unwrap();
+    proxy_client.cancel().await.unwrap();
+    proxy_task.await.unwrap().unwrap();
+    upstream.cancel().await.unwrap();
+    full_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn importer_help_examples_match_wire_inputs_and_discovery() {
+    use spindle_core::models::{
+        ImportApplyReviewDecisionsInput, ImportHydrateBibleInput, ImportHydrationMode,
+        ImportReviewStatus,
+    };
+
+    let markdown = spindle_skills::get_skill("manuscript-importer")
+        .unwrap()
+        .markdown;
+    let mut registry = router().await;
+    registry.tool_profile = Some("workflow-import".to_owned());
+    let catalog = registry.list_tools();
+    let examples: Vec<(&str, serde_json::Value)> = markdown
+        .split("```json\n")
+        .zip(markdown.split("```json\n").skip(1))
+        .map(|(preceding, following)| {
+            let tool = preceding
+                .lines()
+                .rev()
+                .find(|line| !line.is_empty())
+                .unwrap()
+                .split('`')
+                .nth(1)
+                .expect("example names its tool");
+            let (arguments, _) = following.split_once("```").expect("complete JSON example");
+            let value = serde_json::from_str(arguments).expect("valid JSON example");
+            let tool_schema = &catalog
+                .iter()
+                .find(|entry| entry.name == tool)
+                .unwrap()
+                .input_schema;
+            jsonschema::validator_for(&serde_json::json!(tool_schema))
+                .unwrap()
+                .validate(&value)
+                .unwrap_or_else(|error| panic!("{tool}: {error}"));
+            (tool, value)
+        })
+        .collect();
+    let [
+        (review_tool, decisions),
+        (existing_tool, existing),
+        (new_tool, new),
+    ] = examples.as_slice()
+    else {
+        panic!("expected decision, existing-project and new-project examples");
+    };
+    assert_eq!(*review_tool, "import_apply_review_decisions");
+    assert_eq!(
+        (*existing_tool, *new_tool),
+        ("import_hydrate_bible", "import_hydrate_bible")
+    );
+    let review: ImportApplyReviewDecisionsInput =
+        serde_json::from_value(decisions.clone()).unwrap();
+    assert!(
+        matches!(review.decisions.as_slice(), [applied, resolved, skipped]
+        if matches!(applied.resolution, ImportReviewStatus::Applied)
+            && matches!(resolved.resolution, ImportReviewStatus::Resolved)
+            && matches!(skipped.resolution, ImportReviewStatus::Skipped))
+    );
+    let existing: ImportHydrateBibleInput = serde_json::from_value(existing.clone()).unwrap();
+    assert!(matches!(
+        existing.hydrate_mode,
+        Some(ImportHydrationMode::ExistingProject)
+    ));
+    assert_eq!(
+        existing.target_project_id.as_deref(),
+        Some(existing.project_id.as_str())
+    );
+    assert!(existing.target_branch_id.is_some());
+    assert!(existing.include_scenes);
+    let new: ImportHydrateBibleInput = serde_json::from_value(new.clone()).unwrap();
+    assert!(matches!(
+        new.hydrate_mode,
+        Some(ImportHydrationMode::NewProject)
+    ));
+    assert!(new.create_project_name.is_some());
+    assert!(new.target_project_id.is_none());
+    assert!(!new.include_scenes);
+}
+
+#[test]
+fn serial_release_guidance_matches_available_profiles() {
+    const README: &str = include_str!("../../../../../README.md");
+    let (tools, guide) = README
+        .split_once("## Serial fiction and the console")
+        .unwrap()
+        .1
+        .split_once("For serial releases, use ")
+        .unwrap();
+    let serial_tools: Vec<_> = tools.split('`').skip(1).step_by(2).collect();
+    assert_eq!(serial_tools.len(), 7);
+    let (recommended, _) = guide.split_once(" profile.").unwrap();
+    let recommendations = recommended
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .collect::<std::collections::BTreeSet<_>>();
+    let available = spindle_adapters::guidance::list_profiles()
+        .iter()
+        .filter(|profile| serial_tools.iter().all(|tool| profile.tools.contains(tool)))
+        .map(|profile| profile.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(recommendations, available);
+    assert_eq!(available, ["full", "workflow-authoring"].into());
+
+    let release = generated_profile("release");
+    assert!(release.tools.contains(&"preflight_book_export"));
+    assert!(release.tools.contains(&"search_bible"));
+    assert!(
+        serial_tools
+            .iter()
+            .all(|tool| !release.tools.contains(tool))
+    );
+    let row = README
+        .lines()
+        .find(|line| line.starts_with("| `release` |"))
+        .unwrap();
+    assert_eq!(
+        row.split('|').nth(3).unwrap().trim(),
+        release.description.trim_end_matches('.')
+    );
 }

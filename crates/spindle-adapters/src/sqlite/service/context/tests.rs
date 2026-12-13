@@ -367,6 +367,62 @@ async fn get_scene_context_hooks_voice_samples_and_scene_negatives_from_style_pr
             .iter()
             .any(|neg| neg.shelf_id.as_deref() == Some("emotion_cocktail"))
     );
+
+    use spindle_core::models::{PrepareSceneInput, SaveVoiceAnchorInput, VoiceAnchorKind};
+    let preparation = PrepareSceneInput {
+        project_id: proj.project_id.clone(),
+        book_number: Some(1),
+        chapter_number: Some(1),
+        scene_order: Some(1),
+        character_ids: vec![mara.character_id],
+        location_id: Some(gate.location_id),
+        budget_tokens: Some(16_000),
+        ..Default::default()
+    };
+    let public_only = Box::pin(svc.prepare_scene(preparation.clone()))
+        .await
+        .unwrap();
+    assert_eq!(public_only.voice_samples.len(), 2);
+    assert!(
+        public_only
+            .drafting_packet_v1
+            .as_ref()
+            .unwrap()
+            .voice
+            .exemplars
+            .is_empty()
+    );
+    let excerpt = format!("The wall answers.\n{}", "壁が鳴る。\n".repeat(100));
+    svc.save_voice_anchor(SaveVoiceAnchorInput {
+        project_id: proj.project_id,
+        kind: Some(VoiceAnchorKind::NarratorVoice),
+        excerpt: Some(excerpt.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let mixed = Box::pin(svc.prepare_scene(preparation)).await.unwrap();
+    assert_eq!(mixed.voice_samples.len(), 3);
+    assert_eq!(mixed.voice_samples[0].excerpt, excerpt.trim());
+    for (kept, original) in mixed.voice_samples[1..]
+        .iter()
+        .zip(&public_only.voice_samples)
+    {
+        assert_eq!(kept.source, original.source);
+        assert_eq!(kept.excerpt, original.excerpt);
+    }
+    let exemplars = mixed.drafting_packet_v1.unwrap().voice.exemplars;
+    assert_eq!(exemplars.len(), 1);
+    assert_eq!(exemplars[0].item.text, excerpt.trim());
+    // Quoting every line costs two framing characters before the native preface.
+    // The public-only exemplars are already present in the baseline.
+    let quoted_chars = excerpt.trim().chars().count() + 2 * excerpt.trim().lines().count();
+    let extra = mixed.coverage.estimated_tokens - public_only.coverage.estimated_tokens;
+    assert!(
+        extra >= quoted_chars.div_ceil(4),
+        "mixed coverage charges {extra} tokens for at least {} tokens of native framing and text",
+        quoted_chars.div_ceil(4)
+    );
 }
 
 #[tokio::test]
@@ -2991,6 +3047,87 @@ mod secret_knowledge_gating {
         )
     }
 
+    #[tokio::test]
+    async fn review_c2_scene_context_keeps_evolved_secret_out_of_normal_briefing() {
+        let (_tmp, svc) = fresh_service().await;
+        let (project_id, mara, scene_id, location_id) = scaffold(&svc).await;
+        let bran = make_character(&svc, &project_id, "Bran").await;
+
+        let secret_text = "is a reincarnated warden";
+        let secret: RegisterCanonicalFactInput = serde_json::from_value(serde_json::json!({
+            "project_id":project_id, "scene_id":scene_id, "book_number":1, "chapter_number":1,
+            "subject_table":"character", "subject_id":mara, "predicate":"reincarnation",
+            "value_text":secret_text, "scope":"evolving",
+            "secrecy":{"holder_ids":[mara],"concealment_note":"Deflect dryly."},
+        }))
+        .unwrap();
+        let source_id = svc
+            .register_canonical_fact(secret)
+            .await
+            .unwrap()
+            .canonical_fact_id;
+
+        let cast = vec![mara.clone(), bran.clone()];
+        let before = context_for(&svc, &project_id, &location_id, cast.clone()).await;
+        assert!(
+            before
+                .context_markdown
+                .unwrap()
+                .contains("[SECRETS IN PLAY]")
+        );
+        assert!(
+            before
+                .novel
+                .knowledge_briefing
+                .iter()
+                .all(|row| !row.fact.contains(secret_text))
+        );
+
+        let public: RegisterCanonicalFactInput = serde_json::from_value(serde_json::json!({
+            "project_id":project_id, "scene_id":scene_id, "book_number":1, "chapter_number":1,
+            "subject_table":"character", "subject_id":mara, "predicate":"reincarnation",
+            "value_text":"works as an apprentice", "scope":"evolving",
+        }))
+        .unwrap();
+        svc.register_canonical_fact(public).await.unwrap();
+        let persisted = svc
+            .repository()
+            .get_canonical_fact(&source_id)
+            .await
+            .unwrap();
+        assert!(persisted.secret);
+        assert!(persisted.superseded_by.is_none());
+
+        let after = context_for(&svc, &project_id, &location_id, cast).await;
+        assert!(
+            after
+                .novel
+                .knowledge_briefing
+                .iter()
+                .all(|row| !row.fact.contains(secret_text)),
+            "secret leaked into ordinary knowledge briefing: {:?}",
+            after.novel.knowledge_briefing
+        );
+        assert!(
+            after
+                .context_markdown
+                .as_ref()
+                .unwrap()
+                .contains("[SECRETS IN PLAY]")
+        );
+        assert!(
+            !after.novel.subjects.is_empty(),
+            "fixture must include subject snapshots"
+        );
+        assert!(
+            after.novel.subjects.iter().all(|subject| subject
+                .knowledge()
+                .iter()
+                .all(|row| !row.fact.contains(secret_text))),
+            "secret leaked into a subject's ordinary knowledge"
+        );
+    }
+
     /// A1 back-compat/plumbing: a fact registered WITHOUT secrecy reads back
     /// `secret = false` / `concealment_note = None`, and a knowledge row
     /// recorded without a link reads `secret_of_fact_id = None`. This pins
@@ -3001,6 +3138,7 @@ mod secret_knowledge_gating {
     /// the record `TryFrom` with `secret = false`, `concealment_note = None`,
     /// and `secret_of_fact_id = None` — proving the additive migration's
     /// DEFAULT 0 / NULL semantics hold for old rows.
+
     #[tokio::test]
     async fn pre_v0023_rows_default_to_non_secret() {
         let (_tmp, svc) = fresh_service().await;
@@ -4974,7 +5112,38 @@ mod secret_knowledge_gating {
         };
         use spindle_core::serial::ReaderMemoryRecord;
 
-        let (_tmp, svc) = fresh_service().await;
+        // Keep the staged answers below, but take each cumulative source
+        // hash from a real local reading at the corresponding rating.
+        async fn reading_hash(
+            svc: &SqliteSpindleService,
+            project_id: &str,
+            content_rating: ContentRating,
+        ) -> String {
+            svc.save_scene_draft(spindle_core::models::SaveSceneDraftInput {
+                project_id: project_id.into(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+                full_text: "Kael found the lock broken. He checked the log, traced the last relay call, and sent the harbor master a note.".into(),
+                summary: "Kael noticed the broken lock.".into(),
+                content_rating,
+                ..Default::default()
+            }).await.unwrap();
+            let episode = svc
+                .read_episode(spindle_core::serial::ReadEpisodeInput {
+                    project_id: project_id.into(),
+                    book_number: 1,
+                    chapter_number: 1,
+                    branch_id: None,
+                    force: true,
+                })
+                .await
+                .unwrap();
+            assert!(!episode.memory.source_hash.is_empty());
+            episode.memory.source_hash
+        }
+
+        let (_tmp, svc) = fresh_service_local().await;
         let proj = svc
             .create_project(CreateProjectInput {
                 name: "ReaderThreadCarryover".into(),
@@ -5058,7 +5227,7 @@ mod secret_knowledge_gating {
             branch_id: branch.id.clone(),
             book_number: 1,
             chapter_number: 1,
-            source_hash: "hash-gen-1".to_string(),
+            source_hash: reading_hash(&svc, &proj.project_id, ContentRating::General).await,
             chapters_read: vec!["1:1".to_string()],
             open_questions: vec!["Who sabotaged the relay lock?".to_string()],
             safe_open_questions: Vec::new(),
@@ -5079,7 +5248,7 @@ mod secret_knowledge_gating {
             .pool()
             .write(move |conn| {
                 conn.execute(
-                    "INSERT INTO reader_memory (id, project_id, branch_id, book_number, chapter_number, payload) \
+                    "INSERT OR REPLACE INTO reader_memory (id, project_id, branch_id, book_number, chapter_number, payload) \
                      VALUES (?1, ?2, ?3, 1, 1, ?4)",
                     rusqlite::params!["reader_memory:gen_ch1", pid, bid, payload],
                 )?;
@@ -5142,7 +5311,7 @@ mod secret_knowledge_gating {
             branch_id: branch.id.clone(),
             book_number: 1,
             chapter_number: 1,
-            source_hash: "hash-exp-1".to_string(),
+            source_hash: reading_hash(&svc, &proj.project_id, ContentRating::Explicit).await,
             chapters_read: vec!["1:1".to_string()],
             open_questions: vec![
                 "EXPLICIT_QUESTION_SECRET: Did Vesper keep the collar key?".into(),
@@ -5237,7 +5406,7 @@ mod secret_knowledge_gating {
 
         let ctx_explicit_ok = svc
             .get_scene_context(GetSceneContextInput {
-                project_id: proj.project_id,
+                project_id: proj.project_id.clone(),
                 book_number: 1,
                 chapter_number: 2,
                 chapter_id: None,
@@ -5260,6 +5429,26 @@ mod secret_knowledge_gating {
                 .any(|t| t.statement.contains("EXPLICIT_QUESTION_SECRET")),
             "explicit scene should see prior explicit reader questions"
         );
+        // The prose hash alone cannot authorize a downgraded or invalid
+        // answer label if the captured chapter was explicitly rated.
+        for rating in ["general", "unknown"] {
+            svc.repository().pool().write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE reader_memory SET payload=json_set(payload,'$.rating',?1) WHERE id='reader_memory:exp_ch1'",
+                    [rating],
+                )?;
+                assert_eq!(changed,1);
+                Ok(())
+            }).await.unwrap();
+            let threads = svc
+                .reader_question_threads(&proj.project_id, &branch.id, 1, 2, Some("general"))
+                .await
+                .unwrap();
+            assert!(
+                threads.is_empty(),
+                "a {rating} label cannot downgrade an explicit source: {threads:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5451,6 +5640,7 @@ mod secret_knowledge_gating {
             .unwrap();
 
         svc.save_scene_draft(SaveSceneDraftInput {
+            save_operation: None,
             authorship: spindle_core::models::DraftAuthorship::Assistant,
             project_id: proj.project_id.clone(),
             book_number: 1,
@@ -5477,6 +5667,7 @@ mod secret_knowledge_gating {
         .unwrap();
 
         svc.save_scene_draft(SaveSceneDraftInput {
+            save_operation: None,
             authorship: spindle_core::models::DraftAuthorship::Assistant,
             project_id: proj.project_id.clone(),
             book_number: 1,

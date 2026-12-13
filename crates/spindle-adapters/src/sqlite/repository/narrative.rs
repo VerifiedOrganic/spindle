@@ -6,6 +6,15 @@ use spindle_core::canon::*;
 impl Repository {
     pub async fn create_plot_line(&self, input: &CreatePlotLineInput) -> Result<PlotLine> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_plot_line_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_plot_line_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreatePlotLineInput,
+    ) -> Result<PlotLine> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("plot_line");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -76,6 +85,15 @@ impl Repository {
 
     pub async fn create_conflict(&self, input: &CreateConflictInput) -> Result<Conflict> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_conflict_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_conflict_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateConflictInput,
+    ) -> Result<Conflict> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("conflict");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -141,6 +159,15 @@ impl Repository {
 
     pub async fn create_theme(&self, input: &CreateThemeInput) -> Result<Theme> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_theme_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_theme_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateThemeInput,
+    ) -> Result<Theme> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("theme");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -201,6 +228,15 @@ impl Repository {
 
     pub async fn create_motif(&self, input: &CreateMotifInput) -> Result<Motif> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_motif_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_motif_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateMotifInput,
+    ) -> Result<Motif> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("motif");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -257,6 +293,16 @@ impl Repository {
         input: &CreateNarrativePromiseInput,
     ) -> Result<NarrativePromise> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_narrative_promise_on_branch(&branch_id, input)
+            .await
+    }
+
+    pub(crate) async fn create_narrative_promise_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateNarrativePromiseInput,
+    ) -> Result<NarrativePromise> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("narrative_promise");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -391,6 +437,23 @@ impl Repository {
         &self,
         input: &spindle_core::models::UpdatePromiseStatusInput,
     ) -> Result<()> {
+        self.update_promise_status_with_source(input, None).await
+    }
+
+    pub(crate) async fn update_promise_status_for_mined_scene(
+        &self,
+        input: &spindle_core::models::UpdatePromiseStatusInput,
+        branch_id: &str,
+    ) -> Result<()> {
+        self.update_promise_status_with_source(input, Some(branch_id))
+            .await
+    }
+
+    async fn update_promise_status_with_source(
+        &self,
+        input: &spindle_core::models::UpdatePromiseStatusInput,
+        mined_branch_id: Option<&str>,
+    ) -> Result<()> {
         use crate::format::{CHAPTER_RADIX, SCENE_RADIX, story_index, story_index_from_placement};
         use spindle_core::models::PromiseStatusEvent;
         anyhow::ensure!(
@@ -398,25 +461,34 @@ impl Repository {
             "promise status must not be empty"
         );
         let input = input.clone();
+        let mined_branch_id = mined_branch_id.map(str::to_owned);
         self.inner
             .pool
             .write(move |conn| {
                 Ok((|| -> Result<()> {
-                    let tx = conn.transaction()?;
+                    let tx = conn.savepoint()?;
                     let mut promise = tx.query_row(
                         &format!("SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise WHERE id = ?1"),
                         [&input.narrative_promise_id], |row| NarrativePromise::try_from(row))?;
                     let mut at = input.at;
                     if let Some(scene_id) = &input.source_scene_id {
-                        let scene = tx.query_row(&format!("SELECT {SCENE_COLUMNS} FROM scene WHERE id = ?1"),
-                            [scene_id], |row| Scene::try_from(row))?;
-                        let scene_lineage =
-                            resolve_branch_lineage_in_conn(&tx, Some(&scene.project_id), &scene.branch_id)?;
-                        anyhow::ensure!(
-                            scene.project_id == promise.project_id
-                                && scene_lineage.iter().any(|b| b == &promise.branch_id),
-                            "promise evidence must belong to the same project and branch"
-                        );
+                        let scene = if let Some(branch_id) = &mined_branch_id {
+                            let scope = super::canon::mining::MiningScope::load(&tx, &promise.project_id, scene_id)?;
+                            anyhow::ensure!(scope.branch_id == *branch_id && promise.branch_id == *branch_id,
+                                "promise evidence must be visible on the proposal's branch");
+                            scope.scene
+                        } else {
+                            let scene = tx.query_row(&format!("SELECT {SCENE_COLUMNS} FROM scene WHERE id = ?1"),
+                                [scene_id], |row| Scene::try_from(row))?;
+                            let scene_lineage =
+                                resolve_branch_lineage_in_conn(&tx, Some(&scene.project_id), &scene.branch_id)?;
+                            anyhow::ensure!(
+                                scene.project_id == promise.project_id
+                                    && scene_lineage.iter().any(|b| b == &promise.branch_id),
+                                "promise evidence must belong to the same project and branch"
+                            );
+                            scene
+                        };
                         if let Some(at) = &at {
                             anyhow::ensure!(at.book_number == scene.book_number && at.chapter_number == scene.chapter_number
                                 && at.scene_order.is_none_or(|order| order == scene.scene_order),

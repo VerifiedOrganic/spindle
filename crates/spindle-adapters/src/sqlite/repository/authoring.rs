@@ -1,6 +1,293 @@
 use super::*;
+use crate::sqlite::json_records::StoredPlannedScene;
+use crate::sqlite::records::{
+    AuthoringCheckpoint, AuthoringRun, AuthoringRunChapter, AuthoringRunScene,
+};
+use spindle_core::models::{
+    AuthoringHandoffPlan, HostRevisionHandoff, planned_scene_location_and_rating,
+};
+
+use super::branch_restore::{BranchPreImage, full_commit};
+use crate::sqlite::source_bridge::{SourceFileFingerprints, source_files_match};
+
+#[derive(Clone, Debug)]
+pub struct CheckpointKey {
+    pub(crate) project_id: String,
+    pub(crate) branch_id: String,
+    run_id: String,
+    book_number: i32,
+    pub start_chapter: i32,
+    pub end_chapter: i32,
+    input_digest: String,
+    database_digest: String,
+    sampled_scene_ids: Vec<String>,
+    source_files: SourceFileFingerprints,
+}
+
+pub struct CheckpointRecord {
+    pub save_point_id: String,
+    pub report_json: Option<String>,
+}
+
+impl CheckpointKey {
+    pub(crate) fn with_source_file_fingerprints(
+        mut self,
+        source_files: SourceFileFingerprints,
+    ) -> Result<Self> {
+        self.input_digest = if source_files.is_empty() {
+            self.database_digest.clone()
+        } else {
+            let inputs = serde_json::to_vec(&(
+                "checkpoint-linked-sources-v1",
+                &self.database_digest,
+                &source_files,
+            ))?;
+            crate::sqlite::import::sha256_hex(&inputs)
+        };
+        self.source_files = source_files;
+        Ok(self)
+    }
+
+    pub(crate) async fn verify_source_files(&self) -> Result<()> {
+        anyhow::ensure!(
+            source_files_match(&self.source_files).await?,
+            "checkpoint linked source files changed; reload the run before retrying"
+        );
+        Ok(())
+    }
+
+    fn capture_matching_image(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<Option<BranchPreImage>> {
+        let image = BranchPreImage::capture(conn, &self.project_id, Some(&self.branch_id))?;
+        let matches =
+            image.checkpoint_input_digest(conn, &self.sampled_scene_ids)? == self.database_digest;
+        Ok(matches.then_some(image))
+    }
+
+    fn read(&self, conn: &rusqlite::Connection) -> rusqlite::Result<CheckpointRecord> {
+        conn.query_row(
+            "SELECT save_point_id, report_json FROM checkpoint_operation
+             WHERE project_id = ?1 AND branch_id = ?2 AND run_id = ?3 AND book_number = ?4
+               AND start_chapter = ?5 AND end_chapter = ?6 AND input_digest = ?7",
+            rusqlite::params![
+                self.project_id,
+                self.branch_id,
+                self.run_id,
+                self.book_number,
+                self.start_chapter,
+                self.end_chapter,
+                self.input_digest,
+            ],
+            |row| {
+                Ok(CheckpointRecord {
+                    save_point_id: row.get(0)?,
+                    report_json: row.get(1)?,
+                })
+            },
+        )
+    }
+}
+
+/// Each guarded publication must validate its own input against the same
+/// SQLite snapshot used to advance the run.
+enum RunPublicationGuard {
+    Artifact(Box<super::AuthoringArtifactGuard>),
+    CheckpointCreation {
+        key: Box<CheckpointKey>,
+        save_point_id: String,
+    },
+    Redraft {
+        chapter: i32,
+        order: i32,
+        source: Option<(String, i32)>,
+    },
+    AcceptedRevision(Box<super::AcceptedAuthoringRevision>),
+    ContinuityBlock(Box<super::AuthoringArtifactGuard>),
+    Handoff {
+        chapter_number: i32,
+        expected_plan: AuthoringHandoffPlan,
+        pending_revision_operation: Option<String>,
+    },
+    Checkpoint {
+        sampled_reviews: Vec<(String, String)>,
+        minimum_rounds: usize,
+    },
+}
 
 impl Repository {
+    pub(crate) async fn checkpoint_key(
+        &self,
+        project_id: &str,
+        scope: &spindle_core::models::StandaloneCheckpoint,
+    ) -> Result<CheckpointKey> {
+        anyhow::ensure!(
+            !scope.run_id.trim().is_empty()
+                && scope.run_id.len() <= 128
+                && scope.book_number > 0
+                && scope.start_chapter > 0
+                && scope.end_chapter >= scope.start_chapter,
+            "invalid checkpoint run, book or chapter range"
+        );
+        let sampled_scene_ids = scope.sampled_scene_ids.clone().context("checkpoint client must support server-bound reports; upgrade spindle-harness and retry")?;
+        anyhow::ensure!(
+            !sampled_scene_ids.is_empty() && sampled_scene_ids.len() <= 3,
+            "checkpoint must name between one and three sampled scenes"
+        );
+        let project_id = project_id.to_owned();
+        let scope = scope.clone();
+        self.inner
+            .pool
+            .read(move |conn| {
+                Ok((|| {
+                    let tx = conn.savepoint()?;
+                    let image = BranchPreImage::capture(&tx, &project_id, Some(&scope.branch_id))?;
+                    let database_digest = image.checkpoint_input_digest(&tx, &sampled_scene_ids)?;
+                    Ok(CheckpointKey {
+                        project_id,
+                        branch_id: scope.branch_id,
+                        run_id: scope.run_id,
+                        book_number: scope.book_number,
+                        start_chapter: scope.start_chapter,
+                        end_chapter: scope.end_chapter,
+                        input_digest: database_digest.clone(),
+                        database_digest,
+                        sampled_scene_ids,
+                        source_files: Default::default(),
+                    })
+                })())
+            })
+            .await?
+    }
+
+    /// Source links read by the shallow scene-divergence check. Resolve paths
+    /// on the pinned database snapshot, then read the files outside SQLite.
+    pub(crate) async fn checkpoint_source_paths(&self, key: &CheckpointKey) -> Result<Vec<String>> {
+        let key = key.clone();
+        self.inner
+            .pool
+            .read(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT DISTINCT link.source_path
+                 FROM scene_source_link AS link JOIN scene ON scene.id = link.scene_id
+                 WHERE link.project_id = ?1 AND scene.project_id = ?1
+                   AND scene.branch_id = ?2 AND scene.book_number = ?3
+                   AND scene.chapter_number BETWEEN ?4 AND ?5
+                 ORDER BY link.source_path",
+                )?;
+                stmt.query_map(
+                    rusqlite::params![
+                        key.project_id,
+                        key.branch_id,
+                        key.book_number,
+                        key.start_chapter,
+                        key.end_chapter
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect()
+            })
+            .await
+    }
+
+    pub(crate) async fn capture_checkpoint_pre_image(
+        &self,
+        key: &CheckpointKey,
+    ) -> Result<BranchPreImage> {
+        let key = key.clone();
+        self.inner
+            .pool
+            .read(move |conn| {
+                Ok((|| {
+                    let tx = conn.savepoint()?;
+                    key.capture_matching_image(&tx)?
+                        .context("checkpoint inputs changed; reload the run before retrying")
+                })())
+            })
+            .await?
+    }
+
+    pub(crate) async fn checkpoint_operation(
+        &self,
+        key: &CheckpointKey,
+    ) -> Result<Option<CheckpointRecord>> {
+        let key = key.clone();
+        self.inner
+            .pool
+            .read(move |conn| key.read(conn).optional_inner())
+            .await
+    }
+
+    /// A FULL commit keeps the reservation ahead of either filesystem write.
+    /// Competing requests for this exact pre-image read the same durable ID.
+    pub async fn begin_checkpoint(&self, key: &CheckpointKey) -> Result<CheckpointRecord> {
+        let key = key.clone();
+        let id = mint_id("save_point");
+        self.inner
+            .pool
+            .write(move |conn| {
+                Ok(full_commit(conn, |tx| {
+                    tx.execute(
+                        "INSERT INTO checkpoint_operation (
+                             project_id, branch_id, run_id, book_number,
+                             start_chapter, end_chapter, input_digest, save_point_id
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                         ON CONFLICT (
+                             project_id, branch_id, run_id, book_number,
+                             start_chapter, end_chapter, input_digest
+                         ) DO NOTHING",
+                        rusqlite::params![
+                            key.project_id,
+                            key.branch_id,
+                            key.run_id,
+                            key.book_number,
+                            key.start_chapter,
+                            key.end_chapter,
+                            key.input_digest,
+                            id,
+                        ],
+                    )?;
+                    Ok(key.read(tx)?)
+                }))
+            })
+            .await?
+    }
+
+    /// Freeze the first report body. Retrying publication writes the exact
+    /// same immutable report even after a crash between rename and DB commit.
+    pub(crate) async fn stage_checkpoint_report(
+        &self,
+        key: &CheckpointKey,
+        save_point_id: &str,
+        report: Option<String>,
+    ) -> Result<String> {
+        let key = key.clone();
+        let save_point_id = save_point_id.to_owned();
+        self.inner
+            .pool
+            .write(move |conn| {
+                Ok(full_commit(conn, |tx| {
+                    anyhow::ensure!(
+                        key.capture_matching_image(tx)?.is_some(),
+                        "checkpoint inputs changed before report publication; reload the run before retrying"
+                    );
+                    let operation = key.read(tx)?;
+                    anyhow::ensure!(operation.save_point_id == save_point_id, "checkpoint reservation changed");
+                    if let Some(staged) = operation.report_json {
+                        return Ok(staged);
+                    }
+                    Ok(tx.query_row(
+                        "UPDATE checkpoint_operation SET report_json = ?1
+                         WHERE save_point_id = ?2 RETURNING report_json",
+                        rusqlite::params![report.context("checkpoint report inputs were not prepared")?, save_point_id],
+                        |row| row.get(0),
+                    )?)
+                }))
+            })
+            .await?
+    }
+
     // === Authoring-run event journal (ADR 0002, migration V0027) ===========
     //
     // Append-only: `append_run_event` + `list_run_events` are the entire API.
@@ -214,8 +501,8 @@ impl Repository {
                         content_rating, tone, source_path, phase, scene_id, scene_artifact_path,
                         draft_diagnostics, blocked_reason, research_required, research_tags,
                         explicit_query, mine_status, mine_detail, verify_status, verify_detail,
-                        revise_attempts, last_finding_fingerprint
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                        revise_attempts, last_finding_fingerprint, replacement_for_revision
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                         rusqlite::params![
                             sc.authoring_run_id,
                             sc.chapter_number,
@@ -239,6 +526,7 @@ impl Repository {
                             sc.verify_detail,
                             sc.revise_attempts,
                             sc.last_finding_fingerprint,
+                            sc.replacement_for_revision,
                         ],
                     )?;
                 }
@@ -305,16 +593,26 @@ impl Repository {
         let synopsis = synopsis.to_string();
         let pov_character_id = pov_character_id.map(str::to_string);
         let scenes = scenes.to_vec();
-        let data_dir = self.inner.data_dir.clone();
         let updated_at_micros = timestamp_to_micros(chrono::Utc::now());
 
         self.inner
             .pool
             .write(move |conn| {
                 let tx = conn.savepoint()?;
-                let runs: Vec<(String, String)> = {
+                let current_revision: Option<i64> = tx
+                    .query_row(
+                        "SELECT COALESCE(plan_revision, 0) FROM chapter_plan
+                         WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
+                        rusqlite::params![&project_id, &branch_id, book_number, chapter_number],
+                        |row| row.get(0),
+                    )
+                    .optional_inner()?;
+                if current_revision != Some(plan_revision) {
+                    return Ok(0);
+                }
+                let runs: Vec<String> = {
                     let mut stmt = tx.prepare_cached(
-                        "SELECT id, artifacts_dir FROM authoring_run
+                        "SELECT id FROM authoring_run
                          WHERE project_id = ?1
                            AND active_branch_id = ?2
                            AND book_number = ?3
@@ -324,7 +622,7 @@ impl Repository {
                     )?;
                     let rows = stmt.query_map(
                         rusqlite::params![&project_id, &branch_id, book_number, chapter_number],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                        |row| row.get(0),
                     )?;
                     rows.collect::<rusqlite::Result<Vec<_>>>()?
                 };
@@ -339,8 +637,7 @@ impl Repository {
                 );
 
                 let mut reseeded_runs = 0usize;
-                let mut stale_artifacts_to_remove: Vec<(String, String)> = Vec::new();
-                for (run_id, artifacts_dir) in runs {
+                for run_id in runs {
                     let ch_opt: Option<super::records::AuthoringRunChapter> = {
                         let mut stmt = tx.prepare_cached(&ch_sql)?;
                         stmt.query_row(rusqlite::params![&run_id, chapter_number], |r| {
@@ -369,11 +666,6 @@ impl Repository {
                         continue;
                     }
 
-                    for sc in &existing_scenes {
-                        if let Some(rel) = sc.scene_artifact_path.as_ref() {
-                            stale_artifacts_to_remove.push((artifacts_dir.clone(), rel.clone()));
-                        }
-                    }
                     let superseded_handoff_rev = existing_scenes.iter().find_map(|sc| {
                         let diag = sc.draft_diagnostics.as_ref()?;
                         diag.get("handoff_plan_revision")
@@ -384,14 +676,13 @@ impl Repository {
                                     .and_then(|v| v.as_i64())
                             })
                     });
-                    let reseeded_diag_json = superseded_handoff_rev
-                        .map(|rev| {
-                            serde_json::to_string(&serde_json::json!({
-                                "superseded_handoff_plan_revision": rev
-                            }))
-                        })
-                        .transpose()
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    let mut reseeded_diagnostics = serde_json::Map::new();
+                    if let Some(revision) = superseded_handoff_rev {
+                        reseeded_diagnostics.insert(
+                            "superseded_handoff_plan_revision".to_owned(),
+                            revision.into(),
+                        );
+                    }
 
                     tx.execute(
                         "UPDATE authoring_run_chapter
@@ -410,6 +701,15 @@ impl Repository {
                     for (orig_order, plan_scene) in &scenes {
                         let prior = orig_order
                             .and_then(|ord| existing_scenes.iter().find(|s| s.scene_order == ord));
+                        let mut diagnostics = reseeded_diagnostics.clone();
+                        if let Some(plan) = prior
+                            .and_then(|scene| scene.draft_diagnostics.as_ref())
+                            .and_then(|diagnostics| diagnostics.get("handoff_plan"))
+                        {
+                            diagnostics.insert("handoff_plan".to_owned(), plan.clone());
+                        }
+                        let reseeded_diag_json = (!diagnostics.is_empty())
+                            .then(|| serde_json::Value::Object(diagnostics).to_string());
                         let fallback = prior.or_else(|| existing_scenes.first());
                         let character_ids = if !plan_scene.character_ids.is_empty() {
                             plan_scene.character_ids.clone()
@@ -420,15 +720,16 @@ impl Repository {
                         } else {
                             Vec::new()
                         };
-                        let location_id = plan_scene
-                            .location_id
-                            .clone()
-                            .filter(|s| !s.trim().is_empty())
+                        let (planned_location, planned_rating) = planned_scene_location_and_rating(
+                            plan_scene.location_id.as_deref(),
+                            plan_scene.content_rating.as_ref(),
+                            &plan_scene.summary,
+                            &plan_scene.purpose,
+                        );
+                        let location_id = planned_location
                             .or_else(|| fallback.map(|s| s.location_id.clone()))
                             .unwrap_or_default();
-                        let content_rating = plan_scene
-                            .content_rating
-                            .as_ref()
+                        let content_rating = planned_rating
                             .map(|r| r.as_str().to_string())
                             .or_else(|| fallback.map(|s| s.content_rating.clone()))
                             .unwrap_or_else(|| "general".to_string());
@@ -438,12 +739,8 @@ impl Repository {
                             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
                         let research_tags_json = serde_json::to_string(&plan_scene.research_tags)
                             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                        let scene_artifact_path = format!(
-                            "scenes/chapter-{chapter_number:04}/scene-{:03}-r{}.json",
-                            plan_scene.scene_order,
-                            plan_revision.max(1)
-                        );
-
+                        // Reseeding detaches the old generation. The draft executor
+                        // selects a new one after publishing it under the current plan.
                         tx.execute(
                             "INSERT INTO authoring_run_scene (
                                 authoring_run_id, chapter_number, scene_order, character_ids, location_id,
@@ -451,7 +748,7 @@ impl Repository {
                                 draft_diagnostics, blocked_reason, research_required, research_tags,
                                 explicit_query, mine_status, mine_detail, verify_status, verify_detail,
                                 revise_attempts, last_finding_fingerprint
-                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', NULL, ?9, ?10, NULL, ?11, ?12, ?13, NULL, NULL, NULL, NULL, 0, NULL)",
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', NULL, NULL, ?9, NULL, ?10, ?11, ?12, NULL, NULL, NULL, NULL, 0, NULL)",
                             rusqlite::params![
                                 &run_id,
                                 chapter_number,
@@ -461,7 +758,6 @@ impl Repository {
                                 content_rating,
                                 tone,
                                 source_path,
-                                scene_artifact_path,
                                 reseeded_diag_json,
                                 plan_scene.research_required.map(|required| required as i32),
                                 research_tags_json,
@@ -479,15 +775,40 @@ impl Repository {
 
                 tx.commit()?;
 
-                let runtime_root = crate::workspace::runtime_dir(&data_dir);
-                for (artifacts_dir, rel) in stale_artifacts_to_remove {
-                    let root = runtime_root.join(&artifacts_dir);
-                    let _ = std::fs::remove_file(root.join(&rel));
-                }
-
                 Ok(reseeded_runs)
             })
             .await
+    }
+
+    /// Select a durably published report generation only while the prior
+    /// checkpoint report is still current. The digest is in the new path.
+    pub async fn publish_authoring_checkpoint_report(
+        &self,
+        run_id: &str,
+        start_chapter: i32,
+        end_chapter: i32,
+        previous_path: &str,
+        published_path: &str,
+    ) -> Result<bool> {
+        let run_id = run_id.to_owned();
+        let previous_path = previous_path.to_owned();
+        let published_path = published_path.to_owned();
+        let now = timestamp_to_micros(chrono::Utc::now());
+        self.inner.pool.write(move |conn| {
+            let tx = conn.savepoint()?;
+            let changed = tx.execute(
+                "UPDATE authoring_checkpoint SET report_artifact_path = ?1
+                 WHERE authoring_run_id = ?2 AND start_chapter = ?3 AND end_chapter = ?4
+                 AND report_artifact_path = ?5",
+                rusqlite::params![published_path, run_id, start_chapter, end_chapter, previous_path],
+            )?;
+            if changed == 1 {
+                tx.execute("UPDATE authoring_run SET updated_at = MAX(updated_at + 1, ?1) WHERE id = ?2",
+                    rusqlite::params![now, run_id])?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        }).await
     }
 
     #[allow(clippy::type_complexity)]
@@ -585,6 +906,267 @@ impl Repository {
         expected_run_updated_at: i64,
         expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
     ) -> Result<bool> {
+        self.try_publish_authoring_run(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_publish_authoring_run(
+        &self,
+        run: super::records::AuthoringRun,
+        chapters: Vec<super::records::AuthoringRunChapter>,
+        scenes: Vec<super::records::AuthoringRunScene>,
+        checkpoints: Vec<super::records::AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        artifact_guard: Option<super::AuthoringArtifactGuard>,
+    ) -> Result<bool> {
+        self.try_publish_authoring_run_checked(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            artifact_guard.map(|guard| RunPublicationGuard::Artifact(Box::new(guard))),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_publish_authoring_checkpoint(
+        &self,
+        run: AuthoringRun,
+        chapters: Vec<AuthoringRunChapter>,
+        scenes: Vec<AuthoringRunScene>,
+        checkpoints: Vec<AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        key: CheckpointKey,
+        save_point_id: String,
+    ) -> Result<bool> {
+        key.verify_source_files().await?;
+        self.try_publish_authoring_run_checked(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            Some(RunPublicationGuard::CheckpointCreation {
+                key: Box::new(key),
+                save_point_id,
+            }),
+        )
+        .await
+    }
+
+    /// Publish an acknowledged revision and retire any competing host handoff together.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_publish_accepted_authoring_revision(
+        &self,
+        run: super::records::AuthoringRun,
+        chapters: Vec<super::records::AuthoringRunChapter>,
+        scenes: Vec<super::records::AuthoringRunScene>,
+        checkpoints: Vec<super::records::AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        guard: super::AcceptedAuthoringRevision,
+    ) -> Result<bool> {
+        self.try_publish_authoring_run_checked(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            Some(RunPublicationGuard::AcceptedRevision(Box::new(guard))),
+        )
+        .await
+    }
+
+    /// Persist a continuity diagnosis against the exact plan and artifact selection it read.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_publish_authoring_continuity_block(
+        &self,
+        run: super::records::AuthoringRun,
+        chapters: Vec<super::records::AuthoringRunChapter>,
+        scenes: Vec<super::records::AuthoringRunScene>,
+        checkpoints: Vec<super::records::AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        guard: super::AuthoringArtifactGuard,
+    ) -> Result<bool> {
+        self.try_publish_authoring_run_checked(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            Some(RunPublicationGuard::ContinuityBlock(Box::new(guard))),
+        )
+        .await
+    }
+
+    /// Publish checkpoint approval only while the sampled evidence still
+    /// matches live prose, in the same write transaction as the checkpoint.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_save_authoring_checkpoint_review(
+        &self,
+        run: super::records::AuthoringRun,
+        chapters: Vec<super::records::AuthoringRunChapter>,
+        scenes: Vec<super::records::AuthoringRunScene>,
+        checkpoints: Vec<super::records::AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        sampled_reviews: Vec<(String, String)>,
+        minimum_rounds: usize,
+    ) -> Result<bool> {
+        self.try_publish_authoring_run_checked(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            Some(RunPublicationGuard::Checkpoint {
+                sampled_reviews,
+                minimum_rounds,
+            }),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_issue_authoring_run_handoff(
+        &self,
+        run: super::records::AuthoringRun,
+        chapters: Vec<super::records::AuthoringRunChapter>,
+        scenes: Vec<super::records::AuthoringRunScene>,
+        checkpoints: Vec<super::records::AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        handoff_plan: (i32, AuthoringHandoffPlan),
+    ) -> Result<bool> {
+        self.try_issue_authoring_revision_handoff(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            handoff_plan,
+            None,
+        )
+        .await
+    }
+
+    /// A routed revision can be accepted after the host reads the run snapshot
+    /// without changing the run revision. Check that receipt in the handoff transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_issue_authoring_revision_handoff(
+        &self,
+        run: super::records::AuthoringRun,
+        chapters: Vec<super::records::AuthoringRunChapter>,
+        scenes: Vec<super::records::AuthoringRunScene>,
+        checkpoints: Vec<super::records::AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        (chapter_number, expected_plan): (i32, AuthoringHandoffPlan),
+        pending_revision_operation: Option<String>,
+    ) -> Result<bool> {
+        self.try_publish_authoring_run_checked(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            Some(RunPublicationGuard::Handoff {
+                chapter_number,
+                expected_plan,
+                pending_revision_operation,
+            }),
+        )
+        .await
+    }
+
+    /// Issue an explicit replacement against the exact manuscript placement
+    /// observed by the operator, in the same transaction as the run change.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_request_authoring_redraft(
+        &self,
+        run: super::records::AuthoringRun,
+        chapters: Vec<super::records::AuthoringRunChapter>,
+        scenes: Vec<super::records::AuthoringRunScene>,
+        checkpoints: Vec<super::records::AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        chapter: i32,
+        order: i32,
+        source: Option<(String, i32)>,
+    ) -> Result<bool> {
+        self.try_publish_authoring_run_checked(
+            run,
+            chapters,
+            scenes,
+            checkpoints,
+            expected_run_updated_at,
+            expected_plan_revisions,
+            Some(RunPublicationGuard::Redraft {
+                chapter,
+                order,
+                source,
+            }),
+        )
+        .await
+    }
+
+    pub async fn list_authoring_scene_sources(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        book_number: i32,
+    ) -> Result<Vec<records::AuthoringSceneSource>> {
+        let (project_id, branch_id) = (project_id.to_owned(), branch_id.to_owned());
+        self.inner.pool.read(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT s.id, s.chapter_number, s.scene_order, COALESCE(r.replacement_revision, 0), r.run_id
+                 FROM scene s LEFT JOIN authoring_scene_revision r ON r.scene_id = s.id
+                 WHERE s.project_id = ?1 AND s.branch_id = ?2 AND s.book_number = ?3",
+            )?;
+            stmt.query_map(rusqlite::params![project_id, branch_id, book_number], |row| {
+                Ok(records::AuthoringSceneSource {
+                    id: row.get(0)?,
+                    chapter_number: row.get(1)?,
+                    scene_order: row.get(2)?,
+                    revision: row.get(3)?,
+                    run_id: row.get(4)?,
+                })
+            })?.collect()
+        }).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_publish_authoring_run_checked(
+        &self,
+        run: super::records::AuthoringRun,
+        chapters: Vec<super::records::AuthoringRunChapter>,
+        scenes: Vec<super::records::AuthoringRunScene>,
+        checkpoints: Vec<super::records::AuthoringCheckpoint>,
+        expected_run_updated_at: i64,
+        expected_plan_revisions: std::collections::BTreeMap<i32, i64>,
+        guard: Option<RunPublicationGuard>,
+    ) -> Result<bool> {
         let directives_json = serde_json::to_string(&run.editorial_directives)
             .context("serializing editorial directives")?;
         let created_at_micros = super::row::timestamp_to_micros(run.created_at);
@@ -605,38 +1187,220 @@ impl Repository {
             scene_data.push((sc, char_ids_json, research_tags_json, diagnostics_json));
         }
 
-        self.inner
-            .pool
-            .write(move |conn| {
-                let tx = conn.savepoint()?;
-                let current_updated_at: Option<i64> = tx
-                    .query_row(
-                        "SELECT updated_at FROM authoring_run WHERE id = ?1",
-                        [&run.id],
-                        |r| r.get(0),
-                    )
-                    .optional_inner()?;
-                if current_updated_at != Some(expected_run_updated_at) {
-                    return Ok(false);
-                }
+        let durable_checkpoint =
+            matches!(&guard, Some(RunPublicationGuard::CheckpointCreation { .. }));
+        let publish = move |tx: &rusqlite::Connection| -> rusqlite::Result<bool> {
+            let current_updated_at: Option<i64> = tx
+                .query_row(
+                    "SELECT updated_at FROM authoring_run WHERE id = ?1",
+                    [&run.id],
+                    |r| r.get(0),
+                )
+                .optional_inner()?;
+            if current_updated_at != Some(expected_run_updated_at) {
+                return Ok(false);
+            }
 
-                let current_plan_revisions: std::collections::BTreeMap<i32, i64> = {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT chapter_number, COALESCE(plan_revision, 0)
+            let current_plan_revisions: std::collections::BTreeMap<i32, i64> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT chapter_number, COALESCE(plan_revision, 0)
                          FROM chapter_plan
                          WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3",
-                    )?;
-                    let rows = stmt.query_map(
-                        rusqlite::params![&run.project_id, &run.active_branch_id, run.book_number],
-                        |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)),
-                    )?;
-                    rows.collect::<rusqlite::Result<std::collections::BTreeMap<i32, i64>>>()?
-                };
-                if current_plan_revisions != expected_plan_revisions {
+                )?;
+                let rows = stmt.query_map(
+                    rusqlite::params![&run.project_id, &run.active_branch_id, run.book_number],
+                    |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)),
+                )?;
+                rows.collect::<rusqlite::Result<std::collections::BTreeMap<i32, i64>>>()?
+            };
+            if current_plan_revisions != expected_plan_revisions {
+                return Ok(false);
+            }
+
+            if let Some(RunPublicationGuard::Handoff {
+                chapter_number,
+                expected_plan,
+                pending_revision_operation,
+            }) = &guard
+            {
+                let (current_plan, _) = current_handoff_plan_in_conn(
+                    tx,
+                    &run.project_id,
+                    &run.active_branch_id,
+                    run.book_number,
+                    *chapter_number,
+                )?;
+                if current_plan != *expected_plan {
                     return Ok(false);
                 }
+                if let Some(operation_id) = pending_revision_operation
+                    && super::generation::read_draft_receipt(
+                        tx,
+                        &run.project_id,
+                        &run.active_branch_id,
+                        operation_id,
+                    )
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+            }
 
-                tx.execute(
+            if let Some(RunPublicationGuard::Redraft {
+                chapter,
+                order,
+                source,
+            }) = &guard
+            {
+                let active_branch: Option<String> = tx.query_row(
+                    "SELECT active_branch_id FROM project WHERE id = ?1",
+                    [&run.project_id],
+                    |row| row.get(0),
+                )?;
+                if active_branch.as_deref() != Some(run.active_branch_id.as_str()) {
+                    return Ok(false);
+                }
+                let current = tx
+                    .query_row(
+                        "SELECT s.id, COALESCE(r.replacement_revision, 0)
+                     FROM scene s LEFT JOIN authoring_scene_revision r ON r.scene_id = s.id
+                     WHERE s.project_id = ?1 AND s.branch_id = ?2 AND s.book_number = ?3
+                       AND s.chapter_number = ?4 AND s.scene_order = ?5",
+                        rusqlite::params![
+                            run.project_id,
+                            run.active_branch_id,
+                            run.book_number,
+                            chapter,
+                            order
+                        ],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?)),
+                    )
+                    .optional_inner()?;
+                if &current != source {
+                    return Ok(false);
+                }
+            }
+
+            if let Some(RunPublicationGuard::Artifact(artifact_guard)) = &guard {
+                artifact_guard
+                    .verify_in_tx(tx)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+            }
+
+            if let Some(RunPublicationGuard::CheckpointCreation { key, save_point_id }) = &guard {
+                if key.run_id != run.id
+                    || key.project_id != run.project_id
+                    || key.branch_id != run.active_branch_id
+                    || key.book_number != run.book_number
+                    || !checkpoints.iter().any(|checkpoint| {
+                        checkpoint.authoring_run_id == run.id
+                            && checkpoint.start_chapter == key.start_chapter
+                            && checkpoint.end_chapter == key.end_chapter
+                            && checkpoint.save_point_id == *save_point_id
+                            && checkpoint.report_artifact_path.is_some()
+                    })
+                {
+                    return Ok(false);
+                }
+                let operation = key.read(tx)?;
+                let registered: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM save_point
+                         WHERE id = ?1 AND project_id = ?2 AND branch_id = ?3)",
+                    rusqlite::params![save_point_id, key.project_id, key.branch_id],
+                    |row| row.get(0),
+                )?;
+                let current = key
+                    .capture_matching_image(tx)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                if !registered
+                    || operation.save_point_id != *save_point_id
+                    || operation.report_json.is_none()
+                    || current.is_none()
+                {
+                    return Ok(false);
+                }
+            }
+
+            if let Some(RunPublicationGuard::AcceptedRevision(accepted)) = &guard {
+                let target = &accepted.artifact.target;
+                if target.run_id != run.id
+                    || target.project_id != run.project_id
+                    || target.branch_id != run.active_branch_id
+                    || target.book_number != run.book_number
+                {
+                    return Ok(false);
+                }
+                let Some((scene, _, _, diagnostics_json)) =
+                    scene_data.iter_mut().find(|(scene, ..)| {
+                        scene.chapter_number == target.chapter_number
+                            && scene.scene_order == target.scene_order
+                    })
+                else {
+                    return Ok(false);
+                };
+                if scene.phase != "draft_saved"
+                    || scene.revise_attempts != accepted.attempt
+                    || scene.scene_id.as_deref() != Some(accepted.artifact.scene_id.as_str())
+                {
+                    return Ok(false);
+                }
+                let retired = accepted
+                    .verify_in_tx(tx)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                if retired {
+                    let diagnostics = scene
+                        .draft_diagnostics
+                        .as_mut()
+                        .and_then(serde_json::Value::as_object_mut)
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    for field in [
+                        "handoff_plan_revision",
+                        "handoff_plan",
+                        "handoff_draft_plan",
+                        "superseded_handoff_plan_revision",
+                    ] {
+                        diagnostics.remove(field);
+                    }
+                    diagnostics.insert(
+                        "host_revision_handoff".into(),
+                        serde_json::to_value(HostRevisionHandoff::Retired).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(error.into())
+                        })?,
+                    );
+                    *diagnostics_json = Some(
+                        serde_json::to_string(&scene.draft_diagnostics).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(error.into())
+                        })?,
+                    );
+                }
+            }
+
+            if let Some(RunPublicationGuard::ContinuityBlock(artifact_guard)) = &guard {
+                artifact_guard
+                    .verify_continuity_block_in_tx(tx)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+            }
+
+            if let Some(RunPublicationGuard::Checkpoint {
+                sampled_reviews,
+                minimum_rounds,
+            }) = guard
+            {
+                for (scene_id, fingerprint) in sampled_reviews {
+                    let review = Self::current_dual_persona_review_in_conn(
+                        tx,
+                        &run.active_branch_id,
+                        &scene_id,
+                        minimum_rounds,
+                    )?;
+                    if !review.is_some_and(|row| row.scene_revision_fingerprint == fingerprint) {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            tx.execute(
                     "INSERT INTO authoring_run (
                     id, project_id, active_branch_id, book_number, start_chapter, end_chapter,
                     checkpoint_interval, last_checkpoint_end_chapter, artifacts_dir,
@@ -682,45 +1446,45 @@ impl Repository {
                     ],
                 )?;
 
-                tx.execute(
-                    "DELETE FROM authoring_checkpoint WHERE authoring_run_id = ?1",
-                    [&run.id],
-                )?;
-                tx.execute(
-                    "DELETE FROM authoring_run_chapter WHERE authoring_run_id = ?1",
-                    [&run.id],
-                )?;
+            tx.execute(
+                "DELETE FROM authoring_checkpoint WHERE authoring_run_id = ?1",
+                [&run.id],
+            )?;
+            tx.execute(
+                "DELETE FROM authoring_run_chapter WHERE authoring_run_id = ?1",
+                [&run.id],
+            )?;
 
-                for ch in chapters {
-                    tx.execute(
-                        "INSERT INTO authoring_run_chapter (
+            for ch in chapters {
+                tx.execute(
+                    "INSERT INTO authoring_run_chapter (
                         authoring_run_id, chapter_number, planned, synopsis, pov_character_id,
                         status, summary_saved, summary_artifact_path, replan_status, replan_detail
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                        rusqlite::params![
-                            ch.authoring_run_id,
-                            ch.chapter_number,
-                            ch.planned as i32,
-                            ch.synopsis,
-                            ch.pov_character_id,
-                            ch.status,
-                            ch.summary_saved as i32,
-                            ch.summary_artifact_path,
-                            ch.replan_status,
-                            ch.replan_detail,
-                        ],
-                    )?;
-                }
+                    rusqlite::params![
+                        ch.authoring_run_id,
+                        ch.chapter_number,
+                        ch.planned as i32,
+                        ch.synopsis,
+                        ch.pov_character_id,
+                        ch.status,
+                        ch.summary_saved as i32,
+                        ch.summary_artifact_path,
+                        ch.replan_status,
+                        ch.replan_detail,
+                    ],
+                )?;
+            }
 
-                for (sc, char_ids_json, research_tags_json, diagnostics_json) in scene_data {
-                    tx.execute(
+            for (sc, char_ids_json, research_tags_json, diagnostics_json) in scene_data {
+                tx.execute(
                         "INSERT INTO authoring_run_scene (
                         authoring_run_id, chapter_number, scene_order, character_ids, location_id,
                         content_rating, tone, source_path, phase, scene_id, scene_artifact_path,
                         draft_diagnostics, blocked_reason, research_required, research_tags,
                         explicit_query, mine_status, mine_detail, verify_status, verify_detail,
-                        revise_attempts, last_finding_fingerprint
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                        revise_attempts, last_finding_fingerprint, replacement_for_revision
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                         rusqlite::params![
                             sc.authoring_run_id,
                             sc.chapter_number,
@@ -744,41 +1508,52 @@ impl Repository {
                             sc.verify_detail,
                             sc.revise_attempts,
                             sc.last_finding_fingerprint,
+                            sc.replacement_for_revision,
                         ],
                     )?;
-                }
+            }
 
-                for cp in checkpoints {
-                    let pending_manual_json = if cp.pending_manual_scene_ids.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            serde_json::to_string(&cp.pending_manual_scene_ids)
-                                .expect("serializing pending_manual_scene_ids"),
-                        )
-                    };
-                    tx.execute(
-                        "INSERT INTO authoring_checkpoint (
+            for cp in checkpoints {
+                let pending_manual_json = if cp.pending_manual_scene_ids.is_empty() {
+                    None
+                } else {
+                    Some(
+                        serde_json::to_string(&cp.pending_manual_scene_ids)
+                            .expect("serializing pending_manual_scene_ids"),
+                    )
+                };
+                tx.execute(
+                    "INSERT INTO authoring_checkpoint (
                         authoring_run_id, start_chapter, end_chapter, save_point_id, status,
                         report_artifact_path, auto_outcome, pending_manual_scene_ids
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        rusqlite::params![
-                            cp.authoring_run_id,
-                            cp.start_chapter,
-                            cp.end_chapter,
-                            cp.save_point_id,
-                            cp.status,
-                            cp.report_artifact_path,
-                            cp.auto_outcome,
-                            pending_manual_json,
-                        ],
-                    )?;
-                }
+                    rusqlite::params![
+                        cp.authoring_run_id,
+                        cp.start_chapter,
+                        cp.end_chapter,
+                        cp.save_point_id,
+                        cp.status,
+                        cp.report_artifact_path,
+                        cp.auto_outcome,
+                        pending_manual_json,
+                    ],
+                )?;
+            }
 
+            Ok(true)
+        };
+        self.inner
+            .pool
+            .write(move |conn| {
+                if durable_checkpoint {
+                    return Ok(full_commit(conn, |tx| Ok(publish(tx)?)));
+                }
+                let tx = conn.savepoint()?;
+                let result = publish(&tx)?;
                 tx.commit()?;
-                Ok(true)
+                Ok(Ok(result))
             })
-            .await
+            .await?
     }
 
     pub async fn get_authoring_run(
@@ -802,11 +1577,63 @@ impl Repository {
 
     pub async fn find_latest_authoring_run_id(&self, project_id: &str) -> Result<Option<String>> {
         let project_id = project_id.to_string();
-        let run_id_opt = self.inner.pool.read(move |conn| {
-            let mut stmt = conn.prepare_cached("SELECT id FROM authoring_run WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1")?;
-            stmt.query_row([&project_id], |r| r.get::<_, String>(0)).optional_inner()
-        }).await?;
-        Ok(run_id_opt)
+        self.inner
+            .pool
+            .read(move |conn| find_latest_authoring_run_id_in_conn(conn, &project_id))
+            .await
+    }
+
+    pub async fn authoring_handoff_plan(
+        &self,
+        target: &AuthoringWriteTarget,
+    ) -> Result<AuthoringHandoffPlan> {
+        let target = target.clone();
+        self.inner
+            .pool
+            .read(move |conn| {
+                let (plan, _) = current_handoff_plan_in_conn(
+                    conn,
+                    &target.project_id,
+                    &target.branch_id,
+                    target.book_number,
+                    target.chapter_number,
+                )?;
+                Ok(plan)
+            })
+            .await
+    }
+
+    pub(crate) async fn validate_draft_handoff(
+        &self,
+        branch_id: &str,
+        input: &SaveSceneDraftInput,
+    ) -> Result<()> {
+        if let Some(draft) = AuthoringDraftWrite::current() {
+            draft
+                .target
+                .validate_save_input(&input.project_id, branch_id, input)?;
+            self.inner
+                .pool
+                .read(move |conn| {
+                    Ok(draft
+                        .target
+                        .validate_in_tx(conn)
+                        .and_then(|()| draft.target.verify_replacement_source(conn))
+                        .and_then(|()| {
+                            draft.validate_host_revision_handoff_in_tx(conn).map(|_| ())
+                        }))
+                })
+                .await?
+        } else {
+            self.check_active_run_scene_handoff_plan_revision(
+                &input.project_id,
+                branch_id,
+                input.book_number,
+                input.chapter_number,
+                input.scene_order,
+            )
+            .await
+        }
     }
 
     pub async fn check_active_run_scene_handoff_plan_revision(
@@ -835,6 +1662,143 @@ impl Repository {
     }
 }
 
+impl CanonTransaction<'_> {
+    pub(super) fn validate_run_target_in_tx(&self, target: &AuthoringWriteTarget) -> Result<()> {
+        target.validate_in_tx(self.raw_tx())
+    }
+}
+
+impl AuthoringWriteTarget {
+    pub(super) fn validate_save_input(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        input: &SaveSceneDraftInput,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.project_id == project_id
+                && self.branch_id == branch_id
+                && self.book_number == input.book_number
+                && self.chapter_number == input.chapter_number
+                && self.scene_order == input.scene_order,
+            "draft placement does not match the selected authoring run or active branch"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn validate_in_tx(&self, conn: &rusqlite::Connection) -> Result<()> {
+        self.validate_in_tx_with_handoff_check(conn, true)
+    }
+
+    pub(super) fn validate_in_tx_with_handoff_check(
+        &self,
+        conn: &rusqlite::Connection,
+        check_host_handoff: bool,
+    ) -> Result<()> {
+        let current = conn
+            .query_row(
+                "SELECT ars.phase, ars.scene_id, ars.draft_diagnostics,
+                        CASE WHEN cp.id IS NOT NULL THEN COALESCE(cp.plan_revision, 0) END,
+                        ars.scene_id IS NULL OR s.id IS NOT NULL,
+                        cp.scenes, ars.content_rating, cp.id, ars.replacement_for_revision
+                 FROM authoring_run ar
+                 JOIN project p ON p.id = ar.project_id AND p.active_branch_id = ar.active_branch_id
+                 JOIN authoring_run_scene ars ON ars.authoring_run_id = ar.id
+                 LEFT JOIN chapter_plan cp ON cp.project_id = ar.project_id
+                     AND cp.branch_id = ar.active_branch_id AND cp.book_number = ar.book_number
+                     AND cp.chapter_number = ars.chapter_number
+                 LEFT JOIN scene s ON s.id = ars.scene_id AND s.project_id = ar.project_id
+                     AND s.branch_id = ar.active_branch_id AND s.book_number = ar.book_number
+                     AND s.chapter_number = ars.chapter_number AND s.scene_order = ars.scene_order
+                 WHERE ar.id = ?1 AND ar.project_id = ?2 AND ar.active_branch_id = ?3
+                 AND ar.book_number = ?4 AND ars.chapter_number = ?5 AND ars.scene_order = ?6
+                 AND ar.status IN ('active', 'blocked')",
+                rusqlite::params![
+                    self.run_id,
+                    self.project_id,
+                    self.branch_id,
+                    self.book_number,
+                    self.chapter_number,
+                    self.scene_order
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, bool>(4)?,
+                        row::opt_json::<Vec<StoredPlannedScene>>(row, 5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<i32>>(8)?,
+                    ))
+                },
+            )
+            .optional_inner()?;
+        let (phase, scene_id, diagnostics, current_revision, scene_matches_slot, plan_scenes, run_rating, plan_id, replacement) = current
+            .context("authoring run, active branch, book, or scene placement changed; reopen the run before retrying")?;
+        anyhow::ensure!(
+            phase == self.expected_phase
+                && scene_id == self.expected_scene_id
+                && scene_matches_slot
+                && replacement == self.replacement_for_revision,
+            "authoring scene phase or identity changed; reopen the run before retrying"
+        );
+        let current_plan = AuthoringHandoffPlan::from(plan_id);
+        if check_host_handoff && let Some(diagnostics) = diagnostics {
+            check_scene_handoff_plan_revision(
+                &diagnostics,
+                &current_plan,
+                current_revision,
+                self.chapter_number,
+                self.scene_order,
+            )?;
+        }
+        anyhow::ensure!(
+            current_revision == self.plan_revision,
+            "authoring scene plan revision changed; call authoring_execute_next before retrying"
+        );
+        anyhow::ensure!(
+            self.handoff_plan
+                .as_ref()
+                .is_none_or(|plan| plan == &current_plan),
+            "authoring chapter plan identity changed. Call authoring_execute_next before retrying"
+        );
+        self.verify_draft_plan_in_tx(conn)?;
+        if let Some(plan_scenes) = plan_scenes {
+            let mut matching = plan_scenes
+                .iter()
+                .filter(|scene| scene.scene_order == self.scene_order);
+            let planned = matching.next().with_context(|| format!(
+                "chapter {} scene {} is missing from the current plan. Start a new run from the revised plan",
+                self.chapter_number, self.scene_order,
+            ))?;
+            anyhow::ensure!(
+                matching.next().is_none(),
+                "chapter {} scene {} appears more than once in the current plan. Correct the plan before saving",
+                self.chapter_number,
+                self.scene_order,
+            );
+            let (_, planned_rating) = planned_scene_location_and_rating(
+                planned.location_id.as_deref(),
+                planned.content_rating.as_ref(),
+                &planned.summary,
+                &planned.purpose,
+            );
+            let planned_rating = planned_rating.with_context(|| format!(
+                "chapter {} scene {} has no content rating in the current plan. Correct the plan before saving",
+                self.chapter_number, self.scene_order,
+            ))?;
+            anyhow::ensure!(
+                planned_rating.as_str().eq_ignore_ascii_case(&run_rating),
+                "authoring scene rating differs from the chapter plan. Start a new run from the revised plan"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn check_active_run_scene_handoff_plan_revision_in_conn(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -843,13 +1807,8 @@ pub(crate) fn check_active_run_scene_handoff_plan_revision_in_conn(
     chapter_number: i32,
     scene_order: i32,
 ) -> Result<()> {
-    let current_plan_revision: Option<i64> = conn
-        .query_row(
-            "SELECT COALESCE(plan_revision, 0) FROM chapter_plan WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
-            rusqlite::params![project_id, branch_id, book_number, chapter_number],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional_inner()?;
+    let (current_plan, current_plan_revision) =
+        current_handoff_plan_in_conn(conn, project_id, branch_id, book_number, chapter_number)?;
 
     let mut stmt = conn.prepare_cached(
         "SELECT s.draft_diagnostics
@@ -876,29 +1835,90 @@ pub(crate) fn check_active_run_scene_handoff_plan_revision_in_conn(
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    for diag_str in diag_rows.into_iter().flatten() {
-        if let Ok(diag_val) = serde_json::from_str::<serde_json::Value>(&diag_str) {
-            if let Some(stale_rev) = diag_val
-                .get("superseded_handoff_plan_revision")
-                .and_then(|v| v.as_i64())
-            {
-                let cur_rev = current_plan_revision.unwrap_or(stale_rev + 1);
-                anyhow::bail!(
-                    "stale host draft handoff for chapter {chapter_number} scene {scene_order}: handoff was issued at plan_revision {stale_rev}, which was superseded by plan_revision {cur_rev}; call authoring_execute_next again before saving a draft"
-                );
-            }
-            if let (Some(handoff_rev), Some(cur_rev)) = (
-                diag_val
-                    .get("handoff_plan_revision")
-                    .and_then(|v| v.as_i64()),
-                current_plan_revision,
-            ) && handoff_rev != cur_rev
-            {
-                anyhow::bail!(
-                    "stale host draft handoff for chapter {chapter_number} scene {scene_order}: handoff was issued at plan_revision {handoff_rev}, but current chapter_plan.plan_revision is {cur_rev}; call authoring_execute_next again before saving a draft"
-                );
-            }
-        }
+    for diagnostics in diag_rows.into_iter().flatten() {
+        check_scene_handoff_plan_revision(
+            &diagnostics,
+            &current_plan,
+            current_plan_revision,
+            chapter_number,
+            scene_order,
+        )?;
     }
     Ok(())
+}
+
+fn current_handoff_plan_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    book_number: i32,
+    chapter_number: i32,
+) -> rusqlite::Result<(AuthoringHandoffPlan, Option<i64>)> {
+    let current: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT id, COALESCE(plan_revision, 0) FROM chapter_plan
+         WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
+            rusqlite::params![project_id, branch_id, book_number, chapter_number],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional_inner()?;
+    Ok(match current {
+        Some((id, revision)) => (AuthoringHandoffPlan::ChapterPlan(id), Some(revision)),
+        None => (AuthoringHandoffPlan::RunManifest, None),
+    })
+}
+
+fn check_scene_handoff_plan_revision(
+    diagnostics: &str,
+    current_plan: &AuthoringHandoffPlan,
+    current_plan_revision: Option<i64>,
+    chapter_number: i32,
+    scene_order: i32,
+) -> Result<()> {
+    let Ok(diagnostics) = serde_json::from_str::<serde_json::Value>(diagnostics) else {
+        return Ok(());
+    };
+    if let Some(stale_rev) = diagnostics
+        .get("superseded_handoff_plan_revision")
+        .and_then(|value| value.as_i64())
+    {
+        let cur_rev = current_plan_revision.unwrap_or_else(|| stale_rev.saturating_add(1));
+        anyhow::bail!(
+            "stale host draft handoff for chapter {chapter_number} scene {scene_order}: handoff was issued at plan_revision {stale_rev}, which was superseded by plan_revision {cur_rev}; call authoring_execute_next again before saving a draft"
+        );
+    }
+    if let Some(handoff_rev) = diagnostics
+        .get("handoff_plan_revision")
+        .and_then(|value| value.as_i64())
+    {
+        match current_plan_revision {
+            Some(cur_rev) if handoff_rev != cur_rev => anyhow::bail!(
+                "stale host draft handoff for chapter {chapter_number} scene {scene_order}: handoff was issued at plan_revision {handoff_rev}, but current chapter_plan.plan_revision is {cur_rev}; call authoring_execute_next again before saving a draft"
+            ),
+            None => anyhow::bail!(
+                "stale host draft handoff for chapter {chapter_number} scene {scene_order}: handoff was issued at plan_revision {handoff_rev}, but the chapter plan is missing; call authoring_execute_next again before saving a draft"
+            ),
+            _ => {}
+        }
+    }
+    if let Some(plan) = diagnostics.get("handoff_plan") {
+        let issued_plan = serde_json::from_value::<AuthoringHandoffPlan>(plan.clone())
+            .context("invalid host draft handoff plan identity")?;
+        anyhow::ensure!(
+            issued_plan == *current_plan,
+            "stale host draft handoff for chapter {chapter_number} scene {scene_order}: chapter plan identity changed. Call authoring_execute_next before saving a draft"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn find_latest_authoring_run_id_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id FROM authoring_run WHERE project_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+    )?;
+    stmt.query_row([project_id], |row| row.get(0))
+        .optional_inner()
 }

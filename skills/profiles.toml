@@ -47,7 +47,7 @@ units = ["editor/style"]
 
 [[profiles]]
 name = "release"
-description = "Editorial and series release workflows."
+description = "Editorial review, export, and bible lookup."
 units = ["editor", "bible-librarian"]
 
 [[profiles]]

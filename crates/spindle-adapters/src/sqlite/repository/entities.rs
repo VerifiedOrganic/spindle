@@ -1,4 +1,68 @@
+use super::branches::require_merge_write;
 use super::*;
+
+pub(super) fn snapshot_merge_row(
+    conn: &rusqlite::Connection,
+    table: &str,
+    key: &str,
+    id: &str,
+    replacements: &[(&str, rusqlite::types::Value)],
+) -> rusqlite::Result<Option<Vec<rusqlite::types::Value>>> {
+    let mut stmt = conn.prepare_cached(&format!("SELECT * FROM {table} WHERE {key} = ?1"))?;
+    let replacements = replacements
+        .iter()
+        .map(|(column, value)| Ok((stmt.column_index(column)?, value)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let column_count = stmt.column_count();
+    stmt.query_row([id], |row| {
+        let mut values = (0..column_count)
+            .map(|index| row.get(index))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (index, expected) in &replacements {
+            values[*index] = (*expected).clone();
+        }
+        Ok(values)
+    })
+    .optional_inner()
+}
+
+fn apply_merge_fact_replacements(
+    conn: &rusqlite::Connection,
+    ids: &[String],
+    target: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    // Resolve live replacement intent before rehoming so the already
+    // authored history within the source branch retains its own links.
+    let mut predecessors = conn.prepare_cached(
+        "WITH RECURSIVE predecessors(id, project_id) AS (
+            SELECT supersedes_fact_id, project_id FROM canonical_fact
+            WHERE id = ?1 AND superseded_by IS NULL AND branch_id != ?2
+            UNION
+            SELECT f.supersedes_fact_id, f.project_id FROM canonical_fact f
+            JOIN predecessors p ON f.id = p.id AND f.project_id = p.project_id
+         ) SELECT id FROM canonical_fact
+           WHERE branch_id = ?2 AND id != ?1 AND (id, project_id) IN (SELECT id, project_id FROM predecessors)",
+    )?;
+    for id in ids {
+        let predecessors = predecessors
+            .query_map([id.as_str(), target], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for previous in predecessors {
+            let changed = conn.execute(
+                "UPDATE canonical_fact SET superseded_by = ?1, updated_at = ?2 WHERE id = ?3",
+                rusqlite::params![id, now, &previous],
+            )?;
+            let persisted: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM canonical_fact WHERE id = ?1 AND superseded_by = ?2)",
+                [&previous, id],
+                |row| row.get(0),
+            )?;
+            require_merge_write(changed == 1 && persisted, "canonical_fact supersession")?;
+        }
+    }
+    Ok(())
+}
 
 impl Repository {
     /// Re-home rows of a branch-scoped canon table onto `target_branch_id` by
@@ -29,8 +93,19 @@ impl Repository {
         self.inner
             .pool
             .write(move |conn| {
-                let tx = conn.transaction()?;
+                let tx = conn.savepoint()?;
+                let now = timestamp_to_micros(chrono::Utc::now());
+                if table == "canonical_fact" {
+                    apply_merge_fact_replacements(&tx, &ids, &target_branch_id, now)?;
+                }
+                let branch_replacement = [("branch_id", rusqlite::types::Value::Text(target_branch_id.clone()))];
                 for id in &ids {
+                    let expected = snapshot_merge_row(&tx, table, "id", id, &branch_replacement)?;
+                    let expected_clock = if table == "timeline_event" {
+                        snapshot_merge_row(&tx, "timeline_event_clock", "timeline_event_id", id, &branch_replacement)?
+                    } else {
+                        None
+                    };
                     if let Some(col) = natural_key_col {
                         let select_sql =
                             format!("SELECT project_id, {col} FROM {table} WHERE id = ?1");
@@ -78,20 +153,40 @@ impl Repository {
                             ],
                         )?;
                     }
-                    tx.execute(&sql, rusqlite::params![&target_branch_id, id])?;
-                    if table == "canonical_fact" {
-                        // Follow replacements made on intermediate branches too.
-                        // Ancestors outside the merge target remain untouched.
+                    let moved = tx.execute(&sql, rusqlite::params![&target_branch_id, id])?;
+                    require_merge_write(
+                        moved == 1 && expected.is_some()
+                            && snapshot_merge_row(&tx, table, "id", id, &[])? == expected,
+                        table,
+                    )?;
+                    if table == "timeline_event" {
                         tx.execute(
-                            "WITH RECURSIVE predecessors(id) AS ( \
-                               SELECT supersedes_fact_id FROM canonical_fact WHERE id = ?1 \
-                               UNION \
-                               SELECT f.supersedes_fact_id FROM canonical_fact f \
-                               JOIN predecessors p ON f.id = p.id \
-                             ) UPDATE canonical_fact SET superseded_by = ?1, updated_at = ?2 \
-                               WHERE branch_id = ?3 AND id IN (SELECT id FROM predecessors) \
-                                 AND id != ?1",
-                            rusqlite::params![id, timestamp_to_micros(chrono::Utc::now()), &target_branch_id],
+                            "UPDATE timeline_event_clock SET branch_id = ?1
+                             WHERE timeline_event_id = ?2 AND project_id = (
+                                 SELECT project_id FROM timeline_event WHERE id = ?2
+                             )",
+                            rusqlite::params![&target_branch_id, id],
+                        )?;
+                        let consistent: bool = tx.query_row(
+                            "SELECT NOT EXISTS (SELECT 1 FROM timeline_event_clock c
+                             JOIN timeline_event e ON e.id = c.timeline_event_id
+                             WHERE e.id = ?1 AND (c.project_id != e.project_id OR c.branch_id != e.branch_id))",
+                            [id],
+                            |row| row.get(0),
+                        )?;
+                        require_merge_write(
+                            consistent && snapshot_merge_row(&tx, "timeline_event_clock", "timeline_event_id", id, &[])? == expected_clock,
+                            "timeline_event_clock",
+                        )?;
+                    }
+                    if table == "narrative_promise" {
+                        let project: String = tx.query_row(
+                            "SELECT project_id FROM narrative_promise WHERE id = ?1",
+                            [id],
+                            |row| row.get(0),
+                        )?;
+                        super::embedding_generations::reconcile_merged_search_in_conn(
+                            &tx, &project, table, id, now,
                         )?;
                     }
                 }

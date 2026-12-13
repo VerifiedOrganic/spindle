@@ -311,7 +311,7 @@ impl Repository {
                 let branch_id = branch_id_owned.clone();
                 let scene_id = scene_id_owned.clone();
                 move |conn| {
-                    let tx = conn.transaction()?;
+                    let tx = conn.savepoint()?;
                     tx.execute(
                         "DELETE FROM scene_beat_annotation \
                          WHERE branch_id = ?1 AND scene_id = ?2",
@@ -376,6 +376,15 @@ impl Repository {
         input: &CreatePacingConfigInput,
     ) -> Result<PacingConfig> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_pacing_config_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_pacing_config_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreatePacingConfigInput,
+    ) -> Result<PacingConfig> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("pacing_config");
         let project_id = input.project_id.clone();
         let branch_id_out = branch_id.clone();
@@ -451,6 +460,15 @@ impl Repository {
 
     pub async fn create_pacing_curve(&self, input: &CreatePacingCurveInput) -> Result<PacingCurve> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_pacing_curve_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_pacing_curve_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreatePacingCurveInput,
+    ) -> Result<PacingCurve> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("pacing_curve");
         let project_id = input.project_id.clone();
         let branch_id_out = branch_id.clone();
@@ -545,6 +563,17 @@ impl Repository {
         character_arc_id: &str,
     ) -> Result<PacingTracker> {
         let branch_id = self.active_branch_id(project_id).await?;
+        self.create_pacing_tracker_on_branch(&branch_id, project_id, character_arc_id)
+            .await
+    }
+
+    pub(crate) async fn create_pacing_tracker_on_branch(
+        &self,
+        branch_id: &str,
+        project_id: &str,
+        character_arc_id: &str,
+    ) -> Result<PacingTracker> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("pacing_tracker");
         let id_out = id.clone();
         let project_id = project_id.to_string();
@@ -706,7 +735,10 @@ impl Repository {
             .list_pacing_trackers_by_project_and_branch(project_id, branch_id)
             .await?;
         let book_key = book_number.to_string();
-        for tracker in &trackers {
+        for tracker in trackers
+            .iter()
+            .filter(|tracker| tracker.branch_id == branch_id)
+        {
             let Some(book_budget) = tracker.per_book_budget.get(&book_key).copied() else {
                 continue;
             };
@@ -800,6 +832,15 @@ impl Repository {
 
     pub async fn save_summary(&self, input: &SaveSummaryInput) -> Result<ChapterSummary> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.save_summary_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn save_summary_on_branch(
+        &self,
+        branch_id: &str,
+        input: &SaveSummaryInput,
+    ) -> Result<ChapterSummary> {
+        let branch_id = branch_id.to_owned();
         let project_id = input.project_id.clone();
         let book_number = input.book_number;
         let chapter_number = input.chapter_number;
@@ -819,7 +860,7 @@ impl Repository {
                 let project_id = project_id.clone();
                 let branch_id = branch_id.clone();
                 move |conn| {
-                    let tx = conn.transaction()?;
+                    let tx = conn.savepoint()?;
                     tx.execute(
                         "DELETE FROM chapter_summary \
                          WHERE project_id = ?1 AND branch_id = ?2 \
@@ -1029,6 +1070,14 @@ impl Repository {
     /// the SQLite version uses a single writer transaction for the same
     /// atomicity. Returns the persisted ChapterPlan.
     pub async fn plan_chapter(&self, input: &PlanChapterInput) -> Result<ChapterPlan> {
+        self.plan_chapter_with_revision_floor(input, None).await
+    }
+
+    pub(in crate::sqlite) async fn plan_chapter_with_revision_floor(
+        &self,
+        input: &PlanChapterInput,
+        revision_floor: Option<i64>,
+    ) -> Result<ChapterPlan> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
         let chapter = self
             .ensure_chapter(&input.project_id, input.book_number, input.chapter_number)
@@ -1077,14 +1126,10 @@ impl Repository {
 
         let plan_id = mint_id("chapter_plan");
         let outline_id = mint_id("chapter_outline");
-        let plan_id_lookup = plan_id.clone();
         let chapter_id = chapter.id.clone();
         let now = timestamp_to_micros(chrono::Utc::now());
 
-        // The outline goes through set_chapter_outline (which already
-        // implements the proper INSERT ON CONFLICT), then we do the plan
-        // INSERT in a separate transaction. Two writes is fine — both target
-        // the writer connection and SQLite gives us per-statement durability.
+        // Assign the replacement revision under the same writer as the plan and outline.
         self.inner
             .pool
             .write({
@@ -1092,7 +1137,20 @@ impl Repository {
                 let branch_id = branch_id.clone();
                 move |conn| {
                     let tx = conn.savepoint()?;
-                    // Upsert the chapter_plan row keyed by (project, branch,
+                    let inherited_revision = effective_chapter_plan_revision_in_conn(
+                        &tx, &project_id, &branch_id, book_number, chapter_number,
+                    )?;
+                    let next_revision = inherited_revision
+                        .map(|revision| {
+                            revision.checked_add(1).ok_or_else(|| {
+                                rusqlite::Error::ToSqlConversionFailure(
+                                    anyhow!("chapter plan revision exhausted").into(),
+                                )
+                            })
+                        })
+                        .transpose()?
+                        .max(revision_floor);
+                    // Replace the chapter_plan row keyed by (project, branch,
                     // book#, chapter#) — the schema's UNIQUE index.
                     tx.execute(
                         "DELETE FROM chapter_plan \
@@ -1103,13 +1161,13 @@ impl Repository {
                     tx.execute(
                         "INSERT INTO chapter_plan (id, project_id, branch_id, book_number, \
                          chapter_number, pov_character_id, synopsis, target_theme_ids, \
-                         target_conflict_ids, target_plot_line_ids, scenes, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                         target_conflict_ids, target_plot_line_ids, scenes, created_at, updated_at, plan_revision) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
                         rusqlite::params![
                             &plan_id, &project_id, &branch_id, book_number, chapter_number,
                             &pov_character_id, &synopsis, &target_theme_ids_json,
                             &target_conflict_ids_json, &target_plot_line_ids_json, &scenes_json,
-                            now,
+                            now, next_revision,
                         ],
                     )?;
                     // Upsert the chapter_outline for the same (chapter, branch).
@@ -1125,21 +1183,17 @@ impl Repository {
                             &outline_id, &chapter_id, &branch_id, &outline_content, now,
                         ],
                     )?;
+                    let sql = format!("SELECT {CHAPTER_PLAN_COLUMNS} FROM chapter_plan WHERE id = ?1");
+                    let plan = tx.query_row(&sql, [&plan_id], |row| ChapterPlan::try_from(row))?;
                     tx.commit()?;
-                    Ok(())
+                    Ok(plan)
                 }
             })
-            .await?;
-        self.get_chapter_plan(&plan_id_lookup).await
+            .await
     }
 
-    /// Set `chapter_plan.plan_revision` for one chapter on the active branch
-    /// (ADR 0003 D4). Used by the plan-amendment apply dispatcher: the
-    /// [`Self::plan_chapter`] replay path rewrites the row and resets the column
-    /// to NULL (it is not in the INSERT list), so the dispatcher writes the
-    /// incremented value here AFTER the replay to make the increment survive.
-    /// Idempotent absolute write (not a `+= 1`); the caller computes the target
-    /// value. Returns the affected row count.
+    /// Set an explicit revision for a chapter plan. Normal plan writes allocate
+    /// their own revision in [`Self::plan_chapter`]. Returns the affected row count.
     pub async fn set_chapter_plan_revision(
         &self,
         project_id: &str,
@@ -1612,4 +1666,31 @@ impl Repository {
             })
             .await
     }
+}
+
+fn effective_chapter_plan_revision_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    book_number: i32,
+    chapter_number: i32,
+) -> rusqlite::Result<Option<i64>> {
+    let lineage = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT COALESCE(plan_revision, 0)
+         FROM chapter_plan
+         WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
+    )?;
+    for branch in lineage {
+        let revision = stmt
+            .query_row(
+                rusqlite::params![project_id, branch, book_number, chapter_number],
+                |row| row.get(0),
+            )
+            .optional_inner()?;
+        if revision.is_some() {
+            return Ok(revision);
+        }
+    }
+    Ok(None)
 }

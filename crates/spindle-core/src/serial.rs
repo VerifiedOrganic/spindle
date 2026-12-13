@@ -43,6 +43,15 @@ pub struct EditorialItemView {
     /// None means the source chapter no longer exists.
     pub current_source_hash: Option<String>,
     pub source_changed: bool,
+    /// Chapter preview from the same snapshot as this item and its hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter_preview: Option<EditorialChapterPreview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct EditorialChapterPreview {
+    /// Null if the source chapter was removed.
+    pub markdown: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -53,6 +62,8 @@ pub struct GetEditorialQueueInput {
     pub status: Option<EditorialStatus>,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
+    /// Preview this item on the returned page. Requires Editorial decision access.
+    pub preview_item_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -204,12 +215,19 @@ pub struct ReaderMemoryRecord {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ReaderMemoryTrace {
+    /// Prior reader memory used.
     pub loaded_memory_id: Option<String>,
+    /// Saved or reused memory ID.
     pub stored_memory_id: Option<String>,
+    /// Fingerprint of the reader input.
     pub source_hash: String,
+    /// True for a reused reading.
     pub cached: bool,
+    /// Count of outdated readings skipped.
     pub stale_records_ignored: usize,
+    /// Missing earlier readings as `book:chapter` pairs.
     pub unread_prior_chapters: Vec<String>,
+    /// Why memory could not be saved.
     pub persistence_note: Option<String>,
 }
 
@@ -298,9 +316,8 @@ pub struct AuditCoverage {
     pub not_evaluated_ids: Vec<String>,
     /// Deterministic fallback is useful but is not a completed model review.
     pub heuristic_ids: Vec<String>,
-    /// Units whose deep check was attempted but produced no usable verdict —
-    /// the model output was truncated at the token cap, or the call exceeded
-    /// its wall-clock budget. These are neither passes nor failures.
+    /// Deep checks without a verdict due to truncation or timeout. Exclude from
+    /// passes and failures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inconclusive_ids: Vec<String>,
     /// Why the inconclusive units could not be judged (truncated/timeout).

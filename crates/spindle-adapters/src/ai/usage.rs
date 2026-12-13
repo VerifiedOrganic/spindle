@@ -1,4 +1,4 @@
-use super::{ModelResponse, ModelRouter, RequestContext};
+use super::{ModelResponse, ModelRouter, RejectedHttpCompletion, RequestContext};
 use spindle_core::models::{ModelCallRecord, ModelUsage};
 
 pub(super) fn parse_usage(body: &serde_json::Value) -> Option<ModelUsage> {
@@ -27,6 +27,7 @@ pub(super) fn parse_usage(body: &serde_json::Value) -> Option<ModelUsage> {
 pub(super) struct UsageBinding {
     pub id: Option<String>,
     pub pending: bool,
+    pub run_scope_fixed: bool,
 }
 
 impl ModelRouter {
@@ -136,14 +137,21 @@ impl ModelRouter {
                 }
             }
             .into(),
-            usage: result.as_ref().ok().and_then(|r| r.usage.clone()),
+            usage: match result.as_ref() {
+                Ok(response) => response.usage.clone(),
+                Err(error) => error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<RejectedHttpCompletion>())
+                    .and_then(|rejection| rejection.usage.clone()),
+            },
             elapsed_ms,
             recorded_at: now.to_rfc3339(),
         };
         let id = record.id.clone();
         let saved = pool
             .write(move |conn| {
-                if record.run_id.is_none()
+                if !binding.run_scope_fixed
+                    && record.run_id.is_none()
                     && let Some(project_id) = record.project_id.as_deref()
                 {
                     record.run_id = conn

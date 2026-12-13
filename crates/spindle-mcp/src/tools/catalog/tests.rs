@@ -122,3 +122,51 @@ fn static_tool_names_matches_all_tool_schemas() {
         );
     }
 }
+
+// A routine snapshot refresh must not make stale retry or write advice
+// authoritative again. Pin only the parts that change what callers do.
+#[test]
+fn discovery_explains_commit_and_recovery_semantics() {
+    let mut missing = Vec::new();
+    for (name, pointer, required) in [
+        ("commit_scene_changes", "/description", "atomic"),
+        (
+            "commit_scene_changes",
+            "/inputSchema/properties/continuity_gate/description",
+            "defaults to `block_errors`.",
+        ),
+        ("check_consistency", "/description", "same request"),
+        ("get_reference", "/description", "name from list_skills"),
+        (
+            "import_hydrate_bible",
+            "/inputSchema/properties/operation_key/description",
+            "retry key",
+        ),
+        (
+            "create_save_point",
+            "/outputSchema/$defs/CheckpointReaderSimSection/properties/notes_artifact_path/description",
+            "artifacts directory",
+        ),
+    ] {
+        let entry = all_tool_schemas()
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap();
+        let tool = serde_json::to_value(&entry.tool).unwrap();
+        let description = tool
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .unwrap();
+        let normalized = description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if !normalized.contains(required) {
+            missing.push(format!(
+                "{name}{pointer} needs {required:?}, found {description:?}"
+            ));
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}

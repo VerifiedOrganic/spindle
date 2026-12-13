@@ -19,7 +19,9 @@ Navigate the Story Bible, resolve entity IDs without drift, assemble character a
 5. For character deep reads, call `get_character_snapshot` after `get_entity` to retrieve voice profile, latest state, recent appearances, and active relationships in one call.
 6. Call `find_scenes_referencing` (`query: { kind: "subject", subject_id }` or `{ kind: "phrase", phrase }`) for scene-level evidence, and `list_book_chapters` / `list_chapter_scenes` for spine navigation.
 7. Call `get_chapter_briefing` for a structured chapter recap (POV, summary, beats, continuity sheets) or `get_scene_context` for branch-aware state at a specific `(book_number, chapter_number, scene_order)`.
-8. Use `search_bible` (`mode: "semantic" | "exact" | "fuzzy"`, `field: "name" | "content" | "tags"`, optional `subject_table`, `format`, `budget_tokens`) for indexed canon retrieval.
+8. Use `search_bible` on the active branch. The default semantic mode searches whole documents. Set `mode` to `exact` for a `name`, `content` or `tags` field filter. Use `subject_table` to narrow the search before ranking, `format` for Markdown and `budget_tokens` to limit the response.
+   - Names include character aliases. Text search covers scenes, characters, locations and world rules. A scene has no name field.
+   - Tags match whole labels on `world_rule`, `faction` and `religion`. The deprecated `fuzzy` alias behaves like `exact` and does no typo correction.
 
 ## Resource vs. Tool Separation
 

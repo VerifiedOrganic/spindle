@@ -1,5 +1,21 @@
 use super::*;
 
+pub(super) fn merge_write_error(message: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+        Some(message.into()),
+    )
+}
+
+pub(super) fn require_merge_write(succeeded: bool, table: &str) -> rusqlite::Result<()> {
+    if !succeeded {
+        return Err(merge_write_error(format!(
+            "could not verify merged {table} rows"
+        )));
+    }
+    Ok(())
+}
+
 impl Repository {
     // =========================================================================
     // Bible branch
@@ -193,6 +209,12 @@ impl Repository {
     }
 
     pub async fn get_save_point(&self, id: &str) -> Result<SavePoint> {
+        self.find_save_point(id)
+            .await?
+            .ok_or_else(|| anyhow!("save_point not found"))
+    }
+
+    pub(crate) async fn find_save_point(&self, id: &str) -> Result<Option<SavePoint>> {
         let id = id.to_string();
         self.inner
             .pool
@@ -202,8 +224,7 @@ impl Repository {
                 stmt.query_row([&id], |r| SavePoint::try_from(r))
                     .optional_inner()
             })
-            .await?
-            .ok_or_else(|| anyhow!("save_point not found"))
+            .await
     }
 
     pub async fn list_save_points_by_project_and_branch(
@@ -290,9 +311,9 @@ impl Repository {
     //
     // Ports the SurrealDB-era `merge_branch_snapshot` to SQLite. Writes the
     // mergeable slice of a source branch (scenes, character_state,
-    // relates_to, pacing_tracker) into `target_branch_id` inside a single
-    // transaction. Conflict detection lives in the service layer; this fn
-    // assumes the caller has already filtered out conflicting positions.
+    // relates_to, pacing_tracker) into `target_branch_id`. The savepoint
+    // composes with the service's writer transaction for a full branch merge.
+    // The caller has already filtered out conflicting positions.
     //
     // Semantic note: scene/character_state/pacing_tracker rows are
     // re-stamped with the target branch's id and minted fresh primary keys.
@@ -316,6 +337,28 @@ impl Repository {
         source_relationships: &[RelatesTo],
         source_pacing: &[PacingTracker],
     ) -> Result<()> {
+        self.merge_branch_snapshot_with_revisions(
+            project_id,
+            target_branch_id,
+            source_scenes,
+            source_states,
+            source_relationships,
+            source_pacing,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Carry accepted target scene revisions out of the writer for later publication.
+    pub(crate) async fn merge_branch_snapshot_with_revisions(
+        &self,
+        project_id: &str,
+        target_branch_id: &str,
+        source_scenes: &[Scene],
+        source_states: &[CharacterState],
+        source_relationships: &[RelatesTo],
+        source_pacing: &[PacingTracker],
+    ) -> Result<Vec<Scene>> {
         let project_id = project_id.to_string();
         let target_branch_id = target_branch_id.to_string();
         let now = timestamp_to_micros(chrono::Utc::now());
@@ -323,33 +366,7 @@ impl Repository {
         // Materialize owned inputs so the move-closure can take them. Each
         // entry carries everything the INSERT/UPDATE statements need, plus
         // pre-serialized JSON blobs for the columns that store JSON.
-        struct SceneRow {
-            book_id: String,
-            chapter_id: String,
-            book_number: i32,
-            chapter_number: i32,
-            scene_order: i32,
-            full_text: String,
-            summary: String,
-            content_rating: String,
-            tone: Option<String>,
-            location_id: Option<String>,
-        }
-        let scenes_owned: Vec<SceneRow> = source_scenes
-            .iter()
-            .map(|s| SceneRow {
-                book_id: s.book_id.clone(),
-                chapter_id: s.chapter_id.clone(),
-                book_number: s.book_number,
-                chapter_number: s.chapter_number,
-                scene_order: s.scene_order,
-                full_text: s.full_text.clone(),
-                summary: s.summary.clone(),
-                content_rating: s.content_rating.clone(),
-                tone: s.tone.clone(),
-                location_id: s.location_id.clone(),
-            })
-            .collect();
+        let scenes_owned = source_scenes.to_vec();
 
         struct StateRow {
             character_id: String,
@@ -450,36 +467,39 @@ impl Repository {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        self.inner
-            .pool
-            .write(move |conn| {
-                let tx = conn.transaction()?;
+        self
+            .with_transaction(move |unit| {
+                let tx = unit.raw_tx();
+                let mut accepted_revisions = Vec::new();
 
-                // Scenes: UPDATE-or-INSERT keyed by
-                // (project_id, branch_id, book#, chapter#, scene_order).
-                for scene in &scenes_owned {
-                    let affected = tx.execute(
-                        "UPDATE scene SET full_text = ?1, summary = ?2, \
-                         content_rating = ?3, tone = ?4, updated_at = ?5 \
-                         WHERE project_id = ?6 AND branch_id = ?7 \
-                           AND book_number = ?8 AND chapter_number = ?9 \
-                           AND scene_order = ?10",
-                        rusqlite::params![
-                            &scene.full_text,
-                            &scene.summary,
-                            &scene.content_rating,
-                            &scene.tone,
-                            now,
-                            &project_id,
-                            &target_branch_id,
-                            scene.book_number,
-                            scene.chapter_number,
-                            scene.scene_order,
-                        ],
-                    )?;
-                    if affected == 0 {
+                // Existing target slots keep their identity, location and origin.
+                // New slots have their own identity and retain the source location.
+                for source in scenes_owned {
+                    let position = (source.book_number, source.chapter_number, source.scene_order);
+                    let (accepted, reason) = if let Some(prior) = unit.find_scene_by_natural_key_in_tx(
+                        &project_id, &target_branch_id, position.0, position.1, position.2,
+                    )? {
+                        let next = SaveSceneDraftInput {
+                            project_id: project_id.clone(),
+                            book_number: position.0,
+                            chapter_number: position.1,
+                            scene_order: position.2,
+                            full_text: source.full_text,
+                            summary: source.summary,
+                            content_rating: serde_json::from_value(Value::String(
+                                source.content_rating,
+                            ))?,
+                            tone: source.tone,
+                            ..Default::default()
+                        };
+                        let (scene, revised) = unit.replace_existing_scene_in_tx(&prior, &next)?;
+                        if !revised {
+                            continue;
+                        }
+                        (scene, "scene_edit")
+                    } else {
                         let new_id = mint_id_local("scene");
-                        tx.execute(
+                        let inserted = tx.execute(
                             "INSERT INTO scene (id, project_id, branch_id, book_id, \
                              chapter_id, book_number, chapter_number, scene_order, \
                              full_text, summary, content_rating, tone, draft_origin, \
@@ -490,20 +510,31 @@ impl Repository {
                                 &new_id,
                                 &project_id,
                                 &target_branch_id,
-                                &scene.book_id,
-                                &scene.chapter_id,
-                                scene.book_number,
-                                scene.chapter_number,
-                                scene.scene_order,
-                                &scene.full_text,
-                                &scene.summary,
-                                &scene.content_rating,
-                                &scene.tone,
-                                &scene.location_id,
+                                &source.book_id,
+                                &source.chapter_id,
+                                position.0,
+                                position.1,
+                                position.2,
+                                &source.full_text,
+                                &source.summary,
+                                &source.content_rating,
+                                &source.tone,
+                                &source.location_id,
                                 now,
                             ],
                         )?;
-                    }
+                        require_merge_write(inserted == 1, "scene")?;
+                        let scene = unit.get_scene(&new_id)?;
+                        require_merge_write(
+                            scene.location_id == source.location_id && scene.draft_origin.is_none(),
+                            "scene metadata",
+                        )?;
+                        (scene, "scene_create")
+                    };
+                    super::memory::invalidate_layered_memory_for_scene_in_conn(
+                        tx, &project_id, &target_branch_id, &accepted.id, reason,
+                    )?;
+                    accepted_revisions.push(accepted);
                 }
 
                 // character_state: DELETE-then-INSERT keyed by
@@ -523,7 +554,7 @@ impl Repository {
                         ],
                     )?;
                     let new_id = mint_id_local("character_state");
-                    tx.execute(
+                    let inserted = tx.execute(
                         "INSERT INTO character_state (id, project_id, branch_id, \
                          character_id, scene_id, book_number, chapter_number, \
                          scene_order, emotional_state, goals, status, notes, \
@@ -547,6 +578,23 @@ impl Repository {
                             now,
                         ],
                     )?;
+                    let copied: bool = tx.query_row(
+                        "SELECT COUNT(*) = 1 AND COALESCE(SUM(
+                            id = ?6 AND project_id = ?7 AND scene_id IS ?8
+                            AND emotional_state = ?9 AND goals = ?10 AND status = ?11
+                            AND notes = ?12 AND source_summary IS ?13 AND created_at = ?14
+                         ), 0) = 1 FROM character_state
+                         WHERE branch_id = ?1 AND character_id = ?2
+                           AND book_number = ?3 AND chapter_number = ?4 AND scene_order = ?5",
+                        rusqlite::params![
+                            &target_branch_id, &state.character_id, state.book_number,
+                            state.chapter_number, state.scene_order, &new_id, &project_id,
+                            &state.scene_id, &state.emotional_json, &state.goals_json,
+                            &state.status_json, &state.notes_json, &state.source_summary, now,
+                        ],
+                        |row| row.get(0),
+                    )?;
+                    require_merge_write(inserted == 1 && copied, "character_state")?;
                 }
 
                 // relates_to: DELETE-then-INSERT keyed by composite PK
@@ -557,7 +605,7 @@ impl Repository {
                          WHERE branch_id = ?1 AND in_id = ?2 AND out_id = ?3",
                         rusqlite::params![&target_branch_id, &rel.in_id, &rel.out_id,],
                     )?;
-                    tx.execute(
+                    let inserted = tx.execute(
                         "INSERT INTO relates_to (in_id, out_id, branch_id, \
                          relationship_type, trust, tension, dynamics, reason, \
                          last_scene_id, updated_at) \
@@ -575,7 +623,35 @@ impl Repository {
                             now,
                         ],
                     )?;
+                    let copied: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM relates_to
+                         WHERE branch_id = ?1 AND in_id = ?2 AND out_id = ?3
+                           AND relationship_type = ?4 AND trust = ?5 AND tension = ?6
+                           AND dynamics = ?7 AND reason IS ?8 AND last_scene_id IS ?9
+                           AND updated_at = ?10)",
+                        rusqlite::params![
+                            &target_branch_id, &rel.in_id, &rel.out_id, &rel.relationship_type,
+                            rel.trust, rel.tension, &rel.dynamics_json, &rel.reason,
+                            &rel.last_scene_id, now,
+                        ],
+                        |row| row.get(0),
+                    )?;
+                    require_merge_write(inserted == 1 && copied, "relates_to")?;
                     if rel.source_branch_id != target_branch_id {
+                        let deltas = |branch: &str| -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+                            let mut stmt = tx.prepare_cached(
+                                "SELECT in_id, out_id, scene_id, source, book_number, chapter_number,
+                                        scene_order, trust_delta, tension_delta, reason, updated_at
+                                 FROM relationship_scene_delta WHERE branch_id = ?1
+                                 AND ((in_id = ?2 AND out_id = ?3) OR (in_id = ?3 AND out_id = ?2))
+                                 ORDER BY in_id, out_id, scene_id, source",
+                            )?;
+                            let columns = stmt.column_count();
+                            stmt.query_map(rusqlite::params![branch, &rel.in_id, &rel.out_id], |row| {
+                                (0..columns).map(|column| row.get(column)).collect()
+                            })?.collect()
+                        };
+                        let expected = deltas(&rel.source_branch_id)?;
                         tx.execute(
                             "DELETE FROM relationship_scene_delta \
                              WHERE branch_id = ?1 \
@@ -601,6 +677,7 @@ impl Repository {
                                 &rel.out_id,
                             ],
                         )?;
+                        require_merge_write(deltas(&target_branch_id)? == expected, "relationship_scene_delta")?;
                     }
                 }
 
@@ -613,7 +690,7 @@ impl Repository {
                         rusqlite::params![&target_branch_id, &tracker.character_arc_id],
                     )?;
                     let new_id = mint_id_local("pacing_tracker");
-                    tx.execute(
+                    let inserted = tx.execute(
                         "INSERT INTO pacing_tracker (id, project_id, branch_id, \
                          character_arc_id, per_book_budget, max_progress_per_chapter, \
                          milestone_spacing, sprint_allowance, regression_budget, \
@@ -640,170 +717,55 @@ impl Repository {
                             now,
                         ],
                     )?;
+                    let copied: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM pacing_tracker
+                         WHERE id = ?1 AND project_id = ?2 AND branch_id = ?3 AND character_arc_id = ?4
+                           AND per_book_budget = ?5 AND max_progress_per_chapter IS ?6
+                           AND milestone_spacing IS ?7 AND sprint_allowance IS ?8 AND regression_budget IS ?9
+                           AND current_progress = ?10 AND budget_remaining = ?11 AND velocity = ?12
+                           AND status = ?13 AND next_milestone IS ?14 AND warnings = ?15 AND updated_at = ?16)",
+                        rusqlite::params![
+                            &new_id, &project_id, &target_branch_id, &tracker.character_arc_id,
+                            &tracker.per_book_budget_json, tracker.max_progress_per_chapter,
+                            tracker.milestone_spacing, tracker.sprint_allowance, tracker.regression_budget,
+                            tracker.current_progress, tracker.budget_remaining, &tracker.velocity,
+                            &tracker.status, &tracker.next_milestone, &tracker.warnings_json, now,
+                        ],
+                        |row| row.get(0),
+                    )?;
+                    require_merge_write(inserted == 1 && copied, "pacing_tracker")?;
                 }
 
-                tx.commit()?;
-                Ok(())
+                Ok(accepted_revisions)
             })
             .await
     }
 
-    // =========================================================================
-    // Restore branch snapshot (inverse of merge_branch_snapshot)
-    //
-    // Replaces every branch-scoped row in (project_id, branch_id) with the
-    // rows carried in the snapshot. Runs in a single writer transaction with
-    // `PRAGMA defer_foreign_keys = 1` so the order of DELETE/INSERT statements
-    // doesn't have to obey the FK graph — referential integrity is checked
-    // once at COMMIT. Mirrors the intent of `restore_branch_snapshot`
-    // (`repository.rs:3202..3390` in 705b835^), which used SurrealDB's
-    // BEGIN/COMMIT + heterogeneous CONTENT UPSERT to achieve the same thing.
-    //
-    // `save_point` and `bible_branch` rows are intentionally NOT touched:
-    //   * Save points outlive the branch state they describe (you need to be
-    //     able to restore to a different save_point after a restore).
-    //   * The bible_branch row itself defines the branch we're restoring
-    //     into — wiping it would orphan every FK we're about to write.
-    //
-    // Tables walked: `BRANCH_RESTORE_TABLES` (defined alongside
-    // `BranchRestoreSnapshot` at the top of this file).
-    // =========================================================================
-
-    /// Rewind `branch_id` (under `project_id`) to the state encoded by
-    /// `snapshot`. Deletes every branch-scoped row in
-    /// `BRANCH_RESTORE_TABLES` whose (project_id, branch_id) match, then
-    /// re-inserts the snapshot rows. `save_point` and `bible_branch` are
-    /// preserved.
-    pub async fn restore_branch_snapshot(
+    pub(crate) async fn verify_merge_owners(
         &self,
-        project_id: &str,
-        branch_id: &str,
-        snapshot: &BranchRestoreSnapshot,
+        project: &str,
+        branch: &str,
+        table: &'static str,
+        ids: &[String],
     ) -> Result<()> {
-        let project_id = project_id.to_string();
-        let branch_id = branch_id.to_string();
-
-        // Materialize snapshot for the move-closure. We clone per-table so
-        // the closure owns everything it needs without re-borrowing.
-        let rows_by_table: std::collections::BTreeMap<String, Vec<serde_json::Map<String, Value>>> =
-            snapshot.rows_by_table.clone();
-
-        self.inner
-            .pool
-            .write(move |conn| {
-                conn.execute_batch("PRAGMA defer_foreign_keys = 1;")?;
-                let tx = conn.transaction()?;
-
-                // Phase 1: delete the current branch content. character_*
-                // child tables cascade with character; scene_* with scene;
-                // book_outline/chapter_outline/relates_to/knows have their
-                // own branch_id columns and need explicit deletes.
-                for table in BRANCH_RESTORE_TABLES {
-                    let delete_sql = match *table {
-                        // (project_id, branch_id) tables — the common case.
-                        "revision_marker"
-                        | "dual_persona_review"
-                        | "scene_beat_annotation"
-                        | "canonical_fact"
-                        | "scene_version"
-                        | "character_state"
-                        | "future_knowledge"
-                        | "timeline_event"
-                        | "temporal_intervention"
-                        | "progression_event"
-                        | "pacing_tracker"
-                        | "chapter_plan"
-                        | "chapter_summary"
-                        | "pacing_curve"
-                        | "pacing_config"
-                        | "narrative_promise"
-                        | "character_arc"
-                        | "plot_line"
-                        | "conflict"
-                        | "theme"
-                        | "motif"
-                        | "faction"
-                        | "religion"
-                        | "economy"
-                        | "term"
-                        | "system_overlay"
-                        | "knowledge_fact"
-                        | "world_state"
-                        | "world_rule"
-                        | "scene"
-                        | "location"
-                        | "character"
-                        | "knows" => {
-                            format!("DELETE FROM {table} WHERE project_id = ?1 AND branch_id = ?2")
-                        }
-                        // Branch-only tables (no project_id column).
-                        "book_outline"
-                        | "chapter_outline"
-                        | "relates_to"
-                        | "relationship_scene_delta" => {
-                            format!("DELETE FROM {table} WHERE branch_id = ?1")
-                        }
-                        // Child tables keyed by a parent_id column. Their
-                        // parents (character, scene) cascade, so explicit
-                        // deletes are belt-and-suspenders for the case where
-                        // a snapshot row points at a parent that's still
-                        // present (we want a clean slate before INSERT).
-                        "scene_source_link" => format!(
-                            "DELETE FROM {table} WHERE scene_id IN \
-                             (SELECT id FROM scene WHERE project_id = ?1 AND branch_id = ?2)"
-                        ),
-                        "character_voice_profile" | "character_emotional_profile" => format!(
-                            "DELETE FROM {table} WHERE character_id IN \
-                             (SELECT id FROM character WHERE project_id = ?1 AND branch_id = ?2)"
-                        ),
-                        _ => continue,
-                    };
-                    if delete_sql.contains("?2") {
-                        tx.execute(&delete_sql, rusqlite::params![&project_id, &branch_id])?;
-                    } else {
-                        tx.execute(&delete_sql, rusqlite::params![&branch_id])?;
-                    }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let project = project.to_owned();
+        let branch = branch.to_owned();
+        let ids = ids.to_vec();
+        self.pool().read(move |conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT EXISTS (SELECT 1 FROM {table} WHERE id = ?1 AND project_id = ?2 AND branch_id = ?3)"
+            ))?;
+            for id in &ids {
+                let owns_row: bool = stmt.query_row([id, &project, &branch], |row| row.get(0))?;
+                if !owns_row {
+                    return Err(merge_write_error(format!("{table} {id} did not reach the merge target")));
                 }
-                // Phase 2: insert the snapshot rows. For each table we build
-                // an INSERT statement keyed by the union of column names
-                // present on the first row (the snapshot is guaranteed to
-                // be self-consistent because it was produced by
-                // `dump_project_table`).
-                for table in BRANCH_RESTORE_TABLES {
-                    let Some(rows) = rows_by_table.get(*table) else {
-                        continue;
-                    };
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    // Use the first row's keys as the canonical column
-                    // ordering. All rows for a given table come from
-                    // `SELECT *` so they share the same key set.
-                    let columns: Vec<&str> = rows[0].keys().map(String::as_str).collect();
-                    let placeholders: Vec<String> =
-                        (1..=columns.len()).map(|i| format!("?{i}")).collect();
-                    let col_list = columns.join(", ");
-                    let ph_list = placeholders.join(", ");
-                    let insert_sql = format!("INSERT INTO {table} ({col_list}) VALUES ({ph_list})");
-                    let mut stmt = tx.prepare(&insert_sql)?;
-                    for row in rows {
-                        // Build the value vector in column order. Anything
-                        // missing from the row map becomes NULL.
-                        let mut values: Vec<JsonParam> = Vec::with_capacity(columns.len());
-                        for col in &columns {
-                            let v = row.get(*col).cloned().unwrap_or(Value::Null);
-                            values.push(JsonParam::from_value_for_column(col, v));
-                        }
-                        let params: Vec<&dyn rusqlite::ToSql> =
-                            values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-                        stmt.execute(rusqlite::params_from_iter(params.iter()))?;
-                    }
-                }
-
-                tx.commit()?;
-                Ok(())
-            })
-            .await
+            }
+            Ok(())
+        }).await
     }
 
     // =========================================================================

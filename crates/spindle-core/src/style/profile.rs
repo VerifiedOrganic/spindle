@@ -1008,10 +1008,8 @@ pub struct RefreshStyleProfileInput {
     /// Candidate ids to dismiss instead of consuming.
     #[serde(default)]
     pub dismiss_candidate_ids: Vec<String>,
-    /// Report the candidate profile and quality/apply-safety preview without
-    /// inserting a new profile version, consuming or dismissing candidates, or
-    /// applying anything. Conflicts with `apply_after_refresh` and
-    /// `dismiss_candidate_ids`, which mutate.
+    /// Preview quality and apply safety without writes or consuming candidates.
+    /// Conflicts with `apply_after_refresh` and `dismiss_candidate_ids`.
     #[serde(default)]
     pub dry_run: bool,
 }

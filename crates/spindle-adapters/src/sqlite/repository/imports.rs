@@ -1,4 +1,37 @@
 use super::*;
+use spindle_core::models::{ImportHydrateBibleInput, ImportHydrationReport};
+
+pub(crate) mod extraction;
+pub(crate) mod hydration;
+
+use hydration::{HydrationIntent, HydrationPlacement};
+
+pub(crate) const PENDING_HYDRATION_PUBLICATION: &str = "pending_publication";
+
+pub(crate) struct HydrationOperationBinding {
+    pub(crate) request_digest: String,
+    pub(crate) project_id: String,
+    pub(crate) branch_id: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingHydrationPublication {
+    pub(crate) request: ImportHydrateBibleInput,
+    pub(crate) documents: usize,
+    pub(crate) scenes: usize,
+    previous_report: Option<Value>,
+    #[serde(default)]
+    pub(crate) revisioned: bool,
+}
+
+pub(crate) fn visible_receipt(stored: Option<&Value>) -> Option<&Value> {
+    stored.and_then(|report| match report.get(PENDING_HYDRATION_PUBLICATION) {
+        Some(pending) => pending
+            .get("previous_report")
+            .filter(|report| !report.is_null()),
+        None => Some(report),
+    })
+}
 
 impl Repository {
     // =========================================================================
@@ -138,6 +171,155 @@ impl Repository {
             })
             .await?;
         self.get_import_session(session_id).await
+    }
+
+    pub(crate) async fn lookup_hydration_operation(
+        &self,
+        session_id: &str,
+        key: &str,
+    ) -> Result<Option<HydrationOperationBinding>> {
+        let (session_id, key) = (session_id.to_owned(), key.to_owned());
+        self.pool()
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT request_digest, project_id, branch_id FROM import_hydration_operation
+                     WHERE session_id = ?1 AND operation_key = ?2",
+                    rusqlite::params![session_id, key],
+                    |row| {
+                        Ok(HydrationOperationBinding {
+                            request_digest: row.get(0)?,
+                            project_id: row.get(1)?,
+                            branch_id: row.get(2)?,
+                        })
+                    },
+                )
+                .optional_inner()
+            })
+            .await
+    }
+
+    pub(crate) async fn bind_hydration_operation_in_tx(
+        &self,
+        session_id: &str,
+        key: &str,
+        binding: HydrationOperationBinding,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.pool().in_application_transaction(),
+            "binding a hydration operation requires an application transaction"
+        );
+        let (session_id, key) = (session_id.to_owned(), key.to_owned());
+        self.pool()
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO import_hydration_operation
+                        (session_id, operation_key, request_digest, project_id, branch_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        session_id,
+                        key,
+                        binding.request_digest,
+                        binding.project_id,
+                        binding.branch_id,
+                    ],
+                )
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Record applied destination work while holding the application writer.
+    /// An existing pending receipt still owns publication and must remain
+    /// available for recovery. Capture the latest public report under the
+    /// same writer lock that guards the replacement.
+    pub(crate) async fn stage_import_hydration_in_tx(
+        &self,
+        input: &ImportHydrateBibleInput,
+        intent: &HydrationIntent,
+        placement: &HydrationPlacement,
+        report: &ImportHydrationReport,
+        progress_totals: (usize, usize),
+    ) -> Result<Value> {
+        anyhow::ensure!(
+            self.pool().in_application_transaction(),
+            "staging import hydration requires an application transaction"
+        );
+        let previous_report = self
+            .get_import_session(&input.session_id)
+            .await?
+            .hydration_report;
+        anyhow::ensure!(
+            previous_report
+                .as_ref()
+                .and_then(|report| report.get(PENDING_HYDRATION_PUBLICATION))
+                .is_none(),
+            "another import hydration is awaiting publication; retry hydration"
+        );
+        if let Some(previous) = previous_report.as_ref() {
+            self.preserve_legacy_hydration_in_tx(&input.session_id, previous)
+                .await?;
+        }
+        self.remember_hydration_in_tx(intent, placement, report)
+            .await?;
+        let mut receipt = serde_json::to_value(report)?;
+        let (documents, scenes) = progress_totals;
+        receipt[PENDING_HYDRATION_PUBLICATION] =
+            serde_json::to_value(PendingHydrationPublication {
+                request: input.clone(),
+                documents,
+                scenes,
+                previous_report,
+                revisioned: true,
+            })?;
+        self.update_import_session_hydration_report(&input.session_id, receipt.clone())
+            .await?;
+        Ok(receipt)
+    }
+
+    pub(crate) async fn finish_import_hydration(
+        &self,
+        session_id: &str,
+        receipt: &Value,
+        report: &ImportHydrationReport,
+        documents: usize,
+        scenes: usize,
+    ) -> Result<()> {
+        let id = session_id.to_owned();
+        let published = serde_json::to_value(report)?;
+        let report = serde_json::to_string(&published)?;
+        let receipt = serde_json::to_string(receipt)?;
+        let progress = serde_json::to_string(&crate::sqlite::import_service::import_progress(
+            documents, documents, scenes, scenes, 0, 0,
+        ))?;
+        let now = timestamp_to_micros(chrono::Utc::now());
+        let updated = self
+            .pool()
+            .write(move |conn| {
+                // Hydration uses a review snapshot while applying decisions.
+                // Its final progress reflects the reviews present when it completes.
+                conn.execute(
+                    "WITH review_counts AS (
+                    SELECT count(*) AS total, count(*) FILTER (WHERE status='open') AS pending
+                    FROM import_review_item WHERE session_id=?1
+                 )
+                 UPDATE import_session
+                 SET hydration_report=?2, active_pass='hydration', session_status='hydrated',
+                     progress=(SELECT json_set(?3, '$.total_review_items', total,
+                                               '$.open_review_items', pending) FROM review_counts),
+                     updated_at=?4
+                 WHERE id=?1 AND hydration_report=?5",
+                    rusqlite::params![id, report, progress, now, receipt],
+                )
+            })
+            .await?;
+        if updated == 0 {
+            let current = self.get_import_session(session_id).await?;
+            anyhow::ensure!(
+                current.hydration_report.as_ref() == Some(&published),
+                "import hydration receipt changed before publication"
+            );
+        }
+        Ok(())
     }
 
     pub async fn upsert_import_source_document(
@@ -694,46 +876,15 @@ impl Repository {
         &self,
         params: CreateImportReviewItemParams,
     ) -> Result<ImportReviewItem> {
-        let id = mint_id("import_review_item");
-        let id_out = id.clone();
-        let related_segments = serde_json::to_string(&params.related_segment_ids)?;
-        let related_entities = serde_json::to_string(&params.related_entity_ids)?;
-        let proposed_correction = match params.proposed_correction.as_ref() {
-            Some(v) => Some(serde_json::to_string(v)?),
-            None => None,
-        };
-        let now = timestamp_to_micros(chrono::Utc::now());
-        let CreateImportReviewItemParams {
-            session_id,
-            pass_name,
-            item_kind,
-            severity,
-            status,
-            title,
-            description,
-            confidence,
-            resolver_notes,
-            ..
-        } = params;
-
-        self.inner
+        let id = self
+            .inner
             .pool
             .write(move |conn| {
-                conn.execute(
-                    "INSERT INTO import_review_item (id, session_id, pass_name, item_kind, \
-                     severity, status, title, description, related_segment_ids, related_entity_ids, \
-                     confidence, proposed_correction, resolver_notes, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
-                    rusqlite::params![
-                        &id, &session_id, &pass_name, &item_kind, &severity, &status, &title,
-                        &description, &related_segments, &related_entities, confidence,
-                        &proposed_correction, &resolver_notes, now,
-                    ],
-                )?;
-                Ok(())
+                let id = mint_id("import_review_item");
+                Ok(insert_review(conn, &id, &params).map(|()| id))
             })
-            .await?;
-        self.get_import_review_item(&id_out).await
+            .await??;
+        self.get_import_review_item(&id).await
     }
 
     pub async fn get_import_review_item(&self, id: &str) -> Result<ImportReviewItem> {
@@ -809,6 +960,20 @@ impl Repository {
         id: &str,
         params: ResolveImportReviewItemParams,
     ) -> Result<ImportReviewItem> {
+        self.resolve_import_review_item_with_placement(id, params, false)
+            .await
+    }
+
+    pub(crate) async fn resolve_import_review_item_with_placement(
+        &self,
+        id: &str,
+        params: ResolveImportReviewItemParams,
+        structural_placement_accepted: bool,
+    ) -> Result<ImportReviewItem> {
+        anyhow::ensure!(
+            !structural_placement_accepted || self.pool().in_application_transaction(),
+            "accepting import placement requires the validated review transaction"
+        );
         let id_owned = id.to_string();
         let now = timestamp_to_micros(chrono::Utc::now());
         let proposed_correction = match params.proposed_correction.as_ref() {
@@ -826,7 +991,7 @@ impl Repository {
                 conn.execute(
                     "UPDATE import_review_item \
                      SET status = ?1, proposed_correction = ?2, resolver_notes = ?3, \
-                         updated_at = ?4 \
+                         updated_at = ?4, structural_placement_accepted = ?6 \
                      WHERE id = ?5",
                     rusqlite::params![
                         &status,
@@ -834,6 +999,7 @@ impl Repository {
                         &resolver_notes,
                         now,
                         &id_owned,
+                        structural_placement_accepted,
                     ],
                 )?;
                 Ok(())
@@ -1017,47 +1183,15 @@ impl Repository {
         &self,
         params: CreateImportEntityMentionParams,
     ) -> Result<ImportEntityMention> {
-        let id = mint_id("import_entity_mention");
-        let id_out = id.clone();
-        let now = timestamp_to_micros(chrono::Utc::now());
-        let CreateImportEntityMentionParams {
-            session_id,
-            segment_id,
-            entity_kind,
-            surface_form,
-            normalized_name,
-            alias_hint,
-            surrounding_text,
-            confidence,
-            extraction_pass,
-        } = params;
-
-        self.inner
+        let id = self
+            .inner
             .pool
             .write(move |conn| {
-                conn.execute(
-                    "INSERT INTO import_entity_mention (id, session_id, segment_id, entity_kind, \
-                     surface_form, normalized_name, alias_hint, surrounding_text, confidence, \
-                     extraction_pass, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    rusqlite::params![
-                        &id,
-                        &session_id,
-                        &segment_id,
-                        &entity_kind,
-                        &surface_form,
-                        &normalized_name,
-                        &alias_hint,
-                        &surrounding_text,
-                        confidence,
-                        &extraction_pass,
-                        now,
-                    ],
-                )?;
-                Ok(())
+                let id = mint_id("import_entity_mention");
+                Ok(insert_mention(conn, &id, &params).map(|()| id))
             })
-            .await?;
-        self.get_import_entity_mention(&id_out).await
+            .await??;
+        self.get_import_entity_mention(&id).await
     }
 
     pub async fn get_import_entity_mention(&self, id: &str) -> Result<ImportEntityMention> {
@@ -1424,4 +1558,96 @@ impl Repository {
             })
             .await
     }
+}
+
+fn insert_review(
+    conn: &rusqlite::Connection,
+    id: &str,
+    params: &CreateImportReviewItemParams,
+) -> Result<()> {
+    let related_segments = serde_json::to_string(&params.related_segment_ids)?;
+    let related_entities = serde_json::to_string(&params.related_entity_ids)?;
+    let proposed_correction = match params.proposed_correction.as_ref() {
+        Some(v) => Some(serde_json::to_string(v)?),
+        None => None,
+    };
+    let now = timestamp_to_micros(chrono::Utc::now());
+    let CreateImportReviewItemParams {
+        session_id,
+        pass_name,
+        item_kind,
+        severity,
+        status,
+        title,
+        description,
+        confidence,
+        resolver_notes,
+        ..
+    } = params;
+
+    conn.execute(
+        "INSERT INTO import_review_item (id, session_id, pass_name, item_kind,
+            severity, status, title, description, related_segment_ids, related_entity_ids,
+            confidence, proposed_correction, resolver_notes, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+        rusqlite::params![
+            id,
+            session_id,
+            pass_name,
+            item_kind,
+            severity,
+            status,
+            title,
+            description,
+            related_segments,
+            related_entities,
+            confidence,
+            proposed_correction,
+            resolver_notes,
+            now,
+        ],
+    )?;
+
+    Ok(())
+}
+
+fn insert_mention(
+    conn: &rusqlite::Connection,
+    id: &str,
+    params: &CreateImportEntityMentionParams,
+) -> Result<()> {
+    let now = timestamp_to_micros(chrono::Utc::now());
+    let CreateImportEntityMentionParams {
+        session_id,
+        segment_id,
+        entity_kind,
+        surface_form,
+        normalized_name,
+        alias_hint,
+        surrounding_text,
+        confidence,
+        extraction_pass,
+    } = params;
+
+    conn.execute(
+        "INSERT INTO import_entity_mention (id, session_id, segment_id, entity_kind, \
+            surface_form, normalized_name, alias_hint, surrounding_text, confidence, \
+            extraction_pass, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        rusqlite::params![
+            id,
+            session_id,
+            segment_id,
+            entity_kind,
+            surface_form,
+            normalized_name,
+            alias_hint,
+            surrounding_text,
+            confidence,
+            extraction_pass,
+            now,
+        ],
+    )?;
+
+    Ok(())
 }

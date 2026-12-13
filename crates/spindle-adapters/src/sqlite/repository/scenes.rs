@@ -1,9 +1,80 @@
 use super::*;
+use spindle_core::models::ContentRating;
+
+// These columns are independent foreign keys. A version belongs to a scene
+// only when all three refer to the same owner.
+const SCENE_VERSION_OWNER: &str = "EXISTS (SELECT 1 FROM scene AS owner \
+    WHERE owner.id = scene_version.scene_id \
+      AND owner.project_id = scene_version.project_id \
+      AND owner.branch_id = scene_version.branch_id)";
+
+fn list_owned_scene_versions_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+) -> rusqlite::Result<Vec<SceneVersion>> {
+    let sql = format!(
+        "SELECT {SCENE_VERSION_COLUMNS} FROM scene_version \
+         WHERE scene_id = ?1 AND project_id = ?2 \
+           AND {SCENE_VERSION_OWNER} ORDER BY version_number DESC"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    stmt.query_map(rusqlite::params![scene_id, project_id], |row| {
+        SceneVersion::try_from(row)
+    })?
+    .collect()
+}
+
+fn digest_draft_source(scene: &Scene, revision: Option<String>) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let source = serde_json::to_vec(&(scene, revision))?;
+    Ok(format!("{:x}", Sha256::digest(source)))
+}
+
+pub(super) fn read_draft_source_in_conn(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<(Scene, String)> {
+    let sql = format!(
+        "SELECT {SCENE_COLUMNS}, (SELECT revision FROM authoring_scene_revision WHERE scene_id = scene.id)
+            AS write_revision FROM scene WHERE id = ?1"
+    );
+    let (scene, revision) = conn
+        .query_row(&sql, [id], |row| {
+            Ok((Scene::try_from(row)?, row.get("write_revision")?))
+        })
+        .optional_inner()?
+        .context("scene not found")?;
+    let digest = digest_draft_source(&scene, revision)?;
+    Ok((scene, digest))
+}
+
+impl CanonTransaction<'_> {
+    pub(crate) fn draft_source_revision(&self, scene: &Scene) -> Result<String> {
+        let revision = self
+            .raw_tx()
+            .query_row(
+                "SELECT revision FROM authoring_scene_revision WHERE scene_id = ?1",
+                [&scene.id],
+                |row| row.get(0),
+            )
+            .optional_inner()?;
+        digest_draft_source(scene, revision)
+    }
+}
 
 impl Repository {
     // =========================================================================
     // Scene
     // =========================================================================
+
+    pub(crate) async fn get_scene_draft_source(&self, id: &str) -> Result<(Scene, String)> {
+        let id = id.to_owned();
+        self.inner
+            .pool
+            .read(move |conn| Ok(read_draft_source_in_conn(conn, &id)))
+            .await?
+    }
 
     pub async fn get_scene(&self, id: &str) -> Result<Scene> {
         let id = id.to_string();
@@ -452,6 +523,7 @@ impl Repository {
         let scene_order = input.scene_order;
         let location_id = input.location_id.clone();
         let receipt_claim_owned = receipt_claim;
+        let authoring_write = super::AuthoringDraftWrite::current();
 
         if let Some(existing) = existing {
             // UPDATE path: snapshot the previous prose into scene_version when
@@ -489,6 +561,11 @@ impl Repository {
                         scene_order,
                     )
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+                    if let Some(authoring_write) = &authoring_write {
+                        authoring_write.prepare_in_tx(&tx).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(error.into())
+                        })?;
+                    }
                     // The receipt claim commits with the scene write or not at
                     // all (migration V0034 + the failed-save regression).
                     if let Some((receipt_id, scene_key)) = receipt_claim_owned.as_ref() {
@@ -550,6 +627,13 @@ impl Repository {
                             rusqlite::params![now, &branch_id_owned, &existing_id],
                         )?;
                     }
+                    if let Some(authoring_write) = &authoring_write {
+                        authoring_write
+                            .bind_in_tx(&tx, &existing_id)
+                            .map_err(|error| {
+                                rusqlite::Error::ToSqlConversionFailure(error.into())
+                            })?;
+                    }
                     tx.commit()?;
                     Ok(())
                 })
@@ -576,6 +660,11 @@ impl Repository {
                         scene_order,
                     )
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+                    if let Some(authoring_write) = &authoring_write {
+                        authoring_write.prepare_in_tx(&tx).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(error.into())
+                        })?;
+                    }
                     if let Some((receipt_id, scene_key)) = receipt_claim_owned.as_ref() {
                         claim_generation_receipt_in_tx(&tx, receipt_id, scene_key)
                             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
@@ -602,6 +691,10 @@ impl Repository {
                             now,
                         ],
                     )?;
+                    if let Some(authoring_write) = &authoring_write {
+                        authoring_write.bind_in_tx(&tx, &scene_id)
+                            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                    }
                     tx.commit()?;
                     Ok(())
                 })
@@ -639,46 +732,36 @@ impl Repository {
         Ok(ids)
     }
 
-    /// Restore an earlier scene_version's prose into the current scene row,
-    /// snapshotting the current prose into a new scene_version and marking
-    /// dual_persona_review rows on the scene stale. Mirrors the SurrealDB
-    /// repo's `restore_scene_version_and_mark_reviews_stale`.
+    /// Restore persisted history for this exact scene, keeping an undo snapshot
+    /// and marking affected reviews stale when the prose or metadata changes.
     pub async fn restore_scene_version_and_mark_reviews_stale(
         &self,
         scene_id: &str,
         scene_version: &SceneVersion,
     ) -> Result<Scene> {
-        // The existing save_scene_draft path takes the UPDATE branch when a
-        // scene at the natural key already exists, snapshots the prior prose,
-        // and marks reviews stale. We synthesize the matching input and call
-        // it via the project + branch on the existing scene record.
-        use spindle_core::models::{ContentRating, SaveSceneDraftInput};
-        let existing = self.get_scene(scene_id).await?;
-        let content_rating = match scene_version.content_rating.as_str() {
-            "General" | "general" => ContentRating::General,
-            "Teen" | "teen" => ContentRating::Teen,
-            "Mature" | "mature" => ContentRating::Mature,
-            "Explicit" | "explicit" => ContentRating::Explicit,
-            other => anyhow::bail!("unknown content_rating in scene_version: {other}"),
-        };
-        let input = SaveSceneDraftInput {
-            project_id: existing.project_id.clone(),
-            book_number: existing.book_number,
-            chapter_number: existing.chapter_number,
-            chapter_id: None,
-            scene_order: existing.scene_order,
-            full_text: scene_version.full_text.clone(),
-            summary: scene_version.summary.clone(),
-            content_rating,
-            tone: scene_version.tone.clone(),
-            generation_id: None,
-            source_path: None,
-            ..Default::default()
-        };
-        let (scene, _created) = self
-            .save_scene_draft(&existing.project_id, &existing.branch_id, &input)
+        let (scene, _) = self
+            .restore_scene_version_for_project(
+                &scene_version.project_id,
+                scene_id,
+                &scene_version.id,
+            )
             .await?;
         Ok(scene)
+    }
+
+    pub(crate) async fn restore_scene_version_for_project(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+        version_id: &str,
+    ) -> Result<(Scene, SceneVersion)> {
+        let project_id = project_id.to_owned();
+        let scene_id = scene_id.to_owned();
+        let version_id = version_id.to_owned();
+        self.with_transaction(move |tx| {
+            tx.restore_scene_version_in_tx(&project_id, &scene_id, &version_id)
+        })
+        .await
     }
 
     /// Delete a scene. Cascades sweep its dependents (scene_version,
@@ -771,6 +854,8 @@ impl Repository {
     // Scene versions + scene source links + research log
     // =========================================================================
 
+    /// List physical references for callers such as scene-deletion impact.
+    /// User-facing history uses `list_scene_versions_for_project`.
     pub async fn list_scene_versions(&self, scene_id: &str) -> Result<Vec<SceneVersion>> {
         let scene_id = scene_id.to_string();
         self.inner
@@ -789,6 +874,33 @@ impl Repository {
             .await
     }
 
+    pub(crate) async fn list_scene_versions_for_project(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+    ) -> Result<Vec<SceneVersion>> {
+        let project_id = project_id.to_owned();
+        let scene_id = scene_id.to_owned();
+        self.inner
+            .pool
+            .read(move |conn| {
+                // Preserve an empty history for a missing scene while still
+                // rejecting a missing project or another project's scene.
+                let in_scope: bool = conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM project WHERE id = ?1)
+                        AND NOT EXISTS (SELECT 1 FROM scene WHERE id = ?2 AND project_id <> ?1)",
+                    rusqlite::params![&project_id, &scene_id],
+                    |row| row.get(0),
+                )?;
+                if !in_scope {
+                    return Ok(None);
+                }
+                list_owned_scene_versions_in_conn(conn, &project_id, &scene_id).map(Some)
+            })
+            .await?
+            .ok_or_else(|| anyhow!("scene not found in project"))
+    }
+
     pub async fn list_scene_versions_by_project(
         &self,
         project_id: &str,
@@ -799,7 +911,8 @@ impl Repository {
             .read(move |conn| {
                 let sql = format!(
                     "SELECT {SCENE_VERSION_COLUMNS} FROM scene_version \
-                     WHERE project_id = ?1 ORDER BY created_at DESC, version_number DESC"
+                     WHERE project_id = ?1 AND {SCENE_VERSION_OWNER} \
+                     ORDER BY created_at DESC, version_number DESC"
                 );
                 let mut stmt = conn.prepare_cached(&sql)?;
                 let rows = stmt
@@ -1112,5 +1225,71 @@ impl Repository {
                 Ok(rows)
             })
             .await
+    }
+}
+
+impl CanonTransaction<'_> {
+    fn load_version_for_scene_in_tx(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+        version_id: &str,
+    ) -> Result<SceneVersion> {
+        let sql = format!(
+            "SELECT {SCENE_VERSION_COLUMNS} FROM scene_version \
+             WHERE scene_id = ?1 AND project_id = ?2 AND id = ?3 AND {SCENE_VERSION_OWNER}"
+        );
+        self.raw_tx()
+            .query_row(
+                &sql,
+                rusqlite::params![scene_id, project_id, version_id],
+                |row| SceneVersion::try_from(row),
+            )
+            .optional_inner()?
+            .ok_or_else(|| anyhow!("scene version not found for the requested project and scene"))
+    }
+
+    pub(crate) fn list_scene_versions_for_scene_in_tx(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+    ) -> Result<Vec<SceneVersion>> {
+        Ok(list_owned_scene_versions_in_conn(
+            self.raw_tx(),
+            project_id,
+            scene_id,
+        )?)
+    }
+
+    pub(crate) fn restore_scene_version_in_tx(
+        &self,
+        project_id: &str,
+        scene_id: &str,
+        version_id: &str,
+    ) -> Result<(Scene, SceneVersion)> {
+        let version = self.load_version_for_scene_in_tx(project_id, scene_id, version_id)?;
+        let current = self.get_scene(scene_id)?;
+        let content_rating = match version.content_rating.as_str() {
+            "General" | "general" => ContentRating::General,
+            "Teen" | "teen" => ContentRating::Teen,
+            "Mature" | "mature" => ContentRating::Mature,
+            "Explicit" | "explicit" => ContentRating::Explicit,
+            other => anyhow::bail!("unknown content_rating in scene_version: {other}"),
+        };
+        let input = SaveSceneDraftInput {
+            project_id: project_id.to_owned(),
+            book_number: current.book_number,
+            chapter_number: current.chapter_number,
+            scene_order: current.scene_order,
+            full_text: version.full_text.clone(),
+            summary: version.summary.clone(),
+            content_rating,
+            tone: version.tone.clone(),
+            ..Default::default()
+        };
+        let (scene, created) =
+            self.persist_scene_in_tx(project_id, &current.branch_id, &input, None, None)?;
+        anyhow::ensure!(!created && scene.id == scene_id, "restore target changed");
+        Ok((scene, version))
     }
 }

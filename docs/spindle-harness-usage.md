@@ -45,7 +45,7 @@ file Spindle uses to call itself back, and the `/console` operator page.
 ## What the CLI can run
 
 > [!IMPORTANT]
-> Steps that call a model fail from the CLI. The harness sends drafting,
+> The standalone CLI stops before a direct generation call. The harness sends drafting,
 > revision, routed extraction, and chapter summaries through `test_agent`, and
 > `spindle-mcp` refuses `test_agent` from every external client, whatever the
 > profile, because it is one of the `OPERATOR_ONLY_TOOLS`. For live drafting,
@@ -57,7 +57,13 @@ file Spindle uses to call itself back, and the `/console` operator page.
 > over stdio refuses it too. See
 > [Tool profiles](tool-profiles.md#operator-commands-stay-out).
 
-The CLI stops at the model call, without sending it:
+The same restriction applies when you resume a partial response. The client
+checks `test_agent`, `continue_generation` and `revise_generation` before
+sending the prompt. It preserves the saved fragments on refusal. A completed
+package can still be used. Mine and Replan are server operations that can run
+their own rated model calls when the selected profile exposes those tools.
+
+A standalone draft attempt shows the recovery command in the error message.
 
 ```text
 $ spindle-harness resume --state batch-3.state.json --execute-one --writeback \
@@ -76,7 +82,7 @@ prompt to the artifact, as any draft attempt does.
 | Step | Tools it calls | From the CLI |
 |---|---|---|
 | Draft, revise, decoupled extraction | `test_agent`, `continue_generation` | Fails |
-| Chapter summary | `test_agent` on the `draft` route, then `save_summary` | Fails, unless the `draft` route isn't cleared for the chapter's rating; then the harness builds the summary from the scene packages with no model |
+| Chapter summary | `test_agent` on the `draft` route, `continue_generation` for partial output, then `save_summary` | Fails, unless the `draft` route isn't cleared for the chapter's rating; then the harness builds the summary from the scene packages with no model |
 | Verify | `check_consistency` | Runs |
 | Commit | `commit_scene_changes` | Runs |
 | Mine | `mine_scene_canon` | Runs when the server's profile has it |
@@ -147,9 +153,11 @@ Artifacts are JSON files the harness writes in a directory beside the state
 file: the full model prompt, every completion fragment, the parsed scene
 package, the output of each tool call, chapter summaries, and checkpoint
 reports. They survive crashes, so a step resumes without generating again. The
-directory is `artifacts/` when you run `init` inside a book workspace (a
-`.spindle/` in the current directory or a parent) and
-`spindle-harness-artifacts/` anywhere else.
+base is `artifacts/` inside a book workspace (a `.spindle/` in the current
+directory or a parent) and `spindle-harness-artifacts/` elsewhere. New runs keep
+immutable JSON generations under `authoring-runs-v1/<run-directory>/` inside
+that base. Use `status --verbose` to find the state file's current generation
+paths. Keep the state and artifact directory together when backing up a run.
 
 Each scene moves through four phases:
 
@@ -325,14 +333,14 @@ Directives:
   - Keep content rating at teen
   - Marcus should sound clipped and formal in dialogue
 Chapter 1 [complete] summary_saved=true scenes=[1:beats_annotated, 2:beats_annotated]
-  summary_artifact: spindle-harness-artifacts/summaries/chapter-0001.json
+  summary_artifact: spindle-harness-artifacts/authoring-runs-v1/<run-directory>/summaries/chapter-0001.<digest>.json
   Scene 1 [beats_annotated] scene_id=scene:01M9B6X13T3CRMQFZNZF8GVH9Q artifact=-
   Scene 2 [beats_annotated] scene_id=scene:01M9B6X18WX1NFC7573Y7CQK82 artifact=-
 Chapter 2 [complete] summary_saved=true scenes=[1:beats_annotated]
-  summary_artifact: spindle-harness-artifacts/summaries/chapter-0002.json
+  summary_artifact: spindle-harness-artifacts/authoring-runs-v1/<run-directory>/summaries/chapter-0002.<digest>.json
   Scene 1 [beats_annotated] scene_id=scene:01M9B6Y2TEHC9ECNNPGAKHMPB1 artifact=-
 Checkpoints:
-  1-2 [pending_review] save_point=save_point:01M9B6Y6JR0BRAD53819BYFY2D report=spindle-harness-artifacts/checkpoints/chapter-0001-0002.json
+  1-2 [pending_review] save_point=save_point:01M9B6Y6JR0BRAD53819BYFY2D report=spindle-harness-artifacts/authoring-runs-v1/<run-directory>/checkpoints/chapter-0001-0002.<digest>.json
 ```
 
 Scenes written outside the harness have no artifact (`artifact=-`).
@@ -466,8 +474,17 @@ A checkpoint step:
 3. Reads the pacing overview, chapter summaries, and narrative promises.
 4. Creates a save point named `checkpoint-b1-ch1-2`, so you can compare or
    restore the manuscript as it stood.
-5. Writes the report to `checkpoints/chapter-0001-0002.json` under the
-   artifacts directory, with the deep check and the reviews marked pending.
+5. Writes the report to `checkpoints/chapter-0001-0002.<digest>.json` under the
+   run's artifacts directory, with the deep check and the reviews marked pending.
+
+If saving the report or state fails, resume from the same state file. The server
+returns the staged report with its save point and reuses the pair while the
+snapshot and report inputs match. These inputs include referenced timeline events
+and the observed state and contents of linked chapter files. Changes start a new
+pair. Checkpoint creation requires a server that returns the bound report.
+Upgrade `spindle-mcp` if the harness reports that the server lacks this support.
+Direct `create_save_point` calls without checkpoint identity still create a save
+point on each call.
 
 In this run the chapter 2 summary had been saved outside the harness, so the
 call adopted it first:
@@ -491,8 +508,10 @@ Error: checkpoint 1-2 is awaiting human review (save point save_point:01M9B6Y6JR
 
 ### Read the report
 
+Set `report_path` to the path shown by `status --verbose`.
+
 ```bash
-cat spindle-harness-artifacts/checkpoints/chapter-0001-0002.json | python3 -m json.tool
+python3 -m json.tool "$report_path"
 ```
 
 | Field | Holds |
@@ -595,8 +614,12 @@ failed), the harness marks the scene blocked and stops. The reason reads
 and `status --verbose` shows it on a `blocked:` line under the scene. Until you
 resolve it, every `resume` reports `scene_manual_review_required` and exits 1.
 
-Open the scene artifact, such as
-`spindle-harness-artifacts/scenes/chapter-0001/scene-001.json`, and read its
+For a legacy scene-level block, the operator can still acknowledge the next
+phase with `resolve-scene-block`. The CLI detaches an unstamped scene file after
+that acknowledgement and preserves it for inspection. Subsequent steps use the
+saved scene and skip the detached continuity package.
+
+Open the scene artifact at the path shown by `status --verbose` and read its
 `commit_output` field to see which items failed and why. After you fix the
 problem, or decide to skip the failed items, advance the scene one phase:
 
@@ -667,18 +690,11 @@ need server-side checks and judging. `status` adds the editorial status.
 ~/harness/
 ├── batch-1.seed.json                 # Your input; keep it for reference
 ├── batch-1.state.json                # Harness state; edit by hand only to recover
-└── spindle-harness-artifacts/        # artifacts/ when init ran inside a book workspace
-    ├── scenes/
-    │   ├── chapter-0001/
-    │   │   ├── scene-001.json        # Prompt, completion fragments, parsed package, tool outputs
-    │   │   └── scene-002.json
-    │   └── chapter-0002/
-    │       └── scene-001.json
-    ├── summaries/
-    │   ├── chapter-0001.json         # Prompt, output, parsed summary
-    │   └── chapter-0002.json
-    └── checkpoints/
-        └── chapter-0001-0002.json    # Checkpoint report
+└── spindle-harness-artifacts/
+    └── authoring-runs-v1/<run-directory>/
+        ├── scenes/chapter-0001/scene-001.<digest>.json
+        ├── summaries/chapter-0001.<digest>.json
+        └── checkpoints/chapter-0001-0002.<digest>.json
 ```
 
 ## HTTP mode and the address file

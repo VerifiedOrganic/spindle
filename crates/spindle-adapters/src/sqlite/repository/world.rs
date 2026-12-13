@@ -47,6 +47,15 @@ impl Repository {
         input: &CreateLocationInput,
     ) -> Result<(Location, WorldState)> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_location_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_location_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateLocationInput,
+    ) -> Result<(Location, WorldState)> {
+        let branch_id = branch_id.to_owned();
         let location_id = mint_id("location");
         let world_state_id = mint_id("world_state");
         let project_id = input.project_id.clone();
@@ -116,6 +125,15 @@ impl Repository {
 
     pub async fn create_faction(&self, input: &CreateFactionInput) -> Result<Faction> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_faction_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_faction_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateFactionInput,
+    ) -> Result<Faction> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("faction");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -161,6 +179,15 @@ impl Repository {
 
     pub async fn create_religion(&self, input: &CreateReligionInput) -> Result<Religion> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_religion_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_religion_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateReligionInput,
+    ) -> Result<Religion> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("religion");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -205,6 +232,15 @@ impl Repository {
 
     pub async fn create_economy(&self, input: &CreateEconomyInput) -> Result<Economy> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_economy_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_economy_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateEconomyInput,
+    ) -> Result<Economy> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("economy");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -273,6 +309,15 @@ impl Repository {
 
     pub async fn create_term(&self, input: &CreateTermInput) -> Result<Term> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_term_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_term_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateTermInput,
+    ) -> Result<Term> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("term");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -409,6 +454,15 @@ impl Repository {
 
     pub async fn create_world_rule(&self, input: &CreateWorldRuleInput) -> Result<WorldRule> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_world_rule_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_world_rule_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateWorldRuleInput,
+    ) -> Result<WorldRule> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("world_rule");
         let project_id = input.project_id.clone();
         let rule_name = input.rule_name.clone();
@@ -487,39 +541,50 @@ impl Repository {
         self.inner
             .pool
             .write(move |conn| {
-                let tx = conn.transaction()?;
+                let tx = conn.savepoint()?;
                 let now = timestamp_to_micros(chrono::Utc::now());
+                let replacements = [
+                    ("branch_id", rusqlite::types::Value::Text(target_branch_id.clone())),
+                    ("updated_at", rusqlite::types::Value::Integer(now)),
+                ];
                 for id in &ids {
-                    if let Some((project_id, rule_type, rule_name)) = tx
-                        .query_row(
-                            "SELECT project_id, rule_type, rule_name FROM world_rule WHERE id = ?1",
+                    let (project_id, source, rule_type, rule_name): (String, String, String, String) =
+                        tx.query_row(
+                            "SELECT project_id, branch_id, rule_type, rule_name FROM world_rule WHERE id = ?1",
                             [id],
-                            |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
-                                ))
-                            },
-                        )
-                        .optional_inner()?
-                    {
-                        tx.execute(
-                            "DELETE FROM world_rule \
-                             WHERE project_id = ?1 AND branch_id = ?2 \
-                               AND rule_type = ?3 AND rule_name = ?4 AND id != ?5",
-                            rusqlite::params![
-                                &project_id,
-                                &target_branch_id,
-                                &rule_type,
-                                &rule_name,
-                                id
-                            ],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                         )?;
+                    if source == target_branch_id {
+                        continue;
                     }
-                    tx.execute(
+                    let expected = super::entities::snapshot_merge_row(
+                        &tx, "world_rule", "id", id, &replacements,
+                    )?;
+                    let replaced: Option<String> = tx.query_row(
+                        "SELECT id FROM world_rule WHERE project_id = ?1 AND branch_id = ?2
+                         AND rule_type = ?3 AND rule_name = ?4 AND id != ?5",
+                        rusqlite::params![&project_id, &target_branch_id, &rule_type, &rule_name, id],
+                        |row| row.get(0),
+                    ).optional_inner()?;
+                    if let Some(replaced) = &replaced {
+                        let deleted = tx.execute("DELETE FROM world_rule WHERE id = ?1", [replaced])?;
+                        super::branches::require_merge_write(deleted == 1, "world_rule")?;
+                    }
+                    let moved = tx.execute(
                         "UPDATE world_rule SET branch_id = ?1, updated_at = ?2 WHERE id = ?3",
                         rusqlite::params![&target_branch_id, now, id],
+                    )?;
+                    let actual = super::entities::snapshot_merge_row(&tx, "world_rule", "id", id, &[])?;
+                    super::branches::require_merge_write(
+                        moved == 1 && expected.is_some() && actual == expected, "world_rule",
+                    )?;
+                    if let Some(replaced) = replaced {
+                        super::embedding_generations::remove_search_owner_in_conn(
+                            &tx, &project_id, &replaced, now,
+                        )?;
+                    }
+                    super::embedding_generations::reconcile_merged_search_in_conn(
+                        &tx, &project_id, "world_rule", id, now,
                     )?;
                 }
                 tx.commit()?;
@@ -566,6 +631,16 @@ impl Repository {
         input: &CreateSystemOverlayInput,
     ) -> Result<SystemOverlay> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_system_overlay_on_branch(&branch_id, input)
+            .await
+    }
+
+    pub(crate) async fn create_system_overlay_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateSystemOverlayInput,
+    ) -> Result<SystemOverlay> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("system_overlay");
         let id_out = id.clone();
         let project_id = input.project_id.clone();

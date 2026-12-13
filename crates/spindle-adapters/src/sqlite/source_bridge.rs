@@ -685,28 +685,122 @@ fn resolve_source_bridge_path(
     Ok(canonical_parent.join(filename))
 }
 
+/// One observation of a linked file. Checkpoint audits use the same bytes
+/// for their fingerprint and every scene that reads this path.
+pub(crate) enum SourceFileObservation {
+    Missing,
+    Unreadable,
+    Bytes(Vec<u8>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum SourceFileFingerprint {
+    Missing,
+    Unreadable,
+    Content(String),
+}
+
+impl SourceFileObservation {
+    fn read(path: &str) -> Self {
+        use std::io::ErrorKind;
+        // Linked manuscript sources are regular files. Report an unreadable
+        // source for paths now occupied by a directory or special file.
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => match std::fs::read(path) {
+                Ok(bytes) => Self::Bytes(bytes),
+                Err(error) if error.kind() == ErrorKind::NotFound => Self::Missing,
+                Err(_) => Self::Unreadable,
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::Missing,
+            _ => Self::Unreadable,
+        }
+    }
+
+    fn fingerprint(&self) -> SourceFileFingerprint {
+        match self {
+            Self::Missing => SourceFileFingerprint::Missing,
+            Self::Unreadable => SourceFileFingerprint::Unreadable,
+            Self::Bytes(bytes) => SourceFileFingerprint::Content(sha256_hex(bytes)),
+        }
+    }
+}
+
+pub(crate) type SourceFileObservations = BTreeMap<String, SourceFileObservation>;
+
+pub(crate) type SourceFileFingerprints = BTreeMap<String, SourceFileFingerprint>;
+
+pub(crate) fn source_file_fingerprints(
+    observations: &SourceFileObservations,
+) -> SourceFileFingerprints {
+    observations
+        .iter()
+        .map(|(path, file)| (path.clone(), file.fingerprint()))
+        .collect()
+}
+
+pub(crate) async fn observe_source_files(
+    paths: Vec<String>,
+) -> anyhow::Result<SourceFileObservations> {
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    Ok(tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|path| {
+                let observed = SourceFileObservation::read(&path);
+                (path, observed)
+            })
+            .collect()
+    })
+    .await?)
+}
+
+pub(crate) async fn source_files_match(expected: &SourceFileFingerprints) -> anyhow::Result<bool> {
+    if expected.is_empty() {
+        return Ok(true);
+    }
+    let expected = expected.clone();
+    Ok(tokio::task::spawn_blocking(move || {
+        expected.into_iter().all(|(path, fingerprint)| {
+            SourceFileObservation::read(&path).fingerprint() == fingerprint
+        })
+    })
+    .await?)
+}
+
 pub(crate) fn evaluate_scene_divergence(
     link: &SceneSourceLink,
     scene: &Scene,
 ) -> Option<SceneDivergenceObservation> {
-    let path = Path::new(&link.source_path);
-    if !path.exists() {
+    evaluate_observed_scene_divergence(link, scene, &SourceFileObservation::read(&link.source_path))
+}
+
+pub(crate) fn evaluate_observed_scene_divergence(
+    link: &SceneSourceLink,
+    scene: &Scene,
+    source: &SourceFileObservation,
+) -> Option<SceneDivergenceObservation> {
+    if matches!(source, SourceFileObservation::Missing) {
         return Some(SceneDivergenceObservation {
             kind: DivergenceKind::SourceMissing,
             detail: "local source file no longer exists".to_string(),
         });
     }
-
-    let source_resolution = match resolve_scene_source_hash(link, scene) {
-        Ok(resolution) => resolution,
-        Err(err) => {
-            return Some(SceneDivergenceObservation {
-                kind: DivergenceKind::Unknown,
-                detail: format!("unable to read source file: {err}"),
-            });
-        }
+    let source_text = match source {
+        SourceFileObservation::Bytes(bytes) => std::str::from_utf8(bytes).ok(),
+        _ => None,
     };
-
+    let Some(source_text) = source_text else {
+        return Some(SceneDivergenceObservation {
+            kind: DivergenceKind::Unknown,
+            detail: format!(
+                "unable to read source file: failed to read source file {}",
+                link.source_path
+            ),
+        });
+    };
+    let source_resolution = resolve_scene_source_hash(source_text, link, scene);
     match source_resolution {
         SceneSourceHashResolution::Unknown { reason } => Some(SceneDivergenceObservation {
             kind: DivergenceKind::Unknown,
@@ -853,29 +947,27 @@ fn tracked_scene_source_slice<'a>(
 }
 
 fn resolve_scene_source_hash(
+    source_text: &str,
     link: &SceneSourceLink,
     scene: &Scene,
-) -> anyhow::Result<SceneSourceHashResolution> {
-    let source_text = std::fs::read_to_string(&link.source_path)
-        .with_context(|| format!("failed to read source file {}", link.source_path))?;
-
-    if let Some((start, end)) = find_unique_scene_source_span(&source_text, &scene.full_text) {
-        return Ok(SceneSourceHashResolution::Resolved {
+) -> SceneSourceHashResolution {
+    if let Some((start, end)) = find_unique_scene_source_span(source_text, &scene.full_text) {
+        return SceneSourceHashResolution::Resolved {
             current_hash: sha256_hex(&source_text.as_bytes()[start..end]),
-        });
+        };
     }
 
-    let tracked_failure_reason = match tracked_scene_source_slice(&source_text, link) {
+    let tracked_failure_reason = match tracked_scene_source_slice(source_text, link) {
         Ok(slice) => {
-            return Ok(SceneSourceHashResolution::Resolved {
+            return SceneSourceHashResolution::Resolved {
                 current_hash: sha256_hex(slice.as_bytes()),
-            });
+            };
         }
         Err(reason) => reason,
     };
-    Ok(SceneSourceHashResolution::Unknown {
+    SceneSourceHashResolution::Unknown {
         reason: tracked_failure_reason.to_string(),
-    })
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

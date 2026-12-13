@@ -347,6 +347,16 @@ impl Repository {
         input: &CreateTimelineEventInput,
     ) -> Result<TimelineEvent> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_timeline_event_on_branch(&branch_id, input)
+            .await
+    }
+
+    pub(crate) async fn create_timeline_event_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateTimelineEventInput,
+    ) -> Result<TimelineEvent> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("timeline_event");
         let id_out = id.clone();
         let project_id = input.project_id.clone();

@@ -54,6 +54,14 @@ fn parse_voice_anchor_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<VoiceAnchor
 
 impl Repository {
     pub async fn insert_voice_anchor(&self, anchor: &VoiceAnchor) -> Result<VoiceAnchor> {
+        self.insert_voice_anchor_with_origin(anchor, None).await
+    }
+
+    pub(crate) async fn insert_voice_anchor_with_origin(
+        &self,
+        anchor: &VoiceAnchor,
+        origin: Option<String>,
+    ) -> Result<VoiceAnchor> {
         let anchor = anchor.clone();
         let id = anchor.id.clone();
         let project_id = anchor.project_id.clone();
@@ -66,8 +74,8 @@ impl Repository {
                 conn.execute(
                     "INSERT INTO voice_anchor (id, project_id, branch_id, kind, character_id, \
                      scene_id, content_rating, excerpt, note, source_sha256, pinned, archived_at, \
-                     created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     created_at, updated_at, origin_anchor_id) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     rusqlite::params![
                         &anchor.id,
                         &anchor.project_id,
@@ -83,6 +91,7 @@ impl Repository {
                         archived_at,
                         timestamp_to_micros(anchor.created_at),
                         timestamp_to_micros(anchor.updated_at),
+                        origin,
                     ],
                 )?;
                 Ok(())
@@ -161,6 +170,100 @@ impl Repository {
             .await
     }
 
+    /// Locate an exact retry on the selected branch. Preserve ambiguous old
+    /// duplicates, which must be edited explicitly by ID.
+    pub(crate) async fn local_voice_anchor_id(
+        &self,
+        project: &str,
+        branch: &str,
+        kind: VoiceAnchorKind,
+        character: Option<&str>,
+        digest: &str,
+    ) -> Result<Option<String>> {
+        let (project, branch, character, digest) = (
+            project.to_owned(),
+            branch.to_owned(),
+            character.map(str::to_owned),
+            digest.to_owned(),
+        );
+        let ids = self
+            .pool()
+            .read(move |conn| {
+                conn.prepare_cached(
+                    "SELECT id FROM voice_anchor WHERE project_id = ?1 AND branch_id = ?2
+                     AND kind = ?3 AND character_id IS ?4 AND source_sha256 = ?5 LIMIT 2",
+                )?
+                .query_map(
+                    rusqlite::params![project, branch, kind.as_str(), character, digest],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await?;
+        anyhow::ensure!(
+            ids.len() < 2,
+            "multiple local voice samples match this excerpt; specify anchor_id"
+        );
+        Ok(ids.into_iter().next())
+    }
+
+    /// A caller may still have the original ID. Patch the nearest revision
+    /// in its lineage so omitted fields retain the current branch's values.
+    pub(crate) async fn voice_anchor_for_edit(
+        &self,
+        project: &str,
+        branch: &str,
+        requested: &str,
+    ) -> Result<(VoiceAnchor, String)> {
+        let (project, branch, requested) =
+            (project.to_owned(), branch.to_owned(), requested.to_owned());
+        let result = self
+            .pool()
+            .read(move |conn| {
+                let chain = resolve_branch_lineage_in_conn(conn, Some(&project), &branch)?;
+                let source = conn
+                    .query_row(
+                        "SELECT project_id, branch_id, COALESCE(origin_anchor_id, id)
+                         FROM voice_anchor WHERE id = ?1",
+                        [&requested],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        },
+                    )
+                    .optional_inner()?;
+                let origin = match source {
+                    Some((owner_project, owner_branch, origin))
+                        if owner_project == project && chain.contains(&owner_branch) =>
+                    {
+                        origin
+                    }
+                    Some(_) => return Ok(None),
+                    // A parent rewind can remove the original row while a
+                    // descendant still stores this exact origin.
+                    None => requested,
+                };
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT {VOICE_ANCHOR_COLUMNS} FROM voice_anchor
+                     WHERE project_id = ?1 AND branch_id = ?2 AND COALESCE(origin_anchor_id, id) = ?3"
+                ))?;
+                for owner in chain {
+                    if let Some(revision) = stmt
+                        .query_row([&project, &owner, &origin], parse_voice_anchor_row)
+                        .optional_inner()?
+                    {
+                        return Ok(Some((revision, origin)));
+                    }
+                }
+                Ok(None)
+            })
+            .await?;
+        result.context("voice anchor not found on the target branch or an ancestor")
+    }
+
     pub async fn list_voice_anchors_by_project_and_branch(
         &self,
         project_id: &str,
@@ -174,39 +277,40 @@ impl Repository {
             .read(move |conn| {
                 let chain = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
                 let sql = format!(
-                    "SELECT {VOICE_ANCHOR_COLUMNS} FROM voice_anchor \
+                    "SELECT {VOICE_ANCHOR_COLUMNS}, COALESCE(origin_anchor_id, id) AS effective_origin FROM voice_anchor \
                      WHERE project_id = ?1 AND branch_id = ?2 \
                      ORDER BY pinned DESC, updated_at DESC, id ASC"
                 );
                 let mut stmt = conn.prepare_cached(&sql)?;
-                let mut seen_ids = HashSet::new();
+                let mut seen_origins = HashSet::new();
                 let mut seen_natural_keys = HashSet::new();
                 let mut out = Vec::new();
                 for candidate_branch_id in &chain {
                     let rows = stmt
                         .query_map(
                             rusqlite::params![&project_id, candidate_branch_id],
-                            parse_voice_anchor_row,
+                            |row| Ok((parse_voice_anchor_row(row)?, row.get::<_, String>("effective_origin")?)),
                         )?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
-                    let mut branch_ids = Vec::new();
                     let mut branch_natural_keys = Vec::new();
-                    for row in rows {
+                    for (row, origin) in rows {
+                        // Resolve ownership before archive, rating and kind filters.
+                        // A hidden revision still shadows its ancestor.
+                        if !seen_origins.insert(origin) {
+                            continue;
+                        }
                         let natural_key = (
                             row.kind,
                             row.character_id.clone(),
                             row.source_sha256.clone(),
                         );
-                        if !seen_ids.contains(&row.id) && !seen_natural_keys.contains(&natural_key)
-                        {
-                            branch_ids.push(row.id.clone());
+                        if !seen_natural_keys.contains(&natural_key) {
                             branch_natural_keys.push(natural_key);
                             if include_archived || !row.archived {
                                 out.push(row);
                             }
                         }
                     }
-                    seen_ids.extend(branch_ids);
                     seen_natural_keys.extend(branch_natural_keys);
                 }
                 out.sort_by(|a, b| {

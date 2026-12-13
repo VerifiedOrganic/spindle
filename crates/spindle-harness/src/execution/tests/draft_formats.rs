@@ -1,0 +1,711 @@
+use super::*;
+use crate::mcp::DraftFixture;
+use std::path::PathBuf;
+
+struct Run {
+    state_path: PathBuf,
+    store: ArtifactStore,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(self.state_path.parent().unwrap()).unwrap();
+    }
+}
+
+impl Run {
+    fn new(revision: bool, decoupled: bool) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "spindle-draft-format-{}-{unique}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let state_path = root.join("run.json");
+        let rel = ArtifactStore::scene_relative_path(1, 1);
+        let mut scene = sample_scene();
+        if revision {
+            scene.phase = ScenePhase::DraftSaved;
+            scene.scene_artifact_path = Some(rel.clone());
+            scene.scene_id = Some("scene:shop".into());
+            scene.verify_status = Some("findings".into());
+        }
+        scene.research_required = Some(false);
+        scene.research_tags.clear();
+        let mut chapter = sample_chapter();
+        chapter.scenes.push(scene);
+        let mut initial = sample_state();
+        initial.chapters.push(chapter);
+        initial.max_revise_attempts = Some(1);
+        if decoupled {
+            initial.draft_mode = Some("decoupled_prose".into());
+        }
+        initial.artifact_run_id = Some(crate::artifacts::new_artifact_run_id());
+        initial.save(&state_path).unwrap();
+        let store = ArtifactStore::for_state(&state_path, &initial);
+
+        Self { state_path, store }
+    }
+
+    fn state(&self) -> HarnessState {
+        HarnessState::load(&self.state_path).unwrap()
+    }
+
+    fn artifact_path(&self) -> String {
+        self.state().chapters[0].scenes[0]
+            .scene_artifact_path
+            .clone()
+            .unwrap()
+    }
+
+    fn artifact(&self) -> SceneGenerationArtifact {
+        ArtifactStore::for_state(&self.state_path, &self.state())
+            .load_json(&self.artifact_path())
+            .unwrap()
+    }
+
+    async fn execute(&self, revision: bool, client: &McpHarnessClient) -> Result<String> {
+        let mut state = self.state();
+        let store = ArtifactStore::for_state(&self.state_path, &state);
+        if revision {
+            let attempt = state.chapters[0].scenes[0].revise_attempts + 1;
+            revise_scene(&self.state_path, &mut state, client, &store, 1, 1, attempt).await
+        } else {
+            draft_scene(&self.state_path, &mut state, client, &store, 1, 1, None).await
+        }
+    }
+}
+
+fn fixture(pull: bool) -> DraftFixture {
+    DraftFixture::new(
+        pull,
+        serde_json::to_value(sample_envelope(vec![], vec![])).unwrap(),
+    )
+}
+
+async fn refused_revision_prompts(decoupled: bool, attempts: usize) -> Vec<String> {
+    let run = Run::new(true, decoupled);
+    let mut server = fixture(true);
+    server.refuse_save = true;
+    let client = server.connect().await;
+    for _ in 0..attempts {
+        let e = run.execute(true, &client).await.unwrap_err();
+        assert!(
+            format!("{e:#}").contains("fixture refused the save"),
+            "unexpected failure: {e:#}"
+        );
+        assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 0);
+        let ready = run.artifact();
+        assert!(ready.package.is_some() && ready.save_draft_output.is_none());
+    }
+    assert_eq!(server.calls("continue_generation").len(), 1);
+    let saves = server.calls("save_scene_draft");
+    assert_eq!(saves.len(), attempts);
+    if attempts == 2 {
+        assert_eq!(
+            saves[0], saves[1],
+            "the validated save request must replay byte-for-byte"
+        );
+    }
+    server
+        .calls("test_agent")
+        .iter()
+        .map(|args| args["test_prompt"].as_str().unwrap().to_owned())
+        .collect()
+}
+#[tokio::test]
+async fn pull_revision_has_one_json_contract_even_in_decoupled_runs() {
+    let prompts = refused_revision_prompts(true, 1).await;
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Use a concrete ending."));
+    assert!(prompts[0].contains("return JSON only"));
+    assert!(
+        !prompts[0].contains("ONLY raw UTF-8 scene prose"),
+        "Pull revision requested JSON and raw prose simultaneously"
+    );
+}
+
+#[tokio::test]
+async fn retrying_an_unsaved_revision_reuses_the_validated_package() {
+    let prompts = refused_revision_prompts(false, 2).await;
+    assert!(prompts[0].contains("Use a concrete ending."));
+    assert_eq!(
+        prompts.len(),
+        1,
+        "Identical revision retry dispatched again despite a validated unsaved package"
+    );
+}
+
+#[tokio::test]
+async fn revision_recovers_accepted_save_before_checking_current_findings() {
+    let run = Run::new(true, false);
+    let mut server = fixture(true);
+    server.lose_save_response = true;
+    let error = run
+        .execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("fixture lost the accepted save response"));
+    assert_eq!(server.accepted_saves().len(), 1);
+    assert!(run.artifact().save_draft_output.is_none());
+    assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 0);
+
+    // The completed save remains recoverable after a route reconfiguration.
+    server.pull = false;
+    run.execute(true, &server.connect().await).await.unwrap();
+    let scene = &run.state().chapters[0].scenes[0];
+    assert_eq!(scene.revise_attempts, 1);
+    assert!(scene.verify_status.is_none());
+    assert_eq!(server.accepted_saves().len(), 1);
+    assert_eq!(server.calls("test_agent").len(), 1);
+    assert_eq!(server.calls("continue_generation").len(), 1);
+    assert_eq!(server.calls("check_consistency").len(), 1);
+    assert_eq!(server.calls("save_scene_draft").len(), 1);
+    let artifact = run.artifact();
+    assert_eq!(artifact.save_draft_output.unwrap().scene_id, "scene:shop");
+    assert_eq!(
+        artifact.package.unwrap().full_text,
+        "He folded the apron and locked the shop."
+    );
+}
+
+#[tokio::test]
+async fn revision_retries_with_changed_inputs_preserve_previous_package() {
+    for changed in ["source", "prompt", "findings", "plan", "persisted plan"] {
+        let run = Run::new(true, false);
+        let mut server = fixture(changed == "persisted plan");
+        server.refuse_save = true;
+        let error = run
+            .execute(true, &server.connect().await)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("fixture refused the save"));
+        let old_path = run.artifact_path();
+        let old = std::fs::read(run.store.root().join(&old_path)).unwrap();
+        server.refuse_save = false;
+        match changed {
+            "source" => server.source_revision = "manually-edited-source",
+            "prompt" => server.writer_skill = "End on a line of dialogue.",
+            "findings" => server.finding = "Clarify the speaker.",
+            "persisted plan" => server.persisted_plan = Some("No prior plan for the harbor"),
+            "plan" => {
+                let mut state = run.state();
+                state.chapters[0]
+                    .synopsis
+                    .push_str(" Include the night watchman.");
+                state.save(&run.state_path).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        run.execute(true, &server.connect().await).await.unwrap();
+        assert_eq!(server.calls("test_agent").len(), 2, "{changed}");
+        let calls = server.calls("test_agent");
+        if matches!(changed, "source" | "persisted plan") {
+            assert_eq!(calls[0]["test_prompt"], calls[1]["test_prompt"]);
+        } else {
+            assert_ne!(
+                calls[0]["test_prompt"], calls[1]["test_prompt"],
+                "{changed}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(run.store.root().join(&old_path)).unwrap(),
+            old
+        );
+        assert_ne!(run.artifact_path(), old_path);
+        assert_eq!(server.accepted_saves().len(), 1);
+        assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 1);
+        assert_ne!(
+            server.calls("save_scene_draft")[0]["save_operation"]["id"],
+            server.calls("save_scene_draft")[1]["save_operation"]["id"],
+            "{changed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn revision_retries_with_changed_route_model_after_refused_save() {
+    let run = Run::new(true, false);
+    let mut server = fixture(true);
+    server.refuse_save = true;
+    let error = run
+        .execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("fixture refused the save"));
+    server.refuse_save = false;
+    server.configured_model = "fixture-v2";
+    run.execute(true, &server.connect().await).await.unwrap();
+    let calls = server.calls("test_agent");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["test_prompt"], calls[1]["test_prompt"]);
+    assert_eq!(calls[0]["agent_id"], calls[1]["agent_id"]);
+    assert_eq!(server.accepted_saves().len(), 1);
+    assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 1);
+}
+
+#[tokio::test]
+async fn revision_refuses_to_select_a_package_after_in_flight_route_reconfiguration() {
+    let run = Run::new(false, false);
+    run.execute(false, &fixture(true).connect().await)
+        .await
+        .unwrap();
+    let mut state = run.state();
+    state.chapters[0].scenes[0].verify_status = Some("findings".into());
+    state.save(&run.state_path).unwrap();
+    let path = run.artifact_path();
+    let original = std::fs::read(run.store.root().join(&path)).unwrap();
+
+    let mut server = fixture(true);
+    server.reconfigure_during_dispatch = true;
+    let error = run
+        .execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("draft dispatch configuration changed during revision"),
+        "{error:#}"
+    );
+    assert_eq!(server.calls("test_agent").len(), 1);
+    assert_eq!(server.calls("continue_generation").len(), 1);
+    assert!(server.calls("save_scene_draft").is_empty());
+    assert_eq!(run.artifact_path(), path);
+    assert_eq!(
+        std::fs::read(run.store.root().join(path)).unwrap(),
+        original
+    );
+    assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 0);
+}
+
+#[tokio::test]
+async fn revision_retry_stops_before_model_or_save_when_the_package_digest_is_wrong() {
+    let run = Run::new(true, false);
+    let mut server = fixture(true);
+    server.refuse_save = true;
+    let error = run
+        .execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("fixture refused the save"));
+    let mut artifact = run.artifact();
+    let mut state = run.state();
+    let store = ArtifactStore::for_state(&run.state_path, &state);
+    artifact.package.as_mut().unwrap().summary = "Corrupted continuity package.".into();
+    store.save_json(&run.artifact_path(), &artifact).unwrap();
+    state.save_with_artifacts(&run.state_path, &store).unwrap();
+    let path = run.artifact_path();
+    let before = std::fs::read(run.store.root().join(&path)).unwrap();
+
+    let error = run
+        .execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("generated revision package is corrupt"),
+        "{error:#}"
+    );
+    assert_eq!(server.calls("test_agent").len(), 1);
+    assert_eq!(server.calls("save_scene_draft").len(), 1);
+    assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 0);
+    assert_eq!(run.artifact_path(), path);
+    assert_eq!(std::fs::read(run.store.root().join(&path)).unwrap(), before);
+}
+
+#[tokio::test]
+async fn route_and_run_mode_select_one_contract_through_verify() {
+    for revision in [false, true] {
+        for pull in [false, true] {
+            for decoupled in [false, true] {
+                let run = Run::new(revision, decoupled);
+                let server = fixture(pull);
+                let client = server.connect().await;
+                run.execute(revision, &client).await.unwrap();
+                let prose = decoupled && !pull;
+                let template = if pull {
+                    HARNESS_MCP_PULL_SCENE_DRAFT_PROMPT_TEMPLATE_ID
+                } else if prose {
+                    HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_TEMPLATE_ID
+                } else {
+                    HARNESS_HOST_SCENE_DRAFT_PROMPT_TEMPLATE_ID
+                };
+                let calls = server.calls("test_agent");
+                assert_eq!(calls.len(), 1 + usize::from(prose));
+                assert_eq!(server.calls("routes").len(), calls.len());
+                if prose {
+                    assert_eq!(
+                        calls[1]["prompt_template_id"],
+                        HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID
+                    );
+                    assert!(
+                        calls[1]["test_prompt"]
+                            .as_str()
+                            .unwrap()
+                            .contains("locked the shop.")
+                    );
+                }
+                assert_eq!(calls[0]["prompt_template_id"], template);
+                let prompt = calls[0]["test_prompt"].as_str().unwrap();
+                assert_eq!(prompt.contains("Use a concrete ending."), revision);
+                assert_eq!(prompt.contains("return JSON only"), !prose);
+                assert_eq!(prompt.contains("ONLY raw UTF-8 scene prose"), prose);
+                assert_eq!(prompt.contains("strict JSON package"), revision && !prose);
+                let continued = server.calls("continue_generation");
+                assert_eq!(continued.len(), 1);
+                assert_eq!(continued[0]["original_prompt"], prompt);
+                assert_eq!(continued[0]["prompt_template_id"], template);
+                assert_eq!(
+                    continued[0]["context_packet_hash"],
+                    calls[0]["context_packet_hash"]
+                );
+                let saved = server.calls("save_scene_draft");
+                assert_eq!(saved.len(), 1);
+                assert_eq!(
+                    saved[0]["full_text"],
+                    "He folded the apron and locked the shop."
+                );
+                assert_eq!(saved[0]["summary"], "He closed up.");
+                let artifact = run.artifact();
+                assert_eq!(artifact.prompt, prompt);
+                assert_eq!(
+                    artifact.draft_mode.as_deref(),
+                    prose.then_some("decoupled_prose")
+                );
+                assert!(artifact.package.is_some() && artifact.save_draft_output.is_some());
+                let mut state = run.state();
+                assert_eq!(
+                    state.chapters[0].scenes[0].revise_attempts,
+                    i32::from(revision)
+                );
+                verify_scene(&run.state_path, &mut state, &client, 1, 1)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    run.state().chapters[0].scenes[0].verify_status.as_deref(),
+                    Some("clean")
+                );
+                assert_eq!(
+                    server.calls("check_consistency").len(),
+                    1 + usize::from(revision)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn partial_draft_can_only_resume_with_a_compatible_route() {
+    for (pull, decoupled) in [(false, true), (true, true), (true, false), (false, false)] {
+        let run = Run::new(false, decoupled);
+        let mut server = fixture(pull);
+        server.interrupt = true;
+        let error = run
+            .execute(false, &server.connect().await)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("fixture continuation interrupted"),
+            "{error:#}"
+        );
+        let path = run.store.root().join(run.artifact_path());
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(run.artifact().completion_fragments.len(), 1);
+        let other = fixture(!pull);
+        let error = run
+            .execute(false, &other.connect().await)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("draft route or format changed"),
+            "{error:#}"
+        );
+        for op in ["test_agent", "continue_generation", "save_scene_draft"] {
+            assert!(other.calls(op).is_empty(), "{op}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let original = fixture(pull);
+        run.execute(false, &original.connect().await).await.unwrap();
+        assert_eq!(original.calls("continue_generation").len(), 1);
+        assert_eq!(
+            original.calls("test_agent").len(),
+            usize::from(!pull && decoupled)
+        );
+        assert_eq!(original.calls("save_scene_draft").len(), 1);
+    }
+}
+
+async fn interrupt_revision_extraction(run: &Run) -> SceneGenerationArtifact {
+    let mut host = fixture(false);
+    host.refuse_extraction = true;
+    let error = run.execute(true, &host.connect().await).await.unwrap_err();
+    assert!(format!("{error:#}").contains("fixture extraction unavailable"));
+    let calls = host.calls("test_agent");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0]["prompt_template_id"],
+        HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_TEMPLATE_ID
+    );
+    assert_eq!(
+        calls[1]["prompt_template_id"],
+        HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID
+    );
+    assert_eq!(host.calls("continue_generation").len(), 1);
+    assert!(host.calls("save_scene_draft").is_empty());
+
+    let artifact = run.artifact();
+    assert_eq!(
+        artifact.plain_text_prose.as_deref(),
+        Some("He folded the apron and locked the shop.")
+    );
+    assert!(artifact.package.is_none());
+    assert!(artifact.save_draft_output.is_none());
+    artifact
+}
+
+#[tokio::test]
+async fn revision_extraction_retry_preserves_prose_when_the_draft_route_changes() {
+    let run = Run::new(true, true);
+    let artifact = interrupt_revision_extraction(&run).await;
+    assert_revision_extraction_can_resume(&run, &artifact).await;
+}
+
+#[tokio::test]
+async fn selected_revision_prose_survives_route_switch_and_reopening() {
+    let run = Run::new(true, true);
+    let artifact = interrupt_revision_extraction(&run).await;
+    let first = run.artifact_path();
+    assert_ne!(first, ArtifactStore::scene_relative_path(1, 1));
+    let path = run.store.root().join(&first);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_revision_extraction_can_resume(&run, &artifact).await;
+    assert_ne!(first, run.artifact_path());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn legacy_revision_extraction_retry_preserves_prose_when_the_draft_route_changes() {
+    let run = Run::new(true, true);
+    let mut artifact = interrupt_revision_extraction(&run).await;
+    artifact.revision_attempt = None;
+    artifact.revision_identity = None;
+    artifact.revision_base_artifact_path = None;
+    let mut state = run.state();
+    let store = ArtifactStore::for_state(&run.state_path, &state);
+    store.save_json(&run.artifact_path(), &artifact).unwrap();
+    state.save_with_artifacts(&run.state_path, &store).unwrap();
+    assert_revision_extraction_can_resume(&run, &artifact).await;
+}
+
+async fn assert_revision_extraction_can_resume(run: &Run, artifact: &SceneGenerationArtifact) {
+    let prose = artifact.plain_text_prose.as_deref().unwrap();
+    let path = run.store.root().join(run.artifact_path());
+    let before = std::fs::read(&path).unwrap();
+    let state_before = std::fs::read(&run.state_path).unwrap();
+
+    let pull = fixture(true);
+    let result = run.execute(true, &pull.connect().await).await;
+    assert_eq!(
+        (
+            pull.calls("test_agent").len(),
+            pull.calls("continue_generation").len(),
+            pull.calls("save_scene_draft").len(),
+            std::fs::read(&path).unwrap() == before,
+            std::fs::read(&run.state_path).unwrap() == state_before,
+        ),
+        (0, 0, 0, true, true),
+        "route switch must preserve the pending revision: {result:?}"
+    );
+    let error = result.unwrap_err();
+    assert!(format!("{error:#}").contains("draft route or format changed"));
+
+    let restored = fixture(false);
+    run.execute(true, &restored.connect().await).await.unwrap();
+    let calls = restored.calls("test_agent");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["prompt_template_id"],
+        HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID
+    );
+    assert!(calls[0]["test_prompt"].as_str().unwrap().contains(prose));
+    assert!(restored.calls("continue_generation").is_empty());
+    let saves = restored.calls("save_scene_draft");
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0]["full_text"], prose);
+    let saved = run.artifact();
+    assert_eq!(saved.plain_text_prose.as_deref(), Some(prose));
+    assert_eq!(saved.package.unwrap().full_text, prose);
+    assert!(saved.save_draft_output.is_some());
+    let state = run.state();
+    let scene = &state.chapters[0].scenes[0];
+    assert_eq!(scene.phase, ScenePhase::DraftSaved);
+    assert_eq!(scene.revise_attempts, 1);
+    assert!(scene.verify_status.is_none());
+}
+
+#[tokio::test]
+async fn a_later_revision_attempt_rebuilds_prose_even_with_the_same_directives() {
+    let run = Run::new(true, true);
+    interrupt_revision_extraction(&run).await;
+
+    // Advance to attempt 2 with attempt 1's artifact still selected.
+    let mut state = run.state();
+    state.max_revise_attempts = Some(2);
+    state.chapters[0].scenes[0].revise_attempts = 1;
+    state.save(&run.state_path).unwrap();
+    let host = fixture(false);
+    run.execute(true, &host.connect().await).await.unwrap();
+    let templates: Vec<_> = host
+        .calls("test_agent")
+        .into_iter()
+        .map(|args| args["prompt_template_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        templates,
+        [
+            HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_TEMPLATE_ID,
+            HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID
+        ]
+    );
+    assert_eq!(host.calls("continue_generation").len(), 1);
+    assert_eq!(host.calls("save_scene_draft").len(), 1);
+    assert_eq!(run.state().chapters[0].scenes[0].revise_attempts, 2);
+}
+
+#[tokio::test]
+async fn failed_check_does_not_dispatch_a_revision_without_findings() {
+    let run = Run::new(true, true);
+    let before = std::fs::read(&run.state_path).unwrap();
+    let mut server = fixture(true);
+    server.fail_check = true;
+    let error = run
+        .execute(true, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("fixture check unavailable"),
+        "{error:#}"
+    );
+    assert!(server.calls("test_agent").is_empty());
+    assert!(server.calls("save_scene_draft").is_empty());
+    assert_eq!(std::fs::read(&run.state_path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn cleared_findings_keep_the_verified_draft_without_spending_an_attempt() {
+    let run = Run::new(true, true);
+    let mut server = fixture(true);
+    server.clear_check = true;
+    run.execute(true, &server.connect().await).await.unwrap();
+    assert!(server.calls("test_agent").is_empty());
+    assert!(server.calls("save_scene_draft").is_empty());
+    assert_eq!(server.calls("check_consistency").len(), 1);
+    let state = run.state();
+    let scene = &state.chapters[0].scenes[0];
+    assert_eq!(scene.verify_status.as_deref(), Some("clean"));
+    assert_eq!(scene.revise_attempts, 0);
+    assert_eq!(scene.phase, ScenePhase::DraftSaved);
+}
+
+#[tokio::test]
+async fn cleared_findings_reselect_the_prior_accepted_package_after_a_refused_revision() {
+    let run = Run::new(false, false);
+    let original = fixture(true);
+    run.execute(false, &original.connect().await).await.unwrap();
+    let base = run.artifact_path();
+    let base_bytes = std::fs::read(run.store.root().join(&base)).unwrap();
+    let mut state = run.state();
+    state.chapters[0].scenes[0].verify_status = Some("findings".to_owned());
+    state.save(&run.state_path).unwrap();
+
+    let mut revision = fixture(true);
+    revision.refuse_save = true;
+    let error = run
+        .execute(true, &revision.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("fixture refused the save"));
+    let staged = run.artifact_path();
+    assert_ne!(base, staged);
+    assert!(run.artifact().save_draft_output.is_none());
+
+    revision.clear_check = true;
+    run.execute(true, &revision.connect().await).await.unwrap();
+    let state = run.state();
+    let scene = &state.chapters[0].scenes[0];
+    assert_eq!(scene.revise_attempts, 0);
+    assert_eq!(scene.verify_status.as_deref(), Some("clean"));
+    assert_eq!(run.artifact_path(), base);
+    assert_eq!(
+        std::fs::read(run.store.root().join(base)).unwrap(),
+        base_bytes
+    );
+    assert!(run.store.root().join(staged).exists());
+    assert_eq!(revision.calls("test_agent").len(), 1);
+    assert_eq!(revision.calls("save_scene_draft").len(), 1);
+}
+
+#[tokio::test]
+async fn discarding_generation_keeps_the_contract_of_the_retained_prompt() {
+    let run = Run::new(false, true);
+    let mut server = fixture(false);
+    server.interrupt = true;
+    let error = run
+        .execute(false, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("fixture continuation interrupted"));
+    let mut artifact = run.artifact();
+    artifact.clear_generation();
+    assert_eq!(artifact.draft_mode.as_deref(), Some("decoupled_prose"));
+    let mut state = run.state();
+    let store = ArtifactStore::for_state(&run.state_path, &state);
+    store.save_json(&run.artifact_path(), &artifact).unwrap();
+    state.save_with_artifacts(&run.state_path, &store).unwrap();
+    let retry = fixture(false);
+    run.execute(false, &retry.connect().await).await.unwrap();
+    let calls = retry.calls("test_agent");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["test_prompt"], artifact.prompt);
+    assert_eq!(
+        calls[0]["prompt_template_id"],
+        HARNESS_DECOUPLED_SCENE_DRAFT_PROMPT_TEMPLATE_ID
+    );
+}
+
+#[tokio::test]
+async fn legacy_cleared_prose_artifact_recovers_the_original_format() {
+    let run = Run::new(false, true);
+    let mut server = fixture(false);
+    server.interrupt = true;
+    let error = run
+        .execute(false, &server.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("fixture continuation interrupted"));
+    let mut artifact = run.artifact();
+    artifact.clear_generation();
+    artifact.draft_mode = None;
+    let mut state = run.state();
+    let store = ArtifactStore::for_state(&run.state_path, &state);
+    store.save_json(&run.artifact_path(), &artifact).unwrap();
+    state.save_with_artifacts(&run.state_path, &store).unwrap();
+    let other = fixture(true);
+    let error = run
+        .execute(false, &other.connect().await)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("draft route or format changed"));
+    assert!(other.calls("test_agent").is_empty());
+    let retry = fixture(false);
+    run.execute(false, &retry.connect().await).await.unwrap();
+    assert_eq!(
+        run.artifact().draft_mode.as_deref(),
+        Some("decoupled_prose")
+    );
+    assert_eq!(retry.calls("test_agent")[0]["test_prompt"], artifact.prompt);
+}

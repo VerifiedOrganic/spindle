@@ -30,6 +30,10 @@ tracing-subscriber.workspace = true
 tower = { version = "0.5.2", features = ["util"] }
 
 [dev-dependencies]
+refinery.workspace = true
+rusqlite.workspace = true
+roxmltree.workspace = true
+zip.workspace = true
 jsonschema = { version = "0.33.0", default-features = false }
 spindle-skills = { path = "../spindle-skills" }
 regex.workspace = true

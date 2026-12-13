@@ -60,7 +60,7 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }} -p spindle-mcp -p spindle-harness
+        run: cargo build --locked --release --target ${{ matrix.target }} -p spindle-mcp -p spindle-harness
 
       - name: Stage archive contents
         shell: bash
@@ -102,6 +102,23 @@ jobs:
           cd dist
           7z a "${stage}.zip" "${stage}" > /dev/null
           sha256sum "${stage}.zip" > "${stage}.zip.sha256"
+
+      - name: Checkout smoke test for a manually selected tag
+        if: matrix.archive == 'zip' && github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-smoke
+          persist-credentials: false
+
+      - name: Smoke test Windows archive
+        if: matrix.archive == 'zip'
+        timeout-minutes: 2
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          SMOKE_ROOT: ${{ github.event_name == 'workflow_dispatch' && '.release-smoke' || '.' }}
+        run: python -X utf8 -B "$SMOKE_ROOT/.github/scripts/smoke-release-zip.py" "dist/${stage}.zip" "$TAG"
 
       - name: Upload to release
         shell: bash

@@ -1232,3 +1232,150 @@ async fn research_search_matches_multi_word_queries_across_fields_and_tags() {
         "source publisher metadata remains searchable"
     );
 }
+
+#[tokio::test]
+async fn research_search_truncates_multibyte_note_title_safely() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = svc
+        .create_project(CreateProjectInput {
+            name: "Archive research".into(),
+            project_type: "novel".into(),
+            genre: "historical fiction".into(),
+            reader_contract: ReaderContract {
+                promise: "A well-researched story".into(),
+                style_notes: vec![],
+                boundaries: vec![],
+            },
+        })
+        .await
+        .unwrap();
+    // ASCII prefix is eight bytes, so byte 57 lies inside an é.
+    let text = format!("archive {} end", "é".repeat(30));
+    assert!(!text.is_char_boundary(57));
+    let note = svc
+        .research_add_note(ResearchAddNoteInput {
+            project_id: project.project_id.clone(),
+            source_id: None,
+            branch_id: None,
+            note: text.clone(),
+            quote: None,
+            locator: None,
+            tags: vec![],
+        })
+        .await
+        .unwrap();
+    let search = svc
+        .research_search(ResearchSearchInput {
+            project_id: project.project_id,
+            branch_id: None,
+            query: "archive".into(),
+            tags: vec![],
+            time_period: None,
+            location: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    let hit = search
+        .results
+        .iter()
+        .find(|hit| hit.id == note.note_id)
+        .unwrap();
+    assert_eq!(hit.preview, text);
+    let title = hit.title_or_summary.strip_suffix("...").unwrap();
+    assert!(text.starts_with(title));
+    assert!(hit.title_or_summary.len() <= 60);
+}
+
+#[tokio::test]
+async fn research_note_abbreviations_keep_previews_and_reader_pool_intact() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = svc
+        .create_project(CreateProjectInput {
+            name: "Notes".into(),
+            project_type: "novel".into(),
+            genre: "fiction".into(),
+            reader_contract: ReaderContract {
+                promise: "A world of voices".into(),
+                style_notes: vec![],
+                boundaries: vec![],
+            },
+        })
+        .await
+        .unwrap();
+    let project_id = project.project_id;
+    let branch = svc
+        .repository()
+        .get_active_branch(&project_id)
+        .await
+        .unwrap();
+    // Independently specified Unicode scalar boundaries. The title is capped
+    // in bytes and only notes strictly longer than 60 bytes get an ellipsis.
+    let cases = [
+        (String::new(), String::new()),
+        ("a".repeat(59), "a".repeat(59)),
+        ("b".repeat(60), "b".repeat(60)),
+        ("c".repeat(61), format!("{}...", "c".repeat(57))),
+        ("é".repeat(30), "é".repeat(30)),
+        ("é".repeat(31), format!("{}...", "é".repeat(28))),
+        (
+            format!("x{}", "雨".repeat(24)),
+            format!("x{}...", "雨".repeat(18)),
+        ),
+        ("🌿".repeat(18), format!("{}...", "🌿".repeat(14))),
+        (
+            format!("y{}", "e\u{301}".repeat(24)),
+            format!("y{}e...", "e\u{301}".repeat(18)),
+        ),
+    ];
+    let mut notes = Vec::new();
+    for (text, title) in cases {
+        let entry = svc
+            .research_add_note(ResearchAddNoteInput {
+                project_id: project_id.clone(),
+                source_id: None,
+                branch_id: Some(branch.id.clone()),
+                note: text.clone(),
+                quote: Some("source text".into()),
+                locator: None,
+                tags: vec!["titles".into()],
+            })
+            .await
+            .unwrap();
+        notes.push((entry.note_id, text, title));
+    }
+
+    // Consecutive repository calls take one round-robin reader each. Cover
+    // the four readers twice, without interleaved routing lookups.
+    for _ in 0..8 {
+        let results = svc
+            .repository()
+            .search_research(
+                &project_id,
+                Some(&branch.id),
+                "",
+                &["titles".into()],
+                None,
+                None,
+                Some(20),
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), notes.len());
+        for (id, text, title) in &notes {
+            let hit = results.iter().find(|row| row.id == *id).unwrap();
+            assert_eq!(&hit.title_or_summary, title);
+            assert_eq!(hit.preview, format!("\"source text\"\n— {text}"));
+        }
+    }
+    for (id, text, _) in notes {
+        let saved = svc
+            .repository()
+            .get_research_note(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.note, text);
+        assert_eq!(saved.quote.as_deref(), Some("source text"));
+    }
+}

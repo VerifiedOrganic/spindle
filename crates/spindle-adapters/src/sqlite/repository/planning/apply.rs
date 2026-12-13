@@ -624,38 +624,78 @@ impl Repository {
         id: &str,
         doc: &SearchDocument,
     ) -> Result<()> {
+        use super::super::records::SearchDocumentSource;
+        use super::super::search::{
+            SearchSourceScope, search_source_columns, verify_authored_search_document,
+        };
+
         let (project, branch, id, doc) = (
             project.to_owned(),
             branch.to_owned(),
             id.to_owned(),
             doc.clone(),
         );
-        self.pool().write(move |conn| {conn.execute("INSERT INTO planning_embedding_refresh(project_id,branch_id,entity_id,entity_table,title,excerpt,content) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(project_id,branch_id,entity_id) DO UPDATE SET entity_table=excluded.entity_table,title=excluded.title,excerpt=excluded.excerpt,content=excluded.content",rusqlite::params![project,branch,id,doc.entity_table,doc.title,doc.excerpt,doc.content])?;Ok(())}).await
-    }
-    pub(crate) async fn flush_planning_embeddings(&self, project: &str) -> Result<usize> {
-        let project = project.to_owned();
-        let query_project = project.clone();
-        let docs=self.pool().read(move |conn| {let mut stmt=conn.prepare("SELECT branch_id,entity_id,entity_table,title,excerpt,content FROM planning_embedding_refresh WHERE project_id=?1")?;stmt.query_map([query_project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,SearchDocument{entity_table:r.get(2)?,title:r.get(3)?,excerpt:r.get(4)?,content:r.get(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()}).await?;
-        for (branch, id, doc) in docs {
-            if self
-                .refresh_search_embedding_for_entity(&project, &branch, &id, &doc)
-                .await
-                .is_ok()
-            {
-                let project = project.clone();
-                self.pool().write(move |conn| {conn.execute("DELETE FROM planning_embedding_refresh WHERE project_id=?1 AND branch_id=?2 AND entity_id=?3 AND content=?4 AND title=?5 AND excerpt=?6",rusqlite::params![project,branch,id,doc.content,doc.title,doc.excerpt])?;Ok(())}).await?;
-            }
-        }
         self.pool()
-            .read(move |conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM planning_embedding_refresh WHERE project_id=?1",
-                    [project],
-                    |r| r.get::<_, i64>(0),
-                )
+            .write(move |conn| {
+                let source = if search_source_columns(&doc.entity_table).is_some() {
+                    verify_authored_search_document(
+                        conn,
+                        &project,
+                        &branch,
+                        &id,
+                        &doc,
+                        SearchSourceScope::BranchLineage,
+                        None,
+                    )
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?
+                } else {
+                    SearchDocumentSource::Independent
+                };
+                let (source_kind, source_branch_id) = source.columns();
+                conn.execute(
+                    "INSERT INTO planning_embedding_refresh
+                   (project_id, branch_id, entity_id, entity_table, title, excerpt, content,
+                    source_kind, source_branch_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(project_id,branch_id,entity_id,entity_table) DO UPDATE SET
+                    entity_table=excluded.entity_table, title=excluded.title,
+                    excerpt=excluded.excerpt, content=excluded.content,
+                    source_kind=excluded.source_kind, source_branch_id=excluded.source_branch_id",
+                    rusqlite::params![
+                        project,
+                        branch,
+                        id,
+                        doc.entity_table,
+                        doc.title,
+                        doc.excerpt,
+                        doc.content,
+                        source_kind,
+                        source_branch_id,
+                    ],
+                )?;
+                Ok(())
             })
             .await
-            .map(|n| n as usize)
+    }
+
+    pub(crate) async fn flush_planning_embeddings(&self, project: &str) -> Result<usize> {
+        self.flush_queued_embeddings(project, None, None).await
+    }
+
+    /// The application transaction defers model calls until after commit.
+    /// A single canon decision owns one table/ID pair on its branch.
+    pub(crate) async fn flush_entity_embedding(
+        &self,
+        project: &str,
+        branch: &str,
+        table: &str,
+        entity: &str,
+    ) -> Result<()> {
+        let remaining = self
+            .flush_queued_embeddings(project, Some(branch), Some((table, entity)))
+            .await?;
+        anyhow::ensure!(remaining == 0, "embedding refresh is still queued");
+        Ok(())
     }
 }
 

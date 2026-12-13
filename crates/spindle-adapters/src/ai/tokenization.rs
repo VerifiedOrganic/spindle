@@ -337,8 +337,8 @@ impl ModelRouter {
                     start,
                     &mut pending,
                     super::usage::UsageBinding {
-                        id: None,
                         pending: true,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -402,7 +402,7 @@ impl ModelRouter {
                     &mut result,
                     super::usage::UsageBinding {
                         id: Some(probe_id),
-                        pending: false,
+                        ..Default::default()
                     },
                 )
                 .await;

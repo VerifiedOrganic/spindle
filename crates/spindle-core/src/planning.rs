@@ -454,8 +454,11 @@ impl PlanningBudget {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PlanningBudgetUsage {
-    /// Route calls already dispatched for this session.
+    /// Provider sends accounted for in this session, including possibly sent calls.
     pub model_calls: u32,
+    /// Calls admitted for dispatch whose usage has not been settled.
+    #[serde(default, skip_serializing_if = "is_zero_call_count")]
+    pub pending_model_calls: u32,
     /// Input tokens reported or estimated so far.
     pub input_tokens: u64,
     /// Output tokens reported or estimated so far.
@@ -465,12 +468,19 @@ pub struct PlanningBudgetUsage {
     /// Estimated cost when configured prices are available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
-    /// Conservative cost reserved for the maximum output of pending calls.
+    /// Conservative cost reserved for estimated input and maximum output of pending calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved_cost_usd: Option<f64>,
-    /// How the cost figure was derived, or why it is unknown.
+    /// Settled cost allowance including estimates and unresolved provider charges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conservative_cost_usd: Option<f64>,
+    /// How the settled cost figure was derived, or why it is unknown.
     #[serde(default)]
     pub cost_status: PlanningCostStatus,
+}
+
+fn is_zero_call_count(value: &u32) -> bool {
+    *value == 0
 }
 
 impl PlanningBudgetUsage {
@@ -487,49 +497,107 @@ pub enum PlanningOutputSource {
     Fixture,
 }
 
+/// Session settings admitted for a particular provider call.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanningDispatchConfiguration {
+    /// Book and chapter range in scope for this call.
+    pub horizon: PlanningTargetRange,
+    /// Usage limits in force for this call.
+    pub budget: PlanningBudget,
+    /// Highest content rating allowed for this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating_ceiling: Option<ContentRating>,
+    /// Whether the review backend was eligible.
+    pub allow_review_backend: bool,
+}
+
+impl From<&PlanningSession> for PlanningDispatchConfiguration {
+    fn from(session: &PlanningSession) -> Self {
+        Self {
+            horizon: session.horizon.clone(),
+            budget: session.budget.clone(),
+            rating_ceiling: session.rating_ceiling.clone(),
+            allow_review_backend: session.allow_review_backend,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PlanningModelCallReceipt {
+    /// Position in the generation and repair sequence.
     pub attempt_number: u32,
+    /// Requested planning task.
     pub route_task: String,
+    /// Route selected for this task.
     pub resolved_route: String,
+    /// Name of the selected agent.
     pub agent_name: String,
+    /// Adapter used to reach the agent.
     pub adapter_kind: String,
+    /// Model selected for generation.
     pub model: String,
+    /// Planning prompt template identifier.
     pub prompt_id: PlanningPromptId,
+    /// Digest of the rendered prompt.
     pub prompt_hash: String,
+    /// Digest of the expected response schema.
     pub schema_hash: String,
+    /// Input token count.
     pub input_tokens: u64,
+    /// Output token count.
     pub output_tokens: u64,
+    /// Total token count for this call.
     pub total_tokens: u64,
+    /// Whether the provider supplied token counts.
     pub provider_reported_usage: bool,
+    /// Estimated cost in US dollars, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost_usd: Option<f64>,
+    /// How the cost estimate was obtained.
     pub cost_status: PlanningCostStatus,
+    /// Elapsed milliseconds, or zero when unavailable.
     pub latency_ms: u64,
+    /// Settings in force at reservation time. Older receipts omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<PlanningDispatchConfiguration>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PlanningGenerationReceipt {
+    /// Origin of the planning artifact.
     pub source: PlanningOutputSource,
+    /// Planning prompt template identifier.
     pub prompt_id: PlanningPromptId,
+    /// Digest of the rendered prompt.
     pub prompt_hash: String,
+    /// Digest of the expected response schema.
     pub schema_hash: String,
+    /// Requested planning task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_task: Option<String>,
+    /// Route selected for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_route: Option<String>,
+    /// Name of the selected agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    /// Adapter used to reach the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_kind: Option<String>,
+    /// Model selected for generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Generation attempts, including a repair if used.
     pub attempts_used: u32,
+    /// Whether an additional repair pass was used.
     pub repaired: bool,
+    /// Recorded model calls in order. Host submissions have none.
     #[serde(default)]
     pub calls: Vec<PlanningModelCallReceipt>,
+    /// Attempt timestamp in microseconds since the Unix epoch.
     pub recorded_at: i64,
 }
 
@@ -617,6 +685,7 @@ pub struct AdvancePlanningInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_review_backend: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::models::ContentRatingInput>")]
     pub rating_ceiling: Option<ContentRating>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<PlanningBudget>,
@@ -1123,6 +1192,7 @@ pub struct PlanningPlanChapterSceneInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location_id: Option<PlanningRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::models::ContentRatingInput>")]
     pub content_rating: Option<ContentRating>,
     pub purpose: String,
     #[serde(default)]
@@ -1416,6 +1486,7 @@ pub struct ConfigurePlanningSessionInput {
     pub budget: Option<PlanningBudget>,
     /// Highest content rating the stored plan may request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::models::ContentRatingInput>")]
     pub rating_ceiling: Option<ContentRating>,
     /// Whether a configured review agent may be used as a planning backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1528,6 +1599,7 @@ pub struct PlanningBeginInput {
     pub budget: Option<PlanningBudget>,
     /// Highest content rating the plan may request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::models::ContentRatingInput>")]
     pub rating_ceiling: Option<ContentRating>,
     /// Allow a configured review agent as a planning backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1839,6 +1911,7 @@ pub struct PlanningAdvanceInput {
     pub allow_review_backend: Option<bool>,
     /// Highest content rating the generated plan may request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::models::ContentRatingInput>")]
     pub rating_ceiling: Option<ContentRating>,
     /// Optional session ceilings; omit fields for unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1864,9 +1937,7 @@ pub struct PlanningAdvanceInput {
     /// Checkpoint policy applied when checking authoring readiness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_policy: Option<AuthoringCheckpointPolicy>,
-    /// Include full proposal operations and schedule in the response.
-    /// Defaults to false; the compact form returns identifier, level, status
-    /// and payload hash only.
+    /// Include proposal operations and schedule. Defaults to false (id, level, status and payload hash only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_payloads: Option<bool>,
 }
@@ -1926,6 +1997,9 @@ pub struct PlanningAdvanceSummary {
     /// Whether the single bounded repair pass was used.
     #[serde(default)]
     pub repaired: bool,
+    /// Receipt for the actual provider calls or supplied host artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_receipt: Option<PlanningGenerationReceipt>,
     /// Validation findings from the attempt.
     #[serde(default)]
     pub findings: Vec<PlanningFinding>,

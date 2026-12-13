@@ -22,7 +22,7 @@ Diagnose, evaluate, and recommend with concrete evidence; do not rewrite manuscr
 
 Ground every editorial judgment in established canon before flagging an issue:
 
-- Call `search_bible` (`query`, `mode: "semantic" | "exact" | "fuzzy"`, optional `field`, `subject_table`, `format`, `budget_tokens`) to inspect character voice profiles, world rules, and lore.
+- Call `search_bible` with `query` and an optional `subject_table`. Semantic mode searches whole documents. Use `exact` for name or content filters and whole tags on world rules, factions or religions. Before recommending edits, match the returned `entity_id` to the record's `id` in its project collection, such as `bible://projects/{project_id}/characters`.
 - Call `find_scenes_referencing` to locate every scene mentioning an entity before diagnosing cross-scene arc or continuity issues.
 
 ### 3. Run Structural Validation

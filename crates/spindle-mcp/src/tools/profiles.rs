@@ -1,4 +1,4 @@
-use super::static_tool_names;
+use super::{static_tool_names, structured_error_result};
 use rmcp::model::{CallToolResult, Content};
 
 /// Tools that are operator-only. They remain in the registry and disposition
@@ -65,6 +65,23 @@ pub(crate) fn profile_has_tool(profile: Option<&str>, name: &str) -> bool {
             profile_allowed_tool_names(profile).is_some_and(|allowed| allowed.contains(&name))
         }
     }
+}
+
+pub(crate) fn editorial_preview_denial(
+    profile: Option<&str>,
+    name: &str,
+    arguments: Option<&rmcp::model::JsonObject>,
+) -> Option<CallToolResult> {
+    (name == "get_editorial_queue"
+        && arguments
+            .and_then(|args| args.get("preview_item_id"))
+            .is_some_and(|value| !value.is_null())
+        && !profile_has_tool(profile, "decide_editorial_item"))
+    .then(|| {
+        structured_error_result(&anyhow::anyhow!(
+            "chapter previews require a profile with decide_editorial_item"
+        ))
+    })
 }
 
 pub(crate) fn profile_help() -> String {

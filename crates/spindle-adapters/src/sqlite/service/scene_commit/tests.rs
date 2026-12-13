@@ -717,6 +717,7 @@ async fn commit_scene_rejects_stale_authoring_handoff_plan_revision() {
                 verify_detail: None,
                 revise_attempts: 0,
                 last_finding_fingerprint: None,
+                replacement_for_revision: None,
             }],
             Vec::new(),
         )
@@ -940,4 +941,1202 @@ async fn same_commit_respawn_state_supersedes_prior_death() {
         "the respawn state committed with the scene must supersede the prior death: {:?}",
         output.issues
     );
+}
+
+#[tokio::test]
+async fn commit_scene_blocks_conflicting_default_project_fact_without_writing_prose() {
+    let (tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "atomic-project-fact-gate").await;
+    let entry = |value: &str| CommitSceneCanonicalFactEntry {
+        key: Some("expedition_motto".into()),
+        value: Some(value.into()),
+        ..Default::default()
+    };
+
+    let mut first = base_commit(
+        &project.project_id,
+        "The motto above the hatch read Keep a watch.",
+    );
+    first.continuity.canonical_facts = vec![entry("Keep a watch.")];
+    first.idempotency_key = Some("motto-seed".into());
+    let first_receipt = svc.commit_scene(first).await.unwrap();
+    assert_eq!(first_receipt.applied.canonical_fact_ids.len(), 1);
+    let first_history = svc
+        .repository
+        .list_scene_versions(&first_receipt.scene_id)
+        .await
+        .unwrap();
+    let saved_receipt = svc
+        .repository
+        .find_scene_commit_receipt("motto-seed")
+        .await
+        .unwrap();
+    assert!(saved_receipt.is_some());
+
+    let mut conflicting = base_commit(
+        &project.project_id,
+        "The motto above the hatch read Travel alone.",
+    );
+    conflicting.scene_order = Some(2);
+    conflicting.idempotency_key = Some("motto-blocked".into());
+    conflicting.continuity.canonical_facts = vec![entry("Travel alone.")];
+    let receipt = svc.commit_scene(conflicting).await.unwrap();
+    assert!(
+        receipt.issues.iter().any(|issue| {
+            issue.check_type == "canonical_fact_consistency"
+                && issue.message.contains("expedition_motto")
+        }),
+        "conflicting default project fact should be reported, got {:?}",
+        receipt.issues
+    );
+    assert!(receipt.blocking_count > 0);
+    assert!(receipt.applied.canonical_fact_ids.is_empty());
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert!(
+        repo.find_scene_by_natural_key(&project.project_id, &receipt.branch_id, 1, 1, 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let facts = repo
+        .list_active_canonical_facts_by_project(&project.project_id)
+        .await
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].id, first_receipt.applied.canonical_fact_ids[0]);
+    assert_eq!(facts[0].value_text.as_deref(), Some("Keep a watch."));
+    assert_eq!(
+        repo.get_scene(&first_receipt.scene_id)
+            .await
+            .unwrap()
+            .full_text,
+        "The motto above the hatch read Keep a watch."
+    );
+    assert_eq!(
+        repo.list_scene_versions(&first_receipt.scene_id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|v| &v.id)
+            .collect::<Vec<_>>(),
+        first_history.iter().map(|v| &v.id).collect::<Vec<_>>()
+    );
+    assert!(
+        repo.find_scene_commit_receipt("motto-blocked")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        repo.find_scene_commit_receipt("motto-seed").await.unwrap(),
+        saved_receipt
+    );
+}
+
+#[tokio::test]
+async fn commit_scene_compares_normalized_project_facts_in_dry_run() {
+    let (tmp, svc) = fresh_service_local().await;
+    let other_project = project(&svc, "other-project-fact-dry-run").await;
+    let project = project(&svc, "project-fact-dry-run").await;
+    let mut first = base_commit(&project.project_id, "The motto was Keep a watch.");
+    first.continuity.canonical_facts = vec![CommitSceneCanonicalFactEntry {
+        key: Some("motto".into()),
+        value: Some("Keep a watch.".into()),
+        ..Default::default()
+    }];
+    let committed = svc.commit_scene(first).await.unwrap();
+    assert_eq!(committed.applied.canonical_fact_ids.len(), 1);
+
+    for (subject_table, subject_id, value, blocked) in [
+        ("project", None, "Keep a watch.", false),
+        ("character", Some("character:scout"), "Travel alone.", false),
+        ("project", None, "Travel alone.", true),
+        (
+            "project",
+            Some(project.project_id.as_str()),
+            "Travel alone.",
+            true,
+        ),
+        (
+            "project",
+            Some(other_project.project_id.as_str()),
+            "Travel alone.",
+            false,
+        ),
+    ] {
+        let mut preview = base_commit(&project.project_id, "A new scene was proposed.");
+        preview.scene_order = Some(2);
+        preview.dry_run = true;
+        preview.idempotency_key = Some("motto-preview".into());
+        preview.continuity.canonical_facts = vec![CommitSceneCanonicalFactEntry {
+            subject_table: Some(subject_table.into()),
+            subject_id: subject_id.map(str::to_string),
+            predicate: Some("motto".into()),
+            value_kind: Some("string".into()),
+            value_text: Some(value.into()),
+            ..Default::default()
+        }];
+        let output = svc.commit_scene(preview).await.unwrap();
+        assert!(output.dry_run);
+        assert_eq!(output.blocking_count, usize::from(blocked));
+        assert_eq!(
+            output
+                .issues
+                .iter()
+                .any(|issue| issue.check_type == "canonical_fact_consistency"),
+            blocked
+        );
+        assert!(output.applied.canonical_fact_ids.is_empty());
+    }
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert!(
+        repo.find_scene_by_natural_key(&project.project_id, &committed.branch_id, 1, 1, 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.find_scene_commit_receipt("motto-preview")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let facts = repo
+        .list_active_canonical_facts_by_project(&project.project_id)
+        .await
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].id, committed.applied.canonical_fact_ids[0]);
+}
+
+#[tokio::test]
+async fn commit_scene_compares_the_typed_numeric_value() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "atomic-project-typed-value").await;
+    let entry = |value| CommitSceneCanonicalFactEntry {
+        subject_table: Some("project".into()),
+        predicate: Some("spare_cells".into()),
+        value_text: Some("inventory".into()),
+        value_kind: Some("number".into()),
+        value_number: Some(value),
+        ..Default::default()
+    };
+    let mut first = base_commit(&project.project_id, "Three cells remained.");
+    first.continuity.canonical_facts = vec![entry(3.0)];
+    let committed = svc.commit_scene(first).await.unwrap();
+    assert_eq!(committed.applied.canonical_fact_ids.len(), 1);
+
+    let mut second = base_commit(&project.project_id, "The locker was empty.");
+    second.scene_order = Some(2);
+    second.continuity.canonical_facts = vec![entry(0.0)];
+    let rejected = svc.commit_scene(second).await.unwrap();
+    assert_eq!(rejected.blocking_count, 1);
+    assert!(rejected.issues.iter().any(|issue| {
+        issue.check_type == "canonical_fact_consistency" && issue.message.contains("spare_cells")
+    }));
+    assert!(rejected.applied.canonical_fact_ids.is_empty());
+}
+
+#[tokio::test]
+async fn commit_scene_rejects_invalid_fact_before_writing() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "invalid-scene-fact").await;
+    for (predicate, number, expected) in [
+        (" ", Some(3.0), "predicate or key is required"),
+        ("spare_cells", None, "finite value_number"),
+        ("spare_cells", Some(f64::NAN), "finite value_number"),
+    ] {
+        let mut input = base_commit(&project.project_id, "There were three cells.");
+        input.idempotency_key = Some("invalid-fact".into());
+        input.continuity.canonical_facts = vec![CommitSceneCanonicalFactEntry {
+            predicate: Some(predicate.into()),
+            value_kind: Some("number".into()),
+            value_number: number,
+            ..Default::default()
+        }];
+        let error = svc.commit_scene(input).await.expect_err("invalid fact");
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(
+            svc.repository
+                .find_scene_by_natural_key(&project.project_id, &project.branch_id, 1, 1, 1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            svc.repository
+                .find_scene_commit_receipt("invalid-fact")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+async fn assert_rejected_fact_write(atomic: bool, legacy_space: bool) {
+    use spindle_core::models::CommitSceneChangesInput;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "c1-discriminating-write").await;
+    let (stored, incoming) = if legacy_space {
+        (
+            vec![serde_json::json!({"predicate":" motto ", "value_text":"First"})],
+            vec![serde_json::json!({"predicate":" motto ", "value_text":"Second"})],
+        )
+    } else {
+        (
+            vec![
+                serde_json::json!({"predicate":"cargo_mass", "value_kind":"number", "value_number":3, "value_unit":"kg"}),
+                serde_json::json!({"predicate":"lock_engaged", "value_kind":"json", "value_json":true}),
+            ],
+            vec![
+                serde_json::json!({"predicate":"cargo_mass", "value_kind":"number", "value_number":3, "value_unit":"g"}),
+                serde_json::json!({"predicate":"lock_engaged", "value_kind":"string", "value_text":"true"}),
+            ],
+        )
+    };
+    let expected_conflicts = stored.len();
+    for mut entry in stored {
+        entry["subject_table"] = serde_json::json!("project");
+        register_fixture_fact(&svc, &project.project_id, entry).await;
+    }
+    let facts: Vec<CommitSceneCanonicalFactEntry> = incoming
+        .into_iter()
+        .map(|mut value| {
+            value["subject_table"] = serde_json::json!("project");
+            serde_json::from_value(value).unwrap()
+        })
+        .collect();
+    let (gate, second_scene) = if atomic {
+        let mut commit = base_commit(&project.project_id, "The locker stood open.");
+        commit.idempotency_key = Some("review-c1-key".into());
+        commit.continuity.canonical_facts = facts;
+        let result = svc.commit_scene(commit).await.unwrap();
+        (
+            result
+                .issues
+                .iter()
+                .filter(|issue| issue.check_type == "canonical_fact_consistency")
+                .count(),
+            None,
+        )
+    } else {
+        let saved = svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: project.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+                full_text: "The locker stood open.".into(),
+                summary: "The locker stood open.".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let result = svc
+            .commit_scene_changes(CommitSceneChangesInput {
+                project_id: project.project_id.clone(),
+                scene_id: saved.scene_id.clone(),
+                character_states: Vec::new(),
+                canonical_facts: facts.into_iter().map(Into::into).collect(),
+                relationship_updates: Vec::new(),
+                accept_world_rule_risks: false,
+                accept_continuity_risks: false,
+                continuity_gate: None,
+            })
+            .await;
+        let gate = match result {
+            Err(err) => {
+                let description = err.to_string();
+                assert!(description.contains("canonical fact"), "{description}");
+                ["motto", "cargo_mass", "lock_engaged"]
+                    .into_iter()
+                    .filter(|predicate| description.contains(predicate))
+                    .count()
+            }
+            Ok(result) => result.blocking_continuity_findings.len(),
+        };
+        (gate, Some(saved.scene_id))
+    };
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    let fact_rows = repo
+        .list_active_canonical_facts_by_project(&project.project_id)
+        .await
+        .unwrap();
+    let saved_scene = repo
+        .find_scene_by_natural_key(&project.project_id, &project.branch_id, 1, 1, 1)
+        .await
+        .unwrap()
+        .map(|scene| scene.id);
+    let saved_receipt = repo
+        .find_scene_commit_receipt("review-c1-key")
+        .await
+        .unwrap()
+        .is_some();
+    let stored_facts: Vec<_> = fact_rows
+        .iter()
+        .map(|row| {
+            (
+                &row.predicate,
+                &row.value_kind,
+                &row.value_text,
+                row.value_number,
+                &row.unit,
+                &row.value_json,
+            )
+        })
+        .collect();
+    assert_eq!(
+        (gate, fact_rows.len(), saved_scene, saved_receipt),
+        (expected_conflicts, expected_conflicts, second_scene, false),
+        "facts after reopening: {stored_facts:?}"
+    );
+}
+
+#[tokio::test]
+async fn canonical_fact_padding_blocks_atomic_commit() {
+    assert_rejected_fact_write(true, true).await;
+}
+
+#[tokio::test]
+async fn canonical_fact_padding_blocks_changes_only() {
+    assert_rejected_fact_write(false, true).await;
+}
+
+#[tokio::test]
+async fn canonical_fact_typed_conflicts_block_atomic_commit() {
+    assert_rejected_fact_write(true, false).await;
+}
+
+#[tokio::test]
+async fn canonical_fact_typed_conflicts_block_changes_only() {
+    assert_rejected_fact_write(false, false).await;
+}
+
+#[tokio::test]
+async fn canonical_fact_public_candidates_match_an_explicit_owner_id() {
+    use crate::format::{
+        candidate_from_canonical_fact, candidate_from_commit_entry, detect_fact_contradictions,
+    };
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "explicit-owner-candidates").await;
+    let mut first = base_commit(&project.project_id, "The motto was Keep a watch.");
+    first.continuity.canonical_facts = vec![CommitSceneCanonicalFactEntry {
+        subject_table: Some("project".into()),
+        subject_id: Some(project.project_id.clone()),
+        predicate: Some("motto".into()),
+        value_text: Some("Keep a watch.".into()),
+        ..Default::default()
+    }];
+    let first = svc.commit_scene(first).await.unwrap();
+    assert_eq!(first.applied.canonical_fact_ids.len(), 1);
+    let stored = svc
+        .repository
+        .get_canonical_fact(&first.applied.canonical_fact_ids[0])
+        .await
+        .unwrap();
+    let incoming = CommitSceneCanonicalFactEntry {
+        subject_table: Some("project".into()),
+        subject_id: Some(project.project_id),
+        predicate: Some("motto".into()),
+        value_text: Some("Travel alone.".into()),
+        ..Default::default()
+    }
+    .into();
+
+    let original = candidate_from_canonical_fact(&stored);
+    let proposed = candidate_from_commit_entry(&incoming, "proposed".into()).unwrap();
+    assert_eq!(original.key, proposed.key);
+    let conflicts = detect_fact_contradictions(&[original, proposed]);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].values, ["Keep a watch.", "Travel alone."]);
+}
+
+async fn register_fixture_fact(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    mut entry: serde_json::Value,
+) -> String {
+    entry["project_id"] = serde_json::json!(project_id);
+    entry["book_number"] = serde_json::json!(1);
+    entry["chapter_number"] = serde_json::json!(1);
+    let input = serde_json::from_value(entry).unwrap();
+    svc.register_canonical_fact(input)
+        .await
+        .unwrap()
+        .canonical_fact_id
+}
+
+#[tokio::test]
+async fn canonical_fact_padded_evolving_key_selects_the_nearest_branch() {
+    use spindle_core::models::CommitSceneChangesInput;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "legacy-evolving-branch").await;
+    let parent_id = register_fixture_fact(
+        &svc,
+        &project.project_id,
+        serde_json::json!({
+            "subject_table": "project", "predicate": "stock",
+            "scope": "evolving", "value_text": "3"
+        }),
+    )
+    .await;
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.project_id.clone(),
+            name: "child".into(),
+            branch_type: "alternate".into(),
+            description: None,
+            parent_branch_id: Some(project.branch_id.clone()),
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+
+    let padded_table = "\u{2003}project\t";
+    let padded_id = format!(" {}\u{2003}", project.project_id);
+    let padded_predicate = "\nstock\u{2003}";
+    let child_id = register_fixture_fact(
+        &svc,
+        &project.project_id,
+        serde_json::json!({
+            "subject_table": padded_table, "subject_id": padded_id, "predicate": padded_predicate,
+            "scope": "evolving", "value_text": "2"
+        }),
+    )
+    .await;
+    let scene = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: "The last cells were spent.".into(),
+            summary: "No cells left.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let incoming = CommitSceneCanonicalFactEntry {
+        key: Some("stock".into()),
+        value: Some("0".into()),
+        scope: Some(spindle_core::models::CanonicalFactScope::Evolving),
+        ..Default::default()
+    };
+    let result = svc
+        .commit_scene_changes(CommitSceneChangesInput {
+            project_id: project.project_id.clone(),
+            scene_id: scene.scene_id,
+            character_states: vec![],
+            canonical_facts: vec![incoming.into()],
+            relationship_updates: vec![],
+            accept_world_rule_risks: false,
+            accept_continuity_risks: false,
+            continuity_gate: None,
+        })
+        .await
+        .unwrap();
+    let new_id = result.canonical_facts[0]
+        .canonical_fact_id
+        .as_deref()
+        .unwrap();
+    assert_eq!(
+        result.canonical_facts[0].superseded_fact_id.as_deref(),
+        Some(child_id.as_str())
+    );
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    let child_active = repo
+        .list_active_canonical_facts_by_project_and_branch(&project.project_id, &child.branch_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        child_active
+            .iter()
+            .map(|fact| fact.id.as_str())
+            .collect::<Vec<_>>(),
+        [new_id]
+    );
+    let parent_active = repo
+        .list_active_canonical_facts_by_project_and_branch(&project.project_id, &project.branch_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        parent_active
+            .iter()
+            .map(|fact| fact.id.as_str())
+            .collect::<Vec<_>>(),
+        [parent_id.as_str()]
+    );
+    let old = repo.get_canonical_fact(&child_id).await.unwrap();
+    assert_eq!(
+        (
+            old.subject_table.as_str(),
+            old.subject_id.as_deref(),
+            old.predicate.as_str()
+        ),
+        (padded_table, Some(padded_id.as_str()), padded_predicate)
+    );
+    assert_eq!(old.superseded_by, None);
+    assert_eq!(child_active[0].supersedes_fact_id, None);
+    for (scene_order, id) in [(0, child_id.as_str()), (1, new_id)] {
+        let effective = repo
+            .effective_facts_at(
+                &project.project_id,
+                &child.branch_id,
+                &spindle_core::models::StoryPlacement {
+                    book_number: 1,
+                    chapter_number: 1,
+                    scene_order: Some(scene_order),
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            effective
+                .iter()
+                .map(|fact| fact.id.as_str())
+                .collect::<Vec<_>>(),
+            [id]
+        );
+    }
+}
+
+#[tokio::test]
+async fn canonical_fact_equivalent_typed_and_legacy_payloads_are_accepted() {
+    let (tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "equivalent-typed-facts").await;
+    for entry in [
+        serde_json::json!({"subject_table":"project", "predicate":"mass", "value_kind":"number", "value_number":3, "value_unit":"kg", "value_text":"old display"}),
+        serde_json::json!({"subject_table":"project", "predicate":"enabled", "value_kind":"json", "value_json":true}),
+        serde_json::json!({"subject_table":"project", "predicate":"counter", "value_kind":"number", "value_text":"4"}),
+        serde_json::json!({"subject_table":"project", "predicate":"motto", "value_kind":"text", "value_text":"Keep watch"}),
+    ] {
+        register_fixture_fact(&svc, &project.project_id, entry).await;
+    }
+    let mut commit = base_commit(&project.project_id, "They carried the same kit.");
+    commit.idempotency_key = Some("same-typed-facts".into());
+    commit.continuity.canonical_facts = serde_json::from_value(serde_json::json!([
+        {"predicate":"mass", "value_kind":"number", "value_number":3, "value_unit":"kg", "value_text":"new display"},
+        {"predicate":"enabled", "value_kind":"json", "value_json":true},
+        {"predicate":"counter", "value_kind":"number", "value_number":4},
+        {"key":"motto", "value":"Keep watch"}
+    ])).unwrap();
+    let output = svc.commit_scene(commit).await.unwrap();
+    assert_eq!(output.blocking_count, 0, "{:?}", output.issues);
+    assert_eq!(output.applied.canonical_fact_ids.len(), 4);
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    assert!(
+        repo.find_scene_commit_receipt("same-typed-facts")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let persisted = repo
+        .get_canonical_fact(&output.applied.canonical_fact_ids[0])
+        .await
+        .unwrap();
+    assert_eq!(persisted.value_number, Some(3.0));
+    assert_eq!(persisted.unit.as_deref(), Some("kg"));
+    assert_eq!(persisted.value_text, None);
+}
+
+async fn assert_comparison_write(
+    atomic: bool,
+    stored: serde_json::Value,
+    proposed: serde_json::Value,
+    blocked: bool,
+) {
+    use spindle_core::models::CommitSceneChangesInput;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "compare-durable-facts").await;
+    let original_id = register_fixture_fact(&svc, &project.project_id, stored.clone()).await;
+    let fact: CommitSceneCanonicalFactEntry = serde_json::from_value(proposed.clone()).unwrap();
+    let prose = "They walked across the harbor.";
+    let receipt_key = "compare-durable-facts";
+    let (actual_blockers, new_id) = if atomic {
+        let mut commit = base_commit(&project.project_id, prose);
+        commit.idempotency_key = Some(receipt_key.into());
+        commit.continuity.canonical_facts = vec![fact];
+        let output = svc.commit_scene(commit).await.unwrap();
+        assert_eq!(
+            output.blocking_count,
+            usize::from(blocked),
+            "{:?}",
+            output.issues
+        );
+        if blocked {
+            assert_eq!(output.issues[0].check_type, "canonical_fact_consistency");
+        }
+        (
+            output.blocking_count,
+            output.applied.canonical_fact_ids.into_iter().next(),
+        )
+    } else {
+        let scene = svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: project.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+                full_text: prose.into(),
+                summary: prose.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let result = svc
+            .commit_scene_changes(CommitSceneChangesInput {
+                project_id: project.project_id.clone(),
+                scene_id: scene.scene_id,
+                canonical_facts: vec![fact.into()],
+                character_states: vec![],
+                relationship_updates: vec![],
+                accept_world_rule_risks: false,
+                accept_continuity_risks: false,
+                continuity_gate: None,
+            })
+            .await;
+        match result {
+            Ok(output) => (
+                output.blocking_continuity_findings.len(),
+                output
+                    .canonical_facts
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .canonical_fact_id,
+            ),
+            Err(error) => {
+                let message = error.to_string();
+                assert!(message.contains("canonical fact"), "{message}");
+                assert!(
+                    message.contains(proposed["predicate"].as_str().unwrap()),
+                    "{message}"
+                );
+                (1, None)
+            }
+        }
+    };
+
+    drop(svc);
+    let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+        .await
+        .unwrap();
+    let repo = Repository::new(pool, tmp.path().join("data"));
+    let rows = repo
+        .list_active_canonical_facts_by_project(&project.project_id)
+        .await
+        .unwrap();
+    let receipt = repo.find_scene_commit_receipt(receipt_key).await.unwrap();
+    let scene = repo
+        .find_scene_by_natural_key(&project.project_id, &project.branch_id, 1, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            actual_blockers,
+            rows.len(),
+            receipt.is_some(),
+            scene.as_ref().map(|scene| scene.full_text.as_str())
+        ),
+        (
+            usize::from(blocked),
+            if blocked { 1 } else { 2 },
+            atomic && !blocked,
+            (!atomic || !blocked).then_some(prose)
+        ),
+    );
+    let original = rows.iter().find(|fact| fact.id == original_id).unwrap();
+    assert_eq!(
+        original.subject_id.as_deref(),
+        stored["subject_id"].as_str()
+    );
+    assert_eq!(original.predicate, stored["predicate"].as_str().unwrap());
+    assert_eq!(original.value_number, stored["value_number"].as_f64());
+    assert_eq!(original.unit.as_deref(), stored["value_unit"].as_str());
+    if let Some(new_id) = new_id {
+        assert!(!blocked);
+        let new = rows.iter().find(|fact| fact.id == new_id).unwrap();
+        assert_eq!(new.value_number, proposed["value_number"].as_f64());
+        assert_eq!(new.unit.as_deref(), proposed["value_unit"].as_str());
+    } else {
+        assert!(
+            blocked,
+            "the accepted operation must return a durable fact ID"
+        );
+    }
+}
+
+async fn assert_tuple_boundaries(atomic: bool) {
+    let stored = serde_json::json!({
+        "subject_table":"project", "subject_id":" project:series ", "predicate":"tag",
+        "value_text":"foreign subject"
+    });
+    assert_comparison_write(
+        atomic,
+        stored.clone(),
+        serde_json::json!({
+            "predicate":"series:tag", "value_text":"own project"
+        }),
+        false,
+    )
+    .await;
+    assert_comparison_write(
+        atomic,
+        stored,
+        serde_json::json!({
+            "subject_table":"project", "subject_id":"project:series", "predicate":"tag",
+            "value_text":"conflicting foreign subject"
+        }),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn canonical_fact_atomic_commit_preserves_tuple_boundaries() {
+    assert_tuple_boundaries(true).await;
+}
+
+#[tokio::test]
+async fn canonical_fact_changes_only_preserves_tuple_boundaries() {
+    assert_tuple_boundaries(false).await;
+}
+
+async fn assert_legacy_numeric_unit(atomic: bool) {
+    let stored = serde_json::json!({
+        "subject_table":"project", "predicate":"mass", "value_kind":"number",
+        "value_text":"3", "value_unit":"kg"
+    });
+    for (unit, blocked) in [("g", true), ("kg", false)] {
+        assert_comparison_write(
+            atomic,
+            stored.clone(),
+            serde_json::json!({
+                "predicate":"mass", "value_kind":"number", "value_number":3, "value_unit":unit
+            }),
+            blocked,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn canonical_fact_atomic_commit_checks_the_known_legacy_unit() {
+    assert_legacy_numeric_unit(true).await;
+}
+
+#[tokio::test]
+async fn canonical_fact_changes_only_checks_the_known_legacy_unit() {
+    assert_legacy_numeric_unit(false).await;
+}
+
+#[test]
+fn canonical_fact_public_subject_key_retains_supplied_spelling() {
+    use crate::format::{
+        ContradictionCandidate, contradiction_subject_key, detect_fact_contradictions,
+    };
+    let existing = " project : owner : motto ";
+    let generated = contradiction_subject_key(" project ", Some(" owner "), " motto ");
+    assert_eq!(generated, existing);
+    assert_eq!(
+        contradiction_subject_key("project", Some(""), "motto"),
+        "project::motto"
+    );
+    let candidate = |id: &str, key: String, value: &str| ContradictionCandidate {
+        id: id.into(),
+        key,
+        value: value.into(),
+        from_index: None,
+        until_index: None,
+        supersedes: None,
+    };
+    assert_eq!(
+        detect_fact_contradictions(&[
+            candidate("stored", existing.into(), "First"),
+            candidate("generated", generated, "Second"),
+        ])[0]
+            .composite_key,
+        existing
+    );
+}
+
+async fn assert_unit_padding(atomic: bool) {
+    let padded = "\u{2003}kg\t";
+    for (old_unit, proposed_unit, blocked) in [
+        (padded, "kg", false),
+        ("kg", padded, false),
+        (padded, "g", true),
+    ] {
+        assert_comparison_write(
+            atomic,
+            serde_json::json!({"subject_table":"project", "predicate":"mass", "value_kind":"number", "value_number":3, "value_unit":old_unit}),
+            serde_json::json!({"predicate":"mass", "value_kind":"number", "value_number":3, "value_unit":proposed_unit}),
+            blocked,
+        ).await;
+    }
+}
+
+#[tokio::test]
+async fn canonical_fact_atomic_commit_trims_unit_for_comparison() {
+    assert_unit_padding(true).await;
+}
+
+#[tokio::test]
+async fn canonical_fact_changes_only_trims_unit_for_comparison() {
+    assert_unit_padding(false).await;
+}
+
+#[tokio::test]
+async fn canonical_fact_public_candidates_preserve_raw_key_fields() {
+    use crate::format::{
+        candidate_from_canonical_fact, candidate_from_commit_entry, detect_fact_contradictions,
+    };
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "literal-fact-candidates").await;
+    let mut entry = serde_json::json!({
+        "subject_table": " project ", "subject_id":" owner ", "predicate":" motto ",
+        "value_text":"First"
+    });
+    let id = register_fixture_fact(&svc, &project.project_id, entry.clone()).await;
+    let fact = svc.repository.get_canonical_fact(&id).await.unwrap();
+    let original = candidate_from_canonical_fact(&fact);
+    entry["value_text"] = serde_json::json!("Second");
+    let proposed =
+        candidate_from_commit_entry(&serde_json::from_value(entry).unwrap(), "pending".into())
+            .unwrap();
+    assert_eq!(original.key, " project : owner : motto ");
+    assert_eq!(proposed.key, original.key);
+    assert_eq!(detect_fact_contradictions(&[original, proposed]).len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_identical_service_commits_share_one_receipt() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let p = project(&svc, "Concurrent retries").await;
+    let mut input = base_commit(&p.project_id, "The last train passed.");
+    input.expected_scene_version = Some(0);
+    input.idempotency_key = Some("passage".to_string());
+    let gate = tokio::sync::Barrier::new(2);
+    let (a, b) = tokio::join!(
+        svc.commit_scene_after_lookup(input.clone(), || async {
+            gate.wait().await;
+        }),
+        svc.commit_scene_after_lookup(input.clone(), || async {
+            gate.wait().await;
+        })
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    assert_eq!(a.operation_id, b.operation_id);
+    assert_ne!(a.idempotent_replay, b.idempotent_replay);
+    let retry = svc.commit_scene(input).await.unwrap();
+    assert!(retry.idempotent_replay);
+    assert_eq!(a.operation_id, retry.operation_id);
+}
+
+mod competing_receipts {
+    use super::*;
+
+    fn counts(tmp: &TempDir) -> (usize, usize, usize, usize) {
+        let conn = rusqlite::Connection::open(tmp.path().join("svc.db")).unwrap();
+        conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM scene), (SELECT COUNT(*) FROM scene_version),
+             (SELECT COUNT(*) FROM scene_commit_receipt),
+             (SELECT COUNT(*) FROM session_activity WHERE kind='scene_committed')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    async fn keyed() -> (TempDir, SqliteSpindleService, CommitSceneInput, String) {
+        let (tmp, svc) = fresh_service_local().await;
+        let p = project(&svc, "One receipt").await;
+        let mut input = base_commit(&p.project_id, "Last train.");
+        input.expected_scene_version = Some(0);
+        input.idempotency_key = Some("  train ".into());
+        (tmp, svc, input, p.branch_id)
+    }
+
+    async fn switch_to_child(svc: &SqliteSpindleService, project_id: &str, main: &str) -> String {
+        let branch_id = svc
+            .create_branch(CreateBranchInput {
+                project_id: project_id.to_owned(),
+                name: "Another draft".into(),
+                branch_type: "draft".into(),
+                parent_branch_id: Some(main.to_owned()),
+                description: None,
+            })
+            .await
+            .unwrap()
+            .branch_id;
+        svc.switch_branch(SwitchBranchInput {
+            project_id: project_id.to_owned(),
+            branch_id: branch_id.clone(),
+        })
+        .await
+        .unwrap();
+        branch_id
+    }
+
+    #[tokio::test]
+    async fn simultaneous_independent_writers_replay_unversioned_commit_once() {
+        let (tmp, svc, mut input, _) = keyed().await;
+        input.expected_scene_version = None;
+        let other = SqliteSpindleService::new(Repository::with_model_router(
+            SqlitePool::open(&tmp.path().join("svc.db")).await.unwrap(),
+            tmp.path().join("data"),
+            crate::ai::ModelRouter::local_only(),
+        ));
+        let gate = tokio::sync::Barrier::new(2);
+        let (first, other) = tokio::join!(
+            svc.commit_scene_after_lookup(input.clone(), || async {
+                gate.wait().await;
+            }),
+            other.commit_scene_after_lookup(input.clone(), || async {
+                gate.wait().await;
+            })
+        );
+        let (first, other) = (first.unwrap(), other.unwrap());
+        assert_eq!(first.operation_id, other.operation_id);
+        assert_ne!(first.idempotent_replay, other.idempotent_replay);
+        assert_eq!(counts(&tmp), (1, 0, 1, 1));
+        let mut preview = input.clone();
+        preview.dry_run = true;
+        let preview = svc.commit_scene(preview).await.unwrap();
+        assert!(preview.dry_run && !preview.idempotent_replay);
+        assert_eq!(counts(&tmp), (1, 0, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn stale_preflight_recovers_a_winner_committed_after_lookup() {
+        let (tmp, svc, input, _) = keyed().await;
+        let mut winner = None;
+        let retry = svc
+            .commit_scene_after_lookup(input.clone(), || async {
+                winner = Some(svc.commit_scene(input.clone()).await.unwrap());
+            })
+            .await
+            .unwrap();
+        let winner = winner.unwrap();
+        assert!(retry.idempotent_replay);
+        assert!(!winner.idempotent_replay);
+        assert_eq!(retry.operation_id, winner.operation_id);
+        assert_eq!(counts(&tmp), (1, 0, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn missed_receipt_never_redirects_an_implicit_retry_after_a_branch_switch() {
+        let (tmp, svc, input, main) = keyed().await;
+        let mut winner = None;
+        let mut child = None;
+        let receipt = svc
+            .commit_scene_after_lookup(input.clone(), || async {
+                winner = Some(svc.commit_scene(input.clone()).await.unwrap());
+                child = Some(switch_to_child(&svc, &input.project_id, &main).await);
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipt.operation_id, winner.unwrap().operation_id);
+        assert_eq!(receipt.branch_id, main);
+        assert!(receipt.idempotent_replay);
+        let retry = svc.commit_scene(input.clone()).await.unwrap();
+        assert_eq!(retry.operation_id, receipt.operation_id);
+        assert!(retry.idempotent_replay);
+        let mut explicit = input;
+        explicit.branch_id = child;
+        let error = svc.commit_scene(explicit).await.unwrap_err();
+        assert!(
+            error.to_string().contains("different commit payload"),
+            "{error:#}"
+        );
+        assert_eq!(counts(&tmp), (1, 0, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn mismatched_payload_or_project_is_a_conflict_even_when_the_scene_becomes_stale() {
+        for foreign in [false, true] {
+            let (tmp, svc, input, _) = keyed().await;
+            let mut other = input.clone();
+            if foreign {
+                other.project_id = project(&svc, "Other book").await.project_id;
+            } else {
+                other.full_text.push_str(" Changed.");
+            }
+            let error = svc
+                .commit_scene_after_lookup(other, || async {
+                    svc.commit_scene(input).await.unwrap();
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("different commit payload"),
+                "{error:#}"
+            );
+            assert_eq!(counts(&tmp), (1, 0, 1, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_a_receipt_that_disagrees_with_its_stored_identity() {
+        let (tmp, svc, input, _) = keyed().await;
+        svc.commit_scene(input.clone()).await.unwrap();
+        let conn = rusqlite::Connection::open(tmp.path().join("svc.db")).unwrap();
+        for field in ["project_id", "branch_id", "scene_id", "operation_id"] {
+            let old: String = conn
+                .query_row(
+                    &format!("SELECT {field} FROM scene_commit_receipt"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let statement = format!("UPDATE scene_commit_receipt SET {field}=?1");
+            conn.execute(&statement, ["another"]).unwrap();
+            let result = svc.commit_scene(input.clone()).await;
+            assert!(result.is_err(), "accepted inconsistent {field}: {result:?}");
+            conn.execute(&statement, [old]).unwrap();
+            assert!(
+                svc.commit_scene(input.clone())
+                    .await
+                    .unwrap()
+                    .idempotent_replay
+            );
+        }
+        assert_eq!(counts(&tmp), (1, 0, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn file_commit_uses_the_bytes_resolved_for_the_initial_lookup() {
+        let (tmp, svc) = fresh_workspace_service().await;
+        let p = project(&svc, "File draft").await;
+        let path = tmp.path().join("book/ch1.md");
+        let before = "The first draft.";
+        std::fs::write(&path, before).unwrap();
+        let mut input = base_commit(&p.project_id, "");
+        input.prose_path = Some("ch1.md".into());
+        input.idempotency_key = Some("revision".into());
+        let saved = svc
+            .commit_scene_after_lookup(input.clone(), || async {
+                std::fs::write(&path, "The next draft.").unwrap();
+            })
+            .await
+            .unwrap();
+        let scene = svc.repository.get_scene(&saved.scene_id).await.unwrap();
+        assert_eq!(scene.full_text, before);
+        assert!(
+            svc.commit_scene_replay(&input)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("different commit payload")
+        );
+        std::fs::write(&path, before).unwrap();
+        let replay = svc.commit_scene_replay(&input).await.unwrap().unwrap();
+        assert_eq!(saved.operation_id, replay.operation_id);
+        assert!(replay.idempotent_replay);
+    }
+}
+
+#[tokio::test]
+async fn canonical_fact_audit_keeps_ambiguous_legacy_amount_and_unit_pairs_distinct() {
+    assert_legacy_fact_audit_distinguishes(
+        [("3 kg", Some("g")), ("3", Some("kg g"))],
+        [r#""3 kg" "g""#, r#""3" "kg g""#],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn canonical_fact_audit_distinguishes_an_embedded_unit_from_an_optional_unit() {
+    assert_legacy_fact_audit_distinguishes(
+        [("3 kg", Some("g")), (r#""3 kg" "g""#, None)],
+        [r#""3 kg" "g""#, r#""\"3 kg\" \"g\"""#],
+    )
+    .await;
+}
+
+async fn assert_legacy_fact_audit_distinguishes(
+    facts: [(&str, Option<&str>); 2],
+    rendered_values: [&str; 2],
+) {
+    use spindle_core::models::{CheckConsistencyInput, ConsistencyScopeInput};
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = project(&svc, "Legacy amount boundaries").await;
+    let mut expected = Vec::new();
+    for (amount, unit) in facts {
+        expected.push(
+            register_fixture_fact(
+                &svc,
+                &project.project_id,
+                serde_json::json!({
+                    "subject_table":"project","predicate":"mass","value_kind":"number",
+                    "value_text":amount,"value_unit":unit
+                }),
+            )
+            .await,
+        );
+    }
+    expected.sort();
+    let report = svc
+        .check_consistency(CheckConsistencyInput {
+            deep_scan_offset: None,
+            project_id: project.project_id,
+            scope: ConsistencyScopeInput::full(),
+            checks: vec!["canonical_fact_consistency".to_string()],
+            severity_filter: Vec::new(),
+            deep_check: Some(false),
+            semantic_mode: None,
+            semantic_host_reports: Vec::new(),
+            subjects: Vec::new(),
+            format: None,
+            budget_tokens: None,
+        })
+        .await
+        .unwrap();
+    let issues = report
+        .issues
+        .iter()
+        .filter(|i| i.check_type == "canonical_fact_consistency")
+        .collect::<Vec<_>>();
+    assert_eq!(issues.len(), 1);
+    let issue = issues[0];
+    assert_eq!(issue.severity, "error");
+    assert_eq!(issue.entity_ids, expected);
+    assert!(issue.message.contains(" vs "), "{}", issue.message);
+    for value in rendered_values {
+        assert!(issue.message.contains(value), "{}", issue.message);
+    }
 }

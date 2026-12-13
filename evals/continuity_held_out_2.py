@@ -20,6 +20,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from continuity_recall import McpClient
+from continuity_scoring import (
+    LEGACY, adverse, assign_findings, contains_token, matches_position, matches_subject,
+    scorer, split_finding_message, unlocated_quantity_findings,
+)
 
 EXPECTED_CHECKS = {
     "character_attribute": {
@@ -433,11 +437,12 @@ def _setup(client: McpClient, spec: dict[str, Any]) -> dict[str, Any]:
         "Tamsin Okoro": [("handedness", "right"), ("height", "five feet four"), ("scar", "burn on the right forearm")],
         "Elder Rook": [("sight", "blind")],
     }
+    registered_attributes = {}
     for name, facts in attribute_facts.items():
         if name not in characters:
             continue
         for predicate, value in facts:
-            client.tool(
+            fact = client.tool(
                 "register_canonical_fact",
                 {
                     "project_id": project_id,
@@ -453,10 +458,48 @@ def _setup(client: McpClient, spec: dict[str, Any]) -> dict[str, Any]:
                     "chapter_number": 1,
                 },
             )
+            registered_attributes[name, predicate] = fact["canonical_fact_id"], value
     return {
         "project_id": project_id,
         "characters": characters,
         "secret_fact_id": secret["canonical_fact_id"],
+        "registered_attributes": registered_attributes,
+    }
+
+
+def _attribute_subject(plant: dict[str, Any], spec: dict[str, Any],
+                       setup: dict[str, Any]) -> dict[str, Any]:
+    """Join a planted attribute to its registered facts using its actor and predicates."""
+    facts_by_character: dict[str, dict[str, tuple[str, str]]] = {}
+    for (name, predicate), fact in setup["registered_attributes"].items():
+        if predicate in plant.get("evidence", []):
+            facts_by_character.setdefault(name, {})[predicate] = fact
+    text = plant["text"]
+    names = {
+        name: (name, *name.split(), *aliases)
+        for name, _summary, _role, _appearance, aliases in spec["characters"]
+        if name in facts_by_character
+    }
+    mentioned = [
+        name for name, aliases in names.items()
+        if any(contains_token(text, alias) for alias in aliases)
+    ]
+    narration = ()
+    if len(mentioned) == 1:
+        name = mentioned[0]
+    elif not mentioned and any(contains_token(text, word) for word in ("I", "me", "my")):
+        name = spec["protagonist"]
+        narration = ("I", "me", "my")
+    else:
+        return {}
+    if name not in facts_by_character:
+        return {}
+    facts = facts_by_character[name]
+    return {
+        "subject_id": setup["characters"][name],
+        "attribute_fact_ids": [fact_id for fact_id, _ in facts.values()],
+        "attribute_actor_tokens": names[name] + narration,
+        "attribute_canonical_values": {predicate: value for predicate, (_, value) in facts.items()},
     }
 
 
@@ -520,9 +563,12 @@ def _build_manuscript(
                 "summary": chapter_spec["base"][:220],
             },
         )
-        for plant in chapter_plants:
-            plant["scene_id"] = scene_id
-            plants.append(plant)
+        for number, plant in enumerate(chapter_plants, start=1):
+            plants.append(dict(
+                plant, scene_id=scene_id, chapter_number=chapter,
+                contradiction_id=f"{spec['name']}.ch{chapter}.{number}.{plant['type']}",
+                day_index=day_index,
+            ))
         if chapter == 1:
             client.tool(
                 "commit_quantity_state",
@@ -572,7 +618,7 @@ def _build_manuscript(
                 },
             )
     # Record the late reveal so prior knowledge leaks are genuinely early.
-    client.tool(
+    knowledge = client.tool(
         "record_knowledge",
         {
             "project_id": project_id,
@@ -584,6 +630,26 @@ def _build_manuscript(
             "secret_of_fact_id": setup["secret_fact_id"],
         },
     )
+    subject_ids = {
+        "dead_character_acting": characters[spec["death"]["character"]],
+        "knowledge_leak_before_learned": knowledge["fact"]["knowledge_fact_id"],
+        "secret_leak": setup["secret_fact_id"],
+    }
+    subject_tokens = {
+        "dead_character_acting": spec["death"]["character"],
+        "knowledge_leak_before_learned": spec["learned"]["fact"],
+        "quantity_affordability": f"for {spec['protagonist']}, above their tracked {spec['quantity']['measure']}",
+        "secret_leak": spec["secret"]["fact"],
+    }
+    for plant in plants:
+        kind = plant["type"]
+        plant["subject_id"] = subject_ids.get(kind)
+        if kind == "character_attribute":
+            plant.update(_attribute_subject(plant, spec, setup))
+        if kind == "timeline_chronology_rewind":
+            plant["subject_token"] = f"earlier in story time (day {plant['day_index']})"
+        else:
+            plant["subject_token"] = subject_tokens.get(kind)
     report = client.tool(
         "check_consistency",
         {"project_id": project_id, "scope": {"scope_type": "full"}},
@@ -624,6 +690,919 @@ def _broad_subject_match(issue: dict[str, Any], plant: dict[str, Any]) -> bool:
     )
 
 
+def _localizes(issue: dict[str, Any], plant: dict[str, Any]) -> bool:
+    expected = EXPECTED_CHECKS[plant["type"]]
+    check_type = issue.get("check_type")
+    if issue.get("severity") not in {"error", "warning"} or check_type not in expected | BROAD_CHECKS:
+        return False
+    scene = plant.get("scene_id")
+    if scorer.get() == LEGACY:
+        if check_type in SUBJECT_SCOPED_CHECKS or check_type not in expected:
+            return _broad_subject_match(issue, plant)
+        return (plant["keyword"].lower() in issue.get("message", "").lower()
+                or bool(scene and scene in issue.get("entity_ids", [])))
+    return (
+        adverse(issue)
+        and matches_position(issue, scene_id=scene, chapter=plant.get("chapter_number"))
+        and _matches_subject(issue, plant, use_typed_subject=check_type in expected)
+    )
+
+
+_CANONICAL_ATTRIBUTE = re.compile(
+    r"^(?:book \d+ chapter \d+ scene \d+: )?'(?P<predicate>[^']+)' "
+    r"conflicts with canonical value '(?P<canonical>[^']+)'$", re.I,
+)
+_ATTRIBUTE_PROSE = re.compile(
+    r"^'(?P<observed>[^']+)'(?:: (?P<quote>.*?))?\)(?: \(bytes \d+\.\.\d+\))?$", re.S,
+)
+_HAND_ACTION = (
+    r"(?:writ(?:e|es|ing)|wrote|rais(?:e|es|ed|ing)|hold(?:s|ing)?|held|wav(?:e|es|ed|ing)|us(?:e|es|ed|ing))"
+)
+_WORD = r"[^\W\d_]+"
+# Modifiers occupy grammatical slots. An arbitrary gap can hide a different
+# subject, and a negative or uncertain adverb cannot establish the observation.
+_ADVERB = (
+    rf"(?:(?!(?:barely|hardly|scarcely|allegedly|apparently|possibly|presumably|probably|"
+    rf"seemingly|supposedly)\b){_WORD}ly|already|always|ever|often|once|sometimes|still|then)\b"
+)
+_ADVERB_LIST = rf"{_ADVERB}(?:\s+(?:and\s+)?{_ADVERB})*"
+_ADVERBS = rf"(?:{_ADVERB_LIST}\s+)?"
+_CONDITIONAL = r"(?:(?:even|only)\s+)?(?:if|unless)\b"
+_ASSERTED_GAP = rf"(?!\s*{_CONDITIONAL})"
+_BEFORE_VERB = (
+    rf"(?:\s+|,{_ASSERTED_GAP}\s+[^,;.!?\n]+,\s+"
+    rf"|\s+\({_ASSERTED_GAP}[^();.!?\n]+\)\s+){_ADVERBS}"
+)
+_NOUN_MODIFIERS = (
+    rf"(?:(?!(?:a|an|the|and|or|of|on|with|over|by|from|to|as|without|no|not|never|"
+    rf"my|your|his|her|its|our|their)\b){_WORD}(?:-{_WORD})*\s+)*"
+)
+_SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?;])\s+|\n+")
+_NONASSERTED_CLAUSE = re.compile(r"\b(?:if|unless|whether|lest)\b", re.I)
+_CLAUSE_OPENING = r"[\s\"'“‘]*"
+_SPATIAL_RELATION = r"(?:above|at|behind|beneath|beside|by|near|outside|under)"
+# Containment and medium phrases can place an event in a different narrative
+# frame. The preposition alone cannot establish that the quote is on-page.
+_FRAME_PREPOSITION = r"(?:in|inside|on|within)"
+_NOMINAL_WORD = rf"{_WORD}(?:-{_WORD})*"
+_DETERMINER = r"(?:a|an|the|my|your|his|her|its|our|their)"
+_NOMINAL = rf"(?:(?:{_DETERMINER}|this|that)\s+)?{_NOMINAL_WORD}"
+_LOCATIVE = rf"{_SPATIAL_RELATION}\s+{_NOMINAL}"
+_UNCONDITIONAL_CONTRAST = r"(?:regardless|irrespective)\s+of\s+[^,;.!?\n]+,\s*"
+_CONTRAST_PREFIX = re.compile(_UNCONDITIONAL_CONTRAST, re.I)
+_FRAME_REFERENT = re.compile(
+    rf"\s+(?:a|an|the|this|that)\s+(?P<referent>{_NOMINAL_WORD}[^,;.!?\n]*),", re.I,
+)
+_FRAME_ATTACHMENT = re.compile(
+    rf"\s+(?P<relation>{_SPATIAL_RELATION}|{_FRAME_PREPOSITION}|of|with)\s+", re.I,
+)
+_FRAME_CONTAINER = re.compile(_FRAME_PREPOSITION, re.I)
+_FRAME_ARTICLE = re.compile(r"(?:a|an|the|this|that)\s+", re.I)
+# Resolve of-attachments by semantic role. Spaces can be parts of buildings
+# or vessels, and divisions can belong to represented works.
+_BUILDING_SPACES = {
+    "alcove", "attic", "basement", "cellar", "chamber", "conservatory", "corridor",
+    "courtyard", "floor", "gallery", "hall", "kitchen", "lobby", "pantry", "room", "stairwell", "wing",
+}
+_BUILDING_TYPES = {
+    "building", "castle", "farmhouse", "floor", "hospital", "hotel", "house", "inn", "library",
+    "manor", "mansion", "mill", "museum", "palace", "school", "station", "temple", "theater",
+    "tower", "wing",
+}
+_VESSEL_SPACES = {"bay", "berth", "cabin", "compartment", "deck", "hold", "room"}
+_VESSEL_TYPES = {"boat", "ferry", "frigate", "liner", "ship", "submarine", "trawler", "vessel", "yacht"}
+_WORK_DIVISIONS = {"act", "chapter", "episode", "opening", "scene"}
+_WORK_TYPES = {"book", "film", "play", "serial", "story"}
+_FRAME_PARTS = (
+    (_WORK_DIVISIONS, _WORK_TYPES),
+    ({"movement"}, {"score", "symphony"}),
+    (_BUILDING_SPACES, _BUILDING_TYPES),
+    (_VESSEL_SPACES, _VESSEL_TYPES),
+)
+_NAMED_VESSEL = re.compile(
+    rf"{_NOUN_MODIFIERS}(?:{'|'.join(sorted(_VESSEL_TYPES))})\s+"
+    rf"(?P<name>{_NOMINAL_WORD}(?:\s+{_NOMINAL_WORD})*)", re.I,
+)
+# A suffix like "-er" also names structures and vessels (tower, liner).
+_PERSON_FRAME_COMPLEMENT = re.compile(
+    r"(?:\w+(?:keeper|smith|wright)|archivist|artist|captain|child|cobbler|colonel|crew|doctor|driver|"
+    r"farmer|friend|giant|guard|helmsman|merchant|neighbor|owner|parent|pilot|porter|sailor|scientist|"
+    r"soldier|tenant|violinist|worker|"
+    r"administrator|commissioner|councillor|governor|judge|mayor|minister|officer|president|"
+    r"ranger|sheriff|steward|warden)s?", re.I,
+)
+_EXPERIENCED_FRAMES = {"daydream", "dream", "hallucination", "memory", "mirage", "nightmare", "vision"}
+_BARE_WORK_TITLE = rf"{_NOMINAL_WORD}(?:\s+{_NOMINAL_WORD})*"
+_TITLE_WORD = rf"{_NOMINAL_WORD}(?:['’]{_WORD})?"
+_WORK_TITLE = rf"{_TITLE_WORD}(?:\s+{_TITLE_WORD})*"
+_QUOTED_WORK_TITLE = r"""(?:"[^"]+"|“[^”]+”|'[^']+'|‘[^’]+’)"""
+_REPRESENTED_WORK_TYPES = _WORK_TYPES | {
+    "adaptation", "animation", "ballet", "biography", "broadcast", "comic", "documentary", "drama",
+    "memoir", "movie", "musical", "novel", "opera", "podcast", "screenplay", "script", "series",
+}
+_PRINT_WORK_TYPES = {"biography", "book", "comic", "memoir", "novel", "screenplay", "script"}
+_WORK_NOMINAL = re.compile(
+    rf"(?:{_DETERMINER}\s+)?{_NOUN_MODIFIERS}(?P<medium>{'|'.join(sorted(_REPRESENTED_WORK_TYPES))})"
+    rf"(?:\s+(?:(?P<title>{_WORK_TITLE})|{_QUOTED_WORK_TITLE}))?", re.I,
+)
+_WORK_QUALIFIER = re.compile(r"\s+(?:not\s+)?(?:about|as|by|for|from|of|on|to|with)\s+", re.I)
+_DIVISION_NUMBER = r"(?:\d+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+_DIVISION_NOMINAL = (
+    rf"(?:{_DETERMINER}\s+)?{_NOUN_MODIFIERS}(?:part|{'|'.join(sorted(_WORK_DIVISIONS))})"
+    rf"(?:\s+{_DIVISION_NUMBER})?"
+)
+_WORK_PARTITIVE = re.compile(rf"(?:{_DIVISION_NOMINAL}\s+(?:of|from|for)\s+)+(?P<work>.+)", re.I)
+_WORK_POSSESSIVE = re.compile(rf"(?P<work>.+?)['’]s\s+{_DIVISION_NOMINAL}", re.I)
+_REPRESENTATION_LINK = re.compile(
+    r"\b(?:(?P<predicate>(?:re-)?[^\W\d_]{2,}ed|(?:re-?)?(?:cast|told|shown|written))"
+    rf"\s+{_ADVERBS}(?P<relation>as|for|from|into)|as)\s+", re.I,
+)
+_STAGING_PREDICATE = re.compile(
+    r"(?:re-?)?(?:adapted|dramatized|enacted|filmed|narrated|performed|staged|told)|recounted", re.I,
+)
+_RESULT_PREDICATE = re.compile(
+    r"(?:re-?)?(?:depicted|portrayed|presented|rendered|shown|written)|re-?(?:cast|worked)", re.I,
+)
+_TRANSFORMATION_PREDICATE = re.compile(
+    r"(?:re-?)?(?:constructed|converted|created|fictionalized|imagined|shaped|transformed|turned)", re.I,
+)
+_INSERTION_PREDICATE = re.compile(
+    r"(?:re-?)?(?:(?P<editorial>edited|written)|incorporated|integrated|spliced)", re.I,
+)
+_PLACEMENT_PREDICATE = re.compile(r"(?:re-?)?inserted", re.I)
+_SOURCE_POSSESSOR = rf"(?:(?P<possessor>{_NOMINAL_WORD})['’]s\s+)?"
+_FICTIONAL_MODIFIER = r"(?:fictional|fictitious|imaginary|make-believe)"
+_MODIFIED_NOMINAL = rf"(?:{_DETERMINER}\s+)?{_SOURCE_POSSESSOR}{_NOUN_MODIFIERS}"
+_UNREAL_NOMINAL = re.compile(
+    rf"{_MODIFIED_NOMINAL}(?:{_FICTIONAL_MODIFIER}|hypothetical)\s+{_NOMINAL_WORD}", re.I,
+)
+# A fictional work can have a material edition. Other modifiers deny the
+# existence of the referent itself, even if it is described as printed.
+_UNREAL_PRINT_COPY = re.compile(
+    rf"{_MODIFIED_NOMINAL}(?:fictitious|imaginary|make-believe|hypothetical)\s+{_NOMINAL_WORD}", re.I,
+)
+_PHYSICAL_DEPICTION = re.compile(
+    rf"(?:{_DETERMINER}\s+)?{_SOURCE_POSSESSOR}{_NOUN_MODIFIERS}{_FICTIONAL_MODIFIER}\s+"
+    rf"(?:character|detective|hero|villain)\s+{_NOUN_MODIFIERS}(?:bookmark|card|postcard|print)\s+"
+    r"(?:(?:bought|purchased)\s+(?:at|from|in)|cut\s+(?:out\s+)?from)\s+"
+    rf"(?P<origin>(?:{_DETERMINER}\s+)?{_NOUN_MODIFIERS}{_NOMINAL_WORD})\s+and\s+$",
+    re.I,
+)
+_COPY_ANNOTATION = re.compile(
+    rf"(?:{_DETERMINER}\s+)?{_SOURCE_POSSESSOR}(?:{_NOUN_MODIFIERS}(?P<pencil>pencill?ed)\s+)?"
+    rf"{_NOUN_MODIFIERS}(?:date|initials|mark|note|page\s+number)\s+"
+    r"(?:(?:was|were|been)\s+)?$",
+    re.I,
+)
+_COPY_USER = re.compile(r"(?:(?:book)?binder|borrower|librarian|owner|reader)", re.I)
+_PRINT_PURPOSE_TIME = r"(?:\s+(?:after|before|until|while)\s+[^,;.!?\n]+)?"
+_PRINT_PAGE_RELATIVE = r"(?:\s+(?:where|(?:at|on)\s+which)\s+[^,;.!?\n]+)?"
+_PHYSICAL_PRINT_ROLE = re.compile(
+    rf"\s+(?:as\s+(?:{_DETERMINER}\s+)?"
+    rf"(?:bookmark|page\s+marker|physical\s+(?:bookmark|page\s+(?:divider|marker)))"
+    rf"|(?:for\s+safe\s*keeping|to\s+(?:mark\s+{_DETERMINER}\s+page|keep\s+{_DETERMINER}\s+place)"
+    rf"{_PRINT_PAGE_RELATIVE}){_PRINT_PURPOSE_TIME})$", re.I,
+)
+_LOOSE_PAPER = re.compile(r"\b(?:receipt|ticket)\s+(?:(?:was|were|been)\s+)?$", re.I)
+_BLANK_MATERIAL = re.compile(r"\bblank\s+(?:paper|pages|sheets)\s+(?:(?:was|were|been)\s+)?$", re.I)
+_EMPTY_PRINT_MODIFIER = re.compile(rf"\b(?:blank|empty)\s+{_NOUN_MODIFIERS}$", re.I)
+_WORK_AGENT = re.compile(
+    rf"\s+by\s+(?P<actor>(?:{_DETERMINER}\s+)?{_NOUN_MODIFIERS}(?P<role>{_NOMINAL_WORD}))$", re.I,
+)
+_PRESENTATION_MEDIUM = re.compile(rf"(?:{_DETERMINER}\s+)?(?:radio|screen|stage|television)", re.I)
+_RELATIVE_WORK_ACTION = re.compile(r"(?:\b(?:what|whether|which|who|whom|whose)|\s+that)\s", re.I)
+_ACTIVE_WORK_SUBJECT = re.compile(rf"\b(?:he|i|it|she|they|we|you)\s+{_ADVERBS}$", re.I)
+_PASSIVE_WORK_ACTION = re.compile(rf"\b(?:is|are|was|were|been|being)\s+{_ADVERBS}$", re.I)
+_UNASSERTED_WORK_ACTION = re.compile(
+    rf"\b(?:never|not|allegedly|apparently|possibly|probably|supposedly|to\s+be|"
+    rf"(?:could|might|would)\s+(?:be|have\s+been))\s+(?:(?:even|yet)\s+)?{_ADVERBS}$", re.I,
+)
+_WORK_ASIDE_LEAD = re.compile(
+    rf"(?:(?:which|that)\s+(?:is|are|was|were|(?:has|have|had)\s+been)\s+)?{_ADVERBS}", re.I,
+)
+_ASIDE_DEPENDENT_LEAD = re.compile(
+    rf"{_CLAUSE_OPENING}(?:that|whether|which|who|whom|whose|where|lest)\b", re.I,
+)
+_CONDITIONAL_OPENING = re.compile(rf"\s*{_CONDITIONAL}", re.I)
+_MODAL = r"(?:can|could|may|might|must|shall|should|will|would)"
+# These preterite modals do not double as nouns in a nominal appositive.
+_PRETERITE_MODAL = r"(?:could|should|would)"
+_COPULA = r"(?:am|are|is|was|were)"
+_SUBJECT_DETERMINER = rf"(?:{_DETERMINER}|this|that|these|those)"
+# Keep a determiner with its noun phrase so "their will" cannot supply a verb.
+_DETERMINED_SUBJECT = rf"{_SUBJECT_DETERMINER}\s+(?:{_NOMINAL_WORD}\s+)*{_NOMINAL_WORD}"
+_BARE_SUBJECT = rf"(?!{_DETERMINER}\b){_NOMINAL_WORD}"
+_CLAUSE_SUBJECT = rf"(?:{_DETERMINED_SUBJECT}|{_BARE_SUBJECT})"
+_AUXILIARY = rf"(?:{_COPULA}|do|does|did|has|have|had)"
+_MODAL_PREDICATE = (
+    rf"(?:(?-i:{_MODAL})\s+(?:be|do|have)\s+\S.*"
+    rf"|{_PRETERITE_MODAL}\s+{_WORD}(?:\s+\S.*)?)"
+)
+_LEXICAL_OBJECT = rf"(?:{_SUBJECT_DETERMINER}|me|you|him|her|it|us|them)"
+# A regular past form can stand alone or take an overt direct object.
+# Its prepositional complement could also belong to a reduced relative.
+_REGULAR_PAST = rf"{_ADVERBS}[^\W\d_]{{2,}}ed(?:\s+(?:{_ADVERB_LIST}|{_LEXICAL_OBJECT}\b.*))?"
+_AUXILIARY_PREDICATE = rf"(?:{_AUXILIARY}(?:\s+\S.*)?|{_MODAL_PREDICATE})"
+# A modal-shaped noun followed by a past participle can be an absolute
+# phrase, leaving the conditional antecedent incomplete.
+_LEXICAL_SUBJECT = (
+    rf"(?:{_SUBJECT_DETERMINER}\s+(?:{_NOMINAL_WORD}\s+)*(?!{_MODAL}\b){_NOMINAL_WORD}"
+    rf"|{_BARE_SUBJECT})"
+)
+_ANTECEDENT = re.compile(
+    rf"(?:{_CLAUSE_SUBJECT}\s+{_AUXILIARY_PREDICATE}|{_LEXICAL_SUBJECT}\s+{_REGULAR_PAST})", re.I,
+)
+_CONSEQUENT = re.compile(
+    rf"(?:then\s+)?(?:{_DETERMINED_SUBJECT}|(?!(?:that|which|who|whom|whose|where)\b){_BARE_SUBJECT})\s+"
+    rf"(?:{_COPULA}\s+\S.*|{_MODAL_PREDICATE})", re.I,
+)
+_QUESTION_AUX = rf"(?:{_MODAL}|{_AUXILIARY})"
+_QUESTION_PHRASE = (
+    rf"(?:(?:how|what|which|whose)"
+    rf"(?:\s+(?!(?:{_QUESTION_AUX}|i|you|he|she|it|we|they)\b){_NOMINAL_WORD})*"
+    rf"|(?:when|where|who|whom|why))"
+)
+_QUESTION_PREDICATE = rf"(?:not\s+)?{_ADVERBS}(?!not\b|{_ADVERB}){_WORD}(?:\s+\S.*)?"
+_CONSEQUENT_QUESTION = re.compile(
+    rf"(?:then\s+)?(?:(?:{_QUESTION_PHRASE}\s+)?"
+    rf"{_QUESTION_AUX}\s+{_CLAUSE_SUBJECT}\s+{_QUESTION_PREDICATE}"
+    # The fronted phrase can itself be the complement of a finite copula.
+    rf"|(?!why\b){_QUESTION_PHRASE}\s+{_COPULA}\s+{_CLAUSE_SUBJECT}"
+    rf"|(?:who|what)\s+(?:{_AUXILIARY_PREDICATE}|{_REGULAR_PAST}))", re.I,
+)
+_DEPENDENT_SUPPLEMENT = re.compile(
+    r"(?:after|although|as|because|before|despite|(?:even\s+)?though|in\s+spite\s+of|"
+    r"since|while|with|without)\s+\S", re.I,
+)
+_COORDINATOR = r"(?:and|but|yet|so)"
+_RESTRICTIVE_CONDITION = (
+    rf"(?:(?:that|this|it)\s+(?:is|was)\s+)?(?:even\s+)?{_ADVERBS}only\s+(?:if|unless)\b"
+)
+_TRAILING_CONDITION = re.compile(
+    rf"\s*(?:[,(]\s*)?(?:{_COORDINATOR}\s+)?(?:{_CONDITIONAL}|{_RESTRICTIVE_CONDITION})", re.I,
+)
+_CLAUSE_BOUNDARY = re.compile(
+    rf",\s+(?P<coordinator>{_COORDINATOR})\b(?!\s+{_RESTRICTIVE_CONDITION})\s+", re.I,
+)
+_FRAME_SUPPLEMENT = re.compile(rf"{_ADVERBS}[^\W\d_]{{2,}}ing\b", re.I)
+_FRAME_SUBJECT_WORD = rf"(?!(?:{_SUBJECT_DETERMINER}|who|which|whom|whose|where)\b){_NOMINAL_WORD}"
+# These common irregular preterites have a distinct participle, so they
+# can establish a finite predicate without consuming a reduced relative.
+_FRAME_IRREGULAR_PAST = (
+    rf"{_ADVERBS}(?-i:began|broke|came|drew|drove|fell|flew|gave|grew|knew"
+    rf"|ran|rang|rose|sang|sank|saw|shook|spoke|swam|threw|took|went|wore|wrote)\b(?:\s+\S.*)?"
+)
+_FRAME_SUBJECT = rf"(?:{_SUBJECT_DETERMINER}\s+(?:{_FRAME_SUBJECT_WORD}\s+)*)?{_FRAME_SUBJECT_WORD}"
+# Find a finite predicate before treating any of its arguments as reporting.
+# Prefer overt finite evidence to the generic singular agreement fallback.
+_AS_SUBJECT = rf"(?:{_SUBJECT_DETERMINER}\s+(?:{_FRAME_SUBJECT_WORD}\s+)*?)?{_FRAME_SUBJECT_WORD}"
+_CITED_TEXT = "|".join(sorted(_REPRESENTED_WORK_TYPES | _WORK_DIVISIONS | {"account", "diary"}))
+_AS_REPORT_PREDICATE = (
+    r"(?:claim(?:ed|s)|describ(?:ed|es)|dream(?:ed|s|t)|explain(?:ed|s)|imagin(?:ed|es)|"
+    r"narrat(?:ed|es)|not(?:ed|es)|report(?:ed|s)|said|says|show(?:ed|s)|told|tells)"
+)
+_AS_OBJECT_ADJUNCT = rf"(?:\s+(?:{_FRAME_PREPOSITION}|{_SPATIAL_RELATION}|and|for|from|or|to|with)\b.*)?"
+_AS_DETERMINED_OBJECT = rf"{_LEXICAL_OBJECT}\b(?:\s+\S.*)?"
+_AS_PLURAL_OBJECT = rf"[^\W\d_]{{2,}}s\b{_AS_OBJECT_ADJUNCT}"
+_AS_OVERT_OBJECT = rf"(?:{_AS_DETERMINED_OBJECT}|{_AS_PLURAL_OBJECT})"
+_AS_REPORT_ARGUMENTS = (
+    rf"{_AS_OVERT_OBJECT}|(?:from|how|in|that|to)\b(?:\s+\S.*)?|{_NOMINAL_WORD}{_AS_OBJECT_ADJUNCT}"
+)
+# An uninflected word ending in double s cannot be third-person agreement.
+_AS_SINGULAR_PRESENT = r"[^\W\d_]{2,}(?<!s)s"
+_AS_PERFECT = rf"(?:(?:has|have|had)\s+{_ADVERBS})?"
+_AS_FINITE_CLAUSE = re.compile(
+    rf"{_AS_SUBJECT}\s+{_ADVERBS}(?:{_AS_PERFECT}(?P<report>{_AS_REPORT_PREDICATE})\b(?:"
+    rf"\s+{_ADVERBS}(?P<arguments>{_AS_REPORT_ARGUMENTS}))?(?:\s+{_ADVERB_LIST})?"
+    rf"|{_AS_PERFECT}(?:wrote|writes|written)\b(?:\s+(?P<writing>.*))?"
+    rf"|{_AUXILIARY_PREDICATE}|{_FRAME_IRREGULAR_PAST}|{_REGULAR_PAST}"
+    rf"|(?:[^\W\d_]{{2,}}ed|files?|puts?|reads?|sends?)\s+{_AS_OVERT_OBJECT}"
+    rf"|{_AS_SINGULAR_PRESENT}\s+{_AS_DETERMINED_OBJECT})", re.I,
+)
+_AS_PRESENT_WITH_BARE_OBJECT = re.compile(
+    rf"{_AS_SUBJECT}\s+{_ADVERBS}{_AS_SINGULAR_PRESENT}\s+(?P<object>{_AS_PLURAL_OBJECT})", re.I,
+)
+_AS_CITED_TEXT = re.compile(
+    rf"(?:in|from)\s+(?:{_DETERMINER}\s+)?{_NOUN_MODIFIERS}(?:{_CITED_TEXT})\b", re.I,
+)
+_AS_PERSONAL_POSSESSIVE = re.compile(r"(?:in|from)\s+(?:his|her)\s+", re.I)
+_AS_REPORT_CONTENT = re.compile(
+    rf"(?:how|that)\s+{_AS_SUBJECT}\s+(?:{_AUXILIARY_PREDICATE}|{_FRAME_IRREGULAR_PAST}"
+    rf"|{_REGULAR_PAST}|{_ADVERBS}{_AS_SINGULAR_PRESENT}\b.*)", re.I,
+)
+# A nominal adjunct can take its own relative clause or a complement of
+# "of". A finite clause after that adjunct needs evidence that it can
+# stand without an object supplied by the nominal.
+_AS_REPORT_NOMINAL_WORD = rf"(?!(?:{_FRAME_PREPOSITION}|for|from|how|of|to|when)\b){_FRAME_SUBJECT_WORD}"
+_AS_REPORT_NOMINAL = rf"{_AS_REPORT_NOMINAL_WORD}(?:\s+{_AS_REPORT_NOMINAL_WORD})*"
+_AS_REPORT_NAME_WORD = rf"(?=(?-i:[A-Z])){_AS_REPORT_NOMINAL_WORD}"
+_AS_REPORT_ADJUNCTS = re.compile(
+    rf"(?:(?:from|in)\s+(?:{_DETERMINER}\s+)?{_AS_REPORT_NOMINAL}\s+"
+    rf"|to\s+(?:{_DETERMINER}\s+{_AS_REPORT_NOMINAL}"
+    rf"|{_AS_REPORT_NAME_WORD}(?:\s+{_AS_REPORT_NAME_WORD})*)\s+)+", re.I,
+)
+_AS_REPORT_INTRANSITIVE_TAIL = rf"(?:\s+(?:{_ADVERB_LIST}|ashore|offshore|{_LOCATIVE}))?"
+_AS_REPORT_COMPLETE_PREDICATE = (
+    rf"{_ADVERBS}(?:{_COPULA}\s+(?:(?!{_ADVERBS}{_WORD}ing\b)\S.*"
+    rf"|{_ADVERBS}(?:{_WORD}ing\s+{_AS_DETERMINED_OBJECT}"
+    rf"|(?:capsizing|sinking)\b{_AS_REPORT_INTRANSITIVE_TAIL}))"
+    rf"|(?:{_WORD}ed|{_AS_SINGULAR_PRESENT}|read|put)\s+{_AS_DETERMINED_OBJECT}"
+    rf"|(?:came|fell|rose|sank|went)\b{_AS_REPORT_INTRANSITIVE_TAIL}"
+    rf"|(?:has|have|had)\s+{_ADVERBS}(?:capsized|fallen|(?:re)?opened|sunk)\b{_AS_REPORT_INTRANSITIVE_TAIL})"
+)
+_AS_REPORT_CONTENT_AFTER_ADJUNCT = re.compile(
+    rf"(?:how|that)\s+{_AS_SUBJECT}\s+{_AS_REPORT_COMPLETE_PREDICATE}", re.I,
+)
+# Reporting to a destination with an expressed purpose can be an arrival.
+_REPORT_DESTINATIONS = "|".join(sorted(_BUILDING_TYPES | _BUILDING_SPACES | _VESSEL_TYPES))
+_AS_REPORT_DESTINATION = re.compile(
+    rf"to\s+(?:{_DETERMINER}\s+)?{_NOUN_MODIFIERS}(?:{_REPORT_DESTINATIONS})"
+    rf"\s+for\s+(?!{_DETERMINER}\b){_NOUN_MODIFIERS}{_NOMINAL_WORD}$", re.I,
+)
+# A subject pronoun opens a clause, whereas a noun phrase may carry a
+# reduced passive. Require the same finite evidence used for frame nouns.
+_AS_WEAK_FINITE_CLAUSE = re.compile(
+    rf"(?:i|you|he|she|it|we|they)\s+{_ADVERBS}(?!{_ADVERB}|{_WORD}ing\b){_WORD}\b"
+    rf"|{_FRAME_SUBJECT}\s+{_ADVERBS}{_AS_SINGULAR_PRESENT}\b", re.I,
+)
+_AS_LEAD = re.compile(r"as\s+(?!(?:for|if|in|though)\b)(?P<clause>[^,;.!?\n]+),\s*", re.I)
+_FRONTED_TIME = re.compile(
+    r"(?:(?:after|before|once|when|while)\s+[^,;.!?\n]+|afterwards?|meanwhile|then),\s*", re.I,
+)
+_FRONTED_CONTEXT = re.compile(
+    rf"(?:{_SPATIAL_RELATION}|{_FRAME_PREPOSITION}|as\s+for|during|for|with)\s+[^,;.!?\n]+,\s*", re.I,
+)
+_LEADING_CLAUSE_OPENING = re.compile(_CLAUSE_OPENING)
+_LEADING_FRAME = re.compile(rf"{_ADVERBS}{_FRAME_PREPOSITION}\b", re.I)
+_LEADING_CONDITION = re.compile(rf"(?:\(\s*)?{_CONDITIONAL}", re.I)
+_ASSERTED_OPENING = re.compile(
+    rf"{_CLAUSE_OPENING}(?:,\s*)?(?:{_UNCONDITIONAL_CONTRAST})?", re.I,
+)
+_ASSERTED_LEAD = re.compile(
+    rf"{_ADVERBS}"
+    rf"(?:{_LOCATIVE},?\s+)?(?:\(\s*{_ADVERB_LIST}\s*\)\s+)?{_ADVERBS}", re.I,
+)
+_FRAME_MAIN_CLAUSE = re.compile(
+    rf"{_FRAME_SUBJECT}\s+(?P<predicate>{_AUXILIARY_PREDICATE}|{_REGULAR_PAST}|{_FRAME_IRREGULAR_PAST})", re.I,
+)
+_FRAME_OBJECT_GAP = re.compile(
+    rf"(?:(?:has|have|had)\s+)?{_ADVERBS}"
+    rf"(?:{_STAGING_PREDICATE.pattern}|{_INSERTION_PREDICATE.pattern}|{_PLACEMENT_PREDICATE.pattern})"
+    rf"\s+{_ADVERBS}(?:as|into)\s+", re.I,
+)
+_UNFINISHED_REFERENT = re.compile(
+    rf"\b(?:{_SUBJECT_DETERMINER}|{_SPATIAL_RELATION}|{_FRAME_PREPOSITION}|"
+    rf"and|as|for|from|of|or|who|which|whom|whose|with)$", re.I,
+)
+_HEIGHT_NUMBERS = (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+)
+
+
+def _closed_parentheticals(text: str) -> Iterable[tuple[int, int]]:
+    depth = start = 0
+    for parenthesis in re.finditer(r"[()]", text):
+        if parenthesis[0] == "(":
+            if not depth:
+                start = parenthesis.start()
+            depth += 1
+        elif depth:
+            depth -= 1
+            if not depth:
+                yield start, parenthesis.end()
+
+
+def _mask_closed_parentheticals(text: str) -> str:
+    """Hide complete asides at their original offsets, retaining open scopes."""
+    masked = list(text)
+    for start, end in _closed_parentheticals(text):
+        masked[start:end] = "\0" * (end - start)
+    return "".join(masked)
+
+
+def _mask_self_contained_conditions(text: str) -> str:
+    """Hide a conditional aside only when its consequence also closes within it."""
+    masked = list(text)
+    for start, end in _closed_parentheticals(text):
+        if opening := _CONDITIONAL_OPENING.match(text, start + 1, end - 1):
+            contents = _mask_closed_parentheticals(text[opening.end():end - 1]).replace("\0", " ").rstrip()
+            question = contents.endswith("?")
+            parts = [part.strip() for part in contents.removesuffix("?").split(",")]
+            # A dependent supplement can follow a complete question or
+            # declarative. An unresolved final clause still belongs to the aside.
+            while parts and _DEPENDENT_SUPPLEMENT.match(parts[-1]):
+                parts.pop()
+            if len(parts) < 2:
+                continue
+            consequence = parts.pop()
+            recognizes_consequence = _CONSEQUENT_QUESTION if question else _CONSEQUENT
+            if not recognizes_consequence.fullmatch(consequence):
+                continue
+            while len(parts) > 1 and _DEPENDENT_SUPPLEMENT.match(parts[-1]):
+                parts.pop()
+            # Paired commas can surround an interruption between the subject
+            # and its predicate. Both are still required outside the insertion.
+            if _ANTECEDENT.fullmatch(parts[0]) or (
+                len(parts) >= 3 and _ANTECEDENT.fullmatch(f"{parts[0]} {parts[-1]}")
+            ):
+                masked[start:end] = " " * (end - start)
+    return "".join(masked)
+
+
+def _frame_head(description: str) -> str:
+    return description.rsplit(maxsplit=1)[-1]
+
+
+def _names_vessel(description: str) -> bool:
+    match = _NAMED_VESSEL.fullmatch(description)
+    return bool(match and all(word[0].isupper() for word in match["name"].split()))
+
+
+def _work_nominal(description: str) -> re.Match[str] | None:
+    if (match := _WORK_NOMINAL.fullmatch(description)) and (
+        not match["title"] or match["title"][0].isupper()
+    ):
+        return match
+    return None
+
+
+def _work_medium(description: str) -> str | None:
+    nominal = _WORK_QUALIFIER.split(description, maxsplit=1)[0]
+    match = _work_nominal(description) or _work_nominal(nominal)
+    return match["medium"].casefold() if match else None
+
+
+def _names_work(description: str, *, allow_title: bool = False) -> bool:
+    return bool(_work_medium(description) or (
+        allow_title and re.fullmatch(_BARE_WORK_TITLE, description) and description[0].isupper()
+    ))
+
+
+def _print_nominal(description: str) -> re.Match[str] | None:
+    nominal = _work_nominal(description)
+    return nominal if nominal and nominal["medium"].casefold() in _PRINT_WORK_TYPES else None
+
+
+def _physical_print_nominal(description: str) -> re.Match[str] | None:
+    nominal = _print_nominal(description)
+    if nominal and not _UNREAL_NOMINAL.match(description, 0, nominal.end("medium")):
+        return nominal
+    return None
+
+
+def _is_physical_print_use(target: str, source: str, predicate: str, *, editorial: str | None) -> bool:
+    # An asserted acquisition or cut can identify an actual depiction.
+    # The artifact, its depiction and its origin can have different status.
+    if _UNREAL_NOMINAL.match(source):
+        depiction = _PHYSICAL_DEPICTION.fullmatch(source)
+        if not depiction or _UNREAL_NOMINAL.match(depiction["origin"]):
+            return False
+
+    # A penciled mark or a mark made by a user of the copy can have a
+    # physical page-marking purpose even when the predicate is "written".
+    annotation = _COPY_ANNOTATION.fullmatch(source) if editorial and editorial.casefold() == "written" else None
+    if editorial and not annotation:
+        return False
+
+    # A loose paper item can be placed inside a print object literally.
+    whole_target = _physical_print_nominal(target)
+    if whole_target and _PLACEMENT_PREDICATE.fullmatch(predicate) and _LOOSE_PAPER.search(source):
+        return True
+
+    # Blank material can make an empty volume without creating a narrative.
+    if _BLANK_MATERIAL.search(source):
+        nominal = whole_target or _physical_print_nominal(_WORK_QUALIFIER.split(target, maxsplit=1)[0])
+        if nominal and _EMPTY_PRINT_MODIFIER.search(target, 0, nominal.start("medium")):
+            return True
+
+    # A stated material role needs to modify the print object, possibly
+    # after an agent. A title or a further qualifier can contain those words.
+    if whole_target or not (role := _PHYSICAL_PRINT_ROLE.search(target)):
+        return False
+    object_phrase = target[:role.start()]
+    if _UNASSERTED_WORK_ACTION.search(f"{object_phrase} "):
+        return False
+    agent = _WORK_AGENT.search(object_phrase)
+    if agent and _RELATIVE_WORK_ACTION.search(agent[0]):
+        agent = None
+    if agent:
+        if _UNREAL_NOMINAL.match(agent["actor"]):
+            return False
+        object_phrase = object_phrase[:agent.start()]
+    nominal = _print_nominal(object_phrase)
+    if not nominal or _UNREAL_PRINT_COPY.match(object_phrase, 0, nominal.end("medium")):
+        return False
+    if annotation:
+        copy_user = agent["role"] if agent else annotation["possessor"]
+        return bool(annotation["pencil"] or (copy_user and _COPY_USER.fullmatch(copy_user)))
+    return True
+
+
+def _has_experience_representation(description: str) -> bool:
+    """Look for a work that represents the experience or its subject matter."""
+    for link in _REPRESENTATION_LINK.finditer(description):
+        prefix = description[:link.start()]
+        if (_UNASSERTED_WORK_ACTION.search(prefix) or _ACTIVE_WORK_SUBJECT.search(prefix)
+                or (_RELATIVE_WORK_ACTION.search(prefix) and not _PASSIVE_WORK_ACTION.search(prefix))):
+            continue
+
+        target = description[link.end():]
+        relation = (link["relation"] or "as").casefold()
+        predicate = link["predicate"] or ""
+        staging = bool(_STAGING_PREDICATE.fullmatch(predicate))
+        if relation in {"for", "from"} and staging:
+            # A performance for a named person can simply name its audience.
+            titled = not re.fullmatch(r"(?:re-?)?performed", predicate, re.I)
+            if _names_work(target, allow_title=titled) or _PRESENTATION_MEDIUM.fullmatch(target):
+                return True
+        if relation not in {"as", "into"}:
+            continue
+        division = _WORK_PARTITIVE.fullmatch(target) or _WORK_POSSESSIVE.fullmatch(target)
+        work_division = bool(division and _names_work(division["work"], allow_title=True))
+        medium = _work_medium(target)
+        transformation = _TRANSFORMATION_PREDICATE.fullmatch(predicate)
+        if relation == "as":
+            if predicate and not (staging or transformation or _RESULT_PREDICATE.fullmatch(predicate)):
+                continue
+            if work_division or (predicate and medium):
+                return True
+            continue
+        if not (medium or work_division):
+            continue
+        insertion = _INSERTION_PREDICATE.fullmatch(predicate)
+        if (transformation or insertion or _PLACEMENT_PREDICATE.fullmatch(predicate)) and not (
+            _is_physical_print_use(target, prefix, predicate, editorial=insertion["editorial"] if insertion else None)
+        ):
+            return True
+    return False
+
+
+def _frame_independent_clause(text: str, start: int = 0) -> bool:
+    match = _FRAME_MAIN_CLAUSE.fullmatch(text, start)
+    # An active staging or insertion predicate with only a result complement
+    # can take its missing object from the referent, as in an object relative.
+    return bool(match and not _FRAME_OBJECT_GAP.match(match["predicate"]))
+
+
+def _frame_description(sentence: str, syntax: str, start: int) -> str | None:
+    if not (match := _FRAME_REFERENT.match(syntax, start)):
+        return None
+    begin, end = match.span("referent")
+    # Keep the first delimiter if the following words can supply the main
+    # clause, even when a participial or adverbial supplement precedes it.
+    after = syntax[match.end():].split(",")
+    supplemental = False
+    for part in after:
+        clause = part.strip()
+        if _frame_independent_clause(clause):
+            return sentence[begin:end].strip()
+        if not (_FRAME_SUPPLEMENT.match(clause) or _DEPENDENT_SUPPLEMENT.match(clause)):
+            break
+        supplemental = True
+
+    # Otherwise consider an earlier independent clause before a coordinator
+    # or supplement. Locate it in the syntax view and keep the frame evidence.
+    if supplemental or _CLAUSE_BOUNDARY.match(syntax, match.end() - 1):
+        referent = match["referent"]
+        for space in re.finditer(r"\s+", referent):
+            if (_frame_independent_clause(referent, space.end())
+                    and not _UNFINISHED_REFERENT.search(referent[:space.start()])):
+                return sentence[begin:begin + space.end()].strip()
+    return sentence[begin:end].strip()
+
+
+def _frame_evidence(description: str) -> tuple[str, bool]:
+    """Retain explicit attachments without parsing an aside as sentence syntax."""
+    parts = []
+    offset = 0
+    represented = False
+    for start, end in _closed_parentheticals(description):
+        parts.append(description[offset:start])
+        offset = end
+        contents = _mask_closed_parentheticals(description[start + 1:end - 1]).replace("\0", " ")
+        attachment = re.split(r"[,;.!?]", contents, maxsplit=1)[0].strip()
+        if re.match(rf"{_FRAME_PREPOSITION}\s+\S", attachment, re.I):
+            parts.append(attachment)
+        elif _REPRESENTATION_LINK.match(attachment, _WORK_ASIDE_LEAD.match(attachment).end()):
+            represented |= _has_experience_representation(attachment)
+    parts.append(description[offset:])
+    return " ".join(parts).strip(), represented
+
+
+def _frame_exit(sentence: str, syntax: str, frame: re.Match[str]) -> re.Pattern[str] | None:
+    """Recognize an explicit exit that refers back to the open frame."""
+    if not (description := _frame_description(sentence, syntax, frame.end())):
+        return None
+    referent, represented_aside = _frame_evidence(description)
+    head = _FRAME_ATTACHMENT.split(referent, maxsplit=1)[0]
+    if represented_aside and head and _frame_head(head).casefold() in _EXPERIENCED_FRAMES:
+        return None
+    outer_start = 0
+    inner_references = set()
+    for attachment in _FRAME_ATTACHMENT.finditer(referent):
+        inner = referent[outer_start:attachment.start()].strip()
+        relation = attachment["relation"].casefold()
+        if not inner:
+            return None
+        article = _FRAME_ARTICLE.match(referent, attachment.end())
+        partitive = False
+        if relation == "of":
+            inner_head = _frame_head(inner).casefold()
+            experience_subject = inner_head in _EXPERIENCED_FRAMES
+            # An experience can name its subject or experiencer without an
+            # article. A bare name after a physical space could name a vessel.
+            if not article and not experience_subject:
+                return None
+            start = article.end() if article else attachment.end()
+            whole = _FRAME_ATTACHMENT.split(referent[start:], maxsplit=1)[0]
+            if not whole:
+                return None
+            if experience_subject and _has_experience_representation(referent[start:]):
+                return None
+            whole_head = _frame_head(whole).casefold()
+            named_vessel = _names_vessel(whole)
+            partitive = (
+                any(inner_head in parts and whole_head in wholes for parts, wholes in _FRAME_PARTS)
+                or (inner_head in _VESSEL_SPACES and named_vessel)
+            )
+            if (not partitive and not experience_subject
+                    and (named_vessel or not _PERSON_FRAME_COMPLEMENT.fullmatch(whole_head))):
+                # An unsupported genitive can name a larger enclosure. An
+                # exit from the head alone cannot establish that the frame ended.
+                return None
+        if not (_FRAME_CONTAINER.fullmatch(relation) or partitive):
+            # A containment phrase modifying a landmark has ambiguous scope.
+            if any(_FRAME_CONTAINER.fullmatch(later["relation"]) for later in
+                   _FRAME_ATTACHMENT.finditer(referent, attachment.end())):
+                return None
+            break
+        inner_references.update((inner.casefold(), _frame_head(inner).casefold()))
+        if not article:
+            return None
+        outer_start = article.end()
+    outer = referent[outer_start:]
+    nominal = _FRAME_ATTACHMENT.split(outer, maxsplit=1)[0]
+    if not nominal:
+        return None
+    # A named vessel needs its complete reference. Its final word can also
+    # name a human role or another setting.
+    candidates = (outer, nominal) if _names_vessel(nominal) else (outer, nominal, _frame_head(nominal))
+    # A repeated name or head can still refer to the setting just left.
+    references = dict.fromkeys(
+        name for name in candidates if name.casefold() not in inner_references
+    )
+    if not references:
+        return None
+    description = "|".join(r"\s+".join(map(re.escape, reference.split())) for reference in references)
+    return re.compile(rf"outside\s+(?:the|this|that)\s+(?:{description})\b,?\s+", re.I)
+
+
+def _as_attribution(clause: str) -> bool | None:
+    """Distinguish attribution, a timed action, and an unresolved attachment."""
+    clause = clause.rstrip()
+    match = _AS_FINITE_CLAUSE.fullmatch(clause)
+    if not match:
+        if _AS_PRESENT_WITH_BARE_OBJECT.fullmatch(clause) or _AS_WEAK_FINITE_CLAUSE.match(clause):
+            return False
+        return None
+    if match["writing"]:
+        return bool(_AS_CITED_TEXT.match(match["writing"]))
+    if not match["report"]:
+        return False
+
+    arguments = match["arguments"] or ""
+    # A plural-looking word before a reporting verb can belong to its
+    # subject. Only let a competing suffix-based verb take the following
+    # token as an object when a personal possessive supports that parse
+    # and the following phrase does not name a cited work.
+    earlier = _AS_PRESENT_WITH_BARE_OBJECT.fullmatch(clause)
+    if (earlier and earlier.start("object") == match.start("report")
+            and _AS_PERSONAL_POSSESSIVE.match(arguments) and not _AS_CITED_TEXT.match(arguments)):
+        return False
+
+    first = (arguments.split(maxsplit=1) or [""])[0].casefold()
+    if _AS_REPORT_CONTENT.fullmatch(arguments):
+        return False
+    adjuncts = _AS_REPORT_ADJUNCTS.match(arguments)
+    if (adjuncts and not _UNFINISHED_REFERENT.search(arguments)
+            and _AS_REPORT_CONTENT_AFTER_ADJUNCT.fullmatch(arguments, adjuncts.end())):
+        return False
+    if match["report"].casefold().startswith("report") and _AS_REPORT_DESTINATION.fullmatch(arguments):
+        return False
+    return first in {"", "how", "it", "that", "from", "in", "to"}
+
+
+def _leading_attribute_scope(sentence: str, start: int) -> tuple[re.Match[str] | None, bool]:
+    pos = _LEADING_CLAUSE_OPENING.match(sentence, start).end()
+    frame = None
+    while True:
+        frame = frame or _LEADING_FRAME.match(sentence, pos)
+        if _LEADING_CONDITION.match(sentence, pos):
+            return frame, True
+        if lead := _AS_LEAD.match(sentence, pos):
+            attribution = _as_attribution(lead["clause"])
+            if attribution is not False:
+                return frame, bool(attribution)
+        else:
+            lead = (_FRONTED_TIME.match(sentence, pos) or _FRONTED_CONTEXT.match(sentence, pos)
+                    or _CONTRAST_PREFIX.match(sentence, pos))
+        if not lead:
+            return frame, False
+        pos = lead.end()
+
+
+def _has_asserted_lead(clause: str, end: int) -> bool:
+    pos = _ASSERTED_OPENING.match(clause, 0, end).end()
+    while pos < end:
+        lead = _FRONTED_TIME.match(clause, pos, end)
+        if not lead:
+            lead = _AS_LEAD.match(clause, pos, end)
+            if not lead or _as_attribution(lead["clause"]) is not False:
+                break
+        pos = lead.end()
+    return bool(_ASSERTED_LEAD.fullmatch(clause, pos, end))
+
+
+def _attribute_clauses(sentence: str) -> Iterable[tuple[str, str, bool]]:
+    """Yield clauses outside a leading qualification or uncertain frame."""
+    start = 0
+    follows_qualified_clause = False
+    frame, qualified = _leading_attribute_scope(sentence, start)
+    outside_asides = _mask_closed_parentheticals(sentence)
+    syntax = outside_asides.replace("\0", " ")
+    exit_pattern = _frame_exit(sentence, syntax, frame) if frame else None
+    for token in _CLAUSE_BOUNDARY.finditer(outside_asides):
+        next_start = token.end()
+        if frame:
+            if not exit_pattern or not (exit_match := exit_pattern.match(sentence, next_start)):
+                continue
+            next_start = exit_match.end()
+        # A qualification inside a frame cannot reach beyond its explicit
+        # exit. Without a frame it needs its own contrast boundary.
+        if qualified and not frame and (
+            token["coordinator"].casefold() not in {"but", "yet"}
+            or not _CONTRAST_PREFIX.match(sentence, next_start)
+        ):
+            continue
+        end = token.start()
+        if not qualified and not frame:
+            yield sentence[start:end], outside_asides[start:end], follows_qualified_clause
+        follows_qualified_clause |= (
+            qualified or bool(frame) or bool(_NONASSERTED_CLAUSE.search(outside_asides, start, end))
+        )
+        start = next_start
+        frame, qualified = _leading_attribute_scope(sentence, start)
+        exit_pattern = _frame_exit(sentence, syntax, frame) if frame else None
+    if not qualified and not frame:
+        yield sentence[start:], outside_asides[start:], follows_qualified_clause
+
+
+def _attribute_sentences(quote: str) -> Iterable[str]:
+    start = 0
+    for boundary in _SENTENCE_BOUNDARY.finditer(_mask_closed_parentheticals(quote)):
+        yield quote[start:boundary.start()]
+        start = boundary.end()
+    yield quote[start:]
+
+
+def _attribute_claim_clauses(quote: str) -> Iterable[tuple[str, str, bool, bool]]:
+    # Outer syntax keeps asides intact, but observations inside an aside
+    # must be asserted in that scope and also meet the outer scope's rules.
+    pending = [(quote, False)]
+    while pending:
+        text, inside_aside = pending.pop()
+        for sentence in _attribute_sentences(_mask_self_contained_conditions(text)):
+            if sentence.rstrip("\"'”’").endswith("?") or (inside_aside and _ASIDE_DEPENDENT_LEAD.match(sentence)):
+                continue
+            for clause, outside_asides, follows_qualified_clause in _attribute_clauses(sentence):
+                yield clause, outside_asides, inside_aside or follows_qualified_clause, inside_aside
+                for start, end in _closed_parentheticals(clause):
+                    if not _NONASSERTED_CLAUSE.search(outside_asides, 0, start):
+                        pending.append((clause[start + 1:end - 1], True))
+
+
+def _height_phrase(observed: str, keyword: str) -> str:
+    if match := re.fullmatch(r"(\d{1,3}) in", observed):
+        feet, inches = divmod(int(match[1]), 12)
+        if 0 < feet < len(_HEIGHT_NUMBERS):
+            foot = rf"(?:{feet}|{_HEIGHT_NUMBERS[feet]})\s+(?:feet|foot)"
+            if inches:
+                return rf"{foot}\s+(?:{inches}|{_HEIGHT_NUMBERS[inches]})"
+            return rf"{foot}(?!\s+(?:\d+|{'|'.join(_HEIGHT_NUMBERS)})\b)"
+    return re.escape(keyword) if not observed else ""
+
+
+def _attributed_attribute(quote: str, predicate: str, canonical: str, observed: str,
+                          plant: dict[str, Any]) -> bool:
+    """Read the bounded claim forms in the held-out-2 attribute diagnostics."""
+    actor_tokens = plant["attribute_actor_tokens"]
+    names = "|".join(re.escape(name) for name in actor_tokens if name not in {"I", "me", "my"})
+    name = rf"(?<!\w)(?:{names})(?!\w)"
+    actor = rf"(?:{name}|\bI\b)" if "I" in actor_tokens else name
+    subject = rf"{actor}{_BEFORE_VERB}"
+    owner = rf"(?:{name}['’]s|\bmy)" if "my" in actor_tokens else rf"{name}['’]s"
+    # Require the actor to be the speaker, the subject of the attribute claim,
+    # or the owner of the body part. Keep the reported observation in that claim.
+    if predicate == "handedness":
+        side = observed or {"left": "right", "right": "left"}.get(canonical, "")
+        if side not in {"left", "right"}:
+            return False
+        hand = rf"{_NOUN_MODIFIERS}{side}\s+hand\b(?![-‐‑]\w)"
+        hand_action = rf"(?P<hand_action>{_HAND_ACTION})"
+        action = rf"{subject}{hand_action}\s+{_ADVERBS}(?:(?:with|using)\s+)?"
+        pronoun = "my" if "I" in actor_tokens else r"(?:his|her|their)"
+        if reference := re.search(
+            rf"{action}(?P<pronoun>{pronoun})\s+{_NOUN_MODIFIERS}(?:left|right)\s+hand\b",
+            plant.get("text", ""), re.I,
+        ):
+            pronoun = reference["pronoun"]
+        patterns = (
+            rf"{subject}(?:am|is|was)\s+{_ADVERBS}{side}[- ]handed\b",
+            rf"{action}{pronoun}\s+{hand}",
+            rf"{owner}\s+{hand}{_BEFORE_VERB}{hand_action}\b",
+        )
+    elif predicate == "height":
+        if not (height := _height_phrase(observed, plant["keyword"])):
+            return False
+        patterns = (rf"{subject}(?:is|was|stand|stands|stood)\s+{_ADVERBS}{height}\b",)
+    elif predicate == "scar" and observed in {"", "unscarred"}:
+        absence = rf"{_BEFORE_VERB}(?:had\s+{_ADVERBS}never\s+existed|(?:is|was)\s+{_ADVERBS}gone)\b"
+        patterns = (
+            rf"{owner}\s+{_NOUN_MODIFIERS}scar{absence}",
+            rf"\b(?:the|a)\s+{_NOUN_MODIFIERS}scar\s+(?:over|on)\s+{owner}\s+"
+            rf"{_NOUN_MODIFIERS}(?:brow|forearm){absence}",
+        )
+    elif predicate == "sight" and observed in {"", "sighted"}:
+        patterns = (rf"{subject}(?:saw|sees|can\s+{_ADVERBS}see)\b",)
+    else:
+        return False
+    # A recovered clause still needs a direct asserted subject.
+    return any(
+        outside_asides[match.start()] != "\0" and outside_asides[match.end() - 1] != "\0"
+        and (not needs_direct_assertion or _has_asserted_lead(clause, match.start()))
+        and not (inside_aside and match.groupdict().get("hand_action", "").casefold().endswith("ing"))
+        and not _NONASSERTED_CLAUSE.search(outside_asides, 0, match.start())
+        and not _TRAILING_CONDITION.match(clause, match.end())
+        for clause, outside_asides, needs_direct_assertion, inside_aside in _attribute_claim_clauses(quote)
+        for pattern in patterns
+        for match in re.finditer(pattern, clause, re.I)
+    )
+
+
+def _matches_attribute_diagnostic(issue: dict[str, Any], plant: dict[str, Any],
+                                  identified_actor: bool) -> bool:
+    diagnostic, prose = split_finding_message(issue)
+    claim = _CANONICAL_ATTRIBUTE.fullmatch(diagnostic)
+    if not claim:
+        return False
+    predicate = claim["predicate"].casefold()
+    canonical = claim["canonical"].casefold()
+    value = plant.get("attribute_canonical_values", {}).get(predicate)
+    if predicate not in plant.get("evidence", []) or (value is not None and value.casefold() != canonical):
+        return False
+    if identified_actor:
+        return True
+    reported = _ATTRIBUTE_PROSE.fullmatch(prose)
+    observed = reported["observed"].casefold() if reported else ""
+    evidence = issue.get("evidence") or {}
+    quote = evidence.get("exact_quote") or (reported["quote"] if reported else "")
+    return bool(quote and _attributed_attribute(quote, predicate, canonical, observed, plant))
+
+
+def _matches_subject(issue: dict[str, Any], plant: dict[str, Any], *,
+                     use_typed_subject: bool) -> bool:
+    keyword = plant.get("keyword", "")
+    tokens = [keyword, *plant.get("evidence", [])]
+    is_attribute = plant["type"] == "character_attribute"
+    if use_typed_subject:
+        entity_ids = issue.get("entity_ids", [])
+        identified_subject = False
+        if subject_id := plant.get("subject_id"):
+            prefix = subject_id.split(":", 1)[0] + ":"
+            subjects = [i for i in entity_ids if i.startswith(prefix)]
+            if subjects and subject_id not in subjects:
+                return False
+            identified_subject = bool(subjects)
+        if is_attribute:
+            expected_facts = plant.get("attribute_fact_ids", ())
+            facts = [i for i in entity_ids if i.startswith("canonical_fact:")]
+            if expected_facts and facts:
+                return any(fact in expected_facts for fact in facts)
+            if issue.get("check_type") == "canonical_fact_prose_drift":
+                if plant.get("attribute_actor_tokens"):
+                    return _matches_attribute_diagnostic(issue, plant, identified_subject)
+                if not identified_subject:
+                    _, prose = split_finding_message(issue)
+                    evidence = issue.get("evidence") or {}
+                    if facts or evidence.get("exact_quote") or prose.partition("': ")[2]:
+                        return matches_subject(issue, [keyword])
+        elif identified_subject:
+            return True
+        if token := plant.get("subject_token"):
+            tokens.append(token)
+    return matches_subject(issue, tokens)
+
+
 def _score(issues: Iterable[dict[str, Any]], plants: Iterable[dict[str, Any]]) -> dict[str, Any]:
     issue_list = list(issues)
     plant_list = list(plants)
@@ -631,30 +1610,13 @@ def _score(issues: Iterable[dict[str, Any]], plants: Iterable[dict[str, Any]]) -
         kind: {"planted": 0, "localized": 0, "type_present": 0}
         for kind in EXPECTED_CHECKS
     }
-    for plant in plant_list:
+    assigned = assign_findings(issue_list, plant_list, _localizes)
+    cases = []
+    for plant, matching in zip(plant_list, assigned, strict=True):
         kind = plant["type"]
         per_type[kind]["planted"] += 1
         expected = EXPECTED_CHECKS[kind]
-        keyword = plant["keyword"].lower()
-        scene_id = plant.get("scene_id")
-        def localizes(issue: dict[str, Any]) -> bool:
-            if issue.get("severity") not in {"error", "warning"}:
-                return False
-            check_type = issue.get("check_type")
-            if check_type not in (expected | BROAD_CHECKS):
-                return False
-            if check_type in SUBJECT_SCOPED_CHECKS or (
-                check_type in BROAD_CHECKS and check_type not in expected
-            ):
-                # A broad check must concern this plant's own subject, not
-                # just share a scene with another plant.
-                return _broad_subject_match(issue, plant)
-            message = str(issue.get("message", "")).lower()
-            return keyword in message or bool(
-                scene_id and scene_id in issue.get("entity_ids", [])
-            )
-
-        localized = any(localizes(issue) for issue in issue_list)
+        localized = bool(matching)
         type_present = False
         for issue in issue_list:
             if issue.get("severity") not in {"error", "warning"}:
@@ -662,14 +1624,25 @@ def _score(issues: Iterable[dict[str, Any]], plants: Iterable[dict[str, Any]]) -
             check_type = issue.get("check_type")
             if check_type not in expected:
                 continue
-            if check_type in SUBJECT_SCOPED_CHECKS and not _broad_subject_match(
-                issue, plant
+            if scorer.get() == LEGACY:
+                if check_type in SUBJECT_SCOPED_CHECKS and not _broad_subject_match(issue, plant):
+                    continue
+            elif not adverse(issue) or (
+                check_type in SUBJECT_SCOPED_CHECKS and not _localizes(issue, plant)
             ):
                 continue
             type_present = True
             break
         per_type[kind]["localized"] += int(localized)
         per_type[kind]["type_present"] += int(type_present)
+        cases.append({
+            "contradiction_id": plant.get("contradiction_id"),
+            "contradiction_type": kind,
+            "chapter_number": plant.get("chapter_number"),
+            "detected": localized,
+            "matched_check_types": sorted({row["check_type"] for row in matching}),
+            "matched_messages": [row.get("message", "") for row in matching],
+        })
     relevant_issues = [
         issue
         for issue in issue_list
@@ -689,6 +1662,8 @@ def _score(issues: Iterable[dict[str, Any]], plants: Iterable[dict[str, Any]]) -
         "type_detected": sum(values["type_present"] for values in per_type.values()),
         "control_false_positive_count": len(relevant_issues) if not plant_list else 0,
         "control_info_count": len(info_issues) if not plant_list else 0,
+        "unlocated_quantity_findings": unlocated_quantity_findings(issue_list),
+        "contradictions": cases,
         "issues": [
             {
                 "check_type": issue.get("check_type"),
@@ -741,6 +1716,8 @@ def _aggregate_scores(
         "type_level_detected": type_level,
         "overall_localized_recall": round(localized / total, 4) if total else 0.0,
         "overall_type_level_recall": round(type_level / total, 4) if total else 0.0,
+        "unlocated_quantity_findings": sum(score["unlocated_quantity_findings"]
+                                           for score in manuscript_scores),
         "control_false_positive_count": len(control_issues),
         "control_info_count": control_info,
         "control_false_positives": [
@@ -782,17 +1759,21 @@ def run_held_out_2_benchmark(
                     manuscript_meta.append(
                         {
                             "name": spec["name"],
+                            "chapters": len(spec["chapters"]),
                             "genre": spec["genre"],
                             "voice": spec["voice"],
                             "planted": score["planted"],
                             "localized_detected": score["localized_detected"],
                             "type_detected": score["type_detected"],
+                            "unlocated_quantity_findings": score["unlocated_quantity_findings"],
+                            "contradictions": score["contradictions"],
                             "per_type": score["per_type"],
                             "issues": score["issues"],
                         }
                     )
                 else:
                     control_scores.append(score)
+                    manuscript_meta[-1]["control_issues"] = result["issues"]
     return _aggregate_scores(manuscript_scores, control_scores, manuscript_meta)
 
 
@@ -1024,8 +2005,8 @@ def held_out_2_self_test() -> None:
     found["dead_character_acting"]["type_present"] = 1
     aggregate = _aggregate_scores(
         [
-            {"per_type": found, "issues": []},
-            {"per_type": empty, "issues": []},
+            {"per_type": found, "issues": [], "unlocated_quantity_findings": 0},
+            {"per_type": empty, "issues": [], "unlocated_quantity_findings": 0},
         ],
         [],
         [],

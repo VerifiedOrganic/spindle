@@ -2,7 +2,6 @@
 //! (P2 PR H).
 
 use super::*;
-use crate::ai::SearchDocument;
 use crate::sqlite::row::timestamp_to_micros;
 use spindle_core::embeddings::*;
 use std::collections::BTreeSet;
@@ -95,19 +94,19 @@ impl SqliteSpindleService {
         }
 
         let mut last_conflict = None;
-        for attempt in 1..=8 {
+        'build: for attempt in 1..=8 {
             let (source, source_epoch) = self
                 .repository
-                .embedding_source_snapshot(&input.project_id, &previous.generation_id)
+                .sourced_embedding_snapshot(&input.project_id, &previous.generation_id)
                 .await?;
             let expected_records = source.len();
             let source_keys: BTreeSet<(Option<String>, String, String)> = source
                 .iter()
                 .map(|row| {
                     (
-                        row.branch_id.clone(),
-                        row.entity_table.clone(),
-                        row.entity_id.clone(),
+                        row.record.branch_id.clone(),
+                        row.record.entity_table.clone(),
+                        row.record.entity_id.clone(),
                     )
                 })
                 .collect();
@@ -116,20 +115,20 @@ impl SqliteSpindleService {
             // since it was written. Writes normally refresh the active
             // generation, so a row key alone would silently preserve stale
             // text/vectors.
-            let existing: std::collections::BTreeMap<
-                (Option<String>, String, String),
-                crate::sqlite::records::SearchEmbedding,
-            > = self
+            let existing: std::collections::BTreeMap<_, _> = self
                 .repository
-                .list_embeddings_for_generation(&input.project_id, &generation.generation_id)
+                .list_sourced_embeddings_for_generation(
+                    &input.project_id,
+                    &generation.generation_id,
+                )
                 .await?
                 .into_iter()
                 .map(|row| {
                     (
                         (
-                            row.branch_id.clone(),
-                            row.entity_table.clone(),
-                            row.entity_id.clone(),
+                            row.record.branch_id.clone(),
+                            row.record.entity_table.clone(),
+                            row.record.entity_id.clone(),
                         ),
                         row,
                     )
@@ -140,28 +139,27 @@ impl SqliteSpindleService {
 
             for row in &source {
                 let key = (
-                    row.branch_id.clone(),
-                    row.entity_table.clone(),
-                    row.entity_id.clone(),
+                    row.record.branch_id.clone(),
+                    row.record.entity_table.clone(),
+                    row.record.entity_id.clone(),
                 );
                 let was_existing = existing.contains_key(&key);
                 if let Some(target) = existing.get(&key)
-                    && target.title == row.title
-                    && target.excerpt == row.excerpt
-                    && target.content == row.content
+                    && target.record.title == row.record.title
+                    && target.record.excerpt == row.record.excerpt
+                    && target.record.content == row.record.content
+                    && target.source == row.source
                 {
                     continue;
                 }
-                let document = SearchDocument {
-                    entity_table: row.entity_table.clone(),
-                    title: row.title.clone(),
-                    excerpt: row.excerpt.clone(),
-                    content: row.content.clone(),
-                };
                 let embedding = match self
                     .repository
                     .model_router()
-                    .embed_for_generation(&row.content, input.spec.provider, input.spec.dimension)
+                    .embed_for_generation(
+                        &row.record.content,
+                        input.spec.provider,
+                        input.spec.dimension,
+                    )
                     .await
                 {
                     Ok(embedding) => embedding,
@@ -178,20 +176,22 @@ impl SqliteSpindleService {
                         .await?;
                     return Err(anyhow::anyhow!(error.to_string()));
                 }
-                self.repository
-                    .upsert_embedding_document_for_generation(
-                        &input.project_id,
-                        row.branch_id.as_deref(),
-                        &row.entity_id,
-                        &document,
-                        &generation,
-                        &embedding,
-                    )
-                    .await?;
+                match self
+                    .repository
+                    .copy_embedding_document_for_generation(row, &generation, &embedding)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(error) if format!("{error:#}").contains(EMBEDDING_WRITE_CONFLICT) => {
+                        last_conflict = Some(EMBEDDING_WRITE_CONFLICT.to_string());
+                        continue 'build;
+                    }
+                    Err(error) => return Err(error),
+                }
                 if !was_existing {
                     indexed_records += 1;
                 }
-                retry_from_entity_id = Some(row.entity_id.clone());
+                retry_from_entity_id = Some(row.record.entity_id.clone());
             }
 
             self.repository

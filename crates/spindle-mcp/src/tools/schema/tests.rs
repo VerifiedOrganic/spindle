@@ -866,3 +866,113 @@ async fn planning_tools_accept_inputs_built_from_the_published_schema() {
         );
     }
 }
+
+#[test]
+fn schema_discovery_preserves_root_and_nested_titles() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct PlainInput {
+        #[schemars(title = "Book title")]
+        _title: String,
+    }
+
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    #[schemars(title = "Editorial notes")]
+    struct TitledInput {}
+
+    let plain = tool::<PlainInput, TitledInput>("plain", "Test the default title.");
+    assert_eq!(
+        plain.input_schema.get("title").and_then(Value::as_str),
+        Some("PlainInput")
+    );
+    assert_eq!(
+        plain.input_schema["properties"]["_title"]["title"],
+        "Book title"
+    );
+    let titled = tool::<TitledInput, PlainInput>("titled", "Test an explicit title.");
+    assert_eq!(titled.input_schema["title"], "Editorial notes");
+    assert_eq!(
+        titled.output_schema.as_ref().unwrap()["title"],
+        "PlainInput"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn profile_discovery_preserves_published_input_titles() {
+    let mut router = router().await;
+    for (profile, tool_name, title) in [
+        ("setup", "create_project", "CreateProjectInput"),
+        (
+            "workflow-write",
+            "save_voice_anchor",
+            "SaveVoiceAnchorInput",
+        ),
+        ("full", "list_voice_anchors", "ListVoiceAnchorsInput"),
+    ] {
+        router.tool_profile = Some(profile.to_string());
+        let tool = router
+            .list_tools()
+            .into_iter()
+            .find(|tool| tool.name == tool_name)
+            .unwrap_or_else(|| panic!("{profile} is missing {tool_name}"));
+        assert_eq!(
+            tool.input_schema.get("title").and_then(Value::as_str),
+            Some(title),
+            "{profile}/{tool_name}"
+        );
+    }
+}
+
+#[test]
+fn rating_input_contract_keeps_legacy_and_canonical_spellings_across_the_catalog() {
+    for (name, path) in [
+        ("authoring_save_scene_draft", "/properties/content_rating"),
+        ("commit_scene", "/properties/content_rating"),
+        ("list_voice_anchors", "/properties/max_rating"),
+        (
+            "plan_chapter",
+            "/properties/scenes/items/properties/content_rating",
+        ),
+        ("planning_advance", "/properties/rating_ceiling"),
+        ("planning_begin", "/properties/rating_ceiling"),
+        ("revise_scene", "/properties/content_rating"),
+        ("save_scene_draft", "/properties/content_rating"),
+        ("save_voice_anchor", "/properties/content_rating"),
+    ] {
+        let tool = all_tool_schemas().iter().find(|t| t.name == name).unwrap();
+        let published = published_input_schema(tool);
+        let schema = published.pointer(path).unwrap();
+        let canonical = serde_json::json!(["general", "teen", "mature", "explicit"]);
+        assert_eq!(schema["anyOf"][0]["enum"], canonical, "{name} choices");
+        let validator = jsonschema::validator_for(schema).unwrap();
+        for tier in ["general", "teen", "mature", "explicit"] {
+            for uppercase in 0..(1 << tier.len()) {
+                let spelling: String = tier
+                    .chars()
+                    .enumerate()
+                    .map(|(index, letter)| {
+                        if uppercase & (1 << index) == 0 {
+                            letter
+                        } else {
+                            letter.to_ascii_uppercase()
+                        }
+                    })
+                    .collect();
+                assert!(
+                    validator.is_valid(&Value::from(spelling.as_str())),
+                    "{name} {spelling}"
+                );
+            }
+        }
+        for invalid in [
+            Value::from("Adult"),
+            Value::from("teen "),
+            Value::from("teen\n"),
+            Value::from("éxplicit"),
+            Value::from("eXplicitly"),
+            Value::from(1),
+            Value::from(false),
+        ] {
+            assert!(!validator.is_valid(&invalid), "{name} {invalid}");
+        }
+    }
+}

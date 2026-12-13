@@ -1557,15 +1557,16 @@ async fn style_enforcement_pipeline_flags_offgenre_comedy_scene() {
     );
 
     // (7) Dual-persona review evaluates genre compliance via Target Reader.
-    let review = svc
-        .run_dual_persona_review(RunDualPersonaReviewInput {
+    let review = super::reviews::completed_review(
+        &svc,
+        RunDualPersonaReviewInput {
             project_id: proj.project_id.clone(),
             branch_id: None,
             scene_id: literary.scene_id.clone(),
             rounds: Some(1),
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     let round = &review.review_rounds[0];
     assert_eq!(round.genre_reader.persona, "target_reader");
     assert!(
@@ -4060,8 +4061,17 @@ mod secret_leak_audit {
     };
 
     async fn make_character(svc: &SqliteSpindleService, project_id: &str, name: &str) -> String {
+        make_character_with_aliases(svc, project_id, name, &[]).await
+    }
+
+    async fn make_character_with_aliases(
+        svc: &SqliteSpindleService,
+        project_id: &str,
+        name: &str,
+        aliases: &[&str],
+    ) -> String {
         svc.create_character(CreateCharacterInput {
-            aliases: Vec::new(),
+            aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
             project_id: project_id.to_string(),
             name: name.to_string(),
             summary: format!("{name} in play."),
@@ -4207,7 +4217,7 @@ mod secret_leak_audit {
         chapter: i32,
         scene_order: i32,
         text: &str,
-    ) {
+    ) -> String {
         // Chapter 1 exists from create_project; create later chapters.
         if chapter > 1 {
             let _ = svc
@@ -4235,32 +4245,681 @@ mod secret_leak_audit {
             ..Default::default()
         })
         .await
-        .unwrap();
+        .unwrap()
+        .scene_id
     }
 
     async fn run_secret_leak(
         svc: &SqliteSpindleService,
         project_id: &str,
     ) -> Vec<spindle_core::models::ConsistencyIssue> {
-        svc.check_consistency(CheckConsistencyInput {
-            deep_scan_offset: None,
-            project_id: project_id.to_string(),
-            scope: ConsistencyScopeInput::full(),
-            checks: vec!["secret_leak".to_string()],
-            severity_filter: Vec::new(),
-            deep_check: Some(false),
-            semantic_mode: None,
-            semantic_host_reports: Vec::new(),
-            subjects: Vec::new(),
-            format: None,
-            budget_tokens: None,
+        run_secret_leak_in_scope(svc, project_id, ConsistencyScopeInput::full()).await
+    }
+
+    async fn run_secret_leak_in_scope(
+        svc: &SqliteSpindleService,
+        project_id: &str,
+        scope: ConsistencyScopeInput,
+    ) -> Vec<spindle_core::models::ConsistencyIssue> {
+        let result = svc
+            .check_consistency(CheckConsistencyInput {
+                deep_scan_offset: None,
+                project_id: project_id.to_string(),
+                scope,
+                checks: vec!["secret_leak".to_string()],
+                severity_filter: Vec::new(),
+                deep_check: Some(false),
+                semantic_mode: None,
+                semantic_host_reports: Vec::new(),
+                subjects: Vec::new(),
+                format: None,
+                budget_tokens: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            result.status,
+            spindle_core::models::ConsistencyStatus::Complete
+        ));
+        result
+            .issues
+            .into_iter()
+            .filter(|i| i.check_type == "secret_leak")
+            .collect()
+    }
+
+    fn assert_dialogue_evidence(
+        issue: &spindle_core::models::ConsistencyIssue,
+        fact_id: &str,
+        speaker_id: &str,
+        scene_id: &str,
+        prose: &str,
+        quote: &str,
+    ) {
+        assert_eq!(issue.severity, "warning");
+        assert_eq!(issue.entity_ids, [fact_id, speaker_id, scene_id]);
+        let evidence = issue.evidence.as_ref().expect("anchored utterance");
+        let start = prose.find(quote).expect("literal expected in scene");
+        assert_eq!(evidence.scene_id, scene_id);
+        assert_eq!(
+            evidence.scene_sha256,
+            spindle_core::semantic_continuity::scene_sha256(prose)
+        );
+        assert_eq!(evidence.start_byte, start);
+        assert_eq!(evidence.end_byte, start + quote.len());
+        assert_eq!(evidence.exact_quote, quote);
+        assert_eq!(&prose[evidence.start_byte..evidence.end_byte], quote);
+    }
+
+    #[tokio::test]
+    async fn recipient_dialogue_reopen_keeps_reveal_at_story_cursor() {
+        let (tmp, svc, project, _mara, bran, _location, fact) = fixture().await;
+        let ines = make_character(&svc, &project, "Inés Vidal").await;
+        let prose = "“Is Mara coming?” Bran called. Inés gripped the rail. “I know you’re reincarnated,” she told Mara. “Yes, you are reincarnated,” Bran said to Mara.";
+        let before = save_dialogue_scene(&svc, &project, 2, 1, prose).await;
+        save_dialogue_scene(&svc, &project, 2, 2, "Mara drew Inés aside.").await;
+        let after = save_dialogue_scene(
+            &svc,
+            &project,
+            2,
+            3,
+            "Inés gripped the rail. “I know you’re reincarnated,” she told Mara.",
+        )
+        .await;
+        svc.record_knowledge(RecordKnowledgeInput {
+            project_id: project.clone(),
+            branch_id: None,
+            character_id: ines.clone(),
+            fact: "Mara is reincarnated.".into(),
+            source_summary: "Mara revealed the truth privately.".into(),
+            learned_at: Some(StoryPlacement {
+                book_number: 1,
+                chapter_number: 2,
+                scene_order: Some(2),
+                note: None,
+            }),
+            confidence: None,
+            tags: Vec::new(),
+            reader_visible: false,
+            secret_of_fact_id: Some(fact.clone()),
         })
         .await
-        .unwrap()
-        .issues
+        .unwrap();
+        drop(svc);
+
+        let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+            .await
+            .unwrap();
+        let svc = SqliteSpindleService::new(Repository::new(pool, tmp.path().join("data")));
+        let hits = run_secret_leak(&svc, &project).await;
+        assert!(
+            !hits.iter().any(|issue| issue.entity_ids.contains(&after)),
+            "a prior reveal authorizes the speaker: {hits:?}"
+        );
+        assert_eq!(hits.len(), 2, "one early warning per speaker: {hits:?}");
+        for (speaker, quote) in [
+            (&ines, "I know you’re reincarnated,"),
+            (&bran, "Yes, you are reincarnated,"),
+        ] {
+            let issue = hits
+                .iter()
+                .find(|issue| issue.entity_ids.get(1) == Some(speaker))
+                .expect("the actual speaker has a warning");
+            assert_dialogue_evidence(issue, &fact, speaker, &before, prose, quote);
+        }
+    }
+
+    #[tokio::test]
+    async fn recipient_dialogue_retains_named_speaker_and_suppresses_controls() {
+        let (_tmp, svc, project, _mara, _bran, _location, fact) = fixture().await;
+        let yvette = make_character(&svc, &project, "Yvette Luc").await;
+        let prose = "“Remember that she is reincarnated,” Yvette reminded Mara.";
+        let scene = save_dialogue_scene(&svc, &project, 2, 1, prose).await;
+        let controls = [
+            "Mara drew closer. “I am reincarnated,” she told Yvette.",
+            "Yvette drew closer. “She is reincarnated,” she told Mara if the rain stopped.",
+            "Yvette drew closer. “Is she reincarnated?” she asked Mara.",
+            "Yvette and Mara knocked. “She is reincarnated,” she told Bran.",
+            "The rain forced Yvette to move. “She is reincarnated,” she told Mara.",
+            "The room grew quiet. “She is reincarnated,” she told Yvette.",
+            "Yvette drew closer. The room grew quiet. “She is reincarnated,” she told Mara.",
+            "Yvette drew closer. “She is reincarnated,” she told Yvette.",
+        ];
+        for (index, text) in controls.iter().enumerate() {
+            save_dialogue_scene(&svc, &project, 2, index as i32 + 2, text).await;
+        }
+        save_dialogue_scene(
+            &svc,
+            &project,
+            3,
+            1,
+            "“She is reincarnated,” Yvette said to Mara.",
+        )
+        .await;
+
+        let hits = run_secret_leak_in_scope(
+            &svc,
+            &project,
+            ConsistencyScopeInput::chapter_range(1, 2, 1, 2),
+        )
+        .await;
+        let [issue] = hits.as_slice() else {
+            panic!("only the affirmatively attributed disclosure in chapter 2 warns: {hits:?}");
+        };
+        assert_dialogue_evidence(
+            issue,
+            &fact,
+            &yvette,
+            &scene,
+            prose,
+            "Remember that she is reincarnated,",
+        );
+    }
+
+    #[tokio::test]
+    async fn recipient_dialogue_folded_speaker_reaches_both_service_validators() {
+        let (tmp, svc, project, _mara, _bran, _location, fact) = fixture().await;
+        let speaker = make_character_with_aliases(&svc, &project, "Inés Vidal", &["Scout"]).await;
+        make_character(&svc, &project, "Nora Vidal").await;
+        make_character_with_aliases(&svc, &project, "Meris Wynn", &["Inés"]).await;
+        let quote = "I know you’re reincarnated,";
+        let mut expected = Vec::new();
+        for (index, separator) in [
+            " ", "  ", "\t", "\n", "\r\n", "\u{a0}", "\u{202f}", "\u{2028}",
+        ]
         .into_iter()
-        .filter(|i| i.check_type == "secret_leak")
-        .collect()
+        .enumerate()
+        {
+            let prose = format!(
+                "À l’aube. Inés{separator}Vidal tightened the rope. “{quote}” she told Mara."
+            );
+            let scene = save_dialogue_scene(&svc, &project, 2, index as i32 + 1, &prose).await;
+            expected.push((scene, prose));
+        }
+        for (order, prose) in [
+            (
+                9,
+                format!(
+                    "Inés Vidal tightened the rope. “{quote}” she told Scout\u{2028}\u{2028}Mara crossed the bridge."
+                ),
+            ),
+            (
+                10,
+                format!(
+                    "Inés Vidal tightened the rope. “{quote}” she told Mara\nIF the bell rang."
+                ),
+            ),
+            (
+                11,
+                format!(
+                    "Inés Vidal tightened the rope. “{quote}” she told Mara\nApparently, which nobody believed."
+                ),
+            ),
+            (
+                12,
+                format!("Inés\nVidal tightened the rope. “{quote}” she told Mara."),
+            ),
+        ] {
+            save_dialogue_scene(&svc, &project, 2, order, &prose).await;
+        }
+        let knowledge = svc
+            .record_knowledge(RecordKnowledgeInput {
+                project_id: project.clone(),
+                branch_id: None,
+                character_id: speaker.clone(),
+                fact: "reincarnated".into(),
+                source_summary: "Mara revealed the truth privately.".into(),
+                learned_at: Some(StoryPlacement {
+                    book_number: 1,
+                    chapter_number: 2,
+                    scene_order: Some(12),
+                    note: None,
+                }),
+                confidence: None,
+                tags: Vec::new(),
+                reader_visible: false,
+                secret_of_fact_id: Some(fact.clone()),
+            })
+            .await
+            .unwrap()
+            .fact
+            .knowledge_fact_id;
+        drop(svc);
+
+        let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+            .await
+            .unwrap();
+        let svc = SqliteSpindleService::new(Repository::new(pool, tmp.path().join("data")));
+        let result = svc
+            .check_consistency(CheckConsistencyInput {
+                deep_scan_offset: None,
+                project_id: project,
+                scope: ConsistencyScopeInput::chapter_range(1, 2, 1, 2),
+                checks: vec!["secret_leak".into(), "knowledge_timing".into()],
+                severity_filter: Vec::new(),
+                deep_check: Some(false),
+                semantic_mode: None,
+                semantic_host_reports: Vec::new(),
+                subjects: Vec::new(),
+                format: None,
+                budget_tokens: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status,
+            spindle_core::models::ConsistencyStatus::Complete
+        );
+        for (scene, prose) in &expected {
+            let disclosure = result.issues.iter().find(|issue| {
+                issue.check_type == "secret_leak" && issue.entity_ids.get(2) == Some(scene)
+            });
+            let timing = result.issues.iter().find(|issue| {
+                issue.check_type == "knowledge_timing" && issue.entity_ids.get(2) == Some(scene)
+            });
+            assert!(
+                disclosure.is_some() && timing.is_some(),
+                "both checks must keep {prose:?}: {result:?}"
+            );
+            assert_dialogue_evidence(disclosure.unwrap(), &fact, &speaker, scene, prose, quote);
+            assert_eq!(
+                timing.unwrap().entity_ids,
+                [knowledge.as_str(), &speaker, scene]
+            );
+        }
+        assert_eq!(result.issues.len(), 2 * expected.len(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn recipient_dialogue_reopened_audits_use_the_actual_speaker_and_quote() {
+        let (tmp, svc, project, _mara, bran, _location, fact) = fixture().await;
+        let ines =
+            make_character_with_aliases(&svc, &project, "Inés Vidal", &["The Lookout"]).await;
+        make_character(&svc, &project, "Nora Vidal").await;
+        make_character_with_aliases(&svc, &project, "Meris Wynn", &["Inés"]).await;
+        let quote = "I know you’re reincarnated";
+        let preposed = format!("Inés Vidal told Mara:\r\n\r\n“{quote}.”");
+        let folded = format!("Inés\nVidal tightened the rope. “{quote},” she told Mara.");
+        let preposed_pronoun =
+            format!("Été. Inés Vidal tightened the rope. She told Mara: “{quote}.”");
+        let mut cases = vec![
+            (preposed, vec![(&ines, 0, ".")]),
+            (preposed_pronoun.clone(), vec![(&ines, 0, ".")]),
+            (
+                format!("Inés\nVidal tightened the rope. She said to Mara: “{quote}.”"),
+                vec![(&ines, 0, ".")],
+            ),
+            (
+                format!("Inés Vidal tightened the rope.\n\nShe told Mara: “{quote}.”"),
+                vec![],
+            ),
+            (
+                format!("Bran perhaps whispered \"Wait\", but Inés Vidal told Mara: “{quote}.”"),
+                vec![(&ines, 0, ".")],
+            ),
+            (
+                format!("If Bran whispered \"Wait\", but Inés Vidal told Mara: “{quote}.”"),
+                vec![],
+            ),
+            (
+                format!("Inés Vidal said:\u{2029}“{quote}.”"),
+                vec![(&ines, 0, ".")],
+            ),
+            (
+                format!("Inés Vidal tightened the rope.\n\n“{quote},” she told Mara."),
+                vec![],
+            ),
+            (
+                format!(
+                    "Inés\nVidal tightened the rope. “I am tired,” she told Mara. Nora, the lookout, waited. “{quote},” the lookout said."
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "Inés\nVidal tightened the rope. “Low tide.” Nora, the lookout, waited. “{quote},” the lookout said."
+                ),
+                vec![],
+            ),
+            (
+                format!("“{quote},” the lookout said. {folded}"),
+                vec![(&ines, 1, ",")],
+            ),
+            (
+                format!("“{quote},” Bran told Mara. {folded}"),
+                vec![(&bran, 0, ","), (&ines, 1, ",")],
+            ),
+        ];
+        for separator in [
+            "\n",
+            "\r\n",
+            "\n\n",
+            "\r\n\r\n",
+            "\u{2029}",
+            "\u{2028}\u{2028}",
+        ] {
+            let report = format!("Inés Vidal told Mara:{separator}“{quote}.”");
+            cases.extend([
+                (format!("Possibly {report}"), vec![]),
+                (format!("Mara wondered whether {report}"), vec![]),
+                (
+                    format!("Perhaps the tide would rise. {report}"),
+                    vec![(&ines, 0, ".")],
+                ),
+            ]);
+        }
+        cases.push((
+            format!("Maybe Inés Vidal told Mara:\n\n\"{quote}.\" Inés Vidal said:\r\n“{quote}.”"),
+            vec![(&ines, 1, ".")],
+        ));
+        cases.extend([
+            (
+                format!("Maybe Inés Vidal told Mara:\n\n“{quote}.” Inés Vidal said:\r\n\"Close the gate.\""),
+                vec![],
+            ),
+            (
+                format!("“{quote},” Inés Vidal said: \"Close the gate.\""),
+                vec![(&ines, 0, ",")],
+            ),
+        ]);
+        cases.extend([
+            (
+                format!("If Bran whispered “Come inside!”, Inés Vidal told Mara: \"{quote}.\""),
+                vec![],
+            ),
+            (
+                format!(
+                    "Perhaps, after reading the sign \"East Gate\", Inés Vidal said:\n\n“{quote}.”"
+                ),
+                vec![],
+            ),
+            (
+                format!("After Bran whispered “Come inside!”, Inés Vidal told Mara: \"{quote}.\""),
+                vec![(&ines, 0, ".")],
+            ),
+            (
+                format!("Perhaps Bran said: “Come in!” Inés Vidal said:\r\n“{quote}.”"),
+                vec![(&ines, 0, ".")],
+            ),
+        ]);
+        for ending in ["...", "…", "—"] {
+            cases.extend([
+                (
+                    format!(
+                        "Perhaps Bran said: \"I heard{ending}\" Inés Vidal told Mara: “{quote}.”"
+                    ),
+                    vec![(&ines, 0, ".")],
+                ),
+                (
+                    format!(
+                        "If Bran whispered \"I heard{ending}\", Inés Vidal told Mara:\n\n“{quote}.”"
+                    ),
+                    vec![],
+                ),
+            ]);
+        }
+        for ending in ["…", "—", "...", "?", "!"] {
+            cases.extend([
+                (
+                    format!("If the fragment “I heard{ending}” Bran remembered was genuine, Inés Vidal told Mara: \"{quote}.\""),
+                    vec![],
+                ),
+                (
+                    format!("Perhaps Bran told Mara “I heard{ending}” Inés Vidal told Mara: \"{quote}.\""),
+                    vec![(&ines, 0, ".")],
+                ),
+            ]);
+        }
+        for prior in [
+            "If only the sign had read “Private property.” ",
+            "If only Bran had shouted \"Wait!\" ",
+            "If only Bran had said: “Wait…”\n",
+            "If anyone asks—say “No!” ",
+            "If they ask say \"No!\" ",
+            "Bran said “I saw a guard.” If only the sign had read \"Private property.\" ",
+        ] {
+            cases.push((
+                format!("{prior}The Lookout told Mara: “{quote}.”"),
+                vec![(&ines, 0, ".")],
+            ));
+        }
+        for prior in [
+            "If the sign “Private property.” Bran painted belonged here, ",
+            "If only the sign had read \"Private property.\", ",
+        ] {
+            cases.push((format!("{prior}The Lookout told Mara: “{quote}.”"), vec![]));
+        }
+        cases.extend([
+            (
+                format!(
+                    "If on hearing “Wait!” Inés Vidal told Mara: “{quote},” we will need a new plan."
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "If after reading the sign \"Keep out!\" The Lookout told Mara: \"{quote},\" Bran should tell the captain."
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "If after hearing “Who is there?”\nInés Vidal said:\n\n“{quote},” we will need a new plan."
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "If on hearing “Wait!” Inés Vidal told Mara: “{quote}” and then left, we will need a new plan."
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "If on hearing “Wait!” Inés Vidal told Mara: “{quote}”, then we will need a new plan."
+                ),
+                vec![],
+            ),
+            (
+                format!("On hearing “Wait!” Inés Vidal told Mara: “{quote}” and then left."),
+                vec![(&ines, 0, "")],
+            ),
+            (
+                format!(
+                    "If only Bran had shouted “Wait!” Inés Vidal told Mara: “{quote}” and then left."
+                ),
+                vec![(&ines, 0, "")],
+            ),
+            (
+                format!(
+                    "If immediately after hearing “Wait!” and after reading the sign \"Keep out!\" Inés Vidal told Mara: “{quote}” and then left, we will need a new plan."
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "If after hearing the alarm you spot the guard just yell “Halt!” The Lookout told Mara: “{quote}.”"
+                ),
+                vec![(&ines, 0, ".")],
+            ),
+        ]);
+        for (prior, reporter) in [
+            (
+                "If after hearing the alarm you spot the guard—yell “Halt!” ",
+                "Inés Vidal told Mara: ",
+            ),
+            (
+                "If after seeing the guard you hear the whistle—Bran will shout “Come over!” ",
+                "Inés Vidal told Mara: ",
+            ),
+            (
+                "If after spotting the patrol you get separated: call \"Over here!\"\n",
+                "The Lookout said:\n\n",
+            ),
+            (
+                "If after checking the shutters you smell smoke—shout “Fire!” ",
+                "Inés Vidal told Mara: ",
+            ),
+            (
+                "If after hearing the alarm you spot the guard yell “Halt!” ",
+                "Inés Vidal said:\n\n",
+            ),
+            (
+                "If after seeing the guard you hear the whistle then Bran will shout \"Come over!\" ",
+                "The Lookout told Mara: ",
+            ),
+        ] {
+            cases.push((
+                format!("{prior}{reporter}“{quote}.”"),
+                vec![(&ines, 0, ".")],
+            ));
+        }
+        for adjunct in [
+            "after reading the notice: \"Stop!\"",
+            "after seeing the guard yell “Halt!”",
+            "after hearing from Bran you had just said “Wait!”",
+            "after hearing from Bran you shouted then whispered “Wait!”",
+            "after seeing the guard you trusted the most yell “Stop!”",
+            "after hearing the guard whom you promised a reward shout “Wait!”",
+            "after hearing the guard whom you trained clear his throat and then call out “Wait!”",
+            "after discovering that the guard claims you opened the gate and then called out “Wait!”",
+            "after learning how you opened the gate and then called out “Wait!”",
+            "after learning why you opened the gate and then called out “Wait!”",
+            "after hearing the recording where you opened the gate and then called out “Wait!”",
+        ] {
+            cases.push((
+                format!(
+                    "If {adjunct} Inés Vidal told Mara: “{quote}” and then left, we will need a new plan."
+                ),
+                vec![],
+            ));
+        }
+        let reveal_order = cases.len() as i32 + 1;
+        cases.extend([
+            (folded.clone(), vec![]),
+            (folded, vec![]),
+            (preposed_pronoun, vec![]),
+        ]);
+        let mut scenes = Vec::new();
+        for (index, (prose, _)) in cases.iter().enumerate() {
+            scenes.push(save_dialogue_scene(&svc, &project, 2, index as i32 + 1, prose).await);
+        }
+        let knowledge = svc
+            .record_knowledge(RecordKnowledgeInput {
+                project_id: project.clone(),
+                branch_id: None,
+                character_id: ines.clone(),
+                fact: "reincarnated".into(),
+                source_summary: "Mara revealed the truth privately.".into(),
+                learned_at: Some(StoryPlacement {
+                    book_number: 1,
+                    chapter_number: 2,
+                    scene_order: Some(reveal_order),
+                    note: None,
+                }),
+                confidence: None,
+                tags: Vec::new(),
+                reader_visible: false,
+                secret_of_fact_id: Some(fact.clone()),
+            })
+            .await
+            .unwrap()
+            .fact
+            .knowledge_fact_id;
+        drop(svc);
+
+        let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+            .await
+            .unwrap();
+        let svc = SqliteSpindleService::new(Repository::new(pool, tmp.path().join("data")));
+        let result = svc
+            .check_consistency(CheckConsistencyInput {
+                deep_scan_offset: None,
+                project_id: project,
+                scope: ConsistencyScopeInput::chapter_range(1, 2, 1, 2),
+                checks: vec!["secret_leak".into(), "knowledge_timing".into()],
+                severity_filter: Vec::new(),
+                deep_check: Some(false),
+                semantic_mode: None,
+                semantic_host_reports: Vec::new(),
+                subjects: Vec::new(),
+                format: None,
+                budget_tokens: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status,
+            spindle_core::models::ConsistencyStatus::Complete
+        );
+
+        let mut mismatches = Vec::new();
+        for ((prose, expected), scene) in cases.iter().zip(&scenes) {
+            let issues: Vec<_> = result
+                .issues
+                .iter()
+                .filter(|issue| issue.entity_ids.get(2) == Some(scene))
+                .collect();
+            let mut disclosures: Vec<_> = issues
+                .iter()
+                .filter(|issue| issue.check_type == "secret_leak")
+                .map(|issue| {
+                    (
+                        issue.entity_ids[1].as_str(),
+                        issue.evidence.as_ref().map(|evidence| evidence.start_byte),
+                    )
+                })
+                .collect();
+            let mut wanted_disclosures: Vec<_> = expected
+                .iter()
+                .map(|(speaker, occurrence, _)| {
+                    (
+                        speaker.as_str(),
+                        Some(prose.match_indices(quote).nth(*occurrence).unwrap().0),
+                    )
+                })
+                .collect();
+            disclosures.sort_unstable();
+            wanted_disclosures.sort_unstable();
+            let timing: Vec<_> = issues
+                .iter()
+                .filter(|issue| issue.check_type == "knowledge_timing")
+                .map(|issue| issue.entity_ids.as_slice())
+                .collect();
+            let wanted_timing = if expected.iter().any(|(speaker, _, _)| *speaker == &ines) {
+                vec![[knowledge.clone(), ines.clone(), scene.clone()]]
+            } else {
+                vec![]
+            };
+            if disclosures != wanted_disclosures || timing != wanted_timing {
+                mismatches.push(format!("{prose:?}: disclosure {disclosures:?}, expected {wanted_disclosures:?}; timing {timing:?}, expected {wanted_timing:?}"));
+                continue;
+            }
+            for (speaker, occurrence, punctuation) in expected {
+                let issue = issues
+                    .iter()
+                    .find(|issue| {
+                        issue.check_type == "secret_leak"
+                            && issue.entity_ids.get(1) == Some(speaker)
+                    })
+                    .unwrap();
+                let evidence = issue.evidence.as_ref().unwrap();
+                let start = prose.match_indices(quote).nth(*occurrence).unwrap().0;
+                assert_eq!(issue.severity, "warning");
+                assert_eq!(
+                    issue.entity_ids,
+                    [fact.as_str(), speaker.as_str(), scene.as_str()]
+                );
+                assert_eq!(evidence.scene_id, *scene);
+                assert_eq!(
+                    evidence.scene_sha256,
+                    spindle_core::semantic_continuity::scene_sha256(prose)
+                );
+                assert_eq!(evidence.end_byte, start + quote.len() + punctuation.len());
+                assert_eq!(evidence.exact_quote, format!("{quote}{punctuation}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 
     #[tokio::test]

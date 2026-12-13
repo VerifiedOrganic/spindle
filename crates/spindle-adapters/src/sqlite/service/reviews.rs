@@ -1,4 +1,28 @@
 use super::*;
+use spindle_core::models::{RunDualPersonaReviewInput, RunDualPersonaReviewOutput};
+use std::sync::{Arc, Weak};
+
+pub(super) type ReviewJobClaims = std::collections::BTreeMap<String, Weak<tokio::sync::Mutex<()>>>;
+
+#[derive(Clone, Copy)]
+enum ReviewRoundGoal {
+    Additional(usize),
+    Minimum(usize),
+}
+
+impl ReviewRoundGoal {
+    fn deficit(self, current_rounds: usize) -> usize {
+        match self {
+            Self::Additional(rounds) => rounds,
+            Self::Minimum(rounds) => rounds.saturating_sub(current_rounds),
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_REVIEW_REAPER_RELEASE: tokio::sync::watch::Receiver<()>;
+}
 
 /// Guidance returned while a detached review job is still producing rounds.
 const REVIEW_IN_PROGRESS_NEXT_ACTION: &str = "The review is still running. Call run_dual_persona_review again to collect the finished review.";
@@ -34,10 +58,29 @@ impl SqliteSpindleService {
     /// collects the result once it is done.
     pub async fn run_dual_persona_review(
         &self,
-        input: spindle_core::models::RunDualPersonaReviewInput,
-    ) -> Result<spindle_core::models::RunDualPersonaReviewOutput> {
-        use spindle_core::models::RunDualPersonaReviewOutput;
+        input: RunDualPersonaReviewInput,
+    ) -> Result<RunDualPersonaReviewOutput> {
+        let additional = input.rounds.unwrap_or(2).clamp(1, 3);
+        self.coordinate_review(input, ReviewRoundGoal::Additional(additional))
+            .await
+    }
 
+    /// Ensure a checkpoint has at least this many rounds for the live prose.
+    #[doc(hidden)]
+    pub async fn ensure_review_rounds(
+        &self,
+        input: RunDualPersonaReviewInput,
+        minimum: usize,
+    ) -> Result<RunDualPersonaReviewOutput> {
+        self.coordinate_review(input, ReviewRoundGoal::Minimum(minimum))
+            .await
+    }
+
+    async fn coordinate_review(
+        &self,
+        input: RunDualPersonaReviewInput,
+        goal: ReviewRoundGoal,
+    ) -> Result<RunDualPersonaReviewOutput> {
         let branch = match input.branch_id.as_deref() {
             Some(id) => self.repository.get_branch(id).await?,
             None => self.repository.get_active_branch(&input.project_id).await?,
@@ -63,176 +106,155 @@ impl SqliteSpindleService {
             );
         }
 
-        let requested_rounds = input.rounds.unwrap_or(2).clamp(1, 3);
-        let scene_fingerprint = scene_revision_fingerprint(&scene);
-        let job_key = format!("{branch_id}|{}|{scene_fingerprint}", input.scene_id);
+        let fingerprint = scene_revision_fingerprint(&scene);
+        let job_key = format!("{branch_id}|{}|{fingerprint}", input.scene_id);
+        let router = self.repository.model_router();
+        let rating = scene.content_rating.trim().to_ascii_lowercase();
+        if matches!(goal, ReviewRoundGoal::Additional(_)) {
+            router.check_route_clearance("review", Some(&rating))?;
+        }
+        let claim = self.review_job_claim(&job_key)?;
+        let deadline = tokio::time::Instant::now() + REVIEW_JOB_JOIN_WAIT;
 
-        // Rounds already banked against THIS prose version.
-        let prior_rounds = self
-            .persisted_review_rounds(&branch_id, &input.scene_id, &scene_fingerprint)
-            .await?;
+        loop {
+            let job = {
+                let _claim = claim.lock().await;
+                if let Some(job) = self.lookup_review_job(&job_key)? {
+                    job
+                } else {
+                    let persisted = self
+                        .repository
+                        .get_dual_persona_review(&branch_id, &scene.id)
+                        .await?;
+                    let rounds = persisted
+                        .as_ref()
+                        .map(|row| Self::review_rounds_for_fingerprint(row, &fingerprint))
+                        .unwrap_or_default();
+                    let deficit = goal.deficit(rounds.len());
+                    if deficit == 0
+                        && let Some(row) = persisted.as_ref()
+                        && row.status == "current"
+                        && row.rounds_completed == rounds.len() as i64
+                        && row.scene_revision_fingerprint == fingerprint
+                        && scene_revision_fingerprint(&self.repository.get_scene(&scene.id).await?)
+                            == fingerprint
+                    {
+                        return Ok(RunDualPersonaReviewOutput {
+                            scene_id: scene.id,
+                            branch_id,
+                            rounds_completed: rounds.len(),
+                            review_id: row.id.clone(),
+                            status: row.status.clone(),
+                            job_id: None,
+                            next_action: None,
+                            review_rounds: rounds,
+                        });
+                    }
+                    if deficit > 0 && matches!(goal, ReviewRoundGoal::Minimum(_)) {
+                        // Surface typed route errors before dispatching any prose.
+                        router.check_route_clearance("review", Some(&rating))?;
+                    }
+                    self.spawn_review_job(&job_key, &input, &scene, rounds.len() + deficit, rounds)?
+                }
+            };
 
-        // An in-flight job for this exact key decides the target: joining it
-        // must not stack another `requested_rounds` on top of what it is
-        // already producing, or a post-timeout retry would silently double the
-        // review depth. Absent a job, the request tops up from what is banked
-        // (the established `rounds` semantics).
-        // Clearance is checked HERE, on the caller's thread, before any work is
-        // detached. A `review` route that is not cleared for this scene's rating
-        // must fail with the TYPED `RouteClearanceError` the caller downcasts
-        // on - the auto-checkpoint path uses it to fall back to manual review
-        // rather than reporting the run blocked. A detached task can only hand
-        // back a flattened string, so this case must never reach one. It also
-        // means an uncleared route costs nothing: no job, no spawn, no prose.
-        self.repository.model_router().check_route_clearance(
-            "review",
-            Some(scene.content_rating.trim().to_ascii_lowercase()).as_deref(),
-        )?;
+            // The watch guard is not Send. Take an owned snapshot before
+            // querying the database or releasing the job's registry entry.
+            let mut state = job.state.clone();
+            let terminal = match tokio::time::timeout_at(
+                deadline,
+                state.wait_for(|state| !matches!(state, ReviewJobState::Running)),
+            )
+            .await
+            {
+                Ok(Ok(state)) => Some(state.clone()),
+                Ok(Err(_)) => {
+                    self.clear_review_job(&job_key, &job.job_id)?;
+                    anyhow::bail!("dual persona review stopped before completion");
+                }
+                Err(_) => None,
+            };
+            if let Some(terminal) = terminal.as_ref() {
+                self.clear_review_job(&job_key, &job.job_id)?;
+                if let ReviewJobState::Failed(message) = terminal {
+                    anyhow::bail!("dual persona review failed: {message}");
+                }
+            }
 
-        let existing_job = self.lookup_review_job(&job_key)?;
-        let target_rounds = match existing_job.as_ref() {
-            Some(job) => job.target_rounds,
-            None => prior_rounds.len() + requested_rounds,
-        };
-
-        // Already satisfied by persisted work — collect without touching the
-        // model. This is what makes a retry after a client timeout idempotent.
-        if existing_job.is_none() && prior_rounds.len() >= target_rounds {
             let persisted = self
                 .repository
-                .get_dual_persona_review(&branch_id, &input.scene_id)
+                .get_dual_persona_review(&branch_id, &scene.id)
                 .await?;
-            if let Some(persisted) = persisted
-                && persisted.scene_revision_fingerprint == scene_fingerprint
-                && persisted.status != "stale"
+            let live = self.repository.get_scene(&scene.id).await?;
+            let live_matches = scene_revision_fingerprint(&live) == fingerprint;
+            let current_row = persisted.as_ref().filter(|row| {
+                live_matches
+                    && row.status != "stale"
+                    && row.scene_revision_fingerprint == fingerprint
+            });
+            let banked = current_row
+                .map(|row| Self::review_rounds_for_fingerprint(row, &fingerprint))
+                .unwrap_or_default();
+            if terminal.is_some()
+                && live_matches
+                && let ReviewRoundGoal::Minimum(minimum) = goal
+                && (banked.len() < minimum
+                    || current_row.is_some_and(|row| row.status == "in_progress"))
             {
-                let next_action = (persisted.status == "in_progress")
-                    .then(|| REVIEW_IN_PROGRESS_NEXT_ACTION.to_string());
-                return Ok(RunDualPersonaReviewOutput {
-                    scene_id: input.scene_id,
-                    branch_id,
-                    rounds_completed: prior_rounds.len(),
-                    review_id: persisted.id,
-                    status: persisted.status,
-                    job_id: None,
-                    next_action,
-                    review_rounds: prior_rounds,
-                });
+                // A joined public job may have targeted fewer rounds. Acquire
+                // the same claim again so every collector sees the latest count.
+                continue;
             }
+
+            let (review_id, status, next_action) = if terminal.is_none() && live_matches {
+                (
+                    current_row.map(|row| row.id.clone()).unwrap_or_default(),
+                    "in_progress".to_string(),
+                    Some(REVIEW_IN_PROGRESS_NEXT_ACTION.to_string()),
+                )
+            } else if let Some(row) = current_row {
+                (
+                    row.id.clone(),
+                    row.status.clone(),
+                    (row.status == "in_progress")
+                        .then(|| REVIEW_IN_PROGRESS_NEXT_ACTION.to_string()),
+                )
+            } else {
+                (
+                    persisted
+                        .as_ref()
+                        .map(|row| row.id.clone())
+                        .unwrap_or_default(),
+                    "stale".to_string(),
+                    Some(REVIEW_STALE_NEXT_ACTION.to_string()),
+                )
+            };
+
+            return Ok(RunDualPersonaReviewOutput {
+                scene_id: scene.id,
+                branch_id,
+                rounds_completed: banked.len(),
+                review_id,
+                status,
+                job_id: Some(job.job_id),
+                next_action,
+                review_rounds: banked,
+            });
         }
-
-        let job = match existing_job {
-            Some(job) => job,
-            None => self.spawn_review_job(&job_key, &input, &scene, target_rounds, prior_rounds)?,
-        };
-
-        // Bounded wait: answer the caller promptly either way.
-        let mut state = job.state.clone();
-        // Take an OWNED snapshot of the terminal state. The watch guard is not
-        // `Send`, and holding it across the awaits below would make this whole
-        // future non-`Send` and unusable from the MCP tool handler.
-        let terminal: Option<ReviewJobState> = {
-            let settled = tokio::time::timeout(
-                REVIEW_JOB_JOIN_WAIT,
-                state.wait_for(|s| !matches!(s, ReviewJobState::Running)),
-            )
-            .await;
-            match settled {
-                Ok(Ok(guard)) => Some(guard.clone()),
-                // Sender dropped without a terminal state (the job task was torn
-                // down). Treat it as settled so the next call starts fresh
-                // rather than joining a corpse forever.
-                Ok(Err(_)) => Some(ReviewJobState::Done),
-                // Still running - report banked progress below.
-                Err(_) => None,
-            }
-        };
-
-        let job_running = terminal.is_none();
-        if let Some(terminal) = terminal {
-            // Identity-safe: a replacement job may have reused this key after
-            // this one published its terminal state. Never evict it.
-            self.clear_review_job(&job_key, &job.job_id)?;
-            if let ReviewJobState::Failed(message) = terminal {
-                anyhow::bail!("dual persona review failed: {message}");
-            }
-        }
-
-        let persisted = self
-            .repository
-            .get_dual_persona_review(&branch_id, &input.scene_id)
-            .await?;
-        // Only a row for the CURRENT prose counts. The old row survives an
-        // edit with `status = "stale"`; returning its id as if it were the
-        // result is the reported defect.
-        let current_row = persisted.as_ref().filter(|row| {
-            row.status != "stale" && row.scene_revision_fingerprint == scene_fingerprint
-        });
-        let banked = persisted
-            .as_ref()
-            .map(|row| Self::review_rounds_for_fingerprint(row, &scene_fingerprint))
-            .unwrap_or_default();
-
-        let (review_id, status, next_action) = if job_running {
-            // A job for this exact fingerprint is still running. Report the
-            // new review id only once its first round has actually banked;
-            // otherwise hand back the job id alone. Never the old row's id.
-            (
-                current_row.map(|row| row.id.clone()).unwrap_or_default(),
-                "in_progress".to_string(),
-                Some(REVIEW_IN_PROGRESS_NEXT_ACTION.to_string()),
-            )
-        } else if let Some(row) = current_row {
-            (
-                row.id.clone(),
-                row.status.clone(),
-                (row.status == "in_progress").then(|| REVIEW_IN_PROGRESS_NEXT_ACTION.to_string()),
-            )
-        } else {
-            // No job is running and the persisted review (if any) is for prose
-            // that has moved on. `stale` is honest here, with the next step.
-            (
-                persisted
-                    .as_ref()
-                    .map(|row| row.id.clone())
-                    .unwrap_or_default(),
-                "stale".to_string(),
-                Some(REVIEW_STALE_NEXT_ACTION.to_string()),
-            )
-        };
-
-        Ok(RunDualPersonaReviewOutput {
-            scene_id: input.scene_id,
-            branch_id,
-            rounds_completed: banked.len(),
-            review_id,
-            status,
-            job_id: Some(job.job_id.clone()),
-            next_action,
-            review_rounds: banked,
-        })
     }
 
-    /// Rounds already persisted for this scene AT this prose version. A stale
-    /// row, or one whose fingerprint no longer matches, contributes nothing —
-    /// the review restarts against the new prose.
-    pub(super) async fn persisted_review_rounds(
-        &self,
-        branch_id: &str,
-        scene_id: &str,
-        scene_fingerprint: &str,
-    ) -> Result<Vec<spindle_core::models::DualPersonaReviewRound>> {
-        let Some(existing) = self
-            .repository
-            .get_dual_persona_review(branch_id, scene_id)
-            .await?
-        else {
-            return Ok(Vec::new());
-        };
-        Ok(Self::review_rounds_for_fingerprint(
-            &existing,
-            scene_fingerprint,
-        ))
+    fn review_job_claim(&self, job_key: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut claims = self
+            .review_job_claims
+            .lock()
+            .map_err(|_| poisoned_lock("review job claims lock"))?;
+        claims.retain(|_, claim| claim.strong_count() > 0);
+        if let Some(claim) = claims.get(job_key).and_then(Weak::upgrade) {
+            return Ok(claim);
+        }
+        let claim = Arc::new(tokio::sync::Mutex::new(()));
+        claims.insert(job_key.to_string(), Arc::downgrade(&claim));
+        Ok(claim)
     }
 
     /// Rounds a persisted row contributes to the CURRENT prose. `in_progress`
@@ -302,7 +324,6 @@ impl SqliteSpindleService {
         let (tx, rx) = tokio::sync::watch::channel(ReviewJobState::Running);
         let job = ReviewJob {
             job_id: job_id.clone(),
-            target_rounds,
             state: rx,
         };
         {
@@ -323,6 +344,8 @@ impl SqliteSpindleService {
         let scene = scene.clone();
         let job_key_owned = job_key.to_string();
         let job_id_owned = job_id.clone();
+        #[cfg(test)]
+        let release_reaper = TEST_REVIEW_REAPER_RELEASE.try_with(Clone::clone).ok();
         tokio::spawn(async move {
             let outcome = service
                 .drive_review_rounds(&project_id, &scene, target_rounds, prior_rounds)
@@ -343,6 +366,11 @@ impl SqliteSpindleService {
             // Leave the entry for a waiter to collect; if none ever comes, drop
             // it here so the registry cannot grow without bound.
             tokio::time::sleep(REVIEW_JOB_RETENTION).await;
+            #[cfg(test)]
+            if let Some(mut release) = release_reaper {
+                // The collecting fixture drops its sender when it exits.
+                let _ = release.changed().await;
+            }
             // The reaper runs detached with no caller to propagate to; a
             // poisoned registry is logged and stays observable: every
             // request-path registry access surfaces it as `Err`.
@@ -379,8 +407,11 @@ impl SqliteSpindleService {
             .await
             .unwrap_or_default();
 
+        if target_rounds == 0 {
+            return Ok(());
+        }
         let mut all_rounds = prior_rounds;
-        while all_rounds.len() < target_rounds {
+        loop {
             // Jobs are keyed by fingerprint, so an edit starts a second job.
             // Persistence is unique on (branch, scene): without this check an
             // in-flight job for fingerprint A can finish after B has started
@@ -393,17 +424,18 @@ impl SqliteSpindleService {
                 );
                 return Ok(());
             }
-            let round = all_rounds.len() + 1;
-            let completed = self
-                .execute_review_round(scene, round, &style_directive)
-                .await?;
-            all_rounds.push(completed);
+            // When an interrupted job banked enough rounds, publish them as
+            // current without asking the provider for another round.
+            if all_rounds.len() < target_rounds {
+                let round = all_rounds.len() + 1;
+                let completed = self
+                    .execute_review_round(scene, round, &style_directive)
+                    .await?;
+                all_rounds.push(completed);
+            }
 
-            let status = if all_rounds.len() >= target_rounds {
-                "current"
-            } else {
-                "in_progress"
-            };
+            let finished = all_rounds.len() >= target_rounds;
+            let status = if finished { "current" } else { "in_progress" };
             let persisted = self
                 .repository
                 .upsert_dual_persona_review(
@@ -418,11 +450,10 @@ impl SqliteSpindleService {
                     },
                 )
                 .await?;
-            if persisted.scene_revision_fingerprint != scene_fingerprint {
+            if finished || persisted.scene_revision_fingerprint != scene_fingerprint {
                 return Ok(());
             }
         }
-        Ok(())
     }
 
     /// One review round: every persona for this round dispatched CONCURRENTLY.

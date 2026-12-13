@@ -1,6 +1,6 @@
 use super::*;
 use spindle_core::canon::{
-    KnowledgeValidationFactV1, SceneValidationInputV1, detect_knowledge_paraphrase_leak,
+    KnowledgeValidationFactV1, SceneValidationInputV1, detect_knowledge_reference,
 };
 
 /// True when a deep-tier model call exceeded its wall-clock budget. A timeout
@@ -762,45 +762,38 @@ impl SqliteSpindleService {
             ) {
                 continue;
             }
-            let exact_hit =
-                contains_case_insensitive_phrase(&scene.full_text, &fact.normalized_fact);
-            let paraphrase = if exact_hit {
-                None
-            } else {
-                let scene_input = SceneValidationInputV1 {
-                    scene_id: &scene.id,
-                    book_number: scene.book_number,
-                    chapter_number: scene.chapter_number,
-                    scene_order: scene.scene_order,
-                    text: &scene.full_text,
-                };
-                let core_fact = KnowledgeValidationFactV1 {
-                    fact_id: fact.id.clone(),
-                    character_id: fact.character_id.clone(),
-                    character_names: vec![character.name.clone()],
-                    character_aliases: mention_resolver.aliases_for(&character.id).to_vec(),
-                    first_person_subject: pov_character_id.as_deref()
-                        == Some(character.id.as_str()),
-                    fact: fact.fact.clone(),
-                    learned_book_number: learned_at.book_number,
-                    learned_chapter_number: learned_at.chapter_number,
-                    learned_scene_order: learned_at.scene_order,
-                };
-                detect_knowledge_paraphrase_leak(&scene_input, &core_fact)
+            let scene_input = SceneValidationInputV1 {
+                scene_id: &scene.id,
+                book_number: scene.book_number,
+                chapter_number: scene.chapter_number,
+                scene_order: scene.scene_order,
+                text: &scene.full_text,
             };
-            if !exact_hit && paraphrase.is_none() {
+            let core_fact = KnowledgeValidationFactV1 {
+                fact_id: fact.id.clone(),
+                character_id: fact.character_id.clone(),
+                character_names: vec![character.name.clone()],
+                character_aliases: mention_resolver.aliases_for(&character.id).to_vec(),
+                first_person_subject: pov_character_id.as_deref() == Some(character.id.as_str()),
+                fact: fact.fact.clone(),
+                learned_book_number: learned_at.book_number,
+                learned_chapter_number: learned_at.chapter_number,
+                learned_scene_order: learned_at.scene_order,
+            };
+
+            let Some(finding) = detect_knowledge_reference(
+                &scene_input,
+                &core_fact,
+                &fact.normalized_fact,
+                &mention_resolver,
+            ) else {
                 continue;
-            }
+            };
             findings.push(RetconFinding::PrematureKnowledge {
                 character_id: fact.character_id.clone(),
                 fact: fact.fact.clone(),
                 learned_at: learned_at.clone().into_core(),
-                message: paraphrase.map(|finding| finding.message).unwrap_or_else(|| {
-                    format!(
-                        "scene has '{}' reference knowledge they do not learn until book {} chapter {}",
-                        character.name, learned_at.book_number, learned_at.chapter_number
-                    )
-                }),
+                message: finding.message,
             });
         }
 
@@ -1021,6 +1014,9 @@ impl SqliteSpindleService {
         let validator_ids = phase_four_validator_ids(phase_four_checks);
         let context_hashes = phase_four_context_hashes(&context, phase_four_checks)?;
         let mut issues = Vec::new();
+        // A pinned checkpoint read cannot see its own cache fill and should
+        // never replace evidence computed from a newer DB generation.
+        let write_cache = !self.repository.pool().in_read_snapshot();
 
         for scene in &context.scenes {
             let scene_text_hash = generation_sha256_hex(scene.full_text.as_bytes());
@@ -1057,7 +1053,7 @@ impl SqliteSpindleService {
                 .validate_scene(scene, &context)
                 .map_err(|error| anyhow::anyhow!(error))?;
 
-            for validator_id in &validator_ids {
+            for validator_id in validator_ids.iter().filter(|_| write_cache) {
                 let validator_findings = findings
                     .iter()
                     .filter(|finding| finding.check_type == validator_id)
@@ -2219,7 +2215,7 @@ impl SqliteSpindleService {
 /// named subject followed by an action is evidence; mentions alone are not.
 /// Common base verbs used to recognize third-person finite forms (`counts`,
 /// `sees`, `meets`) without requiring every inflected form in the main list.
-const ACTION_STEMS: &[&str] = &[
+pub(super) const ACTION_STEMS: &[&str] = &[
     "count",
     "meet",
     "see",
@@ -2352,7 +2348,7 @@ const IRREGULAR_FINITE_VERBS: &[&str] = &[
     "wound",
 ];
 
-fn is_finite_action_verb(verb: &str) -> bool {
+pub(super) fn is_finite_action_verb(verb: &str) -> bool {
     if NARRATIVE_ACTIONS.contains(&verb)
         || looks_like_narrative_verb(verb)
         || IRREGULAR_FINITE_VERBS.contains(&verb)

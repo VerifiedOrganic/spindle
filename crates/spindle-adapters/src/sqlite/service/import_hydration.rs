@@ -1,4 +1,100 @@
 use super::*;
+use crate::sqlite::import::sha256_hex;
+use crate::sqlite::import_service::parse_import_hydration_mode;
+use crate::sqlite::records::{ImportSession, Project};
+use crate::sqlite::repository::{
+    HydratedChapter, HydrationIntent, HydrationOperationBinding, HydrationPlacement,
+    PENDING_HYDRATION_PUBLICATION, PendingHydrationPublication, legacy_report_covers,
+    visible_receipt,
+};
+use spindle_core::models::{
+    ImportHydrateBibleInput, ImportHydrateBibleOutput, ImportHydrationMode, ImportHydrationReport,
+    ImportReviewPlacementTarget,
+};
+
+mod intent;
+mod scenes;
+mod structure;
+use intent::{HydrationSnapshot, HydrationSourceFile, HydrationSourceText};
+use structure::{StructuralCorrections, chapters_by_source_book};
+pub(super) use structure::{effective_structure, is_structural_review};
+
+struct HydrationPublication {
+    receipt: serde_json::Value,
+    report: ImportHydrationReport,
+    documents: usize,
+    scenes: usize,
+}
+
+enum HydrationApplication {
+    Replay(ImportHydrationReport, Vec<HydrationSourceFile>),
+    Publish(HydrationPublication),
+    RecoverEarlier(HydrationPublication),
+}
+
+pub(super) fn published_hydration_report(
+    stored: Option<&serde_json::Value>,
+) -> Result<Option<ImportHydrationReport>> {
+    Ok(visible_receipt(stored)
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?)
+}
+
+fn session_hydration_mode(session: &ImportSession) -> ImportHydrationMode {
+    parse_import_hydration_mode(&session.hydrate_mode)
+        .unwrap_or(ImportHydrationMode::ExistingProject)
+}
+
+fn creates_hydration_project(input: &ImportHydrateBibleInput, session: &ImportSession) -> bool {
+    let mode = input.hydrate_mode.clone().unwrap_or_else(|| {
+        if input.target_project_id.is_some() {
+            ImportHydrationMode::ExistingProject
+        } else {
+            session_hydration_mode(session)
+        }
+    });
+    matches!(mode, ImportHydrationMode::NewProject)
+        || (input.target_project_id.is_none() && input.create_project_name.is_some())
+}
+
+fn hydration_project_name(input: &ImportHydrateBibleInput) -> &str {
+    input
+        .create_project_name
+        .as_deref()
+        .unwrap_or("Imported Manuscript")
+}
+
+fn hydration_operation_digest(
+    input: &ImportHydrateBibleInput,
+    session: &ImportSession,
+    bound_branch_id: &str,
+) -> Result<String> {
+    let (mode, project, branch) = if creates_hydration_project(input, session) {
+        (
+            ImportHydrationMode::NewProject,
+            hydration_project_name(input),
+            None,
+        )
+    } else {
+        let project = input
+            .target_project_id
+            .as_deref()
+            .or(session.project_id.as_deref())
+            .context("hydration target project is required")?;
+        let branch = input.target_branch_id.as_deref().unwrap_or(bound_branch_id);
+        (ImportHydrationMode::ExistingProject, project, Some(branch))
+    };
+    // The hydration receipt verifies the source and decisions at the bound
+    // destination. This digest covers the caller's effective choices.
+    Ok(sha256_hex(&serde_json::to_vec(&(
+        "hydration_operation_v1",
+        mode,
+        project,
+        branch,
+        input.include_scenes,
+    ))?))
+}
 
 impl SqliteSpindleService {
     // =========================================================================
@@ -79,29 +175,14 @@ impl SqliteSpindleService {
     pub(super) async fn resolve_hydration_target(
         &self,
         input: &spindle_core::models::ImportHydrateBibleInput,
-        session: &crate::sqlite::records::ImportSession,
+        session: &ImportSession,
     ) -> Result<(crate::sqlite::records::Project, String, bool)> {
-        use crate::sqlite::import_service::parse_import_hydration_mode;
-        use spindle_core::models::{CreateProjectInput, ImportHydrationMode, ReaderContract};
+        use spindle_core::models::{CreateProjectInput, ReaderContract};
 
-        let requested_mode = input.hydrate_mode.clone().unwrap_or_else(|| {
-            if input.target_project_id.is_some() {
-                ImportHydrationMode::ExistingProject
-            } else {
-                parse_import_hydration_mode(&session.hydrate_mode)
-                    .unwrap_or(ImportHydrationMode::ExistingProject)
-            }
-        });
-
-        if matches!(requested_mode, ImportHydrationMode::NewProject)
-            || (input.target_project_id.is_none() && input.create_project_name.is_some())
-        {
+        if creates_hydration_project(input, session) {
             let project_output = self
                 .create_project(CreateProjectInput {
-                    name: input
-                        .create_project_name
-                        .clone()
-                        .unwrap_or_else(|| "Imported Manuscript".to_string()),
+                    name: hydration_project_name(input).to_owned(),
                     project_type: "novel".to_string(),
                     genre: "fiction".to_string(),
                     reader_contract: ReaderContract {
@@ -121,31 +202,106 @@ impl SqliteSpindleService {
             return Ok((project, branch_id, true));
         }
 
-        let project_id = if let Some(target_project_id) = input.target_project_id.as_deref() {
-            target_project_id.to_string()
-        } else if let Some(session_project_id) = session.project_id.as_ref() {
-            session_project_id.clone()
-        } else {
-            anyhow::bail!("hydration target project is required");
-        };
-        let project = self.repository.get_project(&project_id).await?;
-        let branch_id = if let Some(branch_id) = input.target_branch_id.as_deref() {
-            let branch = self.repository.get_branch(branch_id).await?;
-            if branch.project_id.as_deref() != Some(project.id.as_str())
-                && branch.id != "bible_branch:main"
-            {
-                anyhow::bail!("target branch does not belong to the requested project");
-            }
-            branch.id
+        let (project, branch_id) = self
+            .resolve_existing_hydration_target(
+                session,
+                input.target_project_id.as_deref(),
+                input.target_branch_id.as_deref(),
+            )
+            .await?;
+        Ok((project, branch_id, false))
+    }
+
+    async fn resolve_existing_hydration_target(
+        &self,
+        session: &ImportSession,
+        target_project_id: Option<&str>,
+        target_branch_id: Option<&str>,
+    ) -> Result<(crate::sqlite::records::Project, String)> {
+        let project_id = target_project_id
+            .or(session.project_id.as_deref())
+            .context("hydration target project is required")?;
+        let project = self.repository.get_project(project_id).await?;
+        let branch_id = if let Some(branch_id) = target_branch_id {
+            branch_id.to_owned()
         } else {
             let fallback = session
                 .target_branch_id
-                .clone()
-                .unwrap_or_else(|| "bible_branch:main".to_string());
-            self.resolve_project_main_branch(&project, &fallback).await
+                .as_deref()
+                .unwrap_or("bible_branch:main");
+            self.resolve_project_main_branch(&project, fallback).await
         };
+        let branch = self.repository.get_branch(&branch_id).await?;
+        anyhow::ensure!(
+            branch.project_id.as_deref() == Some(project.id.as_str()),
+            "target branch does not belong to the requested project"
+        );
+        Ok((project, branch_id))
+    }
 
-        Ok((project, branch_id, false))
+    pub(super) async fn resolve_review_placement_target(
+        &self,
+        session: &ImportSession,
+        target: Option<&ImportReviewPlacementTarget>,
+    ) -> Result<Option<(Project, String)>> {
+        let (project_id, branch_id) = match target {
+            Some(ImportReviewPlacementTarget::ExistingProject {
+                target_project_id,
+                target_branch_id,
+            }) => (
+                Some(target_project_id.as_str()),
+                target_branch_id.as_deref(),
+            ),
+            Some(ImportReviewPlacementTarget::NewProject {}) => return Ok(None),
+            None if matches!(
+                session_hydration_mode(session),
+                ImportHydrationMode::NewProject
+            ) =>
+            {
+                return Ok(None);
+            }
+            None => (None, None),
+        };
+        self.resolve_existing_hydration_target(session, project_id, branch_id)
+            .await
+            .map(Some)
+    }
+
+    /// Check the intended layout during review. Hydration plans again under
+    /// its writer using the actual selected destination.
+    pub(super) async fn validate_import_placement(
+        &self,
+        target: Option<&(Project, String)>,
+        source: &[spindle_core::models::ImportChapterSlice],
+        reviews: &[crate::sqlite::records::ImportReviewItem],
+    ) -> Result<()> {
+        let corrections = StructuralCorrections::from_reviews(source, reviews)?;
+        if corrections.chapter_destinations.is_empty() && corrections.scene_orders.is_empty() {
+            return Ok(());
+        }
+
+        let occupied_scenes = if let Some((project, branch_id)) = target {
+            self.repository
+                .list_scenes_resolved_for_branch(&project.id, branch_id)
+                .await?
+        } else {
+            Vec::new()
+        };
+        for (book, chapters) in chapters_by_source_book(source) {
+            let existing = if let Some((project, _)) = target {
+                self.repository
+                    .list_chapters_by_book_number(&project.id, book)
+                    .await?
+            } else {
+                // The new project's chapter 1 scaffold and an empty list both
+                // start ordinal allocation at chapter 1.
+                Vec::new()
+            };
+            for slot in corrections.plan_chapters(book, &chapters, &existing)? {
+                corrections.validate_destination_occupancy(book, &slot, &occupied_scenes, true)?;
+            }
+        }
+        Ok(())
     }
 
     /// Resolve the project's main branch id (per-project design). Falls
@@ -430,19 +586,193 @@ impl SqliteSpindleService {
     pub(super) async fn import_hydrate_bible_inner(
         &self,
         input: spindle_core::models::ImportHydrateBibleInput,
-    ) -> Result<spindle_core::models::ImportHydrateBibleOutput> {
+    ) -> Result<ImportHydrateBibleOutput> {
+        // Remember which earlier pending attempt this call can recover. Read
+        // the session again after acquiring the writer before making changes.
+        let observed = self
+            .repository
+            .get_import_session(&input.session_id)
+            .await?;
+        anyhow::ensure!(
+            observed.project_id.as_deref() == Some(input.project_id.as_str()),
+            "import session does not belong to the requested project"
+        );
+
+        #[cfg(test)]
+        wait_for_hydration_test_gate(&input, HydrationTestStage::Apply).await;
+
+        loop {
+            let applied = self
+                .repository
+                .pool()
+                .application_transaction(true, || {
+                    self.apply_import_hydration_in_tx(&input, observed.hydration_report.as_ref())
+                })
+                .await?;
+            let recover_earlier = matches!(applied, HydrationApplication::RecoverEarlier(_));
+            let report = match applied {
+                HydrationApplication::Replay(report, files) => {
+                    HydrationSourceFile::verify(files).await?;
+                    report
+                }
+                HydrationApplication::Publish(publication)
+                | HydrationApplication::RecoverEarlier(publication) => {
+                    #[cfg(test)]
+                    wait_for_hydration_test_gate(&input, HydrationTestStage::Publish).await;
+                    if !self.publish_hydration(&publication).await? {
+                        continue;
+                    }
+                    publication.report
+                }
+            };
+            if let Err(error) = self
+                .repository
+                .flush_queued_embeddings(&report.project_id, Some(&report.branch_id), None)
+                .await
+            {
+                tracing::warn!(project_id = %report.project_id, %error, "hydration search refresh remains queued");
+            }
+            if !recover_earlier {
+                return Ok(ImportHydrateBibleOutput {
+                    session_id: input.session_id,
+                    report,
+                });
+            }
+        }
+    }
+
+    /// A competing publisher can advance the session's receipt. Return false
+    /// for a consumed keyed receipt so the caller rechecks its bound intent.
+    async fn publish_hydration(&self, publication: &HydrationPublication) -> Result<bool> {
+        let report = &publication.report;
+        let pending: PendingHydrationPublication =
+            serde_json::from_value(publication.receipt[PENDING_HYDRATION_PUBLICATION].clone())?;
+        let session = self
+            .repository
+            .get_import_session(&report.session_id)
+            .await?;
+        let verified_files = if pending.revisioned
+            && session.hydration_report.as_ref() == Some(&publication.receipt)
+        {
+            let documents = self
+                .repository
+                .list_import_source_documents(&report.session_id)
+                .await?;
+            let files = self.pending_hydration_files(report, &documents).await?;
+            Some(HydrationSourceFile::verify(files).await?)
+        } else {
+            None
+        };
+        self.repository
+            .pool()
+            .application_transaction(true, || {
+                self.publish_hydration_in_tx(publication, &pending, verified_files.as_deref())
+            })
+            .await
+    }
+
+    async fn publish_hydration_in_tx(
+        &self,
+        publication: &HydrationPublication,
+        pending: &PendingHydrationPublication,
+        verified_files: Option<&[HydrationSourceFile]>,
+    ) -> Result<bool> {
+        let report = &publication.report;
+        let session = self
+            .repository
+            .get_import_session(&report.session_id)
+            .await?;
+        let still_pending = session.hydration_report.as_ref() == Some(&publication.receipt);
+        if !still_pending && pending.request.operation_key.is_some() {
+            return Ok(false);
+        }
+        if still_pending {
+            anyhow::ensure!(
+                pending.request.session_id == session.id
+                    && session.project_id.as_deref() == Some(pending.request.project_id.as_str()),
+                "pending hydration does not belong to this import session"
+            );
+            if let Some(key) = pending.request.operation_key.as_deref() {
+                let binding = self
+                    .repository
+                    .lookup_hydration_operation(&session.id, key)
+                    .await?
+                    .context("pending hydration operation has no destination binding")?;
+                anyhow::ensure!(
+                    binding.project_id == report.project_id
+                        && binding.branch_id == report.branch_id
+                        && binding.request_digest
+                            == hydration_operation_digest(
+                                &pending.request,
+                                &session,
+                                &binding.branch_id
+                            )?,
+                    "pending hydration does not match its operation binding"
+                );
+            }
+            if pending.revisioned {
+                // The same writer guards the receipt, its original input
+                // revision and the file references checked just before publication.
+                let snapshot = self.load_hydration_snapshot(&session.id).await?;
+                let intent =
+                    snapshot.intent(&pending.request, &report.project_id, &report.branch_id)?;
+                let completion = self.repository.lookup_hydration(&intent).await?;
+                anyhow::ensure!(
+                    completion.as_ref().map(serde_json::to_value).transpose()?
+                        == Some(serde_json::to_value(report)?),
+                    "pending hydration does not match its section completion"
+                );
+                let files = self
+                    .pending_hydration_files(report, &snapshot.documents)
+                    .await?;
+                anyhow::ensure!(
+                    verified_files == Some(files.as_slice()),
+                    "hydration source references changed before publication; retry hydration"
+                );
+            } else {
+                legacy_report_covers(report, pending.request.include_scenes)?;
+            }
+        }
+        self.repository
+            .finish_import_hydration(
+                &report.session_id,
+                &publication.receipt,
+                report,
+                publication.documents,
+                publication.scenes,
+            )
+            .await?;
+        Ok(true)
+    }
+
+    async fn pending_hydration_files(
+        &self,
+        report: &ImportHydrationReport,
+        documents: &[crate::sqlite::records::ImportSourceDocument],
+    ) -> Result<Vec<HydrationSourceFile>> {
+        let dependencies = self
+            .repository
+            .hydration_source_dependencies(
+                &report.session_id,
+                &report.project_id,
+                &report.branch_id,
+            )
+            .await?
+            .context("pending hydration has no recorded source dependencies")?;
+        HydrationSourceFile::for_dependencies(documents, &dependencies)
+    }
+
+    async fn apply_import_hydration_in_tx(
+        &self,
+        input: &ImportHydrateBibleInput,
+        observed_report: Option<&serde_json::Value>,
+    ) -> Result<HydrationApplication> {
         use crate::sqlite::import_service::{
-            character_dossier_summaries_from_records, detect_content_rating,
-            find_scene_text_summary, hydration_mapped_book, hydration_mapped_chapter,
-            import_pass_name, import_progress, import_review_item_kind_name,
-            import_review_severity_name, import_review_status_name, import_session_status_name,
-            imported_character_role, narrative_dossier_summary_from_record,
-            resume_snapshot_summary_from_record, structural_summary_from_records,
-            summarize_character_summary, summarize_text, world_dossier_summary_from_record,
+            hydration_mapped_book, import_pass_name, import_progress, import_review_status_name,
+            import_session_status_name, imported_character_role, summarize_character_summary,
+            summarize_text,
         };
-        use crate::sqlite::repository::{
-            AppendCharacterStateParams, CreateImportReviewItemParams, UpsertKnowledgeFactParams,
-        };
+        use crate::sqlite::repository::{AppendCharacterStateParams, UpsertKnowledgeFactParams};
         use spindle_core::models::{
             CharacterStatePatch, CreateBookInput, CreateChapterInput, CreateCharacterArcInput,
             CreateCharacterInput, CreateConflictInput, CreateEconomyInput, CreateFactionInput,
@@ -450,11 +780,9 @@ impl SqliteSpindleService {
             CreateNarrativePromiseInput, CreatePacingConfigInput, CreatePacingCurveInput,
             CreatePlotLineInput, CreateRelationshipInput, CreateReligionInput,
             CreateSystemOverlayInput, CreateTermInput, CreateThemeInput, CreateTimelineEventInput,
-            CreateWorldRuleInput, EstablishedIn, ImportChapterSlice, ImportConfidenceLevel,
-            ImportCorrectionPayload, ImportEntityKind, ImportHydrationRecordCount,
-            ImportHydrationReport, ImportHydrationStatus, ImportPassName, ImportReviewItemKind,
-            ImportReviewSeverity, ImportReviewStatus, ImportSessionStatus, SaveSceneDraftInput,
-            SaveSummaryInput, StoryPlacement, WorldStateInput, normalize_name,
+            CreateWorldRuleInput, EstablishedIn, ImportConfidenceLevel, ImportEntityKind,
+            ImportHydrationRecordCount, ImportHydrationStatus, ImportPassName, ImportReviewStatus,
+            ImportSessionStatus, SaveSummaryInput, StoryPlacement, WorldStateInput, normalize_name,
         };
         use std::collections::{BTreeMap, BTreeSet};
 
@@ -466,69 +794,197 @@ impl SqliteSpindleService {
             anyhow::bail!("import session does not belong to the requested project");
         }
 
-        let existing_report = session
-            .hydration_report
-            .clone()
-            .map(serde_json::from_value)
-            .transpose()?;
+        let operation_binding = if let Some(key) = input.operation_key.as_deref() {
+            let binding = self
+                .repository
+                .lookup_hydration_operation(&session.id, key)
+                .await?;
+            if let Some(binding) = &binding {
+                anyhow::ensure!(
+                    binding.request_digest
+                        == hydration_operation_digest(input, &session, &binding.branch_id)?,
+                    "hydration operation key is already bound to a different request"
+                );
+            }
+            binding
+        } else {
+            None
+        };
 
-        let (target_project, target_branch_id, created_project) =
-            self.resolve_hydration_target(&input, &session).await?;
-        if self
-            .repository
-            .hydration_target_exists(&input.session_id, &target_project.id, &target_branch_id)
-            .await?
-            && let Some(report) = existing_report
+        let replay_only = if let Some(receipt) = &session.hydration_report
+            && let Some(pending) = receipt.get(PENDING_HYDRATION_PUBLICATION)
         {
-            return Ok(spindle_core::models::ImportHydrateBibleOutput {
-                session_id: input.session_id,
-                report,
-            });
+            // A matching caller can publish the staged destination.
+            let pending: PendingHydrationPublication = serde_json::from_value(pending.clone())?;
+            let report: ImportHydrationReport = serde_json::from_value(receipt.clone())?;
+            let same_operation = if let Some(binding) = &operation_binding {
+                pending.request.operation_key == input.operation_key
+                    && binding.project_id == report.project_id
+                    && binding.branch_id == report.branch_id
+            } else if input.operation_key.is_none()
+                && serde_json::to_value(&pending.request)? == serde_json::to_value(input)?
+            {
+                if creates_hydration_project(input, &session) {
+                    true
+                } else {
+                    let (target, branch) = self
+                        .resolve_existing_hydration_target(
+                            &session,
+                            input.target_project_id.as_deref(),
+                            input.target_branch_id.as_deref(),
+                        )
+                        .await?;
+                    target.id == report.project_id && branch == report.branch_id
+                }
+            } else {
+                false
+            };
+            if same_operation {
+                return Ok(HydrationApplication::Publish(HydrationPublication {
+                    receipt: receipt.clone(),
+                    report,
+                    documents: pending.documents,
+                    scenes: pending.scenes,
+                }));
+            }
+            // A bound operation on a separate destination can read its own
+            // completion while this receipt retains publication rights.
+            if !operation_binding.as_ref().is_some_and(|binding| {
+                pending.request.operation_key != input.operation_key
+                    && (binding.project_id != report.project_id
+                        || binding.branch_id != report.branch_id)
+            }) {
+                anyhow::ensure!(
+                    observed_report == Some(receipt),
+                    "another import hydration is awaiting publication; retry hydration"
+                );
+                return Ok(HydrationApplication::RecoverEarlier(HydrationPublication {
+                    receipt: receipt.clone(),
+                    report,
+                    documents: pending.documents,
+                    scenes: pending.scenes,
+                }));
+            }
+            true
+        } else {
+            false
+        };
+
+        let (target_project, target_branch_id, created_project) = if let Some(binding) =
+            operation_binding
+        {
+            let (project, branch) = self
+                .resolve_existing_hydration_target(
+                    &session,
+                    Some(&binding.project_id),
+                    Some(&binding.branch_id),
+                )
+                .await
+                .context("hydration operation destination is no longer available")?;
+            (project, branch, false)
+        } else {
+            let (project, branch, created) = self.resolve_hydration_target(input, &session).await?;
+            if let Some(key) = input.operation_key.as_deref() {
+                self.repository
+                    .bind_hydration_operation_in_tx(
+                        &session.id,
+                        key,
+                        HydrationOperationBinding {
+                            request_digest: hydration_operation_digest(input, &session, &branch)?,
+                            project_id: project.id.clone(),
+                            branch_id: branch.clone(),
+                        },
+                    )
+                    .await?;
+            }
+            (project, branch, created)
+        };
+        let snapshot = self.load_hydration_snapshot(&input.session_id).await?;
+        let intent = snapshot.intent(input, &target_project.id, &target_branch_id)?;
+        if let Some(report) = self.repository.lookup_hydration(&intent).await? {
+            let dependencies = self
+                .repository
+                .hydration_source_dependencies(
+                    &input.session_id,
+                    &target_project.id,
+                    &target_branch_id,
+                )
+                .await?
+                .unwrap_or_default();
+            let files = HydrationSourceFile::for_dependencies(&snapshot.documents, &dependencies)?;
+            return Ok(HydrationApplication::Replay(report, files));
+        }
+        anyhow::ensure!(
+            !replay_only,
+            "another import hydration is awaiting publication; retry hydration"
+        );
+        let HydrationSnapshot {
+            documents,
+            segments,
+            mut structure,
+            source_chapters,
+            corrections,
+            character_dossiers,
+            world,
+            mut narrative,
+            mut final_state,
+            review_items,
+        } = snapshot;
+        let mut source = HydrationSourceText::new(&documents, &segments);
+        if input.include_scenes
+            && let Some((mut placement, report)) =
+                self.repository.incomplete_scene_hydration(&intent).await?
+        {
+            let files =
+                HydrationSourceFile::for_dependencies(&documents, &placement.source_dependencies)?;
+            HydrationSourceFile::verify(files).await?;
+            self.validate_hydration_scene_placement(
+                &intent,
+                &placement,
+                &source_chapters,
+                &corrections,
+            )
+            .await?;
+            for chapter in &mut structure.chapters {
+                let destination = &placement.chapters[&chapter.segment_id];
+                chapter.book_number = destination.book_number;
+                chapter.chapter_number = destination.chapter_number;
+            }
+            structure
+                .chapters
+                .sort_by_key(|chapter| (chapter.book_number, chapter.chapter_number));
+            let mut report = report;
+            let counts = self
+                .hydrate_scenes(
+                    &intent,
+                    &mut source,
+                    &structure.chapters,
+                    &corrections,
+                    &mut report.notes,
+                )
+                .await?;
+            let scene_entry = report
+                .record_counts
+                .iter_mut()
+                .find(|entry| entry.entity_type == "scene")
+                .context("missing scene counts in the hydration receipt")?;
+            *scene_entry = counts;
+            report
+                .skipped_sections
+                .retain(|section| section != "scenes");
+            if report.skipped_sections.is_empty() {
+                report.status = ImportHydrationStatus::Completed;
+            }
+            placement.scene_digest = None;
+            placement
+                .source_dependencies
+                .extend(source.into_dependencies());
+            return self
+                .stage_hydration_publication(input, &intent, &placement, report, &structure)
+                .await;
         }
 
-        let source_documents = self
-            .repository
-            .list_import_source_documents(&input.session_id)
-            .await?;
-        let segments = self
-            .repository
-            .list_import_segments(&input.session_id)
-            .await?;
-        let mut structure = structural_summary_from_records(&source_documents, &segments, 0)?;
-        let character_dossiers = character_dossier_summaries_from_records(
-            &self
-                .repository
-                .list_import_character_dossiers(&input.session_id)
-                .await?,
-        )?;
-        let world = self
-            .repository
-            .find_import_world_dossier(&input.session_id)
-            .await?
-            .map(world_dossier_summary_from_record)
-            .transpose()?;
-        let mut narrative = self
-            .repository
-            .find_import_narrative_dossier(&input.session_id)
-            .await?
-            .map(narrative_dossier_summary_from_record)
-            .transpose()?;
-        let mut final_state = self
-            .repository
-            .find_import_resume_snapshot(&input.session_id)
-            .await?
-            .map(resume_snapshot_summary_from_record)
-            .transpose()?;
-        let review_items = self
-            .repository
-            .list_import_review_items(&input.session_id)
-            .await?;
-
         let target_project_id = target_project.id.clone();
-        let main_branch_id = self
-            .resolve_project_main_branch(&target_project, "bible_branch:main")
-            .await;
-
         let mut record_counts = Vec::new();
         let mut skipped_sections = Vec::new();
         let mut notes = Vec::new();
@@ -558,6 +1014,14 @@ impl SqliteSpindleService {
                 &import_session_status_name(&ImportSessionStatus::Running),
             )
             .await?;
+
+        #[cfg(test)]
+        if let Some((session_id, snapshot, resume)) = HYDRATION_REVIEW_SNAPSHOT_TEST_GATE.get()
+            && session_id == &input.session_id
+        {
+            snapshot.wait().await;
+            resume.wait().await;
+        }
 
         // ----- books -----
         let existing_books = self
@@ -598,67 +1062,85 @@ impl SqliteSpindleService {
         });
 
         // ----- chapters -----
-        let mut chapter_number_map: BTreeMap<(i32, i32), i32> = BTreeMap::new();
+        let mut chapter_number_map = BTreeMap::new();
+        let mut chapter_placement = BTreeMap::new();
         let mut created_chapters = 0usize;
         let mut skipped_chapters = 0usize;
-        let mut chapters_by_book: BTreeMap<i32, Vec<&ImportChapterSlice>> = BTreeMap::new();
-        for chapter in &structure.chapters {
-            chapters_by_book
-                .entry(chapter.book_number)
-                .or_default()
-                .push(chapter);
-        }
-        for (&ms_book_number, manuscript_chapters) in &chapters_by_book {
-            let Some(&canonical_book) = book_number_map.get(&ms_book_number) else {
-                continue;
-            };
-            let existing_db_chapters = self
+        let occupied_scenes = if !corrections.chapter_destinations.is_empty()
+            || (input.include_scenes && !corrections.scene_orders.is_empty())
+        {
+            self.repository
+                .list_scenes_resolved_for_branch(&target_project_id, &target_branch_id)
+                .await?
+        } else {
+            Vec::new()
+        };
+        for (ms_book_number, manuscript_chapters) in chapters_by_source_book(&source_chapters) {
+            let canonical_book = book_number_map[&ms_book_number];
+            let existing = self
                 .repository
-                .list_chapters_by_book_number(&target_project.id, canonical_book)
+                .list_chapters_by_book_number(&target_project_id, canonical_book)
                 .await?;
-            let to_create = manuscript_chapters
-                .len()
-                .saturating_sub(existing_db_chapters.len());
-            for i in 0..to_create {
-                let ms_idx = existing_db_chapters.len() + i;
-                self.create_chapter(CreateChapterInput {
-                    project_id: target_project_id.clone(),
-                    book_number: Some(canonical_book),
-                    book_id: None,
-                    chapter_number: None,
-                    title: manuscript_chapters
-                        .get(ms_idx)
-                        .and_then(|c| c.title.clone()),
-                })
-                .await?;
-                created_chapters += 1;
-            }
-            skipped_chapters += existing_db_chapters.len().min(manuscript_chapters.len());
-            let final_db_chapters = self
-                .repository
-                .list_chapters_by_book_number(&target_project.id, canonical_book)
-                .await?;
-            for (ms_ch, db_ch) in manuscript_chapters.iter().zip(final_db_chapters.iter()) {
-                chapter_number_map.insert(
-                    (ms_ch.book_number, ms_ch.chapter_number),
-                    db_ch.chapter_number,
+            for slot in
+                corrections.plan_chapters(canonical_book, &manuscript_chapters, &existing)?
+            {
+                let chapter = slot.source;
+                let destination = slot.number;
+                corrections.validate_destination_occupancy(
+                    canonical_book,
+                    &slot,
+                    &occupied_scenes,
+                    input.include_scenes,
+                )?;
+
+                let id = if slot.exists {
+                    skipped_chapters += 1;
+                    existing
+                        .iter()
+                        .find(|chapter| chapter.chapter_number == destination)
+                        .context("missing canonical import chapter")?
+                        .id
+                        .clone()
+                } else {
+                    let created = self
+                        .create_chapter(CreateChapterInput {
+                            project_id: target_project_id.clone(),
+                            book_number: Some(canonical_book),
+                            book_id: None,
+                            chapter_number: Some(destination),
+                            title: chapter.title.clone(),
+                        })
+                        .await?;
+                    created_chapters += 1;
+                    created.chapter_id
+                };
+                chapter_placement.insert(
+                    chapter.segment_id.clone(),
+                    HydratedChapter {
+                        id,
+                        book_number: canonical_book,
+                        chapter_number: destination,
+                    },
                 );
+                chapter_number_map.insert(chapter.segment_id.as_str(), destination);
             }
         }
 
         for chapter in &mut structure.chapters {
-            let orig_book = chapter.book_number;
-            let orig_chapter = chapter.chapter_number;
-            chapter.book_number = hydration_mapped_book(&book_number_map, orig_book);
-            chapter.chapter_number =
-                hydration_mapped_chapter(&chapter_number_map, orig_book, orig_chapter);
+            chapter.book_number = hydration_mapped_book(&book_number_map, chapter.book_number);
+            chapter.chapter_number = chapter_number_map[chapter.segment_id.as_str()];
         }
+        structure
+            .chapters
+            .sort_by_key(|chapter| (chapter.book_number, chapter.chapter_number));
         if let Some(ref mut fs) = final_state {
-            let orig_book = fs.book_number;
-            let orig_chapter = fs.chapter_number;
-            fs.book_number = hydration_mapped_book(&book_number_map, orig_book);
-            fs.chapter_number =
-                hydration_mapped_chapter(&chapter_number_map, orig_book, orig_chapter);
+            corrections.map_resume_snapshot(
+                fs,
+                &source_chapters,
+                &segments,
+                &book_number_map,
+                &chapter_number_map,
+            );
         }
         if let Some(ref mut narr) = narrative {
             for hint in &mut narr.pacing_hints {
@@ -679,16 +1161,32 @@ impl SqliteSpindleService {
         let mut characters_by_cluster = BTreeMap::new();
         let mut canonical_characters = self
             .repository
-            .list_characters_by_project_and_branch(&target_project.id, &main_branch_id)
+            .list_characters_by_project_and_branch(&target_project.id, &target_branch_id)
             .await?;
         let mut created_characters = 0usize;
         let mut skipped_characters = 0usize;
         for dossier in &character_dossiers {
-            if let Some(existing) = canonical_characters.iter().find(|character| {
-                character.normalized_name == normalize_name(&dossier.canonical_name)
-            }) {
+            let normalized_name = normalize_name(&dossier.canonical_name);
+            if let Some(existing) = canonical_characters
+                .iter()
+                .find(|character| character.normalized_name == normalized_name)
+            {
                 characters_by_cluster.insert(dossier.cluster_id.clone(), existing.id.clone());
                 skipped_characters += 1;
+                continue;
+            }
+
+            // Apply the project-wide unique key after resolving visible characters.
+            if self
+                .repository
+                .character_name_is_reserved(&target_project_id, &normalized_name)
+                .await?
+            {
+                skipped_characters += 1;
+                notes.push(format!(
+                    "Skipped imported character {:?} because that name is already reserved outside the target branch lineage.",
+                    dossier.canonical_name
+                ));
                 continue;
             }
 
@@ -703,17 +1201,20 @@ impl SqliteSpindleService {
                     source_summary: Some("import baseline".to_string()),
                 });
             let created = self
-                .create_character(CreateCharacterInput {
-                    aliases: Vec::new(),
-                    project_id: target_project_id.clone(),
-                    name: dossier.canonical_name.clone(),
-                    summary: summarize_character_summary(dossier),
-                    role: imported_character_role(dossier),
-                    realm: None,
-                    voice_profile: dossier.voice_profile.clone(),
-                    emotional_profile: dossier.emotional_profile.clone(),
-                    initial_state,
-                })
+                .create_character_on_branch(
+                    &target_branch_id,
+                    CreateCharacterInput {
+                        aliases: Vec::new(),
+                        project_id: target_project_id.clone(),
+                        name: dossier.canonical_name.clone(),
+                        summary: summarize_character_summary(dossier),
+                        role: imported_character_role(dossier),
+                        realm: None,
+                        voice_profile: dossier.voice_profile.clone(),
+                        emotional_profile: dossier.emotional_profile.clone(),
+                        initial_state,
+                    },
+                )
                 .await?;
             let character_id = created.character_id.clone();
             characters_by_cluster.insert(dossier.cluster_id.clone(), character_id.clone());
@@ -786,7 +1287,7 @@ impl SqliteSpindleService {
         let mut locations_by_name: BTreeMap<String, String> = BTreeMap::new();
         let mut canonical_locations = self
             .repository
-            .list_locations_by_project_and_branch(&target_project.id, &main_branch_id)
+            .list_locations_by_project_and_branch(&target_project.id, &target_branch_id)
             .await?;
         let mut created_locations = 0usize;
         let mut skipped_locations = 0usize;
@@ -806,24 +1307,27 @@ impl SqliteSpindleService {
                     })
                 });
                 let created = self
-                    .create_location(CreateLocationInput {
-                        project_id: target_project_id.clone(),
-                        name: location.name.clone(),
-                        kind: location.kind.clone(),
-                        realm: location.realm.clone(),
-                        summary: location.summary.clone(),
-                        initial_state: WorldStateInput {
-                            controlling_faction: snapshot
-                                .and_then(|item| item.controlling_faction.clone()),
-                            status: snapshot.and_then(|item| item.status.clone()),
-                            prosperity: snapshot.and_then(|item| item.prosperity.clone()),
-                            stability: snapshot.and_then(|item| item.stability.clone()),
-                            threat_level: snapshot.and_then(|item| item.threat_level.clone()),
-                            sensory_details: snapshot
-                                .map(|item| item.sensory_details.clone())
-                                .unwrap_or_default(),
+                    .create_location_on_branch(
+                        &target_branch_id,
+                        CreateLocationInput {
+                            project_id: target_project_id.clone(),
+                            name: location.name.clone(),
+                            kind: location.kind.clone(),
+                            realm: location.realm.clone(),
+                            summary: location.summary.clone(),
+                            initial_state: WorldStateInput {
+                                controlling_faction: snapshot
+                                    .and_then(|item| item.controlling_faction.clone()),
+                                status: snapshot.and_then(|item| item.status.clone()),
+                                prosperity: snapshot.and_then(|item| item.prosperity.clone()),
+                                stability: snapshot.and_then(|item| item.stability.clone()),
+                                threat_level: snapshot.and_then(|item| item.threat_level.clone()),
+                                sensory_details: snapshot
+                                    .map(|item| item.sensory_details.clone())
+                                    .unwrap_or_default(),
+                            },
                         },
-                    })
+                    )
                     .await?;
                 locations_by_name
                     .insert(normalize_name(&location.name), created.location_id.clone());
@@ -849,7 +1353,7 @@ impl SqliteSpindleService {
         if let Some(world) = world.as_ref() {
             let existing = self
                 .repository
-                .list_world_rules_by_project(&target_project.id)
+                .list_world_rules_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             for rule in &world.world_rules {
                 if existing.iter().any(|candidate| {
@@ -858,23 +1362,26 @@ impl SqliteSpindleService {
                     skipped_world_rules += 1;
                     continue;
                 }
-                self.create_world_rule(CreateWorldRuleInput {
-                    project_id: target_project_id.clone(),
-                    rule_name: rule.rule_name.clone(),
-                    rule_type: rule.rule_type.clone(),
-                    description: rule.description.clone(),
-                    scan_pattern: None,
-                    relevance_tags: vec![],
-                    established_in: rule
-                        .source_segment_ids
-                        .first()
-                        .and_then(|_| structure.chapters.first())
-                        .map(|chapter| EstablishedIn {
-                            book_number: chapter.book_number,
-                            chapter_number: chapter.chapter_number,
-                            note: Some("imported from manuscript world analysis".to_string()),
-                        }),
-                })
+                self.create_world_rule_on_branch(
+                    &target_branch_id,
+                    CreateWorldRuleInput {
+                        project_id: target_project_id.clone(),
+                        rule_name: rule.rule_name.clone(),
+                        rule_type: rule.rule_type.clone(),
+                        description: rule.description.clone(),
+                        scan_pattern: None,
+                        relevance_tags: vec![],
+                        established_in: rule
+                            .source_segment_ids
+                            .first()
+                            .and_then(|_| structure.chapters.first())
+                            .map(|chapter| EstablishedIn {
+                                book_number: chapter.book_number,
+                                chapter_number: chapter.chapter_number,
+                                note: Some("imported from manuscript world analysis".to_string()),
+                            }),
+                    },
+                )
                 .await?;
                 created_world_rules += 1;
             }
@@ -898,19 +1405,19 @@ impl SqliteSpindleService {
         if let Some(world) = world.as_ref() {
             let existing_factions = self
                 .repository
-                .list_factions_by_project(&target_project.id)
+                .list_factions_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             let existing_religions = self
                 .repository
-                .list_religions_by_project(&target_project.id)
+                .list_religions_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             let existing_economies = self
                 .repository
-                .list_economies_by_project(&target_project.id)
+                .list_economies_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             let existing_terms = self
                 .repository
-                .list_terms_by_project(&target_project.id)
+                .list_terms_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             for entity in &world.entities {
                 match entity.entity_kind {
@@ -920,18 +1427,21 @@ impl SqliteSpindleService {
                         }) {
                             skipped_factions += 1;
                         } else {
-                            self.create_faction(CreateFactionInput {
-                                project_id: target_project_id.clone(),
-                                name: entity.canonical_name.clone(),
-                                faction_type: entity
-                                    .tags
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or_else(|| "imported".to_string()),
-                                realm: entity.realm.clone(),
-                                summary: entity.summary.clone(),
-                                tags: entity.tags.clone(),
-                            })
+                            self.create_faction_on_branch(
+                                &target_branch_id,
+                                CreateFactionInput {
+                                    project_id: target_project_id.clone(),
+                                    name: entity.canonical_name.clone(),
+                                    faction_type: entity
+                                        .tags
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| "imported".to_string()),
+                                    realm: entity.realm.clone(),
+                                    summary: entity.summary.clone(),
+                                    tags: entity.tags.clone(),
+                                },
+                            )
                             .await?;
                             created_factions += 1;
                         }
@@ -942,17 +1452,20 @@ impl SqliteSpindleService {
                         }) {
                             skipped_religions += 1;
                         } else {
-                            self.create_religion(CreateReligionInput {
-                                project_id: target_project_id.clone(),
-                                name: entity.canonical_name.clone(),
-                                deity_or_principle: entity
-                                    .tags
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or_else(|| "imported doctrine".to_string()),
-                                summary: entity.summary.clone(),
-                                tags: entity.tags.clone(),
-                            })
+                            self.create_religion_on_branch(
+                                &target_branch_id,
+                                CreateReligionInput {
+                                    project_id: target_project_id.clone(),
+                                    name: entity.canonical_name.clone(),
+                                    deity_or_principle: entity
+                                        .tags
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| "imported doctrine".to_string()),
+                                    summary: entity.summary.clone(),
+                                    tags: entity.tags.clone(),
+                                },
+                            )
                             .await?;
                             created_religions += 1;
                         }
@@ -963,16 +1476,21 @@ impl SqliteSpindleService {
                         }) {
                             skipped_economies += 1;
                         } else {
-                            self.create_economy(CreateEconomyInput {
-                                project_id: target_project_id.clone(),
-                                name: entity.canonical_name.clone(),
-                                realm: entity.realm.clone(),
-                                summary: entity.summary.clone(),
-                                scarce_resources: Vec::new(),
-                                trade_goods: entity.tags.clone(),
-                                currency: None,
-                                notes: vec!["imported from manuscript world analysis".to_string()],
-                            })
+                            self.create_economy_on_branch(
+                                &target_branch_id,
+                                CreateEconomyInput {
+                                    project_id: target_project_id.clone(),
+                                    name: entity.canonical_name.clone(),
+                                    realm: entity.realm.clone(),
+                                    summary: entity.summary.clone(),
+                                    scarce_resources: Vec::new(),
+                                    trade_goods: entity.tags.clone(),
+                                    currency: None,
+                                    notes: vec![
+                                        "imported from manuscript world analysis".to_string(),
+                                    ],
+                                },
+                            )
                             .await?;
                             created_economies += 1;
                         }
@@ -983,14 +1501,17 @@ impl SqliteSpindleService {
                         }) {
                             skipped_terms += 1;
                         } else {
-                            self.create_term(CreateTermInput {
-                                project_id: target_project_id.clone(),
-                                term_text: entity.canonical_name.clone(),
-                                pronunciation: None,
-                                definition: entity.summary.clone(),
-                                usage_context: entity.realm.clone(),
-                                origin: Some("imported manuscript glossary".to_string()),
-                            })
+                            self.create_term_on_branch(
+                                &target_branch_id,
+                                CreateTermInput {
+                                    project_id: target_project_id.clone(),
+                                    term_text: entity.canonical_name.clone(),
+                                    pronunciation: None,
+                                    definition: entity.summary.clone(),
+                                    usage_context: entity.realm.clone(),
+                                    origin: Some("imported manuscript glossary".to_string()),
+                                },
+                            )
                             .await?;
                             created_terms += 1;
                         }
@@ -1051,7 +1572,7 @@ impl SqliteSpindleService {
             }
             let existing_themes = self
                 .repository
-                .list_themes_by_project(&target_project.id)
+                .list_themes_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             for theme in &narrative.themes {
                 if let Some(existing) = existing_themes
@@ -1064,28 +1585,31 @@ impl SqliteSpindleService {
                     continue;
                 }
                 let created = self
-                    .create_theme(CreateThemeInput {
-                        project_id: target_project_id.clone(),
-                        theme_statement: theme.theme_statement.clone(),
-                        thesis_antithesis: theme.thesis_antithesis.clone(),
-                        introduction_point: structure.chapters.first().map(|chapter| {
-                            StoryPlacement {
-                                book_number: chapter.book_number,
-                                chapter_number: chapter.chapter_number,
-                                scene_order: chapter
-                                    .scenes
-                                    .first()
-                                    .map(|scene| scene.scene_index as i32),
+                    .create_theme_on_branch(
+                        &target_branch_id,
+                        CreateThemeInput {
+                            project_id: target_project_id.clone(),
+                            theme_statement: theme.theme_statement.clone(),
+                            thesis_antithesis: theme.thesis_antithesis.clone(),
+                            introduction_point: structure.chapters.first().map(|chapter| {
+                                StoryPlacement {
+                                    book_number: chapter.book_number,
+                                    chapter_number: chapter.chapter_number,
+                                    scene_order: chapter
+                                        .scenes
+                                        .first()
+                                        .map(|scene| scene.scene_index as i32),
+                                    note: None,
+                                }
+                            }),
+                            resolution_point: final_state.as_ref().map(|state| StoryPlacement {
+                                book_number: state.book_number,
+                                chapter_number: state.chapter_number,
+                                scene_order: state.scene_order,
                                 note: None,
-                            }
-                        }),
-                        resolution_point: final_state.as_ref().map(|state| StoryPlacement {
-                            book_number: state.book_number,
-                            chapter_number: state.chapter_number,
-                            scene_order: state.scene_order,
-                            note: None,
-                        }),
-                    })
+                            }),
+                        },
+                    )
                     .await?;
                 theme_ids_by_statement.insert(theme.theme_statement.clone(), created.theme_id);
                 created_themes += 1;
@@ -1093,7 +1617,7 @@ impl SqliteSpindleService {
 
             let existing_plot_lines = self
                 .repository
-                .list_plot_lines_by_project(&target_project.id)
+                .list_plot_lines_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             for plot_line in &narrative.plot_lines {
                 if existing_plot_lines
@@ -1104,23 +1628,26 @@ impl SqliteSpindleService {
                     continue;
                 }
                 let _ = self
-                    .create_plot_line(CreatePlotLineInput {
-                        project_id: target_project_id.clone(),
-                        name: plot_line.name.clone(),
-                        plot_type: plot_line.plot_type.clone(),
-                        summary: plot_line.summary.clone(),
-                        status: plot_line.status.clone(),
-                        convergence_points: Vec::new(),
-                        connected_conflict_ids: Vec::new(),
-                        connected_theme_ids: Vec::new(),
-                    })
+                    .create_plot_line_on_branch(
+                        &target_branch_id,
+                        CreatePlotLineInput {
+                            project_id: target_project_id.clone(),
+                            name: plot_line.name.clone(),
+                            plot_type: plot_line.plot_type.clone(),
+                            summary: plot_line.summary.clone(),
+                            status: plot_line.status.clone(),
+                            convergence_points: Vec::new(),
+                            connected_conflict_ids: Vec::new(),
+                            connected_theme_ids: Vec::new(),
+                        },
+                    )
                     .await?;
                 created_plot_lines += 1;
             }
 
             let existing_conflicts = self
                 .repository
-                .list_conflicts_by_project(&target_project.id)
+                .list_conflicts_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             for conflict in &narrative.conflicts {
                 if existing_conflicts
@@ -1131,23 +1658,29 @@ impl SqliteSpindleService {
                     continue;
                 }
                 let _ = self
-                    .create_conflict(CreateConflictInput {
-                        project_id: target_project_id.clone(),
-                        name: conflict.name.clone(),
-                        conflict_type: conflict.conflict_type.clone(),
-                        stakes: conflict.stakes.clone(),
-                        escalation_stages: conflict.escalation_stages.clone(),
-                        expected_total_cycles: Some(conflict.try_fail_cycles.len() as i32),
-                        try_fail_cycles: conflict.try_fail_cycles.clone(),
-                        stated_consequences: conflict.stated_consequences.clone(),
-                    })
+                    .create_conflict_on_branch(
+                        &target_branch_id,
+                        CreateConflictInput {
+                            project_id: target_project_id.clone(),
+                            name: conflict.name.clone(),
+                            conflict_type: conflict.conflict_type.clone(),
+                            stakes: conflict.stakes.clone(),
+                            escalation_stages: conflict.escalation_stages.clone(),
+                            expected_total_cycles: Some(conflict.try_fail_cycles.len() as i32),
+                            try_fail_cycles: conflict.try_fail_cycles.clone(),
+                            stated_consequences: conflict.stated_consequences.clone(),
+                        },
+                    )
                     .await?;
                 created_conflicts += 1;
             }
 
             let existing_promises = self
                 .repository
-                .list_narrative_promises_by_project(&target_project.id)
+                .list_narrative_promises_by_project_and_branch(
+                    &target_project.id,
+                    &target_branch_id,
+                )
                 .await?;
             for promise in &narrative.narrative_promises {
                 if existing_promises
@@ -1157,21 +1690,24 @@ impl SqliteSpindleService {
                     skipped_promises += 1;
                     continue;
                 }
-                self.create_narrative_promise(CreateNarrativePromiseInput {
-                    project_id: target_project_id.clone(),
-                    promise_type: promise.promise_type.clone(),
-                    description: promise.description.clone(),
-                    planted_at: promise.planted_at.clone(),
-                    planned_payoff: promise.planned_payoff.clone(),
-                    notes: promise.notes.clone(),
-                })
+                self.create_narrative_promise_on_branch(
+                    &target_branch_id,
+                    CreateNarrativePromiseInput {
+                        project_id: target_project_id.clone(),
+                        promise_type: promise.promise_type.clone(),
+                        description: promise.description.clone(),
+                        planted_at: promise.planted_at.clone(),
+                        planned_payoff: promise.planned_payoff.clone(),
+                        notes: promise.notes.clone(),
+                    },
+                )
                 .await?;
                 created_promises += 1;
             }
 
             let existing_motifs = self
                 .repository
-                .list_motifs_by_project(&target_project.id)
+                .list_motifs_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             for motif in &narrative.motifs {
                 if existing_motifs
@@ -1186,20 +1722,23 @@ impl SqliteSpindleService {
                     .iter()
                     .filter_map(|statement| theme_ids_by_statement.get(statement).cloned())
                     .collect::<Vec<_>>();
-                self.create_motif(CreateMotifInput {
-                    project_id: target_project_id.clone(),
-                    name: motif.name.clone(),
-                    description: motif.description.clone(),
-                    max_uses_per_chapter: None,
-                    connected_theme_ids,
-                })
+                self.create_motif_on_branch(
+                    &target_branch_id,
+                    CreateMotifInput {
+                        project_id: target_project_id.clone(),
+                        name: motif.name.clone(),
+                        description: motif.description.clone(),
+                        max_uses_per_chapter: None,
+                        connected_theme_ids,
+                    },
+                )
                 .await?;
                 created_motifs += 1;
             }
 
             let existing_arcs = self
                 .repository
-                .list_character_arcs_by_project(&target_project.id)
+                .list_character_arcs_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             for arc in &narrative.arcs {
                 let Some(character_id) = characters_by_cluster.get(&arc.character_cluster_id)
@@ -1216,16 +1755,19 @@ impl SqliteSpindleService {
                 }
                 let connected_theme_ids =
                     theme_ids_by_statement.values().cloned().collect::<Vec<_>>();
-                self.create_character_arc(CreateCharacterArcInput {
-                    project_id: target_project_id.clone(),
-                    character_id: character_id.clone(),
-                    arc_type: arc.arc_type.clone(),
-                    starting_state: arc.starting_state.clone(),
-                    ending_state: arc.ending_state.clone(),
-                    milestones: arc.milestones.clone(),
-                    thematic_purpose: arc.thematic_purpose.clone(),
-                    connected_theme_ids,
-                })
+                self.create_character_arc_on_branch(
+                    &target_branch_id,
+                    CreateCharacterArcInput {
+                        project_id: target_project_id.clone(),
+                        character_id: character_id.clone(),
+                        arc_type: arc.arc_type.clone(),
+                        starting_state: arc.starting_state.clone(),
+                        ending_state: arc.ending_state.clone(),
+                        milestones: arc.milestones.clone(),
+                        thematic_purpose: arc.thematic_purpose.clone(),
+                        connected_theme_ids,
+                    },
+                )
                 .await?;
                 created_arcs += 1;
             }
@@ -1297,7 +1839,10 @@ impl SqliteSpindleService {
                     .repository
                     .list_pacing_configs_by_project(&target_project.id)
                     .await?;
-                if existing_configs.is_empty() {
+                if !existing_configs
+                    .iter()
+                    .any(|config| config.branch_id == target_branch_id)
+                {
                     let avg_chapters = if structure.chapters.is_empty() {
                         1
                     } else {
@@ -1313,19 +1858,27 @@ impl SqliteSpindleService {
                             .sum::<usize>()
                             / structure.chapters.len().max(1)) as i32
                     };
-                    self.create_pacing_config(CreatePacingConfigInput {
-                        project_id: target_project_id.clone(),
-                        total_planned_books: structure
-                            .chapters
-                            .iter()
-                            .map(|chapter| chapter.book_number)
-                            .max()
-                            .unwrap_or(1),
-                        avg_chapters_per_book: avg_chapters.max(1),
-                        avg_scenes_per_chapter: avg_scenes.max(1),
-                        tension_model: narrative.reader_contract.reader_contract.promise.clone(),
-                    })
-                    .await?;
+                    self.repository
+                        .create_pacing_config_on_branch(
+                            &target_branch_id,
+                            &CreatePacingConfigInput {
+                                project_id: target_project_id.clone(),
+                                total_planned_books: structure
+                                    .chapters
+                                    .iter()
+                                    .map(|chapter| chapter.book_number)
+                                    .max()
+                                    .unwrap_or(1),
+                                avg_chapters_per_book: avg_chapters.max(1),
+                                avg_scenes_per_chapter: avg_scenes.max(1),
+                                tension_model: narrative
+                                    .reader_contract
+                                    .reader_contract
+                                    .promise
+                                    .clone(),
+                            },
+                        )
+                        .await?;
                     created_pacing_configs += 1;
                 } else {
                     skipped_pacing_configs += 1;
@@ -1340,27 +1893,33 @@ impl SqliteSpindleService {
                         skipped_pacing_curves += 1;
                         continue;
                     };
-                    if existing_curves
-                        .iter()
-                        .any(|curve| curve.book_number == book_number)
-                    {
+                    if existing_curves.iter().any(|curve| {
+                        curve.branch_id == target_branch_id && curve.book_number == book_number
+                    }) {
                         skipped_pacing_curves += 1;
                         continue;
                     }
-                    self.create_pacing_curve(CreatePacingCurveInput {
-                        project_id: target_project_id.clone(),
-                        book_number,
-                        act_breakpoints: hint.act_breakpoints.clone(),
-                        scene_type_density: hint.scene_type_density.clone(),
-                        intensity_points: Vec::new(),
-                    })
-                    .await?;
+                    self.repository
+                        .create_pacing_curve_on_branch(
+                            &target_branch_id,
+                            &CreatePacingCurveInput {
+                                project_id: target_project_id.clone(),
+                                book_number,
+                                act_breakpoints: hint.act_breakpoints.clone(),
+                                scene_type_density: hint.scene_type_density.clone(),
+                                intensity_points: Vec::new(),
+                            },
+                        )
+                        .await?;
                     created_pacing_curves += 1;
                 }
 
                 let existing_summaries = self
                     .repository
-                    .list_chapter_summaries_by_project(&target_project.id)
+                    .list_chapter_summaries_by_project_and_branch(
+                        &target_project.id,
+                        &target_branch_id,
+                    )
                     .await?;
                 for chapter in &structure.chapters {
                     if existing_summaries.iter().any(|summary| {
@@ -1373,21 +1932,27 @@ impl SqliteSpindleService {
                     let scene_summaries = chapter
                         .scenes
                         .iter()
-                        .map(|scene| find_scene_text_summary(&source_documents, &segments, scene))
+                        .map(|scene| {
+                            let text = source.segment_text(&scene.segment_id)?;
+                            Ok(summarize_text(&text.replace('\n', " "), 120))
+                        })
                         .collect::<Result<Vec<_>>>()?;
-                    self.save_summary(SaveSummaryInput {
-                        project_id: target_project_id.clone(),
-                        book_number: chapter.book_number,
-                        chapter_number: chapter.chapter_number,
-                        entity_type: None,
-                        entity_id: None,
-                        summary: scene_summaries.join(" "),
-                        key_events: scene_summaries.clone(),
-                        character_changes: Vec::new(),
-                        relationship_shifts: Vec::new(),
-                        arc_advances: Vec::new(),
-                        promise_events: Vec::new(),
-                    })
+                    self.save_summary_on_branch(
+                        &target_branch_id,
+                        SaveSummaryInput {
+                            project_id: target_project_id.clone(),
+                            book_number: chapter.book_number,
+                            chapter_number: chapter.chapter_number,
+                            entity_type: None,
+                            entity_id: None,
+                            summary: scene_summaries.join(" "),
+                            key_events: scene_summaries.clone(),
+                            character_changes: Vec::new(),
+                            relationship_shifts: Vec::new(),
+                            arc_advances: Vec::new(),
+                            promise_events: Vec::new(),
+                        },
+                    )
                     .await?;
                     created_chapter_summaries += 1;
                 }
@@ -1413,186 +1978,31 @@ impl SqliteSpindleService {
         });
 
         // ----- scenes -----
-        let mut created_scenes = 0usize;
-        let mut updated_scenes = 0usize;
-        let mut skipped_scenes = 0usize;
-        if input.include_scenes {
-            for chapter in &structure.chapters {
-                let reliable_scene_segmentation = !chapter.scenes.is_empty()
-                    && chapter.scenes.iter().all(|scene| {
-                        matches!(
-                            scene.confidence_level,
-                            ImportConfidenceLevel::High | ImportConfidenceLevel::Medium
-                        )
-                    });
-                if reliable_scene_segmentation {
-                    for scene in &chapter.scenes {
-                        let text = crate::sqlite::import_service::scene_text_from_slice(
-                            &source_documents,
-                            &segments,
-                            scene,
-                        )?;
-                        let summary = summarize_text(&text.replace('\n', " "), 180);
-                        let (detected_rating, rating_confidence) = detect_content_rating(&text);
-                        let existing_scene = self
-                            .repository
-                            .find_scene_by_natural_key(
-                                &target_project.id,
-                                &target_branch_id,
-                                chapter.book_number,
-                                chapter.chapter_number,
-                                scene.scene_index as i32,
-                            )
-                            .await?;
-                        self.save_scene_draft(SaveSceneDraftInput {
-                            project_id: target_project_id.clone(),
-                            book_number: chapter.book_number,
-                            chapter_number: chapter.chapter_number,
-                            chapter_id: None,
-                            scene_order: scene.scene_index as i32,
-                            full_text: text,
-                            summary,
-                            content_rating: detected_rating.clone(),
-                            tone: None,
-                            source_path: None,
-                            generation_id: None,
-                            ..Default::default()
-                        })
-                        .await?;
-                        if rating_confidence < 0.70 {
-                            self.repository
-                                .create_import_review_item(CreateImportReviewItemParams {
-                                    session_id: input.session_id.clone(),
-                                    pass_name: import_pass_name(&ImportPassName::Hydration),
-                                    item_kind: import_review_item_kind_name(
-                                        &ImportReviewItemKind::ContentRating,
-                                    ),
-                                    severity: import_review_severity_name(
-                                        &ImportReviewSeverity::RequiresReview,
-                                    ),
-                                    status: import_review_status_name(&ImportReviewStatus::Open),
-                                    title: format!(
-                                        "Review content rating for ch{}.{} scene {}",
-                                        chapter.book_number,
-                                        chapter.chapter_number,
-                                        scene.scene_index
-                                    ),
-                                    description: format!(
-                                        "Detected '{}' with confidence {:.2}. The rating may need manual adjustment.",
-                                        detected_rating.as_str(),
-                                        rating_confidence
-                                    ),
-                                    related_segment_ids: vec![scene.segment_id.clone()],
-                                    related_entity_ids: Vec::new(),
-                                    confidence: Some(rating_confidence),
-                                    proposed_correction: Some(serde_json::to_value(
-                                        ImportCorrectionPayload::ContentRating {
-                                            detected_rating: detected_rating.as_str().to_string(),
-                                            confidence: rating_confidence,
-                                        },
-                                    )?),
-                                    resolver_notes: None,
-                                })
-                                .await?;
-                        }
-                        if existing_scene.is_some() {
-                            updated_scenes += 1;
-                        } else {
-                            created_scenes += 1;
-                        }
-                    }
-                } else {
-                    let existing_scene = self
-                        .repository
-                        .find_scene_by_natural_key(
-                            &target_project.id,
-                            &target_branch_id,
-                            chapter.book_number,
-                            chapter.chapter_number,
-                            1,
-                        )
-                        .await?;
-                    let text = crate::sqlite::import_service::chapter_text_from_slice(
-                        &source_documents,
-                        &segments,
-                        chapter,
-                    )?;
-                    let (detected_rating, rating_confidence) = detect_content_rating(&text);
-                    self.save_scene_draft(SaveSceneDraftInput {
-                        project_id: target_project_id.clone(),
-                        book_number: chapter.book_number,
-                        chapter_number: chapter.chapter_number,
-                        chapter_id: None,
-                        scene_order: 1,
-                        full_text: text.clone(),
-                        summary: summarize_text(&text.replace('\n', " "), 180),
-                        content_rating: detected_rating.clone(),
-                        tone: None,
-                        source_path: None,
-                        generation_id: None,
-                        ..Default::default()
-                    })
-                    .await?;
-                    if rating_confidence < 0.70 {
-                        self.repository
-                            .create_import_review_item(CreateImportReviewItemParams {
-                                session_id: input.session_id.clone(),
-                                pass_name: import_pass_name(&ImportPassName::Hydration),
-                                item_kind: import_review_item_kind_name(
-                                    &ImportReviewItemKind::ContentRating,
-                                ),
-                                severity: import_review_severity_name(
-                                    &ImportReviewSeverity::RequiresReview,
-                                ),
-                                status: import_review_status_name(&ImportReviewStatus::Open),
-                                title: format!(
-                                    "Review content rating for ch{}.{}",
-                                    chapter.book_number, chapter.chapter_number
-                                ),
-                                description: format!(
-                                    "Detected '{}' with confidence {:.2}. The rating may need manual adjustment.",
-                                    detected_rating.as_str(),
-                                    rating_confidence
-                                ),
-                                related_segment_ids: chapter
-                                    .scenes
-                                    .first()
-                                    .map(|s| s.segment_id.clone())
-                                    .into_iter()
-                                    .collect(),
-                                related_entity_ids: Vec::new(),
-                                confidence: Some(rating_confidence),
-                                proposed_correction: Some(serde_json::to_value(
-                                    ImportCorrectionPayload::ContentRating {
-                                        detected_rating: detected_rating.as_str().to_string(),
-                                        confidence: rating_confidence,
-                                    },
-                                )?),
-                                resolver_notes: None,
-                            })
-                            .await?;
-                    }
-                    notes.push(format!(
-                        "Chapter {}.{} used chapter-level scene hydration because scene segmentation confidence was weak.",
-                        chapter.book_number, chapter.chapter_number
-                    ));
-                    if existing_scene.is_some() {
-                        updated_scenes += 1;
-                    } else {
-                        created_scenes += 1;
-                    }
-                }
-            }
+        let scene_digest = if input.include_scenes {
+            None
         } else {
             skipped_sections.push("scenes".to_string());
-            skipped_scenes = structure.chapters.len();
-        }
-        record_counts.push(ImportHydrationRecordCount {
-            entity_type: "scene".to_string(),
-            created: created_scenes,
-            updated: updated_scenes,
-            skipped: skipped_scenes,
-        });
+            Some(
+                self.scene_placement_digest(&intent, &chapter_placement)
+                    .await?,
+            )
+        };
+        record_counts.push(
+            self.hydrate_scenes(
+                &intent,
+                &mut source,
+                &structure.chapters,
+                &corrections,
+                &mut notes,
+            )
+            .await?,
+        );
+
+        let placement = HydrationPlacement {
+            chapters: chapter_placement,
+            scene_digest,
+            source_dependencies: source.into_dependencies(),
+        };
 
         // ----- relationships -----
         //
@@ -1624,7 +2034,7 @@ impl SqliteSpindleService {
                     .get_relationship(&target_branch_id, source_id, target_id)
                     .await
                 {
-                    Ok(_existing) => {
+                    Ok(existing) if existing.branch_id == target_branch_id => {
                         self.repository
                             .set_relationship_absolute(
                                 &target_branch_id,
@@ -1638,7 +2048,7 @@ impl SqliteSpindleService {
                             .await?;
                         updated_relationships += 1;
                     }
-                    Err(_) => {
+                    _ => {
                         self.repository
                             .create_relationship(
                                 &target_branch_id,
@@ -1670,7 +2080,7 @@ impl SqliteSpindleService {
         if let Some(final_state) = final_state.as_ref() {
             let existing_knowledge = self
                 .repository
-                .list_knowledge_facts_by_project(&target_project.id)
+                .list_knowledge_facts_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             for snapshot in &final_state.characters {
                 let Some(character_id) = characters_by_cluster.get(&snapshot.cluster_id) else {
@@ -1748,7 +2158,10 @@ impl SqliteSpindleService {
             } else {
                 let existing_overlays = self
                     .repository
-                    .list_system_overlays_by_project(&target_project.id)
+                    .list_system_overlays_by_project_and_branch(
+                        &target_project.id,
+                        &target_branch_id,
+                    )
                     .await?;
                 for signal in &high_confidence_systems {
                     if existing_overlays
@@ -1758,17 +2171,21 @@ impl SqliteSpindleService {
                         skipped_system_overlays += 1;
                         continue;
                     }
-                    self.create_system_overlay(CreateSystemOverlayInput {
-                        project_id: target_project_id.clone(),
-                        system_name: summarize_text(&signal.summary, 48),
-                        system_type: signal.signal_type.clone(),
-                        rules: signal.summary.clone(),
-                        visibility: "mixed".to_string(),
-                        progression_currency: None,
-                        stats: Vec::new(),
-                        advancement_tiers: Vec::new(),
-                    })
-                    .await?;
+                    self.repository
+                        .create_system_overlay_on_branch(
+                            &target_branch_id,
+                            &CreateSystemOverlayInput {
+                                project_id: target_project_id.clone(),
+                                system_name: summarize_text(&signal.summary, 48),
+                                system_type: signal.signal_type.clone(),
+                                rules: signal.summary.clone(),
+                                visibility: "mixed".to_string(),
+                                progression_currency: None,
+                                stats: Vec::new(),
+                                advancement_tiers: Vec::new(),
+                            },
+                        )
+                        .await?;
                     created_system_overlays += 1;
                 }
             }
@@ -1776,25 +2193,28 @@ impl SqliteSpindleService {
         if let Some(final_state) = final_state.as_ref() {
             let existing_events = self
                 .repository
-                .list_timeline_events_by_project(&target_project.id)
+                .list_timeline_events_by_project_and_branch(&target_project.id, &target_branch_id)
                 .await?;
             if existing_events.is_empty() {
-                self.create_timeline_event(CreateTimelineEventInput {
-                    project_id: target_project_id.clone(),
-                    title: format!(
-                        "Import continuation point {}.{}",
-                        final_state.book_number, final_state.chapter_number
-                    ),
-                    event_type: "continuation_point".to_string(),
-                    placement: StoryPlacement {
-                        book_number: final_state.book_number,
-                        chapter_number: final_state.chapter_number,
-                        scene_order: final_state.scene_order,
-                        note: Some("imported manuscript continuation".to_string()),
+                self.create_timeline_event_on_branch(
+                    &target_branch_id,
+                    CreateTimelineEventInput {
+                        project_id: target_project_id.clone(),
+                        title: format!(
+                            "Import continuation point {}.{}",
+                            final_state.book_number, final_state.chapter_number
+                        ),
+                        event_type: "continuation_point".to_string(),
+                        placement: StoryPlacement {
+                            book_number: final_state.book_number,
+                            chapter_number: final_state.chapter_number,
+                            scene_order: final_state.scene_order,
+                            note: Some("imported manuscript continuation".to_string()),
+                        },
+                        summary: final_state.summary.clone(),
+                        related_entity_ids: Vec::new(),
                     },
-                    summary: final_state.summary.clone(),
-                    related_entity_ids: Vec::new(),
-                })
+                )
                 .await?;
                 created_timeline_events += 1;
             } else {
@@ -1812,21 +2232,25 @@ impl SqliteSpindleService {
                     skipped_future_knowledge += 1;
                     continue;
                 };
-                self.create_future_knowledge(CreateFutureKnowledgeInput {
-                    project_id: target_project_id.clone(),
-                    character_id: character_id.clone(),
-                    knowledge_summary: snapshot.notes.join(" "),
-                    source: "imported manuscript inference".to_string(),
-                    learned_at: StoryPlacement {
-                        book_number: final_state.book_number,
-                        chapter_number: final_state.chapter_number,
-                        scene_order: final_state.scene_order,
-                        note: None,
-                    },
-                    expires_at: None,
-                    notes: vec!["hydrated from import final-state signals".to_string()],
-                })
-                .await?;
+                self.repository
+                    .create_future_knowledge_on_branch(
+                        &target_branch_id,
+                        &CreateFutureKnowledgeInput {
+                            project_id: target_project_id.clone(),
+                            character_id: character_id.clone(),
+                            knowledge_summary: snapshot.notes.join(" "),
+                            source: "imported manuscript inference".to_string(),
+                            learned_at: StoryPlacement {
+                                book_number: final_state.book_number,
+                                chapter_number: final_state.chapter_number,
+                                scene_order: final_state.scene_order,
+                                note: None,
+                            },
+                            expires_at: None,
+                            notes: vec!["hydrated from import final-state signals".to_string()],
+                        },
+                    )
+                    .await?;
                 created_future_knowledge += 1;
             }
         }
@@ -1877,46 +2301,75 @@ impl SqliteSpindleService {
             notes,
         };
 
-        let _ = self
+        self.stage_hydration_publication(input, &intent, &placement, report, &structure)
+            .await
+    }
+
+    async fn stage_hydration_publication(
+        &self,
+        input: &ImportHydrateBibleInput,
+        intent: &HydrationIntent,
+        placement: &HydrationPlacement,
+        report: ImportHydrationReport,
+        structure: &spindle_core::models::ImportStructuralAnalysisSummary,
+    ) -> Result<HydrationApplication> {
+        #[cfg(test)]
+        wait_for_hydration_test_gate(input, HydrationTestStage::Receipt).await;
+
+        let documents = structure.source_documents.len();
+        let scenes = structure
+            .chapters
+            .iter()
+            .map(|chapter| chapter.scenes.len())
+            .sum();
+        let receipt = self
             .repository
-            .update_import_session_hydration_report(
-                &input.session_id,
-                serde_json::to_value(&report)?,
-            )
-            .await?;
-        let _ = self
-            .repository
-            .update_import_session_state(
-                &input.session_id,
-                &import_pass_name(&ImportPassName::Hydration),
-                serde_json::to_value(import_progress(
-                    structure.source_documents.len(),
-                    structure.source_documents.len(),
-                    structure
-                        .chapters
-                        .iter()
-                        .map(|chapter| chapter.scenes.len())
-                        .sum(),
-                    structure
-                        .chapters
-                        .iter()
-                        .map(|chapter| chapter.scenes.len())
-                        .sum(),
-                    review_items.len(),
-                    review_items
-                        .iter()
-                        .filter(|item| {
-                            item.status == import_review_status_name(&ImportReviewStatus::Open)
-                        })
-                        .count(),
-                ))?,
-                &import_session_status_name(&ImportSessionStatus::Hydrated),
-            )
+            .stage_import_hydration_in_tx(input, intent, placement, &report, (documents, scenes))
             .await?;
 
-        Ok(spindle_core::models::ImportHydrateBibleOutput {
-            session_id: input.session_id,
+        Ok(HydrationApplication::Publish(HydrationPublication {
+            receipt,
             report,
-        })
+            documents,
+            scenes,
+        }))
+    }
+}
+
+#[cfg(test)]
+pub(super) static HYDRATION_REVIEW_SNAPSHOT_TEST_GATE: std::sync::OnceLock<(
+    String,
+    tokio::sync::Barrier,
+    tokio::sync::Barrier,
+)> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Test gates pause immediately before the named step.
+pub(super) enum HydrationTestStage {
+    Apply,
+    Receipt,
+    Publish,
+}
+
+#[cfg(test)]
+pub(super) type HydrationTestGate = std::sync::Arc<(tokio::sync::Barrier, tokio::sync::Barrier)>;
+
+#[cfg(test)]
+pub(super) static HYDRATION_TEST_GATES: std::sync::Mutex<
+    std::collections::BTreeMap<(String, String, HydrationTestStage), HydrationTestGate>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+async fn wait_for_hydration_test_gate(input: &ImportHydrateBibleInput, stage: HydrationTestStage) {
+    let key = (
+        input.session_id.clone(),
+        input.create_project_name.clone().unwrap_or_default(),
+        stage,
+    );
+    let gate = HYDRATION_TEST_GATES.lock().unwrap().remove(&key);
+    if let Some(gate) = gate {
+        gate.0.wait().await;
+        gate.1.wait().await;
     }
 }

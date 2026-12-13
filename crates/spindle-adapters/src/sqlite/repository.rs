@@ -64,6 +64,7 @@ use spindle_core::subject_snapshot::{
     WorldRuleDetails,
 };
 
+use super::error::InvalidContinuityItem;
 use super::records::{
     BIBLE_BRANCH_COLUMNS, BOOK_COLUMNS, BibleBranch, Book, CHAPTER_COLUMNS, CHARACTER_ARC_COLUMNS,
     CHARACTER_COLUMNS, CHARACTER_EMOTIONAL_PROFILE_COLUMNS, CHARACTER_VOICE_PROFILE_COLUMNS,
@@ -102,71 +103,6 @@ use super::records::{
 use super::row::pack_embedding;
 use super::row::timestamp_to_micros;
 use super::{SqlitePool, records, row};
-
-/// Snapshot of every branch-scoped row needed to rewind a branch to a
-/// previous state. Each entry maps a SQLite table name to a list of JSON
-/// row objects (keyed by column name; output of `dump_project_table`
-/// filtered to the target branch). `restore_branch_snapshot` consumes one
-/// of these: it DELETEs the branch's current content and INSERTs the
-/// snapshot rows in a single transaction with deferred FK checks.
-///
-/// Format diverges trivially from the SurrealDB-era struct of the same
-/// name (`repository.rs:148..190` in 705b835^), which carried a per-table
-/// `Vec<RestoreSnapshotRow { id, content: DbValue }>`. SQLite stores
-/// everything as schema-by-name JSON, so we keep that representation
-/// end-to-end instead of round-tripping through `surrealdb::sql::Value`.
-#[derive(Debug, Clone, Default)]
-pub struct BranchRestoreSnapshot {
-    pub rows_by_table: std::collections::BTreeMap<String, Vec<serde_json::Map<String, Value>>>,
-}
-
-/// Branch-scoped tables that `restore_branch_snapshot` walks. Order is
-/// kept stable so DELETE and INSERT visit the same set, and the test
-/// surface can pin row-count assertions. Children-first ordering doesn't
-/// matter here because we run inside a transaction with
-/// `PRAGMA defer_foreign_keys = 1`.
-pub(crate) const BRANCH_RESTORE_TABLES: &[&str] = &[
-    "revision_marker",
-    "dual_persona_review",
-    "scene_beat_annotation",
-    "canonical_fact",
-    "scene_version",
-    "scene_source_link",
-    "character_voice_profile",
-    "character_emotional_profile",
-    "character_state",
-    "future_knowledge",
-    "timeline_event",
-    "temporal_intervention",
-    "progression_event",
-    "pacing_tracker",
-    "chapter_plan",
-    "chapter_summary",
-    "pacing_curve",
-    "pacing_config",
-    "narrative_promise",
-    "character_arc",
-    "plot_line",
-    "conflict",
-    "theme",
-    "motif",
-    "faction",
-    "religion",
-    "economy",
-    "term",
-    "system_overlay",
-    "knowledge_fact",
-    "world_state",
-    "world_rule",
-    "scene",
-    "location",
-    "character",
-    "book_outline",
-    "chapter_outline",
-    "relates_to",
-    "relationship_scene_delta",
-    "knows",
-];
 
 /// Parameters for upserting writer state. SQLite-side counterpart to the
 /// SurrealDB repo's struct of the same name; only difference is `String` IDs.
@@ -741,9 +677,18 @@ struct Inner {
 }
 
 mod authoring;
+pub use authoring::{CheckpointKey, CheckpointRecord};
+mod authoring_recovery;
 pub(crate) use authoring::check_active_run_scene_handoff_plan_revision_in_conn;
+pub use authoring_recovery::{
+    AcceptedAuthoringRevision, AuthoringArtifactGuard, AuthoringDraftWrite,
+    AuthoringManuscriptToKeep, AuthoringWriteTarget, HostDraftSnapshot, LegacyDraftSelection,
+};
+pub(crate) mod branch_restore;
 mod branches;
+pub use branch_restore::{BranchRestoreSnapshot, SnapshotVersion};
 mod canon;
+pub(crate) use canon::is_unbounded_evolving_fact;
 pub mod canon_backfill;
 pub use canon_backfill::*;
 mod batch;
@@ -756,14 +701,25 @@ mod characters;
 mod embedding_generations;
 mod entities;
 mod export;
+pub(crate) use export::ManuscriptSnapshot;
 mod generation;
+pub(crate) use generation::{GenerationParent, GenerationScope};
 mod imports;
+pub(crate) use imports::extraction::{ImportSegmentKey, SegmentOutput};
+pub(crate) use imports::hydration::{
+    HydratedChapter, HydrationIntent, HydrationPlacement, legacy_report_covers,
+};
+pub(crate) use imports::{
+    HydrationOperationBinding, PENDING_HYDRATION_PUBLICATION, PendingHydrationPublication,
+    visible_receipt,
+};
 mod narrative;
 mod planning;
 pub(crate) use planning::apply::resolve_operation as resolve_planning_operation;
 pub(crate) use planning::output_refs as planning_output_refs;
 pub(crate) use planning::{
-    PlanningAttemptClaim, PlanningSessionMetadataUpdate, PlanningStagedCommitCandidate,
+    PlanningAttemptClaim, PlanningCallCompletion, PlanningCallSettlement,
+    PlanningSessionMetadataUpdate, PlanningStagedCommitCandidate,
 };
 mod plans;
 mod projects;
@@ -772,6 +728,7 @@ mod relationships;
 mod research;
 mod reviews;
 mod scene_commit;
+pub(super) use scene_commit::StoredSceneCommit;
 mod scenes;
 mod search;
 mod semantic;
@@ -844,128 +801,36 @@ impl Repository {
         F: FnOnce(&mut CanonTransaction<'_>) -> Result<R> + Send + 'static,
         R: Send + 'static,
     {
+        // The delegated closure executes on a separate SQLite writer thread.
+        let authoring_draft = AuthoringDraftWrite::current();
         self.inner
             .pool
             .write(move |conn| {
                 Ok((|| -> Result<R> {
-                    let tx = conn.transaction()?;
-                    let mut unit = CanonTransaction { tx };
-                    let out = f(&mut unit)?;
-                    unit.tx.commit()?;
-                    Ok(out)
+                    let execute = |tx: rusqlite::Savepoint<'_>| -> Result<R> {
+                        let mut unit = CanonTransaction {
+                            tx,
+                            authoring_draft,
+                        };
+                        let out = f(&mut unit)?;
+                        unit.tx.commit()?;
+                        Ok(out)
+                    };
+                    // Acquire the standalone writer before checking receipts or
+                    // preconditions. Imports and ratification already hold it,
+                    // and must retain the ability to roll back the entire batch.
+                    if conn.is_autocommit() {
+                        let mut outer = conn
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        let result = execute(outer.savepoint()?)?;
+                        outer.commit()?;
+                        Ok(result)
+                    } else {
+                        execute(conn.savepoint()?)
+                    }
                 })())
             })
             .await?
-    }
-}
-
-/// Materialized JSON value that can be bound to a SQLite statement via
-/// `rusqlite::ToSql`. The dump path (`row_to_json_value`) is the inverse —
-/// this is what we round-trip back into the database during
-/// `restore_branch_snapshot`.
-///
-/// Mapping back to SQLite types:
-///   * `Value::Null`                 -> `ValueRef::Null`
-///   * `Value::Bool(b)`              -> `INTEGER` (0/1) — matches the
-///     schema's `IN (0,1)` checks.
-///   * `Value::Number` (i64)         -> `INTEGER`
-///   * `Value::Number` (u64 in i64)  -> `INTEGER` (anything larger errors
-///     at the bind site).
-///   * `Value::Number` (f64)         -> `REAL`
-///   * `Value::String("base64:…")`   -> `BLOB` (decoded)
-///   * `Value::String(other)`        -> `TEXT`
-///   * `Value::Array` / `Value::Object` -> JSON-serialized `TEXT`
-///     (matches `looks_like_json_column` on the read side).
-enum JsonParam {
-    Null,
-    Integer(i64),
-    Real(f64),
-    Text(String),
-    Blob(Vec<u8>),
-}
-
-impl JsonParam {
-    fn from_value(value: Value) -> Self {
-        match value {
-            Value::Null => Self::Null,
-            Value::Bool(b) => Self::Integer(if b { 1 } else { 0 }),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Self::Integer(i)
-                } else if let Some(u) = n.as_u64() {
-                    Self::Integer(u as i64)
-                } else if let Some(f) = n.as_f64() {
-                    Self::Real(f)
-                } else {
-                    Self::Null
-                }
-            }
-            Value::String(s) => {
-                if let Some(b64) = s.strip_prefix("base64:") {
-                    use base64::Engine;
-                    match base64::engine::general_purpose::STANDARD.decode(b64) {
-                        Ok(bytes) => Self::Blob(bytes),
-                        Err(_) => Self::Text(s),
-                    }
-                } else {
-                    Self::Text(s)
-                }
-            }
-            Value::Array(_) | Value::Object(_) => {
-                // Re-serialize nested JSON back into a TEXT column. This
-                // matches the read-side re-parse in
-                // `looks_like_json_column`; if downstream consumers want
-                // raw scalars they shouldn't have nested values here.
-                Self::Text(serde_json::to_string(&value).unwrap_or_else(|_| "null".to_string()))
-            }
-        }
-    }
-
-    /// Like `from_value`, but aware of the destination column name. If the
-    /// column is one of the schema-level `INTEGER` unix-microsecond
-    /// timestamp columns and the incoming value is an RFC-3339 string, the
-    /// string is parsed back into a unix-microsecond `INTEGER` so the
-    /// typed-record export shape (produced by `build_project_export_payload`)
-    /// round-trips through `restore_branch_snapshot`. Other values fall
-    /// through to `from_value`.
-    fn from_value_for_column(column: &str, value: Value) -> Self {
-        if is_timestamp_column(column)
-            && let Value::String(ref s) = value
-            && let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(s)
-        {
-            return Self::Integer(parsed.with_timezone(&chrono::Utc).timestamp_micros());
-        }
-        Self::from_value(value)
-    }
-}
-
-/// True for every schema column declared as `INTEGER` unix-micros (the
-/// `Timestamp` columns in `records.rs`). Used by `JsonParam::from_value_for_column`
-/// to recognize RFC-3339 strings emitted by the typed-record export and
-/// fold them back into the database's integer-micros representation.
-fn is_timestamp_column(column: &str) -> bool {
-    matches!(
-        column,
-        "created_at"
-            | "updated_at"
-            | "archived_at"
-            | "imported_at"
-            | "linked_at"
-            | "resolved_at"
-            | "snapshot_created_at"
-    )
-}
-
-impl rusqlite::ToSql for JsonParam {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        use rusqlite::types::{ToSqlOutput, ValueRef};
-        Ok(match self {
-            Self::Null => ToSqlOutput::Borrowed(ValueRef::Null),
-            Self::Integer(i) => ToSqlOutput::Borrowed(ValueRef::Integer(*i)),
-            Self::Real(f) => ToSqlOutput::Borrowed(ValueRef::Real(*f)),
-            Self::Text(s) => ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes())),
-            Self::Blob(b) => ToSqlOutput::Borrowed(ValueRef::Blob(b)),
-        })
     }
 }
 
@@ -1431,7 +1296,7 @@ fn mint_id_local(table: &str) -> String {
 /// old name was added as an alias. Collision handling mirrors the project-wide
 /// unique index `idx_character_project_name(project_id, normalized_name)`.
 fn rename_character_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     character_id: &str,
     new_name: &str,
 ) -> anyhow::Result<(Character, bool)> {
@@ -1504,7 +1369,7 @@ fn rename_character_in_tx(
 /// saves racing for one receipt cannot both win: SQLite serializes the write
 /// transactions, so the loser sees the winner's claim and bails.
 fn claim_generation_receipt_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     receipt_id: &str,
     scene_key: &str,
 ) -> anyhow::Result<()> {
@@ -1742,22 +1607,28 @@ pub(crate) fn resolve_character_state_for_branch_in_conn(
 /// `commit_character_state`, `register_canonical_fact`, `record_knowledge`) so
 /// any mid-way failure rolls back the entire batch with zero partial writes.
 pub struct CanonTransaction<'a> {
-    tx: rusqlite::Transaction<'a>,
+    tx: rusqlite::Savepoint<'a>,
+    authoring_draft: Option<AuthoringDraftWrite>,
 }
 
 impl CanonTransaction<'_> {
     /// Borrow the underlying write transaction so sibling repositories can add
     /// their own in-transaction statements without opening a second connection.
-    pub(crate) fn raw_tx(&self) -> &rusqlite::Transaction<'_> {
+    pub(crate) fn raw_tx(&self) -> &rusqlite::Connection {
         &self.tx
     }
 
     pub fn get_character(&self, id: &str) -> Result<Character> {
+        self.find_character(id)?
+            .ok_or_else(|| anyhow!("character not found"))
+    }
+
+    pub(crate) fn find_character(&self, id: &str) -> Result<Option<Character>> {
         let sql = format!("SELECT {CHARACTER_COLUMNS} FROM character WHERE id = ?1");
         let mut stmt = self.tx.prepare_cached(&sql)?;
-        stmt.query_row([id], |r| Character::try_from(r))
-            .optional_inner()?
-            .ok_or_else(|| anyhow!("character not found"))
+        Ok(stmt
+            .query_row([id], |r| Character::try_from(r))
+            .optional_inner()?)
     }
 
     pub fn get_scene(&self, id: &str) -> Result<Scene> {
@@ -1947,7 +1818,9 @@ impl CanonTransaction<'_> {
             )
             .optional_inner()?;
         let Some(old_branch_id) = old_branch else {
-            anyhow::bail!("superseded canonical_fact '{old_fact_id}' not found");
+            return Err(
+                InvalidContinuityItem::SupersededFactNotFound(old_fact_id.to_owned()).into(),
+            );
         };
         if old_branch_id == branch_id {
             let now = timestamp_to_micros(chrono::Utc::now());
@@ -1959,7 +1832,10 @@ impl CanonTransaction<'_> {
             let lineage = resolve_branch_lineage_in_conn(&self.tx, None, branch_id)?;
             anyhow::ensure!(
                 lineage.iter().any(|b| b == &old_branch_id),
-                "superseded canonical_fact '{old_fact_id}' does not belong to branch '{branch_id}' or its ancestors"
+                InvalidContinuityItem::SupersededFactOutsideBranch {
+                    fact_id: old_fact_id.to_owned(),
+                    branch_id: branch_id.to_owned(),
+                }
             );
         }
         self.tx.execute(
@@ -1967,50 +1843,6 @@ impl CanonTransaction<'_> {
             rusqlite::params![old_fact_id, new_fact_id, branch_id],
         )?;
         Ok(())
-    }
-
-    pub fn list_active_evolving_canonical_facts_for_key(
-        &self,
-        project_id: &str,
-        branch_id: &str,
-        subject_table: &str,
-        subject_id: Option<&str>,
-        predicate: &str,
-    ) -> Result<Vec<CanonicalFact>> {
-        let chain = resolve_branch_lineage_in_conn(&self.tx, Some(project_id), branch_id)?;
-        let subject_id = subject_id.map(str::trim).filter(|s| !s.is_empty());
-        let sql = format!(
-            "SELECT {CANONICAL_FACT_COLUMNS} FROM canonical_fact \
-             WHERE project_id = ?1 \
-               AND branch_id = ?2 \
-               AND superseded_by IS NULL \
-               AND scope = 'evolving' \
-               AND valid_from IS NULL \
-               AND valid_until IS NULL \
-               AND subject_table = ?3 \
-               AND ((?4 IS NULL AND (subject_id IS NULL OR subject_id = '')) OR subject_id = ?4) \
-               AND predicate = ?5 \
-             ORDER BY book_number, chapter_number, created_at"
-        );
-        let mut stmt = self.tx.prepare_cached(&sql)?;
-        for candidate_branch_id in &chain {
-            let rows = stmt
-                .query_map(
-                    rusqlite::params![
-                        project_id,
-                        candidate_branch_id,
-                        subject_table,
-                        subject_id,
-                        predicate,
-                    ],
-                    |r| CanonicalFact::try_from(r),
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if !rows.is_empty() {
-                return Ok(rows);
-            }
-        }
-        Ok(Vec::new())
     }
 
     pub fn link_secret_holder(&self, params: LinkSecretHolderParams) -> Result<KnowledgeFact> {

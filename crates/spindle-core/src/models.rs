@@ -31,12 +31,40 @@ where
 }
 
 #[derive(Debug, Clone, JsonSchema, PartialEq, Eq, Default)]
+#[schemars(rename_all = "lowercase")]
 pub enum ContentRating {
     #[default]
     General,
     Teen,
     Mature,
     Explicit,
+}
+
+/// Schema for input fields only. The output schema stays canonical because
+/// ContentRating always serializes in lowercase. Existing callers can supply
+/// any ASCII case, including the title-case spelling used in SQLite.
+pub(crate) struct ContentRatingInput;
+
+impl JsonSchema for ContentRatingInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ContentRatingInput".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Keep the four canonical choices visible to clients that build a
+        // selector from enums. JSON Schema patterns use portable ECMA syntax.
+        let canonical = ContentRating::json_schema(generator);
+        let ratings = canonical.get("enum").expect("content rating schema enum");
+        schemars::json_schema!({
+            "type": "string",
+            "anyOf": [
+                {"enum": ratings},
+                {
+                    "pattern": "^([Gg][Ee][Nn][Ee][Rr][Aa][Ll]|[Tt][Ee][Ee][Nn]|[Mm][Aa][Tt][Uu][Rr][Ee]|[Ee][Xx][Pp][Ll][Ii][Cc][Ii][Tt])$"
+                }
+            ]
+        })
+    }
 }
 
 impl ContentRating {
@@ -1733,6 +1761,58 @@ pub struct PlannedScene {
     pub explicit_query: Option<String>,
 }
 
+/// Resolve the metadata used to seed a run. Structured fields take precedence
+/// over legacy markers in the scene summary and purpose.
+pub fn planned_scene_location_and_rating(
+    location_id: Option<&str>,
+    content_rating: Option<&ContentRating>,
+    summary: &str,
+    purpose: &str,
+) -> (Option<String>, Option<ContentRating>) {
+    let combined_orig = format!("{summary} {purpose}");
+    let combined = combined_orig.to_ascii_lowercase();
+
+    let legacy_location_id = if let Some(idx) = combined.find("location:") {
+        let start = idx + "location:".len();
+        let remaining = &combined[start..];
+        let end = remaining
+            .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':')
+            .unwrap_or(remaining.len());
+        let id_str = &combined_orig[idx..idx + "location:".len() + end];
+        Some(id_str.trim().to_string())
+    } else {
+        None
+    };
+
+    let legacy_rating =
+        if combined.contains("rating:explicit") || combined.contains("explicit rating") {
+            Some(ContentRating::Explicit)
+        } else if combined.contains("rating:mature") || combined.contains("mature rating") {
+            Some(ContentRating::Mature)
+        } else if combined.contains("rating:teen") || combined.contains("teen rating") {
+            Some(ContentRating::Teen)
+        } else if combined.contains("rating:general") || combined.contains("general rating") {
+            Some(ContentRating::General)
+        } else if combined.contains("rating: explicit") {
+            Some(ContentRating::Explicit)
+        } else if combined.contains("rating: mature") {
+            Some(ContentRating::Mature)
+        } else if combined.contains("rating: teen") {
+            Some(ContentRating::Teen)
+        } else if combined.contains("rating: general") {
+            Some(ContentRating::General)
+        } else {
+            None
+        };
+
+    let location_id = location_id
+        .filter(|value| !value.trim().is_empty())
+        .map(ToString::to_string)
+        .or(legacy_location_id);
+    let rating = content_rating.cloned().or(legacy_rating);
+    (location_id, rating)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ChapterOutlineBeat {
     pub order: i32,
@@ -1921,10 +2001,8 @@ pub struct GetSceneContextInput {
     pub scene_order: i32,
     /// Record ids returned by create_character (e.g. ["character:abc123"])
     pub character_ids: Vec<String>,
-    /// Optional opt-in cap for resolved scene characters. When omitted, all
-    /// requested characters are included. If set, the first N character ids in
-    /// caller order are used for the scene-layer roster and character-dependent
-    /// briefings.
+    /// Limit the roster and related briefings to the first N requested characters.
+    /// Defaults to all.
     #[serde(default)]
     pub max_character_count: Option<usize>,
     /// Record id returned by create_location (e.g. "location:xyz789")
@@ -1932,21 +2010,18 @@ pub struct GetSceneContextInput {
     /// Render format. Defaults to markdown when omitted.
     #[serde(default)]
     pub format: Option<ContextFormat>,
-    /// Preferred token budget for temporary inline trimming. Mandatory hard
-    /// constraints may expand the effective budget rather than being dropped.
+    /// Inline token target. Hard constraints can exceed it.
     #[serde(default)]
     pub budget_tokens: Option<usize>,
     /// Legacy budget field retained for backwards compatibility.
     #[serde(default)]
     pub token_budget: Option<usize>,
-    /// Optional section filter. When omitted, the full scene context is
-    /// returned. Supported top-level groups: "standards", "novel", "scene".
-    /// Supported novel sections: "reader_contract", "world_rules",
-    /// "system_overlays", "timeline_briefing", "future_knowledge_briefing",
-    /// "pacing_directives", "narrative_promises_due", "knowledge_briefing",
-    /// "semantic_references", "previous_scene_tail". Supported scene sections:
-    /// "location",
-    /// "world_state", "characters", "relationships", "agency_check".
+    /// Defaults to all. Groups are standards, novel and scene. Novel sections
+    /// include reader_contract, world_rules, system_overlays, timeline_briefing,
+    /// future_knowledge_briefing, pacing_directives, narrative_promises_due,
+    /// knowledge_briefing, semantic_references and previous_scene_tail. Scene
+    /// sections are location, world_state, characters, relationships and
+    /// agency_check.
     #[serde(default)]
     pub sections: Option<Vec<String>>,
 }
@@ -2265,6 +2340,9 @@ pub struct SceneContextBudgetMeta {
     pub estimated_tokens: usize,
     pub token_budget: Option<usize>,
     pub novel_layer_truncated: bool,
+    /// Number of authorized voice samples omitted to fit the preferred budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_samples_omitted: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2553,6 +2631,9 @@ pub struct PrepareSceneCoverage {
     /// Context sections omitted or truncated to respect the token budget.
     #[serde(default)]
     pub truncated_sections: Vec<String>,
+    /// Number of authorized voice samples omitted to fit the preparation budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_samples_omitted: Option<usize>,
     /// Compact evidence references backing the prepared packet.
     #[serde(default)]
     pub evidence_references: Vec<PrepareSceneEvidenceRef>,
@@ -3105,23 +3186,20 @@ pub struct CommitSceneInput {
     /// Expected current scene version; a mismatch rejects the commit as stale.
     #[serde(default)]
     pub expected_scene_version: Option<i32>,
-    /// Full scene prose. Exactly one of `full_text` or `prose_path` is required.
-    /// This text is persisted and never echoed back in the receipt.
+    /// Inline prose, exclusive with `prose_path`. Persisted without appearing in the receipt.
     #[serde(default)]
     pub full_text: String,
-    /// Workspace-relative path to a UTF-8 scene prose file. Exactly one of
-    /// `full_text` or `prose_path` is required. The path is resolved by the
-    /// primary process against the folder containing `.spindle/`; dotfiles and
-    /// `.spindle/` internals are rejected.
+    /// UTF-8 prose file, exclusive with `full_text`. The primary resolves it relative
+    /// to the folder containing `.spindle/`. Dotfiles and `.spindle/` internals are rejected.
     #[serde(default)]
     pub prose_path: Option<String>,
-    /// Optional SHA-256 of the source bytes (file bytes, or inline UTF-8) for
-    /// integrity checking before the commit.
+    /// Optional SHA-256 of file bytes or inline UTF-8, checked before commit.
     #[serde(default)]
     pub expected_sha256: Option<String>,
     /// Concise scene summary.
     pub summary: String,
     /// Scene content rating.
+    #[schemars(with = "crate::models::ContentRatingInput")]
     pub content_rating: ContentRating,
     /// Optional location record id where the scene takes place.
     #[serde(default)]
@@ -3345,6 +3423,21 @@ pub struct ChapterPlanBriefing {
     pub scenes: Vec<PlannedScene>,
 }
 
+impl ChapterPlanBriefing {
+    /// The plan content used when assembling an initial draft prompt.
+    pub fn draft_content_sha256(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self).map(|json| crate::canon::exact_text_sha256(&json))
+    }
+}
+
+/// Plan source for a draft that may have to be retried after the writer stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthoringDraftPlan {
+    RunManifest,
+    ChapterPlan { id: String, content_sha256: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ChapterBriefingSceneSeed {
     pub scene_order: Option<i32>,
@@ -3390,8 +3483,7 @@ pub struct GetWriterStateInput {
     /// Optional explicit branch. Defaults to the active branch.
     #[serde(default)]
     pub branch_id: Option<String>,
-    /// Optional explicit scene cursor. When omitted, Spindle derives the cursor
-    /// from the most recent written scene on the branch.
+    /// Cursor scene. Defaults to the branch’s latest written scene.
     #[serde(default)]
     pub at_scene_id: Option<String>,
     /// Render format. Defaults to markdown when omitted.
@@ -3406,7 +3498,7 @@ pub struct GetWriterStateInput {
     /// Include derived recent activity. Defaults to true.
     #[serde(default)]
     pub include_recent_activity: Option<bool>,
-    /// Maximum number of recent activity entries to include. Defaults to 20.
+    /// Recent activity limit, default 20.
     #[serde(default)]
     pub recent_activity_limit: Option<usize>,
 }
@@ -3955,6 +4047,17 @@ pub enum DraftAuthorship {
     Assistant,
 }
 
+/// Identifies one conditional draft save at the requested project and scene slot.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SaveSceneDraftOperation {
+    /// Stable ID for this exact request. Retry with the same ID after losing a response.
+    pub id: String,
+    /// Branch containing the manuscript source.
+    pub branch_id: String,
+    /// The source fingerprint returned as draft_source_revision by the scene resource.
+    pub source_revision: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
 pub struct SaveSceneDraftInput {
     /// Record id returned by create_project (e.g. "project:abc123def")
@@ -3981,6 +4084,7 @@ pub struct SaveSceneDraftInput {
     /// Concise scene summary.
     pub summary: String,
     /// Scene content rating.
+    #[schemars(with = "crate::models::ContentRatingInput")]
     pub content_rating: ContentRating,
     /// Optional scene tone label.
     pub tone: Option<String>,
@@ -4026,9 +4130,21 @@ pub struct SaveSceneDraftInput {
     /// On-page character knowledge acquisitions recorded with this scene.
     #[serde(default)]
     pub knowledge_learned: Vec<KnowledgeLearnedEntry>,
+    /// Optional operation for a conditional, replayable save of a revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_operation: Option<SaveSceneDraftOperation>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+impl SaveSceneDraftInput {
+    /// Digest of the exact decoded request, including its operation and generation grant.
+    pub fn save_operation_digest(&self) -> serde_json::Result<String> {
+        use sha2::{Digest, Sha256};
+        let value = serde_json::to_value(self)?;
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SaveSceneDraftOutput {
     pub scene_id: String,
     pub status: String,
@@ -4074,6 +4190,14 @@ pub struct SaveSceneDraftOutput {
     /// Fiction anti-slop scan report for the saved prose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anti_slop: Option<crate::style::antislop::AntiSlopReport>,
+}
+
+/// A committed draft save can be recovered independently of its generation grant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftSaveReceipt {
+    pub request_digest: String,
+    pub source_revision_after: String,
+    pub output: SaveSceneDraftOutput,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -4327,12 +4451,11 @@ pub struct CommitSceneChangesInput {
     pub relationship_updates: Vec<RelationshipUpdateEntry>,
     #[serde(default)]
     pub accept_world_rule_risks: bool,
-    /// When true, bypass the write-time continuity gate (canonical-fact
-    /// contradictions and prose retcons) even under `BlockErrors`.
+    /// Allow canon conflicts and retcons even under `block_errors`.
     #[serde(default)]
     pub accept_continuity_risks: bool,
-    /// How the write-time continuity gate behaves. Defaults to `BlockErrors`
-    /// (block the commit on continuity errors unless `accept_continuity_risks`).
+    /// Defaults to `block_errors`. `accept_continuity_risks` bypasses blocking
+    /// without changing the selected mode.
     #[serde(default)]
     pub continuity_gate: Option<CommitContinuityGate>,
 }
@@ -4635,18 +4758,13 @@ pub struct CommitSceneChangesOutput {
     pub world_rule_hits: Vec<WorldRuleHit>,
     #[serde(default)]
     pub findings_summary: CommitSceneFindingsSummary,
-    /// Continuity findings (canonical-fact contradictions + retcons) detected by
-    /// the write-time gate. Error-severity entries are what would block the
-    /// commit under `BlockErrors`.
+    /// Contradictions and retcons detected by the continuity gate.
     #[serde(default)]
     pub blocking_continuity_findings: Vec<ConsistencyIssue>,
     /// Structured retcon findings surfaced by the write-time gate.
     #[serde(default)]
     pub retcon_findings: Vec<RetconFinding>,
-    /// Intra-scene temporal-coherence advisories (deterministic prose scan).
-    /// Always advisory: every entry is `severity: "warning"`, kept in its own
-    /// field (never in `blocking_continuity_findings`), so a temporal finding
-    /// cannot block a commit under any `continuity_gate`.
+    /// Timing warnings from the scene text. They never block a commit.
     #[serde(default)]
     pub temporal_findings: Vec<ConsistencyIssue>,
 }
@@ -4792,10 +4910,133 @@ pub struct CreateSavePointInput {
     pub description: Option<String>,
 }
 
+/// Save point with optional checkpoint scope.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CreateSavePointRequest {
+    #[serde(flatten)]
+    pub save_point: CreateSavePointInput,
+    /// Retry scope for a standalone checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<StandaloneCheckpoint>,
+}
+
+/// Durable retry scope for a standalone harness checkpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct StandaloneCheckpoint {
+    /// Stable ID from the local harness state.
+    pub run_id: String,
+    /// Expected active branch ID.
+    pub branch_id: String,
+    /// Book containing the checkpoint range.
+    pub book_number: i32,
+    /// First chapter, inclusive.
+    pub start_chapter: i32,
+    /// Last chapter, inclusive.
+    pub end_chapter: i32,
+    /// Required ordered sample IDs for checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_scene_ids: Option<Vec<String>>,
+}
+
+/// Snapshot and optional initial report.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CreateSavePointResponse {
+    #[serde(flatten)]
+    pub save_point: CreateSavePointOutput,
+    /// Initial report for this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_report: Option<CheckpointReportArtifact>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CreateSavePointOutput {
+    /// Snapshot ID for restore.
     pub save_point_id: String,
+    /// Branch captured by the snapshot.
     pub branch_id: String,
+}
+
+/// Checkpoint review artifact shared by the server and the harness.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointReportArtifact {
+    /// Checkpoint artifact format version.
+    pub version: u32,
+    /// First chapter.
+    pub start_chapter: i32,
+    /// Last chapter.
+    pub end_chapter: i32,
+    /// Verified source snapshot.
+    pub save_point: CreateSavePointOutput,
+    /// Initial range findings.
+    pub consistency: serde_json::Value,
+    #[serde(default)]
+    /// Recorded deep findings.
+    pub deep_consistency: Option<serde_json::Value>,
+    #[serde(default)]
+    /// Deep audit status.
+    pub deep_consistency_status: String,
+    #[serde(default)]
+    /// Deep audit instructions.
+    pub deep_consistency_instruction: String,
+    #[serde(default)]
+    /// Recorded reviews for the selected scenes.
+    pub sampled_reviews: Vec<serde_json::Value>,
+    #[serde(default)]
+    /// Sample review status.
+    pub sampled_review_status: String,
+    #[serde(default)]
+    /// Sample review instructions.
+    pub sampled_review_instruction: String,
+    /// Branch pacing evidence.
+    pub pacing_overview: serde_json::Value,
+    /// Branch chapter summaries.
+    pub chapter_summaries: serde_json::Value,
+    /// Branch narrative promises.
+    pub narrative_promises: serde_json::Value,
+    #[serde(default)]
+    /// Ordered editorial sample.
+    pub sampled_scene_ids: Vec<String>,
+    /// Optional automatic reader pass after sampled reviews. Concerns never affect
+    /// the verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_sim: Option<CheckpointReaderSimSection>,
+}
+
+/// Chapter results and a link to cumulative reader notes, without manuscript text.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointReaderSimSection {
+    #[serde(default)]
+    /// Results in checkpoint order.
+    pub chapters: Vec<CheckpointReaderSimChapter>,
+    /// Reader notes path relative to the run’s artifacts directory.
+    pub notes_artifact_path: String,
+}
+
+/// Reader response to one chapter.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointReaderSimChapter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Trace of the persisted reader memory.
+    pub memory: Option<crate::serial::ReaderMemoryTrace>,
+    /// Chapter number covered by the pass.
+    pub chapter: i32,
+    /// `high` | `steady` | `dipping` | `unparsed` | `skipped`.
+    pub engagement: String,
+    #[serde(default)]
+    /// Concerns raised by the reader simulation.
+    pub concerns: Vec<ReaderSimConcernEntry>,
+    /// Why the pass was skipped, such as an unavailable route or transport failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+}
+
+/// Advisory reader feedback. Severity is `info` or `warning`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReaderSimConcernEntry {
+    /// Concern severity.
+    pub severity: String,
+    /// Reader-simulation concern.
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -5010,6 +5251,7 @@ pub struct ReviseSceneInput {
     pub scene_id: String,
     pub full_text: String,
     pub summary: String,
+    #[schemars(with = "crate::models::ContentRatingInput")]
     pub content_rating: ContentRating,
     pub tone: Option<String>,
 }
@@ -5032,9 +5274,7 @@ pub struct ReviseSceneOutput {
     pub voice_drift: Vec<VoiceDriftFinding>,
     #[serde(default)]
     pub retcon_findings: Vec<RetconFinding>,
-    /// Intra-scene temporal-coherence advisories (deterministic prose scan),
-    /// recomputed on the revised prose. Advisory-only — every entry is
-    /// `severity: "warning"` and never blocks a revision.
+    /// Timing warnings from the revised text. They never block revision.
     #[serde(default)]
     pub temporal_findings: Vec<ConsistencyIssue>,
 }
@@ -5059,8 +5299,7 @@ pub enum RetconFinding {
         status: String,
         message: String,
     },
-    /// A character references, in prose, a `knowledge_fact` they do not learn
-    /// until a later story position. High-precision/low-recall advisory.
+    /// A character refers to a fact before learning it. Advisory only.
     PrematureKnowledge {
         character_id: String,
         fact: String,
@@ -5290,12 +5529,9 @@ pub struct UpdateEntityInput {
     pub entity_id: String,
     #[schemars(schema_with = "any_object_schema")]
     pub changes: serde_json::Value,
-    /// Renaming a character is a controlled operation, not a plain field
-    /// write: it must move the normalized-name uniqueness key, preserve the
-    /// old name as an alias, refresh the search index, and report records
-    /// still referencing the old name. Set this to true to opt in when
-    /// `changes` includes `"name"` on a character; without it the call is
-    /// rejected. Ignored for every other entity type.
+    /// Set true to change a character name. Updates the unique name and search
+    /// index, retains the old name as an alias and reports stale references.
+    /// Ignored for other entities.
     #[serde(default)]
     pub allow_rename: Option<bool>,
 }
@@ -5538,41 +5774,30 @@ impl UpdateCharacterArcInput {
 pub struct UpdateEntityOutput {
     pub entity_type: String,
     pub entity_id: String,
-    /// Present only when the call renamed a character (`changes` included
-    /// `"name"` with `allow_rename: true`). Lists the records that still
-    /// reference the old name so the author can fix them — prose mentions in
-    /// scenes are never rewritten automatically.
+    /// After a character rename, lists references for manual review. Scene prose is
+    /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename_report: Option<RenameReport>,
-    /// Non-blocking advisories about the post-update state. Currently used to
-    /// surface reader-contract / style-surface contradictions (e.g. chapter
-    /// word-count targets that disagree between reader_contract.style_notes,
-    /// the narrator voice, and style world rules) so a stale figure is caught
-    /// at update time instead of after chapters are drafted against it.
+    /// Advisories after the update, including conflicting chapter lengths in style
+    /// notes, narrator voice and world rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
-/// Outcome of a character rename: what changed and what still references the
-/// old name. The search index (FTS + embeddings) and the character's own FTS
-/// entry are refreshed as part of the rename; the records listed here are the
-/// ones the rename could NOT update safely.
+/// The rename refreshes search and embeddings. These references to the old name
+/// still need review.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RenameReport {
     pub character_id: String,
     pub old_name: String,
     pub new_name: String,
-    /// True when the old name was appended to the character's aliases (it is
-    /// not re-added when already present, or when only the casing/spacing of
-    /// the name changed).
+    /// True for a new alias. Case, spacing and existing aliases do not count.
     pub old_name_kept_as_alias: bool,
-    /// Scenes whose prose or summary mentions the old name (FTS match on the
-    /// active branch). Rename never edits scene text — the author decides
-    /// which mentions are historical and which must follow the rename.
+    /// Active-branch search hits for the old name in scene text or summaries.
+    /// Review historical mentions manually.
     pub scenes_referencing_old_name: Vec<String>,
-    /// Active (not superseded) canonical facts whose value text, JSON value,
-    /// or aliases mention the old name. Facts that reference the character by
-    /// id are unaffected and not listed.
+    /// Active facts mentioning the old name in text, JSON or aliases. ID-only
+    /// references are unaffected.
     pub canonical_facts_referencing_old_name: Vec<String>,
     /// Knowledge facts whose text mentions the old name.
     pub knowledge_facts_referencing_old_name: Vec<String>,
@@ -6028,13 +6253,12 @@ pub struct PlanChapterSceneInput {
     pub beat_structure: Vec<String>,
     #[serde(default)]
     pub character_ids: Vec<String>,
-    /// Record id returned by create_location (e.g. "location:xyz789").
-    /// Required by authoring_prepare_run / authoring_start_run for drafting.
+    /// create_location ID (location:xyz789).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location_id: Option<String>,
-    /// Planned content rating for this scene. Required by authoring_prepare_run
-    /// / authoring_start_run so draft/review routing can select safe backends.
+    /// Safe draft/review rating.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::models::ContentRatingInput>")]
     pub content_rating: Option<ContentRating>,
     pub purpose: String,
     #[serde(default)]
@@ -6196,28 +6420,23 @@ pub enum ConsistencyScope {
     },
 }
 
-/// Flat scope specification that survives JSON Schema sanitization.
-/// `scope_type` must be `"full"`, `"book"`, or `"chapter_range"`.
+/// Select `full`, `book` or `chapter_range`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConsistencyScopeInput {
     /// One of: "full", "book", "chapter_range"
     pub scope_type: String,
     /// Required when scope_type is "book"
     pub book_number: Option<i32>,
-    /// Required when scope_type is "chapter_range"
+    /// Required for `chapter_range`.
     pub start_book_number: Option<i32>,
-    /// Required when scope_type is "chapter_range"
+    /// Required for `chapter_range`.
     pub start_chapter_number: Option<i32>,
-    /// Required when scope_type is "chapter_range"
+    /// Required for `chapter_range`.
     pub end_book_number: Option<i32>,
-    /// Required when scope_type is "chapter_range"
+    /// Required for `chapter_range`.
     pub end_chapter_number: Option<i32>,
-    /// Optional single-scene narrowing (P2.1). Meaningful only when the scope
-    /// already pins one chapter — a `chapter_range` whose start book+chapter
-    /// equal its end book+chapter. Any other shape (missing bounds, or
-    /// `start != end`) with a `scene_order` present is an input validation
-    /// error. Absent (the default) it deserializes as `None`, so scope
-    /// payloads authored before this field existed are unchanged.
+    /// One scene within `chapter_range`. Requires identical start and end book and
+    /// chapter numbers.
     #[serde(default)]
     pub scene_order: Option<i32>,
 }
@@ -6372,8 +6591,8 @@ pub const SCENE_VERIFY_CHECKS: &[&str] = &[
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CheckConsistencyInput {
-    /// Page through capped deep audits in stable story/urgency order. Keep the
-    /// scope and manuscript unchanged between pages; defaults to zero.
+    /// Deep audit offset in story and urgency order, default 0. Keep scope and
+    /// manuscript fixed.
     #[serde(default)]
     pub deep_scan_offset: Option<usize>,
     pub project_id: String,
@@ -6388,29 +6607,22 @@ pub struct CheckConsistencyInput {
     /// requests/coverage only and never emits model findings.
     #[serde(default)]
     pub semantic_mode: Option<crate::semantic_continuity::SemanticMode>,
-    /// Optional host reports answering `prepare_semantic_continuity` requests.
-    /// Reports are validated and cached; no model call is made for them.
+    /// Validated, cached answers to `prepare_semantic_continuity`. No model call
+    /// for supplied reports.
     #[serde(default)]
     pub semantic_host_reports: Vec<crate::semantic_continuity::SemanticHostReportV1>,
-    /// Optional subject narrowing. Each entry is a record id of the form
-    /// `<table>:<id>` (for example `character:abc123`). When non-empty, the
-    /// check runs only against scenes that reference at least one listed
-    /// subject. Subject resolution mirrors `find_scenes_referencing` and
-    /// supports characters, locations, factions, religions, economies, terms,
-    /// plot lines, conflicts, themes, motifs, world rules, narrative
-    /// promises, and system overlays.
+    /// Limit to scenes mentioning any listed record ID (e.g. `character:abc123`).
+    /// Uses `find_scenes_referencing` for characters, locations, factions,
+    /// religions, economies, terms, plot lines, conflicts, themes, motifs, world
+    /// rules, narrative promises and system overlays.
     #[serde(default)]
     pub subjects: Vec<String>,
-    /// Render format for the optional `markdown` field on the response.
-    /// When `markdown`, the output includes a markdown-rendered report.
-    /// JSON callers can ignore this and read `issues` and `report_sections`
-    /// directly. Defaults to `json`.
+    /// Defaults to `json`. Select `markdown` for rendered text alongside structured
+    /// results.
     #[serde(default)]
     pub format: Option<ContextFormat>,
-    /// Token budget for inline markdown trimming. Errors are protected from
-    /// trimming; warnings and info findings are dropped from the rendered
-    /// markdown when the budget would be exceeded. Has no effect on the
-    /// structured `issues` and `report_sections` fields.
+    /// Trim Markdown warnings and info to fit. All errors, `issues` and
+    /// `report_sections` are preserved.
     #[serde(default)]
     pub budget_tokens: Option<usize>,
 }
@@ -6423,8 +6635,7 @@ pub struct ConsistencyIssue {
     #[serde(default)]
     pub entity_ids: Vec<String>,
     pub suggested_action: Option<String>,
-    /// Exact scene evidence when a finding was produced by the semantic lane
-    /// or another evidence-anchored detector. Omitted for legacy findings.
+    /// Scene evidence for anchored findings. Absent on legacy issues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<crate::semantic_continuity::SemanticEvidenceSpanV1>,
 }
@@ -6474,21 +6685,15 @@ impl ConsistencyStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CheckConsistencyOutput {
-    /// `complete` when this response contains the finished audit, or
-    /// `in_progress` when a detached deep check is still running. Fast
-    /// (non-deep) checks are always `complete`.
+    /// `in_progress` for a running deep job, otherwise `complete`.
     pub status: ConsistencyStatus,
-    /// Stable identifier of the detached deep-check job that produced (or is
-    /// producing) this response. Omitted for fast checks and for legacy
-    /// payloads.
+    /// Deep audit job ID. Omitted on fast or older results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
-    /// Deep-tier checks whose results are already included in this response,
-    /// in completion order. Empty for fast checks.
+    /// Deep checks in completion order. Empty for fast audits.
     #[serde(default)]
     pub checks_completed: Vec<String>,
-    /// Deep-tier checks a running job has not finished yet. Empty when the
-    /// audit is complete.
+    /// Unfinished deep checks.
     #[serde(default)]
     pub checks_pending: Vec<String>,
     /// Empty for shallow checks. A clean finding list does not imply complete coverage.
@@ -6496,18 +6701,12 @@ pub struct CheckConsistencyOutput {
     pub audit_coverage: Vec<AuditCoverage>,
     pub issues: Vec<ConsistencyIssue>,
     pub summary: ConsistencySummary,
-    /// Per-validator grouping of Phase 4 validator findings. Each section
-    /// lists the scenes that produced findings, with positions, in
-    /// `(book, chapter, scene_order)` order. Non-validator checks (scene
-    /// spine, narrative promise, pacing, etc.) appear only in `issues`.
-    /// Sections for validators that produced no findings are omitted.
+    /// Findings grouped by validator in book, chapter and scene order. Empty groups
+    /// are omitted. Other checks appear only in `issues`.
     #[serde(default)]
     pub report_sections: Vec<ConsistencySection>,
-    /// Markdown rendering of the report. Populated when the input
-    /// `format` is `markdown`. Errors are listed under `## Hard
-    /// constraints` and are never trimmed; warnings and info findings
-    /// follow under per-validator headings and may be dropped if the
-    /// budget would be exceeded.
+    /// When requested, lists all errors under Hard constraints. Later validator
+    /// sections may omit warnings and info to fit the budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown: Option<String>,
     /// Shadow/on semantic counters. Present only when the lane was invoked.
@@ -6518,8 +6717,7 @@ pub struct CheckConsistencyOutput {
     pub semantic_scene_summaries: Vec<crate::semantic_continuity::SemanticSceneSummaryV1>,
 }
 
-/// Read-only request for the deterministic semantic candidate sets of every
-/// scene in scope. Makes no model call and changes no state.
+/// Read candidate sets for each scene without model calls or writes.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PrepareSemanticContinuityInput {
     /// Record id returned by `create_project`.
@@ -6556,20 +6754,25 @@ pub struct PrepareSemanticContinuityOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SearchBibleInput {
-    /// Record id returned by create_project (e.g. "project:abc123def")
+    /// Search the active branch of this project.
     pub project_id: String,
+    /// Semantic text, FTS expression, or literal phrase within a field.
     pub query: String,
+    /// Return up to 20 hits by default, at most 100.
     pub limit: Option<usize>,
+    /// Default semantic searches whole documents. Use exact for FTS. Fuzzy is a deprecated exact alias.
     #[serde(default)]
     pub mode: Option<SearchBibleMode>,
+    /// Omit for semantic. Name includes aliases. A scene has no name. Tags match whole labels on world_rule, faction or religion.
     #[serde(default)]
     pub field: Option<SearchBibleField>,
+    /// FTS searches scene, character, location, world_rule. Semantic also searches faction, religion, economy, plot_line, term, conflict, theme, motif, narrative_promise.
     #[serde(default)]
     pub subject_table: Option<String>,
-    /// Render format. Defaults to json when omitted.
+    /// Add Markdown to JSON.
     #[serde(default)]
     pub format: Option<ContextFormat>,
-    /// Preferred token budget for temporary inline trimming.
+    /// Preferred budget for complete matches in the response.
     #[serde(default)]
     pub budget_tokens: Option<usize>,
 }
@@ -6897,10 +7100,8 @@ pub struct DualPersonaReviewRound {
     pub round: usize,
     pub literary_critic: PersonaReviewNotes,
     pub craft_technician: PersonaReviewNotes,
-    /// Genre-voice judgement from the perspective of the declared genre's
-    /// target reader (populated from the project style contract). Defaulted for
-    /// backward compatibility with reviews persisted before this persona
-    /// existed and empty when the project has no style signal.
+    /// Target reader feedback based on project style. May be empty without style
+    /// guidance or on older reviews.
     #[serde(default)]
     pub genre_reader: PersonaReviewNotes,
     #[serde(default)]
@@ -6912,22 +7113,16 @@ pub struct RunDualPersonaReviewOutput {
     pub scene_id: String,
     pub branch_id: String,
     pub rounds_completed: usize,
-    /// Id of the persisted review for the CURRENT scene text. Empty while a
-    /// detached job is still running and has not banked its first round; a
-    /// previous review's id is never returned as if it were current. When
-    /// `status` is `stale`, this is the id of that stale review.
+    /// Review ID for this text, empty until the first round is saved. For `stale`,
+    /// identifies the outdated review.
     pub review_id: String,
-    /// `current` when the review matches the scene text, `in_progress` while
-    /// a detached job for that text is still running, or `stale` when the
-    /// scene text changed after the review finished and no job is running for
-    /// the current text.
+    /// `current` matches the text. `in_progress` is reviewing it. `stale` means the
+    /// text changed and no new job is running.
     pub status: String,
-    /// Stable identifier of the detached review job this call started or
-    /// joined. Omitted when the call only collected already-persisted rounds.
+    /// Review job started or joined. Omitted for saved rounds alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<String>,
-    /// What to do next when the response is not final: call again to collect
-    /// a running review, or to review the current text after a stale result.
+    /// How to collect the job or review changed text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
     #[serde(default)]
@@ -7732,6 +7927,10 @@ pub struct ImportComputeFinalStateOutput {
 pub struct ImportHydrateBibleInput {
     pub project_id: String,
     pub session_id: String,
+    /// Retry key scoped to the import session. Reuse for the same request.
+    /// A new or missing key can create another project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_key: Option<String>,
     pub target_project_id: Option<String>,
     pub target_branch_id: Option<String>,
     pub create_project_name: Option<String>,
@@ -7753,12 +7952,47 @@ pub struct ImportReviewDecisionInput {
     pub resolver_notes: Option<String>,
 }
 
+// Schemars puts variant docs on the enclosing object. Expose them on
+// the generated discriminator so a client can explain each layout choice.
+fn describe_placement_mode(schema: &mut schemars::Schema) {
+    if let Some(variants) = schema
+        .get_mut("oneOf")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for variant in variants {
+            if let Some(description) = variant.get("description").cloned() {
+                variant["properties"]["hydrate_mode"]["description"] = description;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "hydrate_mode", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(transform = describe_placement_mode)]
+pub enum ImportReviewPlacementTarget {
+    /// Validate against a fresh project layout. Hydration creates the project.
+    NewProject {},
+    /// Validate against an existing project's chapter layout.
+    ExistingProject {
+        /// Identifier of the existing destination project.
+        target_project_id: String,
+        /// Destination branch to validate. Omit to use the project's default branch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_branch_id: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ImportApplyReviewDecisionsInput {
     pub project_id: String,
     pub session_id: String,
     #[serde(default)]
     pub decisions: Vec<ImportReviewDecisionInput>,
+    /// Validate against this destination or the session default. Use the same
+    /// target for hydration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_target: Option<ImportReviewPlacementTarget>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -7781,10 +8015,8 @@ pub struct RecordKnowledgeInput {
     #[serde(default)]
     pub tags: Vec<String>,
     pub reader_visible: bool,
-    /// Secret-knowledge gating (design §2.3.1, the reveal path): when set, this
-    /// knowledge row grants the character membership in the circle of trust for
-    /// the referenced secret canonical fact. The id must reference an existing
-    /// canonical fact with `secret = 1`. `None` for ordinary knowledge.
+    /// ID of an existing secret canonical fact revealed to this character. Omit for
+    /// ordinary knowledge.
     #[serde(default)]
     pub secret_of_fact_id: Option<String>,
 }
@@ -7850,6 +8082,16 @@ pub struct ModelRouteSummary {
     pub caller_should_send_brief: bool,
 }
 
+/// Opaque identity of the configuration a rated draft dispatch will use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftDispatchSnapshot {
+    pub agent_id: String,
+    pub adapter_kind: String,
+    pub configuration_digest: String,
+    /// A runtime marker to detect replacement during a call. Never stored in an artifact.
+    pub runtime_revision: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigureAgentsInput {
     pub config_path: Option<String>,
@@ -7892,7 +8134,7 @@ pub struct ListSkillsOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct UseProfileInput {
-    /// Generated profile name to activate for this MCP session (for example "workflow-write", "research", or "full").
+    /// Profile name, e.g. `workflow-write`, `research` or `full`.
     pub profile: String,
 }
 
@@ -8141,6 +8383,12 @@ pub struct ContinueGenerationInput {
     pub original_prompt: String,
     /// The truncated output from the previous call.
     pub prior_output: String,
+    /// Receipt returned by the previous generation in this chain. Pass it
+    /// when resuming, including when stitching changed the output boundary.
+    /// The receipt must match the continuation's project, run, scene, route,
+    /// rating, and producing agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_generation_id: Option<String>,
     /// Optional content rating to direct rating-aware routing on this
     /// continuation. When set, the router prefers a per-rating routing rule
     /// for the given `route`; falls back to the default rule when no match.
@@ -8168,7 +8416,8 @@ pub struct ContinueGenerationInput {
     /// to the drafting agent for richer bootstrap signaling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_id: Option<String>,
-    /// Optional authoring run id for telemetry attribution.
+    /// Optional authoring run id for telemetry attribution. With a parent
+    /// receipt, omission retains that receipt's run scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     /// Optional prompt template identifier override for telemetry attribution.
@@ -8880,11 +9129,8 @@ pub struct SecrecyScope {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RegisterCanonicalFactInput {
     pub project_id: String,
-    /// The scene that dramatises the fact. Optional: omit it to register a
-    /// fact decided during PLANNING but not yet dramatised (e.g. a name
-    /// locked by author decision before its scene exists). Such a fact is
-    /// planned-and-pending — placed by book_number/chapter_number only — and
-    /// can be attached to its scene later with bind_canonical_fact_to_scene.
+    /// Omit for a planned fact placed by book and chapter. Attach its scene later
+    /// with `bind_canonical_fact_to_scene`.
     #[serde(default)]
     pub scene_id: Option<String>,
     pub book_number: i32,
@@ -8931,10 +9177,8 @@ pub struct RegisterCanonicalFactInput {
     /// If this fact supersedes a previous one, supply the old fact's id.
     #[serde(default)]
     pub supersedes_fact_id: Option<String>,
-    /// Secret-knowledge gating (design §2.1): when present, the fact is marked
-    /// `secret = 1`, its `concealment_note` is stored, and one knowledge_fact
-    /// row is written per `holder_id` linking that character into the fact's
-    /// circle of trust with `learned_at = None` (known from the start).
+    /// Mark the fact secret, save its concealment note and grant each holder
+    /// knowledge from the start.
     #[serde(default)]
     pub secrecy: Option<SecrecyScope>,
 }
@@ -9284,6 +9528,43 @@ pub struct AuthoringExecuteNextOutput {
     pub executed_action: String,
     pub message: String,
     pub status: String,
+    /// Echo this ID when saving a host replacement or a draft after a handoff was retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<String>,
+}
+
+/// Plan source observed when issuing or accepting a host draft handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthoringHandoffPlan {
+    RunManifest,
+    ChapterPlan(String),
+}
+
+/// Persistent host authority for a replacement or a scene with a retired handoff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostRevisionHandoff {
+    Retired,
+    Issued(String),
+    Publishing,
+}
+
+/// Receipt locator for a selected draft generation that is awaiting acknowledgment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedDraftSave {
+    Ordinary,
+    PreparedRevision(String),
+}
+
+impl From<Option<String>> for AuthoringHandoffPlan {
+    fn from(plan_id: Option<String>) -> Self {
+        match plan_id {
+            Some(id) => Self::ChapterPlan(id),
+            None => Self::RunManifest,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -9293,6 +9574,9 @@ pub struct AuthoringSaveSceneDraftInput {
     /// Optional authoring run ID (defaults to the project's latest run).
     #[serde(default)]
     pub run_id: Option<String>,
+    /// Required for a host replacement. Echo the current ID whenever authoring_execute_next issues one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<String>,
     /// Book number (1-based).
     #[serde(default)]
     pub book_number: i32,
@@ -9313,6 +9597,7 @@ pub struct AuthoringSaveSceneDraftInput {
     /// Concise scene summary.
     pub summary: String,
     /// Scene content rating.
+    #[schemars(with = "crate::models::ContentRatingInput")]
     pub content_rating: ContentRating,
     /// Optional scene tone label.
     #[serde(default)]
@@ -10490,6 +10775,50 @@ pub struct DecideCanonDeltasOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_placement_target_wire_round_trips_legacy_new_and_existing_requests() {
+        let legacy = serde_json::json!({
+            "project_id": "project:owner",
+            "session_id": "import_session:one",
+            "decisions": [],
+        });
+        let legacy_input: ImportApplyReviewDecisionsInput =
+            serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy_input).unwrap(), legacy);
+        for target in [
+            serde_json::json!({"hydrate_mode": "new_project"}),
+            serde_json::json!({"hydrate_mode": "existing_project", "target_project_id": "project:owner"}),
+            serde_json::json!({
+                "hydrate_mode": "existing_project",
+                "target_project_id": "project:chosen",
+                "target_branch_id": "bible_branch:chosen",
+            }),
+        ] {
+            let mut wire = legacy.clone();
+            wire["placement_target"] = target;
+            let input: ImportApplyReviewDecisionsInput =
+                serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(input).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn import_placement_target_wire_rejects_conflicting_or_missing_selection_fields() {
+        for target in [
+            serde_json::json!({"hydrate_mode": "unknown"}),
+            serde_json::json!({"hydrate_mode": "existing_project"}),
+            serde_json::json!({"hydrate_mode": "new_project", "target_project_id": "project:unexpected"}),
+            serde_json::json!({"hydrate_mode": "new_project", "target_branch_id": "bible_branch:unexpected"}),
+        ] {
+            let wire = serde_json::json!({
+                "project_id": "project:owner",
+                "session_id": "import_session:one",
+                "placement_target": target,
+            });
+            assert!(serde_json::from_value::<ImportApplyReviewDecisionsInput>(wire).is_err());
+        }
+    }
 
     #[test]
     fn create_character_accepts_null_and_missing_profiles() {

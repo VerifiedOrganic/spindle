@@ -14,8 +14,12 @@ Run every command from the repository root.
 
 ## Set up
 
-Install a current stable Rust toolchain with `rustfmt` and `clippy`, plus
-Python 3 and Node.js for the non-Rust checks.
+Install Git and stable Rust with `rustfmt` and `clippy`. Bundled SQLite needs
+a native C compiler and linker, available through GCC and binutils on Linux
+and through the Xcode Command Line Tools on macOS.
+
+The main CI checks also use GNU Make (`make`) for the integration discovery
+test, Python 3.10 or later, and Node.js 24 or later for the browser console tests.
 
 ```bash
 rustup component add rustfmt clippy
@@ -26,7 +30,7 @@ rustup component add rustfmt clippy
 Build and run the server over stdio:
 
 ```bash
-cargo build --release -p spindle-mcp
+cargo build --locked --release -p spindle-mcp
 ./target/release/spindle-mcp
 ```
 
@@ -65,14 +69,15 @@ cargo test -p spindle-core --test architecture_boundaries
 
 ## Run the checks
 
-CI (`.github/workflows/ci.yml`) runs this suite. Run it before opening a pull
-request:
+Run the main [CI](.github/workflows/ci.yml) checks from Bash on Linux or macOS
+before opening a pull request. The workspace suite uses a 4 MiB Rust test stack.
+The profile probe reads `target/debug/spindle-mcp` from the debug build below.
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace -- --skip authoring_supervisor_integration_flow
-cargo build -p spindle-mcp
-python3 -m unittest discover -s tools -p 'test_*.py'
+RUST_MIN_STACK=4194304 cargo test --locked --workspace
+cargo build --locked -p spindle-mcp
+python3 tools/run_test_suites.py
 python3 tools/profile_snapshot_probe.py
 python3 evals/anti_slop.py self-test
 python3 evals/anti_slop.py drift
@@ -82,11 +87,51 @@ python3 evals/plan_judge.py self-test
 python3 evals/continuity_recall.py self-test
 python3 evals/continuity_recall.py
 python3 evals/continuity_recall.py held-out
-node crates/spindle-mcp/tests/console_antislop_timeline.cjs
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-The `Makefile` has shortcuts for the Rust checks: `make check`, `make fmt`,
+The Linux `supervisor-stack` job also runs the authoring supervisor flow with a
+2 MiB test stack. Replay it in Bash and check for the exact passing test line.
+
+```bash
+(
+  set -euo pipefail
+  flow=sqlite_integration_tests::authoring_supervisor_integration_flow
+  test_log=$(mktemp)
+  trap 'rm -f "$test_log"' EXIT
+  RUST_MIN_STACK=2097152 cargo test --locked -p spindle-mcp --bin spindle-mcp "$flow" \
+    -- --exact --format pretty | tee "$test_log"
+  grep -Fx "test $flow ... ok" "$test_log"
+)
+```
+
+On Windows, the `windows-save-points` replay needs the Visual Studio C++ Build
+Tools with a Windows SDK. Run it from Git Bash with the stable Rust MSVC
+toolchain. It checks recovery after a file-only interruption, save-point restore,
+and backup replay. Each test must report a pass.
+
+```bash
+(
+  set -euo pipefail
+  test_module=sqlite::service::tests::branch_snapshots::restore_tests
+  test_log=$(mktemp)
+  trap 'rm -f "$test_log"' EXIT
+  for test_name in \
+    save_point_publication_recovers_after_file_only_interruption \
+    save_point_restore_rewinds_authored_dependents_and_backup_replays_them
+  do
+    test_path="$test_module::$test_name"
+    cargo test --locked -p spindle-adapters --lib "$test_path" -- --exact --format pretty --color never \
+      | tr -d '\r' | tee "$test_log"
+    if ! grep -Fxq "test $test_path ... ok" "$test_log"; then
+      printf 'Required test did not pass: %s\n' "$test_path" >&2
+      exit 1
+    fi
+  done
+)
+```
+
+The `Makefile` provides Rust shortcuts including `make check`, `make fmt`,
 `make fmt-check`, `make lint`, `make test`, `make validate`, and
 `make release`. `make help` lists the rest.
 

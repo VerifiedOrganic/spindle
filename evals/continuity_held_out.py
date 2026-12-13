@@ -823,6 +823,7 @@ def seed_held_out_manuscript(
                     description="quantity state drops two bands without a change reason",
                     expected_check_types=EXPECTED_CHECK_TYPES["quantity_affordability"],
                     match_tokens=(ids.characters[character_key],),
+                    scene_id=chapter_scenes[bad_chapter],
                 )
             )
         for key, holder_key, leaker_key, _text, leak_chapter, _phrase in spec["secrets"]:
@@ -987,8 +988,10 @@ def held_out_self_test() -> None:
         "entity_ids": ["character:quantity-a"],
         "message": "silver for 'character:quantity-a' jumped 2 tiers",
     }
-    assert issue_matches_contradiction(issue, quantity_items[0])
-    assert not issue_matches_contradiction(issue, quantity_items[1])
+    assert not issue_matches_contradiction(issue, quantity_items[0])
+    located = dict(issue, chapter_number=5)
+    assert issue_matches_contradiction(located, quantity_items[0])
+    assert not issue_matches_contradiction(located, quantity_items[1])
 
     for contradiction_type, check_type in shape_cases:
         scene_id = "scene:held-out-shape"

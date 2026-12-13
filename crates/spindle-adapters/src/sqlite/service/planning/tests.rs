@@ -1238,6 +1238,37 @@ async fn phase_a_database_upgrades_and_resumes_an_unaccepted_root() {
         tmp.path().join("legacy-data"),
         crate::ai::ModelRouter::local_only(),
     ));
+    let (legacy_session, revision) = upgraded
+        .repository
+        .get_planning_session_with_settings_revision(&s.id)
+        .await
+        .unwrap();
+    assert_eq!(revision, 0);
+    assert_eq!(
+        serde_json::to_value(&legacy_session).unwrap(),
+        serde_json::to_value(&s).unwrap()
+    );
+    upgraded
+        .configure_planning_session(ConfigurePlanningSessionInput {
+            session_id: s.id.clone(),
+            scope: None,
+            horizon: None,
+            budget: Some(legacy_session.budget),
+            rating_ceiling: None,
+            allow_review_backend: None,
+        })
+        .await
+        .unwrap();
+    let (reasserted_session, revision) = upgraded
+        .repository
+        .get_planning_session_with_settings_revision(&s.id)
+        .await
+        .unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(
+        serde_json::to_value(reasserted_session).unwrap(),
+        serde_json::to_value(&s).unwrap()
+    );
     let report = accept(&upgraded, &s, &root).await;
     assert_eq!(report.operations[0].actor, "author");
     assert!(!report.operations[0].decision_note.is_empty());
@@ -3475,7 +3506,7 @@ agent = "tight-usd-agent"
     // With input_cost = $10/1M, output_cost = $1000/1M, max_output_tokens_per_call = 1000:
     // Each call's output reserve alone is $1.00 (plus ~$0.015 input = ~$1.015).
     // Setting max_cost_usd = $1.50 allows Call 1 (~$1.015 <= $1.50),
-    // and even though Call 1 omits provider usage, its conservative reserved spend (~$1.015)
+    // and even though Call 1 omits provider usage, its settled conservative spend (~$1.015)
     // is preserved so the repair Call 2 (~$1.015 + ~$1.015 > $1.50) is blocked before dispatch!
     let s_repair = svc
         .begin_planning(BeginPlanningInput {
@@ -3512,17 +3543,18 @@ agent = "tight-usd-agent"
     assert_eq!(
         repair_blocked.outcome,
         PlanningSessionOutcome::BudgetExhausted,
-        "repair call must be blocked by conservative reserved spend when Call 1 omits usage"
+        "repair call must be blocked by settled conservative spend when Call 1 omits usage"
     );
     assert_eq!(repair_blocked.usage.model_calls, 1);
     assert_eq!(repair_blocked.usage.estimated_cost_usd, None);
+    assert_eq!(repair_blocked.usage.reserved_cost_usd, None);
     assert_eq!(
         repair_blocked.usage.cost_status,
         PlanningCostStatus::UnknownMissingProviderUsage
     );
     assert!(
-        repair_blocked.usage.reserved_cost_usd.unwrap() >= 1.0,
-        "conservative reserved spend must be preserved even when estimated_cost_usd is None"
+        repair_blocked.usage.conservative_cost_usd.unwrap() >= 1.0,
+        "settled conservative spend must be preserved even when estimated_cost_usd is None"
     );
     assert_eq!(
         repair_blocked
@@ -3588,16 +3620,17 @@ agent = "tight-usd-agent"
         .unwrap();
     assert_eq!(m2.outcome, PlanningSessionOutcome::Staged);
     assert_eq!(m2.usage.estimated_cost_usd, None);
+    assert_eq!(m2.usage.reserved_cost_usd, None);
     assert_eq!(
         m2.usage.cost_status,
         PlanningCostStatus::UnknownMissingProviderUsage
     );
     assert!(
-        m2.usage.reserved_cost_usd.unwrap() >= known_spend_1 + 1.0,
+        m2.usage.conservative_cost_usd.unwrap() >= known_spend_1 + 1.0,
         "Call 2 omitting usage must add conservative spend on top of Call 1's known spend"
     );
 
-    // Call 3 must be rejected before network I/O because reserved_cost_usd (~$1.52) + Call 3 reserve (~$1.02) > $2.20!
+    // Call 3 must be rejected before network I/O because conservative_cost_usd (~$1.52) + Call 3 reserve (~$1.02) > $2.20!
     let m3 = svc
         .advance_planning(AdvancePlanningInput {
             session_id: s_multi.id.clone(),
@@ -4064,7 +4097,12 @@ agent = "recover-agent"
         target_range: None,
         allow_review_backend: None,
         rating_ceiling: None,
-        budget: None,
+        budget: Some(PlanningBudget {
+            max_model_calls: Some(4),
+            input_cost_per_million_usd: Some(1.0),
+            output_cost_per_million_usd: Some(1.0),
+            ..Default::default()
+        }),
         host_submission: None,
         retry_key: Some("cancel-key-001".into()),
     };
@@ -4086,6 +4124,9 @@ agent = "recover-agent"
     // and the interrupted attempt must be visible via list/find APIs.
     let session_after_cancel = svc.get_planning_session(&s.id).await.unwrap();
     assert_eq!(session_after_cancel.usage.model_calls, 1);
+    assert_eq!(session_after_cancel.usage.pending_model_calls, 1);
+    assert!(session_after_cancel.usage.reserved_cost_usd.unwrap() > 0.0);
+    assert_eq!(session_after_cancel.usage.conservative_cost_usd, None);
     let attempts_after_cancel = svc
         .list_planning_generation_attempts(&s.id, None)
         .await
@@ -4099,6 +4140,13 @@ agent = "recover-agent"
     assert_eq!(recovered.outcome, PlanningSessionOutcome::Staged);
     assert_eq!(recovered.attempt_id, attempts_after_cancel[0].attempt_id);
     assert_eq!(recovered.usage.model_calls, 2);
+    assert_eq!(recovered.usage.pending_model_calls, 0);
+    assert_eq!(recovered.usage.reserved_cost_usd, None);
+    assert_eq!(
+        recovered.usage.cost_status,
+        PlanningCostStatus::UnknownMissingProviderUsage
+    );
+    assert!(recovered.usage.conservative_cost_usd.unwrap() > 0.0);
 
     // Idempotent replay after terminal completion does not dispatch another call.
     let replayed = svc.advance_planning(req_cancel).await.unwrap();
@@ -4121,23 +4169,42 @@ agent = "recover-agent"
         .claim_planning_generation_attempt(&s.id, None, Some("reopen-key-001".into()))
         .await
         .unwrap();
-    let (crashed_attempt_id, crashed_claim_token, crashed_guard) = match crashed_claim {
-        crate::sqlite::repository::PlanningAttemptClaim::Claimed {
-            attempt_id,
-            claim_token,
-            active_guard,
-            ..
-        } => (attempt_id, claim_token, active_guard),
-        _ => panic!("expected fresh claim"),
-    };
+    let (crashed_attempt_id, crashed_claim_token, crashed_guard, settings_revision, current) =
+        match crashed_claim {
+            crate::sqlite::repository::PlanningAttemptClaim::Claimed {
+                attempt_id,
+                claim_token,
+                active_guard,
+                settings_revision,
+                session,
+                ..
+            } => (
+                attempt_id,
+                claim_token,
+                active_guard,
+                settings_revision,
+                session,
+            ),
+            _ => panic!("expected fresh claim"),
+        };
+    let route = svc2
+        .repository
+        .model_router()
+        .planning_backend_preflight(PlanningLevel::CastWorld.route_task(), false, None)
+        .unwrap()
+        .unwrap();
     svc2.repository
         .reserve_planning_model_call(
             &crashed_attempt_id,
             &crashed_claim_token,
             PlanningLevel::CastWorld,
             &s.id,
+            crate::sqlite::repository::PlanningSessionMetadataUpdate::unchanged(
+                &current,
+                settings_revision,
+            ),
+            &route,
             None,
-            PlanningBudget::default(),
             200,
         )
         .await
@@ -4174,6 +4241,9 @@ agent = "recover-agent"
     assert_eq!(reopened_res.outcome, PlanningSessionOutcome::Staged);
     assert_eq!(reopened_res.attempt_id, crashed_attempt_id);
     assert_eq!(reopened_res.usage.model_calls, 4);
+    assert_eq!(reopened_res.usage.pending_model_calls, 0);
+    assert_eq!(reopened_res.usage.reserved_cost_usd, None);
+    assert_eq!(reopened_res.budget.max_model_calls, Some(4));
 
     srv_handle.join().unwrap();
 }
@@ -4640,15 +4710,15 @@ agent = "tx-guard-agent"
         route_problem: None,
         prior_findings: Vec::new(),
     };
-    let meta = crate::sqlite::repository::PlanningSessionMetadataUpdate {
-        session_id: s_tx_race.id.clone(),
-        scope: None,
-        horizon: s_tx_race.horizon.clone(),
-        budget: s_tx_race.budget.clone(),
-        rating_ceiling: None,
-        allow_review_backend: false,
-        last_outcome: PlanningSessionOutcome::Staged,
-    };
+    let (current, settings_revision) = svc
+        .repository
+        .get_planning_session_with_settings_revision(&s_tx_race.id)
+        .await
+        .unwrap();
+    let meta = crate::sqlite::repository::PlanningSessionMetadataUpdate::unchanged(
+        &current,
+        settings_revision,
+    );
     let (race_attempt_1, race_token_1, _guard_1) = match svc
         .repository
         .claim_planning_generation_attempt(&s_tx_race.id, None, Some("race-1".into()))
@@ -4688,6 +4758,7 @@ agent = "tx-guard-agent"
                 receipt: dummy_receipt.clone(),
                 findings: Vec::new(),
                 fallback_host_request: dummy_host_req.clone(),
+                admitted_backend: None,
             }),
             PlanningAdvanceReport {
                 attempt_id: race_attempt_1,
@@ -4722,6 +4793,7 @@ agent = "tx-guard-agent"
                 receipt: dummy_receipt.clone(),
                 findings: Vec::new(),
                 fallback_host_request: dummy_host_req,
+                admitted_backend: None,
             }),
             PlanningAdvanceReport {
                 attempt_id: race_attempt_2,
@@ -4979,7 +5051,7 @@ agent = "shared-db-agent"
 
     // Fencing check: if an attempt is claimed (token 1) and its lease expires (or its guard is dropped)
     // and is reclaimed by a second owner (token 2), a stale reserve or commit from token 1 is rejected.
-    let (fenced_id, stale_token, guard_1) = match svc_a
+    let (fenced_id, stale_token, guard_1, settings_revision) = match svc_a
         .repository
         .claim_planning_generation_attempt(&s.id, None, Some("fenced-retry-key".into()))
         .await
@@ -4989,8 +5061,9 @@ agent = "shared-db-agent"
             attempt_id,
             claim_token,
             active_guard,
+            settings_revision,
             ..
-        } => (attempt_id, claim_token, active_guard),
+        } => (attempt_id, claim_token, active_guard, settings_revision),
         _ => panic!("expected initial claim"),
     };
     // Expire the lease in SQLite even while guard_1 is still held (simulating a stalled owner past TTL).
@@ -5053,6 +5126,12 @@ agent = "shared-db-agent"
             .contains("already in progress")
     );
 
+    let route = svc_a
+        .repository
+        .model_router()
+        .planning_backend_preflight(PlanningLevel::CastWorld.route_task(), false, None)
+        .unwrap()
+        .unwrap();
     let stale_reserve = svc_a
         .repository
         .reserve_planning_model_call(
@@ -5060,8 +5139,12 @@ agent = "shared-db-agent"
             &stale_token,
             PlanningLevel::CastWorld,
             &s.id,
+            crate::sqlite::repository::PlanningSessionMetadataUpdate::unchanged(
+                &s,
+                settings_revision,
+            ),
+            &route,
             None,
-            PlanningBudget::default(),
             100,
         )
         .await;
@@ -6662,9 +6745,9 @@ async fn phase_d_living_outline_reseeds_active_run_and_reconciles_planning_sessi
         .unwrap();
     assert!(apply_ch2.complete);
 
-    let (_, run_chapters, run_scenes, _) = svc
+    let (_, run_chapters, run_scenes, _, _, plan_revisions) = svc
         .repository
-        .get_authoring_run("authoring_run:phase_d_reseed")
+        .get_authoring_run_with_plan_revisions("authoring_run:phase_d_reseed")
         .await
         .unwrap()
         .unwrap();
@@ -6679,9 +6762,11 @@ async fn phase_d_living_outline_reseeds_active_run_and_reconciles_planning_sessi
         .filter(|sc| sc.chapter_number == 2)
         .collect();
     assert_eq!(ch2_scenes.len(), 2);
-    assert_eq!(
-        ch2_scenes[0].scene_artifact_path.as_deref(),
-        Some("scenes/chapter-0002/scene-001-r2.json")
+    assert_eq!(plan_revisions.get(&2), Some(&2));
+    assert!(
+        ch2_scenes
+            .iter()
+            .all(|scene| scene.scene_artifact_path.is_none())
     );
 
     // 2. Stage a conflicting Scene proposal targeting chapter 2 in the PlanningSession, then apply a living-outline
@@ -9363,4 +9448,3049 @@ agent = "outline-agent"
             && sched_section.contains("UNIQUE_BOOK_INTENSITY_NOTE"),
         "shared_schedule_context must retain all ancestor schedules: {sched_section}"
     );
+}
+
+fn spawn_planning_budget_test_server(
+    mut reply: impl FnMut(usize) -> String + Send + 'static,
+) -> (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<usize>,
+) {
+    spawn_planning_request_test_server(move |number, _| reply(number))
+}
+
+fn spawn_planning_request_test_server(
+    mut reply: impl FnMut(usize, &str) -> String + Send + 'static,
+) -> (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<usize>,
+) {
+    spawn_planning_wire_test_server(move |number, request| {
+        let body = reply(number, request);
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    })
+}
+
+fn spawn_planning_wire_test_server(
+    mut reply: impl FnMut(usize, &str) -> String + Send + 'static,
+) -> (
+    String,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<usize>,
+) {
+    use std::io::Write;
+    use std::sync::mpsc::{self, TryRecvError};
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (shutdown, stop) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut count = 0;
+        while matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let request = read_full_http_request(&mut stream);
+                    assert!(request.starts_with("POST /v1/chat/completions "));
+                    count += 1;
+                    let reply = reply(count, &request);
+                    if !reply.is_empty() {
+                        stream.write_all(reply.as_bytes()).unwrap();
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("planning test listener failed: {error}"),
+            }
+        }
+        count
+    });
+    (format!("http://{address}/v1"), shutdown, server)
+}
+
+async fn planning_budget_test_service(endpoint: &str) -> (tempfile::TempDir, SqliteSpindleService) {
+    service_with_toml(&format!(
+        r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "budget-regression-agent"
+name = "Budget regression agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "fixture-planner"
+ratings = ["general", "teen", "mature"]
+
+[[routing]]
+route = "plan"
+agent = "budget-regression-agent"
+"#
+    ))
+    .await
+}
+
+fn planning_budget_test_advance(
+    session: &PlanningSession,
+    level: PlanningLevel,
+    retry_key: &str,
+) -> AdvancePlanningInput {
+    AdvancePlanningInput {
+        session_id: session.id.clone(),
+        scope: session.scope.clone(),
+        level: Some(level),
+        parents: None,
+        target_range: None,
+        allow_review_backend: None,
+        rating_ceiling: None,
+        budget: None,
+        host_submission: None,
+        retry_key: Some(retry_key.into()),
+    }
+}
+
+#[tokio::test]
+async fn in_flight_planning_advance_preserves_newer_session_settings() {
+    use serde_json::json;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let contract = json!({
+        "schema_version": 1,
+        "level": "contract",
+        "rationale": "A valid root from the in-flight planner.",
+        "operations": [{
+            "output_ref": "contract:project",
+            "operation": {
+                "operation": "create_project",
+                "input": {
+                    "name": "Harbor",
+                    "project_type": "novel",
+                    "genre": "mystery",
+                    "reader_contract": {"promise": "Find the heir"}
+                }
+            }
+        }]
+    });
+    let response_body = json!({
+        "choices": [{"message": {"content": contract.to_string()}}],
+        "usage": {"prompt_tokens": 90, "completion_tokens": 40}
+    })
+    .to_string();
+    let (request_seen, request_received) = tokio::sync::oneshot::channel();
+    let (release_response, wait_for_release) = mpsc::channel();
+    let mut request_seen = Some(request_seen);
+    let (endpoint, shutdown, server) = spawn_planning_budget_test_server(move |count| {
+        if count == 1 {
+            request_seen.take().unwrap().send(()).unwrap();
+            wait_for_release
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            response_body.clone()
+        } else {
+            "unexpected request after the call ceiling was set".into()
+        }
+    });
+    let (_tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the vanished heir in a harbor town.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(session.budget.max_model_calls, None);
+
+    let older_input =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "older-in-flight");
+    let older_svc = svc.clone();
+    let older = tokio::spawn(async move { older_svc.advance_planning(older_input).await });
+    tokio::time::timeout(Duration::from_secs(10), request_received)
+        .await
+        .expect("older request never reached the provider")
+        .unwrap();
+
+    let changed = svc
+        .configure_planning_session(ConfigurePlanningSessionInput {
+            session_id: session.id.clone(),
+            scope: None,
+            horizon: Some(PlanningTargetRange {
+                chapter_end: 5,
+                ..Default::default()
+            }),
+            budget: Some(PlanningBudget {
+                max_model_calls: Some(1),
+                ..PlanningBudget::default()
+            }),
+            rating_ceiling: Some(spindle_core::models::ContentRating::General),
+            allow_review_backend: Some(true),
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed.usage.model_calls, 1);
+    assert_eq!(changed.horizon.chapter_end, 5);
+    assert!(changed.allow_review_backend);
+    assert_eq!(
+        changed.rating_ceiling,
+        Some(spindle_core::models::ContentRating::General)
+    );
+    assert_eq!(changed.budget.max_model_calls, Some(1));
+    release_response.send(()).unwrap();
+    let older_report = older.await.unwrap().unwrap();
+    assert_eq!(older_report.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(older_report.budget.max_model_calls, Some(1));
+    let receipt = older_report.generation_receipt.as_ref().unwrap();
+    let call = &receipt.calls[0];
+    let dispatched = call.configuration.as_ref().unwrap();
+    assert_eq!(
+        (
+            dispatched.budget.max_model_calls,
+            dispatched.horizon.chapter_end,
+            dispatched.rating_ceiling.clone(),
+            dispatched.allow_review_backend,
+        ),
+        (None, 3, None, false),
+    );
+    assert_eq!(receipt.prompt_hash, call.prompt_hash);
+    let mut older_call_json = serde_json::to_value(call).unwrap();
+    older_call_json
+        .as_object_mut()
+        .unwrap()
+        .remove("configuration");
+    let older_call: PlanningModelCallReceipt = serde_json::from_value(older_call_json).unwrap();
+    assert!(older_call.configuration.is_none());
+    assert_eq!(older_call.prompt_hash, call.prompt_hash);
+
+    let replay = svc
+        .planning_advance_entry(
+            serde_json::from_value(json!({
+                "session_id": session.id,
+                "level": "contract",
+                "retry_key": "older-in-flight"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.session.budget.max_model_calls, Some(1));
+    let replay = replay.advance.unwrap();
+    assert_eq!(replay.attempt_id, older_report.attempt_id);
+    assert_eq!(replay.generation_receipt.as_ref(), Some(receipt));
+
+    let stored = svc.get_planning_session(&session.id).await.unwrap();
+    let subsequent = svc
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::CastWorld,
+            "subsequent",
+        ))
+        .await
+        .unwrap();
+    drop(shutdown);
+    let wire_calls = server.join().unwrap();
+
+    assert_eq!(
+        (
+            stored.budget.max_model_calls,
+            stored.horizon.chapter_end,
+            stored.rating_ceiling,
+            stored.allow_review_backend
+        ),
+        (
+            Some(1),
+            5,
+            Some(spindle_core::models::ContentRating::General),
+            true
+        ),
+        "finishing the earlier attempt must preserve the later budget edit, observed {wire_calls} wire calls"
+    );
+    assert_eq!(subsequent.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert_eq!(wire_calls, 1);
+}
+
+fn planning_budget_contract() -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "level": "contract",
+        "rationale": "A valid planning contract.",
+        "operations": [{
+            "output_ref": "contract:project",
+            "operation": {
+                "operation": "create_project",
+                "input": {
+                    "name": "Harbor",
+                    "project_type": "novel",
+                    "genre": "mystery",
+                    "reader_contract": {"promise": "Find the heir"}
+                }
+            }
+        }]
+    })
+}
+
+fn planning_budget_response(content: &str) -> String {
+    serde_json::json!({
+        "choices": [{"message": {"content": content}}],
+        "usage": {"prompt_tokens": 90, "completion_tokens": 40}
+    })
+    .to_string()
+}
+
+async fn reopen_planning_budget_service(tmp: &tempfile::TempDir) -> SqliteSpindleService {
+    open_planning_budget_service(tmp.path()).await
+}
+
+async fn open_planning_budget_service(path: &std::path::Path) -> SqliteSpindleService {
+    let pool = crate::sqlite::SqlitePool::open(&path.join("planning.db"))
+        .await
+        .unwrap();
+    let router = crate::ai::ModelRouter::local_only();
+    router
+        .configure(path.join("spindle.toml").to_str())
+        .unwrap();
+    SqliteSpindleService::new(Repository::with_model_router(
+        pool,
+        path.join("data"),
+        router,
+    ))
+}
+
+#[tokio::test]
+async fn planning_repair_respects_a_cap_reduced_during_dispatch() {
+    use std::time::Duration;
+
+    let (request_seen, request_received) = tokio::sync::oneshot::channel();
+    let (release_response, wait_for_release) = std::sync::mpsc::channel();
+    let mut request_seen = Some(request_seen);
+    let (endpoint, shutdown, server) =
+        spawn_planning_budget_test_server(move |count| {
+            match count {
+        1 => {
+            request_seen.take().unwrap().send(()).unwrap();
+            wait_for_release.recv_timeout(Duration::from_secs(10)).unwrap();
+            planning_budget_response("not a planning artifact")
+        }
+        2 => planning_budget_response(&planning_budget_contract().to_string()),
+        _ => planning_budget_response(
+            &serde_json::json!({
+                "schema_version": 1,
+                "level": "cast_world",
+                "rationale": "A valid cast.",
+                "operations": [{
+                    "output_ref": "cast:heir",
+                    "operation": {
+                        "operation": "create_character",
+                        "input": {"name": "The heir", "summary": "Absent", "role": "protagonist"}
+                    }
+                }]
+            })
+            .to_string(),
+        ),
+    }
+        });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut first =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "repair-blocked");
+    first.budget = Some(PlanningBudget {
+        max_model_calls: Some(3),
+        ..Default::default()
+    });
+    let first_svc = svc.clone();
+    let pending = tokio::spawn(async move { first_svc.advance_planning(first).await });
+    tokio::time::timeout(Duration::from_secs(10), request_received)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let before = reopened.get_planning_session(&session.id).await.unwrap();
+    assert_eq!(before.budget.max_model_calls, Some(3));
+    assert_eq!(before.usage.model_calls, 1);
+    reopened
+        .configure_planning_session(ConfigurePlanningSessionInput {
+            session_id: session.id.clone(),
+            scope: None,
+            horizon: None,
+            budget: Some(PlanningBudget {
+                max_model_calls: Some(1),
+                ..Default::default()
+            }),
+            rating_ceiling: None,
+            allow_review_backend: None,
+        })
+        .await
+        .unwrap();
+    release_response.send(()).unwrap();
+
+    let first = pending.await.unwrap().unwrap();
+    assert_eq!(first.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert_eq!(first.budget.max_model_calls, Some(1));
+    let receipt = first.generation_receipt.as_ref().unwrap();
+    assert_eq!(receipt.prompt_id, PlanningPromptId::PlanningContractV1);
+    assert_eq!(receipt.prompt_hash, receipt.calls[0].prompt_hash);
+    assert_eq!(receipt.attempts_used, 1);
+    assert_eq!(receipt.calls.len(), 1);
+    assert_eq!(
+        receipt.calls[0]
+            .configuration
+            .as_ref()
+            .unwrap()
+            .budget
+            .max_model_calls,
+        Some(3)
+    );
+    assert!(first.proposal.is_none());
+    let replay = reopened
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "repair-blocked",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay.attempt_id, first.attempt_id);
+    assert_eq!(replay.generation_receipt, first.generation_receipt);
+
+    let omitted = reopened
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "ordinary-omission",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(omitted.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert_eq!(omitted.budget.max_model_calls, Some(1));
+    assert_eq!(omitted.usage.model_calls, 1);
+
+    let mut raised = planning_budget_test_advance(&session, PlanningLevel::Contract, "raised");
+    raised.budget = Some(PlanningBudget {
+        max_model_calls: Some(2),
+        ..Default::default()
+    });
+    let raised = reopened.advance_planning(raised).await.unwrap();
+    assert_eq!(raised.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(raised.budget.max_model_calls, Some(2));
+    assert_eq!(raised.usage.model_calls, 2);
+    assert_ne!(raised.attempt_id, first.attempt_id);
+
+    let mut cleared = planning_budget_test_advance(&session, PlanningLevel::CastWorld, "cleared");
+    cleared.budget = Some(serde_json::from_str("{}").unwrap());
+    let cleared = reopened.advance_planning(cleared).await.unwrap();
+    assert_eq!(cleared.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(cleared.budget.max_model_calls, None);
+    assert_eq!(cleared.usage.model_calls, 3);
+    assert_ne!(cleared.attempt_id, raised.attempt_id);
+
+    drop(reopened);
+    drop(svc);
+    let reloaded = reopen_planning_budget_service(&tmp).await;
+    let stored = reloaded.get_planning_session(&session.id).await.unwrap();
+    assert_eq!(stored.budget.max_model_calls, None);
+    assert_eq!(stored.usage.model_calls, 3);
+    let attempts = reloaded
+        .list_planning_generation_attempts(&session.id, None)
+        .await
+        .unwrap();
+    assert!(
+        attempts
+            .iter()
+            .any(|attempt| attempt.attempt_id == cleared.attempt_id)
+    );
+    assert!(
+        attempts
+            .iter()
+            .any(|attempt| attempt.attempt_id == raised.attempt_id)
+    );
+    assert!(
+        attempts
+            .iter()
+            .any(|attempt| attempt.attempt_id == first.attempt_id)
+    );
+    drop(shutdown);
+    assert_eq!(server.join().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn undispatched_override_requires_an_eligible_host_stage() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+
+    let mut routed = planning_budget_test_advance(&session, PlanningLevel::Contract, "no-route");
+    routed.target_range = Some(PlanningTargetRange {
+        chapter_end: 5,
+        ..Default::default()
+    });
+    routed.rating_ceiling = Some(spindle_core::models::ContentRating::General);
+    routed.allow_review_backend = Some(true);
+    routed.budget = Some(PlanningBudget {
+        max_model_calls: Some(1),
+        ..Default::default()
+    });
+    let no_route = svc.advance_planning(routed.clone()).await.unwrap();
+    assert_eq!(no_route.outcome, PlanningSessionOutcome::NeedsRoute);
+    assert!(no_route.generation_receipt.is_none());
+
+    let mut invalid = routed.clone();
+    invalid.retry_key = Some("invalid-host".into());
+    invalid.host_submission = Some(PlanningHostSubmission {
+        source: PlanningOutputSource::Host,
+        payload: serde_json::json!({}),
+    });
+    let invalid = svc.advance_planning(invalid).await.unwrap();
+    assert_eq!(invalid.outcome, PlanningSessionOutcome::ModelOutputRejected);
+    assert!(invalid.proposal.is_none());
+
+    let before_stage = svc.get_planning_session(&session.id).await.unwrap();
+    assert_eq!(before_stage.horizon.chapter_end, 3);
+    assert_eq!(before_stage.budget.max_model_calls, None);
+    assert_eq!(before_stage.rating_ceiling, None);
+    assert!(!before_stage.allow_review_backend);
+
+    routed.retry_key = Some("valid-host".into());
+    routed.host_submission = Some(PlanningHostSubmission {
+        source: PlanningOutputSource::Host,
+        payload: planning_budget_contract(),
+    });
+    let staged = svc.advance_planning(routed).await.unwrap();
+    assert_eq!(staged.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(
+        staged.generation_receipt.unwrap().source,
+        PlanningOutputSource::Host
+    );
+
+    let stored = svc.get_planning_session(&session.id).await.unwrap();
+    assert_eq!(stored.horizon.chapter_end, 5);
+    assert_eq!(stored.budget.max_model_calls, Some(1));
+    assert_eq!(
+        stored.rating_ceiling,
+        Some(spindle_core::models::ContentRating::General)
+    );
+    assert!(stored.allow_review_backend);
+    assert_eq!(stored.usage.model_calls, 0);
+}
+
+#[tokio::test]
+async fn revoked_review_backend_prevents_staging_or_repair() {
+    use std::time::Duration;
+
+    for valid_response in [true, false] {
+        let (request_seen, request_received) = tokio::sync::oneshot::channel();
+        let (release_response, wait_for_release) = std::sync::mpsc::channel();
+        let mut request_seen = Some(request_seen);
+        let (endpoint, shutdown, server) = spawn_planning_budget_test_server(move |count| {
+            if count == 1 {
+                request_seen.take().unwrap().send(()).unwrap();
+                wait_for_release
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            let content = if valid_response || count > 1 {
+                planning_budget_contract().to_string()
+            } else {
+                "not a planning artifact".into()
+            };
+            planning_budget_response(&content)
+        });
+        let (tmp, svc) = service_with_toml(&format!(
+            r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "budget-review-agent"
+name = "Budget review agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "fixture-review"
+ratings = ["general"]
+
+[[routing]]
+route = "review"
+agent = "budget-review-agent"
+"#
+        ))
+        .await;
+        let session = svc
+            .begin_planning(BeginPlanningInput {
+                premise: "Find the heir.".into(),
+                scope: None,
+            })
+            .await
+            .unwrap();
+        let mut input = planning_budget_test_advance(&session, PlanningLevel::Contract, "review");
+        input.allow_review_backend = Some(true);
+        let running = svc.clone();
+        let pending = tokio::spawn(async move { running.advance_planning(input).await });
+        tokio::time::timeout(Duration::from_secs(10), request_received)
+            .await
+            .unwrap()
+            .unwrap();
+        let new_settings = svc
+            .configure_planning_session(ConfigurePlanningSessionInput {
+                session_id: session.id.clone(),
+                scope: None,
+                horizon: None,
+                budget: None,
+                rating_ceiling: None,
+                allow_review_backend: Some(false),
+            })
+            .await
+            .unwrap();
+        assert!(!new_settings.allow_review_backend);
+        release_response.send(()).unwrap();
+        let report = pending.await.unwrap().unwrap();
+        let stored = reopen_planning_budget_service(&tmp)
+            .await
+            .get_planning_session(&session.id)
+            .await
+            .unwrap();
+        drop(shutdown);
+        let wire_calls = server.join().unwrap();
+
+        assert_eq!(report.outcome, PlanningSessionOutcome::ModelOutputRejected);
+        assert!(report.proposal.is_none());
+        let receipt = report.generation_receipt.unwrap();
+        assert_eq!(receipt.resolved_route.as_deref(), Some("review"));
+        assert_eq!(receipt.prompt_id, PlanningPromptId::PlanningContractV1);
+        assert_eq!(receipt.calls.len(), 1);
+        assert_eq!(wire_calls, 1);
+        assert_eq!(stored.usage.model_calls, 1);
+        assert!(!stored.allow_review_backend);
+    }
+}
+
+#[tokio::test]
+async fn stale_explicit_clear_cannot_admit_before_reservation() {
+    use crate::sqlite::repository::{PlanningAttemptClaim, PlanningSessionMetadataUpdate};
+    let (endpoint, stop, wire) = spawn_planning_budget_test_server(|_| {
+        planning_budget_response(&planning_budget_contract().to_string())
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let s = svc
+        .configure_planning_session(ConfigurePlanningSessionInput {
+            session_id: s.id.clone(),
+            scope: None,
+            horizon: None,
+            budget: Some(PlanningBudget {
+                max_model_calls: Some(1),
+                ..Default::default()
+            }),
+            rating_ceiling: None,
+            allow_review_backend: None,
+        })
+        .await
+        .unwrap();
+    let PlanningAttemptClaim::Claimed {
+        attempt_id,
+        claim_token,
+        active_guard,
+        settings_revision,
+        ..
+    } = svc
+        .repository
+        .claim_planning_generation_attempt(&s.id, None, Some("old-clear".into()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a new attempt");
+    };
+    let mut meta = PlanningSessionMetadataUpdate::unchanged(&s, settings_revision);
+    meta.proposed.budget = serde_json::from_str("{}").unwrap();
+    meta.override_budget = true;
+    let route = svc
+        .repository
+        .model_router()
+        .planning_backend_preflight("plan", false, None)
+        .unwrap()
+        .unwrap();
+    let other = reopen_planning_budget_service(&tmp).await;
+    let newer = other
+        .configure_planning_session(ConfigurePlanningSessionInput {
+            session_id: s.id.clone(),
+            scope: None,
+            horizon: Some(PlanningTargetRange {
+                chapter_end: 5,
+                ..Default::default()
+            }),
+            budget: Some(PlanningBudget {
+                max_model_calls: Some(2),
+                ..Default::default()
+            }),
+            rating_ceiling: Some(spindle_core::models::ContentRating::General),
+            allow_review_backend: Some(true),
+        })
+        .await
+        .unwrap();
+    let failure = svc
+        .repository
+        .reserve_planning_model_call(
+            &attempt_id,
+            &claim_token,
+            PlanningLevel::Contract,
+            &s.id,
+            meta,
+            &route,
+            None,
+            100,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.outcome, PlanningSessionOutcome::NeedsRoute);
+    assert_eq!(failure.live_session.budget.max_model_calls, Some(2));
+    assert_eq!(failure.live_session.usage.model_calls, 0);
+    drop(active_guard);
+    let mut clear = planning_budget_test_advance(&s, PlanningLevel::Contract, "fresh-clear");
+    clear.budget = Some(serde_json::from_str("{}").unwrap());
+    let report = other.advance_planning(clear).await.unwrap();
+    assert_eq!(report.outcome, PlanningSessionOutcome::Staged);
+    assert_ne!(report.attempt_id, attempt_id);
+    let call = report
+        .generation_receipt
+        .as_ref()
+        .unwrap()
+        .calls
+        .first()
+        .unwrap();
+    let dispatched = call.configuration.as_ref().unwrap();
+    assert_eq!(dispatched.budget.max_model_calls, None);
+    assert_eq!(dispatched.horizon, newer.horizon);
+    assert_eq!(dispatched.rating_ceiling, newer.rating_ceiling);
+    assert!(dispatched.allow_review_backend);
+    let reloaded = reopen_planning_budget_service(&tmp)
+        .await
+        .get_planning_session(&s.id)
+        .await
+        .unwrap();
+    assert_eq!(reloaded.budget.max_model_calls, None);
+    assert_eq!(reloaded.usage.model_calls, 1);
+    drop(stop);
+    assert_eq!(wire.join().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn detailed_result_cannot_stage_across_changed_horizon() {
+    use std::time::Duration;
+    let (seen, wait) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let mut first = Some(seen);
+    let (endpoint, stop, wire) =
+        spawn_planning_budget_test_server(move |_| {
+            if let Some(seen) = first.take() {
+                seen.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            planning_budget_response(&serde_json::json!({
+            "schema_version": 1,
+            "level": "series_arc",
+            "rationale": "A valid series theme.",
+            "operations": [{"output_ref": "theme:trust", "operation": {
+                "operation": "create_theme", "input": {"theme_statement": "Trust requires risk",
+                "thesis_antithesis": "Safety versus trust"}}}]
+        }).to_string())
+        });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let (s, root) = accepted_root(&svc).await;
+    let cast = svc
+        .stage_planning(phase_d_cast_input(&s, &root))
+        .await
+        .unwrap();
+    accept(&svc, &s, &cast).await;
+    let input = planning_budget_test_advance(&s, PlanningLevel::SeriesArc, "old-horizon");
+    let running = svc.clone();
+    let in_flight = tokio::spawn(async move { running.advance_planning(input).await });
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = reopen_planning_budget_service(&tmp).await;
+    let newer = other
+        .configure_planning_session(ConfigurePlanningSessionInput {
+            session_id: s.id.clone(),
+            scope: None,
+            horizon: Some(PlanningTargetRange {
+                chapter_end: 5,
+                ..Default::default()
+            }),
+            budget: None,
+            rating_ceiling: None,
+            allow_review_backend: None,
+        })
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let old = in_flight.await.unwrap().unwrap();
+    assert_eq!(
+        old.outcome,
+        PlanningSessionOutcome::ModelOutputRejected,
+        "{:?}",
+        old.findings
+    );
+    assert!(old.proposal.is_none());
+    assert!(
+        old.findings
+            .iter()
+            .any(|finding| finding.code == "planning_settings_changed"
+                && finding.path == "/target_range")
+    );
+    let call = &old.generation_receipt.as_ref().unwrap().calls[0];
+    assert_eq!(call.configuration.as_ref().unwrap().horizon.chapter_end, 3);
+    let same_key = other
+        .advance_planning(planning_budget_test_advance(
+            &newer,
+            PlanningLevel::SeriesArc,
+            "old-horizon",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(same_key.attempt_id, old.attempt_id);
+    let fresh = other
+        .advance_planning(planning_budget_test_advance(
+            &newer,
+            PlanningLevel::SeriesArc,
+            "new-horizon",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.outcome,
+        PlanningSessionOutcome::Staged,
+        "{:?}",
+        fresh.findings
+    );
+    assert_ne!(fresh.attempt_id, old.attempt_id);
+    assert_eq!(
+        fresh.generation_receipt.unwrap().calls[0]
+            .configuration
+            .as_ref()
+            .unwrap()
+            .horizon
+            .chapter_end,
+        5
+    );
+    let reloaded = reopen_planning_budget_service(&tmp)
+        .await
+        .get_planning_session(&s.id)
+        .await
+        .unwrap();
+    assert_eq!(reloaded.horizon.chapter_end, 5);
+    assert_eq!(reloaded.usage.model_calls, 2);
+    drop(stop);
+    assert_eq!(wire.join().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn runtime_route_change_cannot_dispatch_to_rating_ineligible_replacement() {
+    use crate::sqlite::repository::{PlanningAttemptClaim, PlanningSessionMetadataUpdate};
+    let (original_endpoint, original_stop, original_wire) =
+        spawn_planning_budget_test_server(|_| {
+            planning_budget_response(&planning_budget_contract().to_string())
+        });
+    let (replacement_endpoint, replacement_stop, replacement_wire) =
+        spawn_planning_budget_test_server(|_| {
+            planning_budget_response(&planning_budget_contract().to_string())
+        });
+    let (tmp, svc) = planning_budget_test_service(&original_endpoint).await;
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let s = svc
+        .configure_planning_session(ConfigurePlanningSessionInput {
+            session_id: s.id.clone(),
+            scope: None,
+            horizon: None,
+            budget: None,
+            rating_ceiling: Some(spindle_core::models::ContentRating::General),
+            allow_review_backend: None,
+        })
+        .await
+        .unwrap();
+    let PlanningAttemptClaim::Claimed {
+        attempt_id,
+        claim_token,
+        active_guard: _active_guard,
+        settings_revision,
+        ..
+    } = svc
+        .repository
+        .claim_planning_generation_attempt(&s.id, None, Some("stale-route".into()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a new attempt");
+    };
+    let router = svc.repository.model_router();
+    let route = router
+        .planning_backend_preflight("plan", false, s.rating_ceiling.clone())
+        .unwrap()
+        .unwrap();
+    let (_, _, admitted_dispatch) = svc
+        .repository
+        .reserve_planning_model_call(
+            &attempt_id,
+            &claim_token,
+            PlanningLevel::Contract,
+            &s.id,
+            PlanningSessionMetadataUpdate::unchanged(&s, settings_revision),
+            &route,
+            None,
+            100,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let replacement_config = tmp.path().join("replacement.toml");
+    std::fs::write(
+        &replacement_config,
+        format!(
+            r#"
+[health_check]
+enabled = false
+[[agents]]
+id = "replacement"
+name = "Replacement"
+provider = "openai-compatible"
+endpoint = "{replacement_endpoint}"
+model = "teen-fixture"
+ratings = ["teen"]
+[[routing]]
+route = "plan"
+agent = "replacement"
+"#
+        ),
+    )
+    .unwrap();
+    router.configure(replacement_config.to_str()).unwrap();
+    assert!(
+        router
+            .planning_backend_preflight("plan", false, s.rating_ceiling.clone())
+            .unwrap()
+            .is_err()
+    );
+    let result = router
+        .complete_planning(
+            &route.resolved,
+            s.rating_ceiling.clone(),
+            "System for original",
+            "Prompt for original",
+            256,
+            crate::ai::RequestContext::default(),
+        )
+        .await;
+    let admitted_response = router
+        .complete_admitted_planning(
+            &admitted_dispatch,
+            "System for admitted provider",
+            "Prompt for admitted provider",
+            256,
+            crate::ai::RequestContext::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted_response.model_name, "budget-regression-agent");
+    drop(original_stop);
+    let original_posts = original_wire.join().unwrap();
+    drop(replacement_stop);
+    let replacement_posts = replacement_wire.join().unwrap();
+    assert_eq!(original_posts, 1);
+    assert_eq!(
+        replacement_posts,
+        0,
+        "ineligible replacement received the admitted prompt, call succeeded = {}",
+        result.is_ok()
+    );
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn repair_can_use_an_independently_cleared_cap_and_records_both_configs() {
+    use std::time::Duration;
+    let (seen, wait) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let mut seen = Some(seen);
+    let (endpoint, stop, wire) = spawn_planning_budget_test_server(move |request| {
+        if request == 1 {
+            seen.take().unwrap().send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+            planning_budget_response("invalid artifact")
+        } else {
+            planning_budget_response(&planning_budget_contract().to_string())
+        }
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut input = planning_budget_test_advance(&s, PlanningLevel::Contract, "repair-after-clear");
+    input.budget = Some(PlanningBudget {
+        max_model_calls: Some(1),
+        ..Default::default()
+    });
+    let running = svc.clone();
+    let in_flight = tokio::spawn(async move { running.advance_planning(input).await });
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = reopen_planning_budget_service(&tmp).await;
+    let changed = other
+        .configure_planning_session(ConfigurePlanningSessionInput {
+            session_id: s.id.clone(),
+            scope: None,
+            horizon: None,
+            budget: Some(serde_json::from_str("{}").unwrap()),
+            rating_ceiling: None,
+            allow_review_backend: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(changed.usage.model_calls, 1);
+    assert_eq!(changed.budget.max_model_calls, None);
+    release.send(()).unwrap();
+    let report = in_flight.await.unwrap().unwrap();
+    assert_eq!(
+        report.outcome,
+        PlanningSessionOutcome::Staged,
+        "{:?}",
+        report.findings
+    );
+    let receipt = report.generation_receipt.as_ref().unwrap();
+    assert_eq!(receipt.attempts_used, 2);
+    assert!(receipt.repaired);
+    assert_eq!(receipt.calls.len(), 2);
+    assert_eq!(
+        receipt.calls[0]
+            .configuration
+            .as_ref()
+            .unwrap()
+            .budget
+            .max_model_calls,
+        Some(1)
+    );
+    assert_eq!(
+        receipt.calls[1]
+            .configuration
+            .as_ref()
+            .unwrap()
+            .budget
+            .max_model_calls,
+        None
+    );
+    assert_eq!(receipt.prompt_hash, receipt.calls[1].prompt_hash);
+    let stored = reopen_planning_budget_service(&tmp).await;
+    let replay = stored
+        .advance_planning(planning_budget_test_advance(
+            &s,
+            PlanningLevel::Contract,
+            "repair-after-clear",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay.attempt_id, report.attempt_id);
+    assert_eq!(replay.generation_receipt, report.generation_receipt);
+    let reloaded = stored.get_planning_session(&s.id).await.unwrap();
+    assert_eq!(reloaded.usage.model_calls, 2);
+    assert_eq!(reloaded.budget.max_model_calls, None);
+    drop(stop);
+    assert_eq!(wire.join().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn stale_explicit_clear_cannot_override_a_newer_reasserted_cap() {
+    assert_stale_clear_preserves_cap(&[2, 1]).await;
+    assert_stale_clear_preserves_cap(&[1]).await;
+}
+
+async fn assert_stale_clear_preserves_cap(newer_caps: &[u32]) {
+    use crate::sqlite::repository::{PlanningAttemptClaim, PlanningSessionMetadataUpdate};
+    let (endpoint, stop, wire) = spawn_planning_budget_test_server(|_| {
+        planning_budget_response(&planning_budget_contract().to_string())
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let s = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let configure = |max_calls| ConfigurePlanningSessionInput {
+        session_id: s.id.clone(),
+        scope: None,
+        horizon: None,
+        budget: Some(PlanningBudget {
+            max_model_calls: Some(max_calls),
+            ..Default::default()
+        }),
+        rating_ceiling: None,
+        allow_review_backend: None,
+    };
+    let admitted_base = svc.configure_planning_session(configure(1)).await.unwrap();
+    let PlanningAttemptClaim::Claimed {
+        attempt_id,
+        claim_token,
+        active_guard: _active_guard,
+        settings_revision,
+        ..
+    } = svc
+        .repository
+        .claim_planning_generation_attempt(&s.id, None, Some("old-clear".into()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a new attempt");
+    };
+    let mut meta = PlanningSessionMetadataUpdate::unchanged(&admitted_base, settings_revision);
+    meta.proposed.budget = serde_json::from_str("{}").unwrap();
+    meta.override_budget = true;
+    let route = svc
+        .repository
+        .model_router()
+        .planning_backend_preflight("plan", false, None)
+        .unwrap()
+        .unwrap();
+    let other = reopen_planning_budget_service(&tmp).await;
+    for &cap in newer_caps {
+        assert_eq!(
+            other
+                .configure_planning_session(configure(cap))
+                .await
+                .unwrap()
+                .budget
+                .max_model_calls,
+            Some(cap)
+        );
+    }
+    let result = svc
+        .repository
+        .reserve_planning_model_call(
+            &attempt_id,
+            &claim_token,
+            PlanningLevel::Contract,
+            &s.id,
+            meta,
+            &route,
+            None,
+            100,
+        )
+        .await
+        .unwrap();
+    let reloaded = other.get_planning_session(&s.id).await.unwrap();
+    drop(stop);
+    assert_eq!(wire.join().unwrap(), 0);
+    assert_eq!(
+        (reloaded.budget.max_model_calls, reloaded.usage.model_calls),
+        (Some(1), 0),
+        "earlier clear reserved after standalone edits {newer_caps:?}, reservation admitted = {}",
+        result.is_ok()
+    );
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn backend_reload_rejects_repair_after_endpoint_change() {
+    assert_planning_backend_reload(true, 1, true, false).await;
+}
+
+#[tokio::test]
+async fn backend_reload_rejects_first_stage_after_endpoint_change() {
+    assert_planning_backend_reload(false, 1, true, false).await;
+}
+
+#[tokio::test]
+async fn backend_reload_rejects_repaired_stage_after_endpoint_change() {
+    assert_planning_backend_reload(true, 2, true, false).await;
+}
+
+#[tokio::test]
+async fn backend_reload_allows_repair_after_same_backend_config_change() {
+    assert_planning_backend_reload(true, 1, false, true).await;
+}
+
+#[tokio::test]
+async fn backend_reload_allows_repair_when_configuration_is_unchanged() {
+    assert_planning_backend_reload(true, 1, false, false).await;
+}
+
+async fn assert_planning_backend_reload(
+    repair: bool,
+    pause_on: usize,
+    replace_backend: bool,
+    change_output_limit: bool,
+) {
+    use std::time::Duration;
+
+    let (seen, wait) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let mut seen = Some(seen);
+    let (original_endpoint, original_stop, original_wire) =
+        spawn_planning_budget_test_server(move |number| {
+            if number == pause_on {
+                seen.take().unwrap().send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            if repair && number == 1 {
+                planning_budget_response("invalid artifact")
+            } else {
+                planning_budget_response(&planning_budget_contract().to_string())
+            }
+        });
+    let (replacement_endpoint, replacement_stop, replacement_wire) =
+        spawn_planning_budget_test_server(|_| {
+            planning_budget_response(&planning_budget_contract().to_string())
+        });
+    let (tmp, svc) = planning_budget_test_service(&original_endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut input =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "route-reload-endpoint");
+    input.rating_ceiling = Some(spindle_core::models::ContentRating::General);
+    let router = svc.repository.model_router();
+    let rating = input.rating_ceiling.clone();
+    let original = router
+        .planning_route_preflight("plan", false, rating.clone())
+        .unwrap()
+        .unwrap();
+    let running = svc.clone();
+    let in_flight = tokio::spawn(async move { running.advance_planning(input).await });
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let reloaded_config = tmp.path().join("reloaded-planning.toml");
+    let endpoint = if replace_backend {
+        &replacement_endpoint
+    } else {
+        &original_endpoint
+    };
+    let output_limit = if change_output_limit {
+        "max_tokens = 1024"
+    } else {
+        ""
+    };
+    std::fs::write(
+        &reloaded_config,
+        format!(
+            r#"
+[health_check]
+enabled = false
+[[agents]]
+id = "budget-regression-agent"
+name = "Budget regression agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "fixture-planner"
+ratings = ["general", "teen", "mature"]
+[[routing]]
+route = "plan"
+agent = "budget-regression-agent"
+{output_limit}
+"#
+        ),
+    )
+    .unwrap();
+    router.configure(reloaded_config.to_str()).unwrap();
+    assert_eq!(
+        router
+            .planning_route_preflight("plan", false, rating)
+            .unwrap()
+            .unwrap(),
+        original
+    );
+    release.send(()).unwrap();
+
+    let report = in_flight.await.unwrap().unwrap();
+    let stored = reopen_planning_budget_service(&tmp).await;
+    let durable = stored.get_planning_session(&session.id).await.unwrap();
+    let proposals = stored
+        .list_planning_proposals(&session.id, None)
+        .await
+        .unwrap();
+    let replay = stored
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "route-reload-endpoint",
+        ))
+        .await
+        .unwrap();
+    drop(original_stop);
+    drop(replacement_stop);
+    let original_count = original_wire.join().unwrap();
+    let replacement_count = replacement_wire.join().unwrap();
+
+    assert_eq!(
+        replacement_count,
+        0,
+        "replacement received a request, outcome: {:?}, durable calls: {}, durable proposals: {}",
+        report.outcome,
+        durable.usage.model_calls,
+        proposals.len()
+    );
+    let expected_outcome = if replace_backend {
+        PlanningSessionOutcome::ModelOutputRejected
+    } else {
+        PlanningSessionOutcome::Staged
+    };
+    assert_eq!(
+        report.outcome,
+        expected_outcome,
+        "unexpected stage result, durable calls: {}, durable proposals: {}",
+        durable.usage.model_calls,
+        proposals.len()
+    );
+    let expected_original = if replace_backend { pause_on } else { 2 };
+    assert_eq!(original_count, expected_original);
+    assert_eq!(durable.usage.model_calls, expected_original as u32);
+    assert_eq!(proposals.len(), usize::from(!replace_backend));
+    assert_eq!(replay.attempt_id, report.attempt_id);
+    assert_eq!(replay.generation_receipt, report.generation_receipt);
+    let receipt = report.generation_receipt.as_ref().unwrap();
+    assert_eq!(receipt.calls.len(), expected_original);
+    assert!(
+        receipt
+            .calls
+            .iter()
+            .all(|call| call.configuration.is_some())
+    );
+    let serialized = serde_json::to_string(&report).unwrap();
+    assert!(!serialized.contains(&original_endpoint));
+    assert!(!serialized.contains(&replacement_endpoint));
+}
+
+#[tokio::test]
+async fn gateway_repair_rejects_changed_upstream() {
+    use std::time::Duration;
+    let (seen, wait) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let mut seen = Some(seen);
+    let (leak, observed) = std::sync::mpsc::channel();
+    let (endpoint, stop, wire) = spawn_planning_request_test_server(move |number, request| {
+        let (_, raw_body) = request.split_once("\r\n\r\n").unwrap();
+        let body: serde_json::Value = serde_json::from_str(raw_body).unwrap();
+        let selected = body["provider"]["route"].as_str().unwrap();
+        if number == 1 {
+            assert_eq!(selected, "upstream-one");
+            seen.take().unwrap().send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+            planning_budget_response("REVIEW_B1_FIRST_UPSTREAM_PRIVATE_FIXTURE")
+        } else {
+            leak.send((
+                selected != "upstream-one",
+                body["messages"]
+                    .to_string()
+                    .contains("REVIEW_B1_FIRST_UPSTREAM_PRIVATE_FIXTURE"),
+            ))
+            .unwrap();
+            planning_budget_response(&planning_budget_contract().to_string())
+        }
+    });
+    let configuration = |upstream: &str| {
+        format!(
+            r#"
+[health_check]
+enabled = false
+[[agents]]
+id = "same-label-agent"
+name = "Same label agent"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "fixture-planner"
+ratings = ["general", "teen", "mature"]
+[[routing]]
+route = "plan"
+agent = "same-label-agent"
+[routing.extra_body]
+provider = {{ route = "{upstream}" }}
+"#
+        )
+    };
+    let (tmp, svc) = service_with_toml(&configuration("upstream-one")).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut input =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "gateway-provider-reload");
+    let rating = Some(spindle_core::models::ContentRating::General);
+    input.rating_ceiling = rating.clone();
+    let router = svc.repository.model_router();
+    let labels = router
+        .planning_route_preflight("plan", false, rating.clone())
+        .unwrap()
+        .unwrap();
+    let running = svc.clone();
+    let in_flight = tokio::spawn(async move { running.advance_planning(input).await });
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = tmp.path().join("gateway-reload.toml");
+    std::fs::write(&config, configuration("upstream-two")).unwrap();
+    router.configure(config.to_str()).unwrap();
+    assert_eq!(
+        labels,
+        router
+            .planning_route_preflight("plan", false, rating)
+            .unwrap()
+            .unwrap()
+    );
+    release.send(()).unwrap();
+    let report = in_flight.await.unwrap().unwrap();
+    let stored = reopen_planning_budget_service(&tmp).await;
+    let durable = stored.get_planning_session(&session.id).await.unwrap();
+    let proposals = stored
+        .list_planning_proposals(&session.id, None)
+        .await
+        .unwrap();
+    drop(stop);
+    let posts = wire.join().unwrap();
+    let crossed_upstream = observed.try_recv().ok();
+    assert_eq!(
+        posts,
+        1,
+        "repair used a changed upstream and carried the first response: {crossed_upstream:?}, outcome {:?}, durable calls {}, proposals {}",
+        report.outcome,
+        durable.usage.model_calls,
+        proposals.len()
+    );
+    assert_eq!(crossed_upstream, None);
+    assert_eq!(report.outcome, PlanningSessionOutcome::ModelOutputRejected);
+    assert_eq!(durable.usage.model_calls, 1);
+    assert!(proposals.is_empty());
+}
+
+fn planning_gateway_configuration(
+    endpoint: &str,
+    agent_upstream: &str,
+    route_upstream: &str,
+    output_limit: u32,
+    top_k: u32,
+) -> String {
+    format!(
+        r#"
+[health_check]
+enabled = false
+[[agents]]
+id = "same-label-agent"
+name = "Local gateway fixture"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "fixture-planner"
+ratings = ["general"]
+[agents.extra_body]
+provider = {{ route = "{agent_upstream}" }}
+[[routing]]
+route = "plan"
+agent = "same-label-agent"
+max_tokens = {output_limit}
+[routing.extra_body]
+provider = {{ route = "{route_upstream}" }}
+top_k = {top_k}
+"#
+    )
+}
+
+const GATEWAY_FIRST_OUTPUT: &str = "FIRST_UPSTREAM_SYNTHETIC_OUTPUT";
+
+fn gateway_request_observation(request: &str) -> (bool, bool, u64, Option<u64>) {
+    let (_, raw_body) = request.split_once("\r\n\r\n").unwrap();
+    let body: serde_json::Value = serde_json::from_str(raw_body).unwrap();
+    (
+        body["provider"]["route"].as_str().unwrap() == "first",
+        body["messages"].to_string().contains(GATEWAY_FIRST_OUTPUT),
+        body["max_tokens"].as_u64().unwrap(),
+        body["top_k"].as_u64(),
+    )
+}
+
+#[tokio::test]
+async fn gateway_first_admission_rejects_changed_upstream() {
+    assert_gateway_first_admission(true).await;
+}
+
+#[tokio::test]
+async fn gateway_first_admission_accepts_sampling_reload() {
+    assert_gateway_first_admission(false).await;
+}
+
+async fn assert_gateway_first_admission(changed_upstream: bool) {
+    use crate::sqlite::repository::{PlanningAttemptClaim, PlanningSessionMetadataUpdate};
+
+    let (observed, received) = std::sync::mpsc::channel();
+    let (endpoint, stop, wire) = spawn_planning_request_test_server(move |_, request| {
+        observed.send(gateway_request_observation(request)).unwrap();
+        planning_budget_response(&planning_budget_contract().to_string())
+    });
+    let (tmp, svc) = service_with_toml(&planning_gateway_configuration(
+        &endpoint, "old", "first", 2048, 40,
+    ))
+    .await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let PlanningAttemptClaim::Claimed {
+        attempt_id,
+        claim_token,
+        active_guard: _active_guard,
+        settings_revision,
+        ..
+    } = svc
+        .repository
+        .claim_planning_generation_attempt(&session.id, None, Some("first-admission".into()))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a fresh attempt");
+    };
+    let router = svc.repository.model_router();
+    let expected = router
+        .planning_backend_preflight("plan", false, None)
+        .unwrap()
+        .unwrap();
+    let config_path = tmp.path().join("gateway-reload.toml");
+    let upstream = if changed_upstream { "second" } else { "first" };
+    std::fs::write(
+        &config_path,
+        planning_gateway_configuration(&endpoint, "new", upstream, 1024, 60),
+    )
+    .unwrap();
+    router.configure(config_path.to_str()).unwrap();
+    let admission = svc
+        .repository
+        .reserve_planning_model_call(
+            &attempt_id,
+            &claim_token,
+            PlanningLevel::Contract,
+            &session.id,
+            PlanningSessionMetadataUpdate::unchanged(&session, settings_revision),
+            &expected,
+            None,
+            100,
+        )
+        .await
+        .unwrap();
+
+    if let Ok((_, _, dispatch)) = &admission {
+        router
+            .complete_admitted_planning(
+                dispatch,
+                "Planning system",
+                "Planning prompt",
+                2048,
+                crate::ai::RequestContext::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let stored = reopen_planning_budget_service(&tmp)
+        .await
+        .get_planning_session(&session.id)
+        .await
+        .unwrap();
+    drop(stop);
+    let posts = wire.join().unwrap();
+    assert_eq!(
+        (
+            admission.as_ref().err().map(|failure| failure.outcome),
+            stored.usage.model_calls,
+            posts,
+        ),
+        if changed_upstream {
+            (Some(PlanningSessionOutcome::NeedsRoute), 0, 0)
+        } else {
+            (None, 1, 1)
+        }
+    );
+    assert_eq!(
+        received.try_iter().collect::<Vec<_>>(),
+        if changed_upstream {
+            vec![]
+        } else {
+            vec![(true, false, 1024, Some(60))]
+        }
+    );
+}
+
+#[tokio::test]
+async fn gateway_first_stage_rejects_changed_upstream() {
+    assert_gateway_reload(false, 1, true).await;
+}
+
+#[tokio::test]
+async fn gateway_first_stage_accepts_sampling_reload() {
+    assert_gateway_reload(false, 1, false).await;
+}
+
+#[tokio::test]
+async fn gateway_repair_accepts_sampling_reload() {
+    assert_gateway_reload(true, 1, false).await;
+}
+
+#[tokio::test]
+async fn gateway_repaired_stage_rejects_changed_upstream() {
+    assert_gateway_reload(true, 2, true).await;
+}
+
+#[tokio::test]
+async fn gateway_repaired_stage_accepts_sampling_reload() {
+    assert_gateway_reload(true, 2, false).await;
+}
+
+async fn assert_gateway_reload(repair: bool, pause_on: usize, changed_upstream: bool) {
+    use std::time::Duration;
+
+    let (seen, wait) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (observed, received) = std::sync::mpsc::channel();
+    let mut seen = Some(seen);
+    let (endpoint, stop, wire) = spawn_planning_request_test_server(move |number, request| {
+        observed.send(gateway_request_observation(request)).unwrap();
+        if number == pause_on {
+            seen.take().unwrap().send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        if repair && number == 1 {
+            planning_budget_response(GATEWAY_FIRST_OUTPUT)
+        } else {
+            planning_budget_response(&planning_budget_contract().to_string())
+        }
+    });
+    let (tmp, svc) = service_with_toml(&planning_gateway_configuration(
+        &endpoint, "old", "first", 2048, 40,
+    ))
+    .await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let key = "gateway-reload";
+    let mut input = planning_budget_test_advance(&session, PlanningLevel::Contract, key);
+    input.rating_ceiling = Some(spindle_core::models::ContentRating::General);
+    let running = svc.clone();
+    let in_flight = tokio::spawn(async move { running.advance_planning(input).await });
+    tokio::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let config_path = tmp.path().join("gateway-reload.toml");
+    let upstream = if changed_upstream { "second" } else { "first" };
+    std::fs::write(
+        &config_path,
+        planning_gateway_configuration(&endpoint, "new", upstream, 1024, 60),
+    )
+    .unwrap();
+    svc.repository
+        .model_router()
+        .configure(config_path.to_str())
+        .unwrap();
+    release.send(()).unwrap();
+
+    let report = in_flight.await.unwrap().unwrap();
+    let stored = reopen_planning_budget_service(&tmp).await;
+    let durable = stored.get_planning_session(&session.id).await.unwrap();
+    let proposals = stored
+        .list_planning_proposals(&session.id, None)
+        .await
+        .unwrap();
+    let replay = stored
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            key,
+        ))
+        .await
+        .unwrap();
+    drop(stop);
+    let posts = wire.join().unwrap();
+    let (expected_outcome, expected_calls, expected_proposals) = if changed_upstream {
+        (PlanningSessionOutcome::ModelOutputRejected, pause_on, 0)
+    } else {
+        (PlanningSessionOutcome::Staged, 1 + usize::from(repair), 1)
+    };
+    assert_eq!(
+        (
+            report.outcome,
+            posts,
+            durable.usage.model_calls,
+            proposals.len()
+        ),
+        (
+            expected_outcome,
+            expected_calls,
+            expected_calls as u32,
+            expected_proposals
+        ),
+    );
+    assert_eq!(report.attempt_id, replay.attempt_id);
+    assert_eq!(report.generation_receipt, replay.generation_receipt);
+    assert_eq!(
+        report.generation_receipt.as_ref().unwrap().calls.len(),
+        expected_calls
+    );
+    let mut expected_observations = vec![(true, false, 2048, Some(40))];
+    if expected_calls == 2 {
+        expected_observations.push(if pause_on == 1 {
+            (true, true, 1024, Some(60))
+        } else {
+            (true, true, 2048, Some(40))
+        });
+    }
+    assert_eq!(
+        received.try_iter().collect::<Vec<_>>(),
+        expected_observations
+    );
+    let encoded = serde_json::to_string(&report).unwrap();
+    assert!(!encoded.contains(&endpoint));
+    assert!(!encoded.contains("\"provider\":"));
+    assert!(!encoded.contains("\"top_k\":"));
+}
+
+#[tokio::test]
+async fn sent_planning_request_with_unreadable_response_keeps_budget_and_retry_key() {
+    let (endpoint, shutdown, server) =
+        spawn_planning_budget_test_server(|_| "{malformed provider envelope".into());
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Plan a story about an heir who vanished at sea.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut first_input =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "sent-then-unreadable");
+    first_input.budget = Some(PlanningBudget {
+        max_model_calls: Some(1),
+        max_cost_usd: Some(1.0),
+        input_cost_per_million_usd: Some(1.0),
+        output_cost_per_million_usd: Some(1.0),
+        ..PlanningBudget::default()
+    });
+    let first = svc.advance_planning(first_input).await.unwrap();
+
+    drop(svc);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    let replay = reopened
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "sent-then-unreadable",
+        ))
+        .await
+        .unwrap();
+    let mut raise_cap_on_replay =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "sent-then-unreadable");
+    raise_cap_on_replay.budget = Some(PlanningBudget {
+        max_model_calls: Some(2),
+        ..stored.budget.clone()
+    });
+    drop(reopened);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let replay_with_increase = reopened
+        .advance_planning(raise_cap_on_replay)
+        .await
+        .unwrap();
+    let fresh = reopened
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "different-attempt",
+        ))
+        .await
+        .unwrap();
+    drop(shutdown);
+    let wire_calls = server.join().unwrap();
+
+    assert!(matches!(
+        first.route_problem,
+        Some(PlanningRouteProblem::DispatchFailed { .. })
+    ));
+    assert_eq!(
+        stored.usage.model_calls, 1,
+        "a provider response proves the request left Spindle even when it cannot be decoded, observed {wire_calls} wire calls"
+    );
+    assert_eq!(stored.usage.pending_model_calls, 0);
+    assert_eq!(stored.usage.reserved_cost_usd, None);
+    assert!(stored.usage.conservative_cost_usd.unwrap() > 0.0);
+    assert_eq!(stored.usage.estimated_cost_usd, None);
+    assert_eq!(
+        stored.usage.cost_status,
+        PlanningCostStatus::UnknownMissingProviderUsage
+    );
+    assert_eq!(replay.attempt_id, first.attempt_id);
+    assert_eq!(replay_with_increase.attempt_id, first.attempt_id);
+    assert_eq!(replay_with_increase.outcome, first.outcome);
+    assert_eq!(replay_with_increase.budget.max_model_calls, Some(1));
+    assert_eq!(fresh.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert_eq!(wire_calls, 1);
+}
+
+#[tokio::test]
+async fn planning_tool_finish_cannot_stage_valid_json_or_release_the_call() {
+    assert_rejected_planning_completion_is_accounted_for(
+        serde_json::json!(planning_budget_contract().to_string()),
+        "tool_calls",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn planning_reply_without_text_retains_usage() {
+    assert_rejected_planning_completion_is_accounted_for(serde_json::Value::Null, "stop").await;
+}
+
+#[tokio::test]
+async fn planning_filtered_reply_retains_usage_through_the_policy_error() {
+    assert_rejected_planning_completion_is_accounted_for(
+        serde_json::json!(planning_budget_contract().to_string()),
+        "content_filter",
+    )
+    .await;
+}
+
+async fn assert_rejected_planning_completion_is_accounted_for(
+    content: serde_json::Value,
+    finish_reason: &'static str,
+) {
+    let (endpoint, shutdown, server) = spawn_planning_budget_test_server(move |_| {
+        serde_json::json!({
+            "choices": [{
+                "message": {"content": content},
+                "finish_reason": finish_reason
+            }],
+            "usage": {"prompt_tokens": 38, "completion_tokens": 26}
+        })
+        .to_string()
+    });
+    let (tmp, service) = planning_budget_test_service(&endpoint).await;
+    let session = service
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the heir.".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut input =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "rejected-finish");
+    input.budget = Some(PlanningBudget {
+        max_model_calls: Some(1),
+        ..PlanningBudget::default()
+    });
+    let report = service.advance_planning(input.clone()).await.unwrap();
+    drop(service);
+
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let replay = reopened.advance_planning(input).await.unwrap();
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    let proposals = reopened
+        .list_planning_proposals(&session.id, None)
+        .await
+        .unwrap();
+    let next = reopened
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "after-rejected-finish",
+        ))
+        .await
+        .unwrap();
+    let conn = rusqlite::Connection::open(tmp.path().join("planning.db")).unwrap();
+    let wire: (String, bool) = conn
+        .query_row(
+            "SELECT delivery, settled_at IS NOT NULL FROM planning_wire_call WHERE attempt_id = ?1",
+            [&report.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    drop(shutdown);
+    assert_eq!(server.join().unwrap(), 1);
+    assert_eq!(report.attempt_id, replay.attempt_id);
+    assert_eq!(
+        (stored.usage.model_calls, stored.usage.pending_model_calls),
+        (1, 0)
+    );
+    assert_eq!(
+        (report.proposal.is_some(), proposals.len(), report.outcome),
+        (false, 0, PlanningSessionOutcome::NeedsRoute),
+        "the rejected completion with finish_reason={finish_reason} must not stage a proposal"
+    );
+    assert!(matches!(
+        report.route_problem,
+        Some(PlanningRouteProblem::DispatchFailed { .. })
+    ));
+    assert!(report.host_request.is_some());
+    assert_eq!(wire, ("responded".into(), true));
+    assert_eq!(next.outcome, PlanningSessionOutcome::BudgetExhausted);
+    let usage = reopened.get_model_usage(Default::default()).await.unwrap();
+    assert_eq!(usage.total_calls, 1);
+    assert_eq!(
+        (usage.known_input_tokens, usage.known_output_tokens),
+        (38, 26)
+    );
+    assert_eq!(usage.calls[0].outcome, "failed");
+}
+
+fn planning_wire_reply(status: &str, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn planning_adapter_retry_and_json_fallback_each_require_a_call_slot() {
+    for (status, body, cap, expected_calls) in [
+        ("503 Service Unavailable", "{}", Some(1), 1),
+        ("429 Too Many Requests", "{}", Some(1), 1),
+        (
+            "400 Bad Request",
+            "response_format json_object unsupported",
+            Some(1),
+            1,
+        ),
+        ("503 Service Unavailable", "{}", None, 2),
+        (
+            "400 Bad Request",
+            "response_format json_object unsupported",
+            None,
+            2,
+        ),
+    ] {
+        let (endpoint, stop, server) = spawn_planning_wire_test_server(move |call, request| {
+            let body_json: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(
+                body_json.get("response_format").is_some(),
+                call == 1 || !status.starts_with("400")
+            );
+            if call == 1 {
+                planning_wire_reply(status, "", body)
+            } else {
+                planning_wire_reply(
+                    "200 OK",
+                    "",
+                    &planning_budget_response(&planning_budget_contract().to_string()),
+                )
+            }
+        });
+        let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+        let session = svc
+            .begin_planning(BeginPlanningInput {
+                premise: "Write a novel about a vanished astronomer".into(),
+                scope: None,
+            })
+            .await
+            .unwrap();
+        let mut input =
+            planning_budget_test_advance(&session, PlanningLevel::Contract, "budget-each-send");
+        input.budget = Some(PlanningBudget {
+            max_model_calls: cap,
+            ..Default::default()
+        });
+        let report = svc.advance_planning(input.clone()).await.unwrap();
+        drop(svc);
+        let reopened = reopen_planning_budget_service(&tmp).await;
+        let stored = reopened.get_planning_session(&session.id).await.unwrap();
+        let replay = reopened.advance_planning(input).await.unwrap();
+        drop(stop);
+        assert_eq!(
+            server.join().unwrap(),
+            expected_calls,
+            "unexpected wire count for {status}, cap {cap:?}"
+        );
+        assert_eq!(stored.usage.model_calls, expected_calls as u32);
+        assert_eq!(replay.attempt_id, report.attempt_id);
+        assert_eq!(
+            report.outcome,
+            if cap.is_some() {
+                PlanningSessionOutcome::BudgetExhausted
+            } else {
+                PlanningSessionOutcome::Staged
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn accepted_planning_post_dropped_without_response_keeps_call_budget() {
+    let (endpoint, stop, server) = spawn_planning_wire_test_server(|_, request| {
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], "fixture-planner");
+        String::new()
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Write a novel about a vanished astronomer".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut input =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "connection-lost");
+    input.budget = Some(PlanningBudget {
+        max_model_calls: Some(1),
+        ..Default::default()
+    });
+    let original = svc.advance_planning(input).await.unwrap();
+    drop(svc);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let replay = reopened
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "connection-lost",
+        ))
+        .await
+        .unwrap();
+    let next = reopened
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "connection-lost-new",
+        ))
+        .await
+        .unwrap();
+    drop(stop);
+    assert_eq!(server.join().unwrap(), 1);
+    assert_eq!(replay.attempt_id, original.attempt_id);
+    assert_eq!(next.outcome, PlanningSessionOutcome::BudgetExhausted);
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    assert_eq!(stored.usage.model_calls, 1);
+    assert_eq!(
+        stored.usage.cost_status,
+        PlanningCostStatus::UnknownMissingProviderUsage
+    );
+}
+
+#[tokio::test]
+async fn timeout_after_provider_acceptance_survives_restart() {
+    const CHILD_PATH: &str = "SPINDLE_B2_TEST_DISPATCH_PATH";
+    const CHILD_SESSION: &str = "SPINDLE_B2_TEST_DISPATCH_SESSION";
+    use std::time::Duration;
+    if let Some(path) = std::env::var_os(CHILD_PATH) {
+        let svc = open_planning_budget_service(std::path::Path::new(&path)).await;
+        let session_id = std::env::var(CHILD_SESSION).unwrap();
+        let session = svc.get_planning_session(&session_id).await.unwrap();
+        let report = svc
+            .advance_planning(planning_budget_test_advance(
+                &session,
+                PlanningLevel::Contract,
+                "interrupted-wire",
+            ))
+            .await;
+        panic!("dispatch child finalized before it was stopped: {report:?}");
+    }
+
+    let (seen, post_seen) = std::sync::mpsc::channel();
+    let (close, close_without_response) = std::sync::mpsc::channel();
+    let (endpoint, stop, server) = spawn_planning_wire_test_server(move |count, request| {
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], "fixture-planner");
+        if count == 1 {
+            seen.send(()).unwrap();
+            close_without_response
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+        String::new()
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Write a novel about a vanished astronomer".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    svc.configure_planning_session(ConfigurePlanningSessionInput {
+        session_id: session.id.clone(),
+        scope: None,
+        horizon: None,
+        rating_ceiling: None,
+        allow_review_backend: None,
+        budget: Some(PlanningBudget {
+            max_model_calls: Some(1),
+            max_cost_usd: Some(1.0),
+            input_cost_per_million_usd: Some(1.0),
+            output_cost_per_million_usd: Some(1.0),
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap();
+    drop(svc);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sqlite::service::planning::tests::timeout_after_provider_acceptance_survives_restart",
+        ])
+        .env(CHILD_PATH, tmp.path())
+        .env(CHILD_SESSION, &session.id)
+        .spawn()
+        .unwrap();
+    let saw_post = post_seen.recv_timeout(Duration::from_secs(20));
+    let stopped = child.kill();
+    let exit = child.wait().unwrap();
+    let _ = close.send(());
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let before = reopened
+        .repository
+        .find_planning_generation_attempt(&session.id, "interrupted-wire")
+        .await
+        .unwrap();
+    let interrupted = before.as_ref().unwrap();
+    assert_eq!(interrupted.usage.pending_model_calls, 1);
+    assert!(interrupted.usage.reserved_cost_usd.unwrap() > 0.0);
+    let input = planning_budget_test_advance(&session, PlanningLevel::Contract, "interrupted-wire");
+    let result = reopened.advance_planning(input.clone()).await.unwrap();
+    let replay = reopened.advance_planning(input).await.unwrap();
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    drop(stop);
+    assert_eq!(server.join().unwrap(), 1);
+    saw_post.unwrap();
+    stopped.unwrap();
+    assert!(!exit.success());
+    assert_eq!(result.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert_eq!(result.attempt_id, interrupted.attempt_id);
+    assert_eq!(replay.attempt_id, result.attempt_id);
+    assert_eq!(stored.usage.model_calls, 1);
+    assert_eq!(
+        stored.usage.cost_status,
+        PlanningCostStatus::UnknownMissingProviderUsage
+    );
+    assert_eq!(stored.usage.estimated_cost_usd, None);
+    assert_eq!(stored.usage.reserved_cost_usd, None);
+    assert_eq!(stored.usage.pending_model_calls, 0);
+    assert_eq!(
+        stored.usage.conservative_cost_usd,
+        interrupted.usage.reserved_cost_usd
+    );
+}
+
+#[tokio::test]
+async fn failed_planning_repair_send_keeps_its_own_charge() {
+    let invalid = planning_budget_response("{}");
+    let (endpoint, stop, server) = spawn_planning_budget_test_server(move |call| {
+        if call == 1 {
+            invalid.clone()
+        } else {
+            "{incomplete reply to the repair".into()
+        }
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Plan a novel about the evacuation of an observatory".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut input =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "unreadable-repair");
+    input.budget = Some(PlanningBudget {
+        max_model_calls: Some(2),
+        ..Default::default()
+    });
+    let report = svc.advance_planning(input.clone()).await.unwrap();
+    drop(svc);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    let replay = reopened.advance_planning(input).await.unwrap();
+    let fresh = reopened
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "another-repair",
+        ))
+        .await
+        .unwrap();
+    drop(stop);
+    assert_eq!(server.join().unwrap(), 2);
+    assert_eq!(stored.usage.model_calls, 2);
+    assert_eq!(
+        stored.usage.cost_status,
+        PlanningCostStatus::UnknownMissingProviderUsage
+    );
+    assert!(matches!(
+        report.route_problem,
+        Some(PlanningRouteProblem::DispatchFailed { .. })
+    ));
+    assert_eq!(replay.attempt_id, report.attempt_id);
+    assert_eq!(fresh.outcome, PlanningSessionOutcome::BudgetExhausted);
+}
+
+#[tokio::test]
+async fn planning_http_connect_refusal_releases_pre_send_budget() {
+    let dropped_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", dropped_listener.local_addr().unwrap());
+    drop(dropped_listener);
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Plan a novel about the evacuation of an observatory".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut input = planning_budget_test_advance(&session, PlanningLevel::Contract, "never-sent");
+    input.budget = Some(PlanningBudget {
+        max_model_calls: Some(1),
+        max_cost_usd: Some(1.0),
+        input_cost_per_million_usd: Some(1.0),
+        output_cost_per_million_usd: Some(1.0),
+        ..Default::default()
+    });
+    let report = svc.advance_planning(input.clone()).await.unwrap();
+    drop(svc);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    let retry = reopened.advance_planning(input).await.unwrap();
+    assert!(matches!(
+        report.route_problem,
+        Some(PlanningRouteProblem::DispatchFailed { .. })
+    ));
+    assert_eq!(stored.usage, PlanningBudgetUsage::default());
+    assert_ne!(retry.attempt_id, report.attempt_id);
+    assert_eq!(retry.usage, PlanningBudgetUsage::default());
+    for report in [report, retry] {
+        let prompt = report.host_request.unwrap().user_prompt;
+        assert!(
+            prompt.contains("remaining_budget: calls=1,"),
+            "fallback prompt disagrees with settled usage: {:?}",
+            prompt
+                .lines()
+                .find(|line| line.starts_with("remaining_budget:"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn unreadable_planning_envelope_is_terminal_even_when_the_provider_sends_valid_json() {
+    let (endpoint, stop, server) = spawn_planning_budget_test_server(|_| {
+        serde_json::json!({"status": "done", "result": "unknown response shape"}).to_string()
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Plan a novel about the evacuation of an observatory".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let input = planning_budget_test_advance(&session, PlanningLevel::Contract, "no-text-envelope");
+    let report = svc.advance_planning(input.clone()).await.unwrap();
+    drop(svc);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    let replay = reopened.advance_planning(input).await.unwrap();
+    drop(stop);
+    assert_eq!(server.join().unwrap(), 1);
+    assert_eq!(stored.usage.model_calls, 1);
+    assert!(matches!(
+        report.route_problem,
+        Some(PlanningRouteProblem::DispatchFailed { .. })
+    ));
+    assert_eq!(replay.attempt_id, report.attempt_id);
+}
+
+#[tokio::test]
+async fn planning_http_redirect_cannot_send_an_unbudgeted_post() {
+    let (redirect_target, stop_target, target) = spawn_planning_budget_test_server(|_| {
+        planning_budget_response(&planning_budget_contract().to_string())
+    });
+    let (endpoint, stop, server) = spawn_planning_wire_test_server(move |_, _| {
+        planning_wire_reply(
+            "307 Temporary Redirect",
+            &format!("location: {redirect_target}/chat/completions\r\n"),
+            "",
+        )
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Plan a novel about the evacuation of an observatory".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let mut input =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "redirected-post");
+    input.budget = Some(PlanningBudget {
+        max_model_calls: Some(1),
+        ..Default::default()
+    });
+    let report = svc.advance_planning(input.clone()).await.unwrap();
+    drop(svc);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    let replay = reopened.advance_planning(input).await.unwrap();
+    drop(stop);
+    drop(stop_target);
+    assert_eq!(server.join().unwrap(), 1);
+    assert_eq!(target.join().unwrap(), 0);
+    assert_eq!(stored.usage.model_calls, 1);
+    assert!(matches!(
+        report.route_problem,
+        Some(PlanningRouteProblem::DispatchFailed { .. })
+    ));
+    assert_eq!(replay.attempt_id, report.attempt_id);
+}
+
+#[tokio::test]
+async fn capped_interrupted_planning_key_recovers_when_capacity_is_added() {
+    use std::time::Duration;
+    let (seen, post_received) = tokio::sync::oneshot::channel();
+    let (release, finish_first_post) = std::sync::mpsc::channel();
+    let mut seen = Some(seen);
+    let (endpoint, stop, server) = spawn_planning_wire_test_server(move |call, request| {
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], "fixture-planner");
+        if call == 1 {
+            seen.take().unwrap().send(()).unwrap();
+            finish_first_post
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            String::new()
+        } else {
+            planning_wire_reply(
+                "200 OK",
+                "",
+                &planning_budget_response(&planning_budget_contract().to_string()),
+            )
+        }
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Plan a novel about the evacuation of an observatory".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let request =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "recover-with-capacity");
+    let mut first = request.clone();
+    first.budget = Some(PlanningBudget {
+        max_model_calls: Some(1),
+        ..Default::default()
+    });
+    let mut advance = Box::pin(svc.advance_planning(first));
+    tokio::select! {
+        report = &mut advance => panic!("interrupted dispatch returned {report:?}"),
+        seen = tokio::time::timeout(Duration::from_secs(10), post_received) => {
+            seen.unwrap().unwrap();
+        }
+    }
+    drop(advance);
+    release.send(()).unwrap();
+    drop(svc);
+
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let capped = reopened.advance_planning(request.clone()).await.unwrap();
+    assert_eq!(capped.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert_eq!(capped.usage.model_calls, 1);
+    drop(reopened);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let still_capped = reopened.advance_planning(request.clone()).await.unwrap();
+    assert_eq!(
+        still_capped.outcome,
+        PlanningSessionOutcome::BudgetExhausted
+    );
+    assert_eq!(still_capped.attempt_id, capped.attempt_id);
+    assert_eq!(still_capped.usage.model_calls, 1);
+    drop(reopened);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let mut retry = request;
+    retry.budget = Some(PlanningBudget {
+        max_model_calls: Some(2),
+        ..Default::default()
+    });
+    let recovered = reopened.advance_planning(retry).await.unwrap();
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    drop(stop);
+    assert_eq!(recovered.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(recovered.attempt_id, capped.attempt_id);
+    assert_eq!(stored.usage.model_calls, 2);
+    assert_eq!(stored.usage.pending_model_calls, 0);
+    assert_eq!(
+        stored.usage.cost_status,
+        PlanningCostStatus::UnknownMissingProviderUsage
+    );
+    assert_eq!(server.join().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn legacy_budget_allowance_survives_planning_wire_ledger_upgrade() {
+    let (tmp, svc) = fresh_service_local().await;
+    let mut legacy = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Preserve spending across a workspace upgrade".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    legacy.usage.model_calls = 2;
+    legacy.usage.input_tokens = 250;
+    legacy.usage.output_tokens = 600;
+    legacy.usage.total_tokens = 850;
+    legacy.usage.reserved_cost_usd = Some(0.75);
+    legacy.usage.cost_status = PlanningCostStatus::UnknownMissingProviderUsage;
+    let path = tmp.path().join("legacy-planning-cost.db");
+    {
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        crate::sqlite::migrations::runner()
+            .set_target(refinery::Target::Version(62))
+            .run(&mut conn)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO planning_session (id,data,created_at,settings_revision) VALUES (?1,?2,?3,3)",
+            rusqlite::params![legacy.id, serde_json::to_string(&legacy).unwrap(), legacy.created_at],
+        ).unwrap();
+    }
+    let pool = crate::sqlite::SqlitePool::open(&path).await.unwrap();
+    let repo = Repository::new(pool, tmp.path().join("legacy-data"));
+    let (loaded, revision) = repo
+        .get_planning_session_with_settings_revision(&legacy.id)
+        .await
+        .unwrap();
+    assert_eq!(revision, 3);
+    legacy.usage.reserved_cost_usd = None;
+    legacy.usage.conservative_cost_usd = Some(0.75);
+    assert_eq!(
+        serde_json::to_value(loaded).unwrap(),
+        serde_json::to_value(legacy).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn legacy_interrupted_planning_key_resumes_after_two_capped_reopens() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let count = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&count);
+    let (endpoint, stop, server) = spawn_planning_budget_test_server(move |wire| {
+        observed.store(wire, Ordering::SeqCst);
+        planning_budget_response(&planning_budget_contract().to_string())
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let mut session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Recover an older interrupted planning attempt".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    session.budget.max_model_calls = Some(1);
+    session.usage.model_calls = 1;
+    session.usage.output_tokens = 8192;
+    session.usage.total_tokens = 8192;
+    session.usage.reserved_cost_usd = Some(0.5);
+    session.usage.cost_status = PlanningCostStatus::UnknownMissingProviderUsage;
+    let report = PlanningAdvanceReport {
+        attempt_id: "planning_generation_attempt:legacy-interrupted".into(),
+        session_id: session.id.clone(),
+        level: PlanningLevel::Contract,
+        retry_key: Some("legacy-interrupted".into()),
+        outcome: PlanningSessionOutcome::NeedsRoute,
+        proposal: None,
+        generation_receipt: None,
+        findings: Vec::new(),
+        author_questions: Vec::new(),
+        host_request: None,
+        route_problem: None,
+        usage: session.usage.clone(),
+        budget: session.budget.clone(),
+        message: Some("generation attempt was interrupted before completion".into()),
+        created_at: 1,
+    };
+    let legacy_dir = tmp.path().join("legacy");
+    std::fs::create_dir(&legacy_dir).unwrap();
+    std::fs::copy(
+        tmp.path().join("spindle.toml"),
+        legacy_dir.join("spindle.toml"),
+    )
+    .unwrap();
+    {
+        let mut conn = rusqlite::Connection::open(legacy_dir.join("planning.db")).unwrap();
+        crate::sqlite::migrations::runner()
+            .set_target(refinery::Target::Version(62))
+            .run(&mut conn)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO planning_session (id,data,created_at) VALUES (?1,?2,?3)",
+            rusqlite::params![
+                session.id,
+                serde_json::to_string(&session).unwrap(),
+                session.created_at
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO planning_generation_attempt
+             (id,session_id,level,retry_key,outcome,claim_token,lease_expires_at,data,created_at)
+             VALUES (?1,?2,'contract','legacy-interrupted','in_progress','planning_claim:legacy',1,?3,1)",
+            rusqlite::params![report.attempt_id, session.id, serde_json::to_string(&report).unwrap()],
+        ).unwrap();
+    }
+    let request =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "legacy-interrupted");
+    let mut capped_ids = Vec::new();
+    for _ in 0..2 {
+        let reopened = open_planning_budget_service(&legacy_dir).await;
+        let capped = reopened.advance_planning(request.clone()).await.unwrap();
+        assert_eq!(capped.outcome, PlanningSessionOutcome::BudgetExhausted);
+        assert_eq!(capped.usage.model_calls, 1);
+        assert_eq!(capped.usage.conservative_cost_usd, Some(0.5));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        capped_ids.push(capped.attempt_id);
+    }
+    let reopened = open_planning_budget_service(&legacy_dir).await;
+    let mut retry = request;
+    retry.budget = Some(PlanningBudget {
+        max_model_calls: Some(2),
+        ..Default::default()
+    });
+    let recovered = reopened.advance_planning(retry).await.unwrap();
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    drop(stop);
+    assert_eq!(server.join().unwrap(), 1);
+    assert_eq!(
+        capped_ids,
+        [report.attempt_id.clone(), report.attempt_id.clone()]
+    );
+    assert_eq!(recovered.attempt_id, report.attempt_id);
+    assert_eq!(recovered.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(stored.usage.model_calls, 2);
+    assert_eq!(stored.usage.conservative_cost_usd, Some(0.5));
+}
+
+#[tokio::test]
+async fn terminal_planning_failure_settles_after_root_attachment() {
+    use std::time::Duration;
+
+    let (post_seen, await_post) = tokio::sync::oneshot::channel();
+    let (release, hold_response) = std::sync::mpsc::channel();
+    let mut post_seen = Some(post_seen);
+    let (endpoint, stop, server) = spawn_planning_request_test_server(move |wire, request| {
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], "fixture-planner");
+        if wire == 1 {
+            post_seen.take().unwrap().send(()).unwrap();
+            hold_response.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+        "{unreadable envelope".into()
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Attach the independently approved contract".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let root = svc
+        .stage_planning(artifact(&session, "project:linked"))
+        .await
+        .unwrap();
+    let mut request =
+        planning_budget_test_advance(&session, PlanningLevel::Contract, "attach-during-send");
+    request.budget = Some(PlanningBudget {
+        max_model_calls: Some(2),
+        ..Default::default()
+    });
+    let mut advance = Box::pin(svc.advance_planning(request));
+    tokio::select! {
+        report = &mut advance => panic!("advance completed before attachment: {report:?}"),
+        seen = tokio::time::timeout(Duration::from_secs(10), await_post) => seen.unwrap().unwrap(),
+    }
+    let other = reopen_planning_budget_service(&tmp).await;
+    let attached = accept(&other, &session, &root).await;
+    assert!(attached.complete);
+    let live = other.get_planning_session(&session.id).await.unwrap();
+    assert!(live.scope.is_some());
+    assert_eq!(live.usage.pending_model_calls, 1);
+    release.send(()).unwrap();
+    let finished = advance.await;
+    let stored = other.get_planning_session(&session.id).await.unwrap();
+    let replay = other
+        .advance_planning(planning_budget_test_advance(
+            &live,
+            PlanningLevel::Contract,
+            "attach-during-send",
+        ))
+        .await;
+    drop(stop);
+    assert_eq!(server.join().unwrap(), 1);
+    let report = finished.expect("an attached session still records a received dispatch failure");
+    let replay = replay.expect("a terminal wire failure replays with the current scope");
+    assert_eq!(replay.attempt_id, report.attempt_id);
+    assert!(matches!(
+        report.route_problem,
+        Some(PlanningRouteProblem::DispatchFailed { .. })
+    ));
+    assert!(report.host_request.is_none());
+    assert!(replay.host_request.is_none());
+    let old_scope = other
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "attach-during-send",
+        ))
+        .await
+        .unwrap_err();
+    assert!(old_scope.to_string().contains("planning scope mismatch"));
+    let conn = rusqlite::Connection::open(tmp.path().join("planning.db")).unwrap();
+    let state: (String, String, bool) = conn
+        .query_row(
+            "SELECT a.outcome, w.delivery, w.settled_at IS NOT NULL
+         FROM planning_generation_attempt a JOIN planning_wire_call w ON w.attempt_id=a.id
+         WHERE a.id=?1",
+            [&report.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, ("needs_route".into(), "responded".into(), true));
+    assert_eq!(stored.scope, live.scope);
+    assert_eq!(stored.usage.model_calls, 1);
+    assert_eq!(stored.usage.pending_model_calls, 0);
+    assert_eq!(
+        stored.usage.cost_status,
+        PlanningCostStatus::UnknownMissingProviderUsage
+    );
+}
+
+#[tokio::test]
+async fn planning_retries_on_status_while_error_body_is_held() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let accept_with_deadline = |timeout: Duration| {
+            let end = Instant::now() + timeout;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        return Some(stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= end {
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("planning listener failed: {error}"),
+                }
+            }
+        };
+        let read_post = |stream: &mut std::net::TcpStream| {
+            let request = read_full_http_request(stream);
+            assert!(request.starts_with("POST /v1/chat/completions "));
+            let payload: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(payload["model"], "fixture-planner");
+        };
+        let mut first = accept_with_deadline(Duration::from_secs(10)).unwrap();
+        read_post(&mut first);
+        first
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 16\r\nconnection: close\r\n\r\npartial",
+            )
+            .unwrap();
+        let early = accept_with_deadline(Duration::from_secs(4));
+        let retried_with_body_held = early.is_some();
+        drop(first);
+        let mut second = early
+            .or_else(|| accept_with_deadline(Duration::from_secs(10)))
+            .unwrap();
+        read_post(&mut second);
+        let content = planning_budget_response(&planning_budget_contract().to_string());
+        second
+            .write_all(planning_wire_reply("200 OK", "", &content).as_bytes())
+            .unwrap();
+        retried_with_body_held
+    });
+    let (tmp, svc) = planning_budget_test_service(&endpoint).await;
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Retry a provider returning a transient HTTP status".into(),
+            scope: None,
+        })
+        .await
+        .unwrap();
+    let report = svc
+        .advance_planning(planning_budget_test_advance(
+            &session,
+            PlanningLevel::Contract,
+            "held-error-body",
+        ))
+        .await
+        .unwrap();
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    assert_eq!(report.outcome, PlanningSessionOutcome::Staged);
+    assert_eq!(stored.usage.model_calls, 2);
+    assert!(
+        server.join().unwrap(),
+        "the second POST must arrive while the first error body is still held"
+    );
+}
+
+#[tokio::test]
+async fn one_attempt_per_delivery_and_one_claim_per_scene() {
+    use spindle_core::models::{CreateProjectInput, TestAgentInput};
+    use std::time::Duration;
+
+    let (received, first_request) = tokio::sync::oneshot::channel();
+    let (release, first_reply) = std::sync::mpsc::channel();
+    let mut received = Some(received);
+    let cast = serde_json::json!({
+        "schema_version": 1,
+        "level": "cast_world",
+        "rationale": "Introduce the protagonist.",
+        "operations": [{
+            "output_ref": "cast:mara",
+            "operation": {
+                "operation": "create_character",
+                "input": {"name": "Mara", "summary": "Night watch", "role": "protagonist"}
+            }
+        }]
+    });
+    let (endpoint, stop, provider) = spawn_planning_wire_test_server(move |number, request| {
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], "fixture-ledger");
+        let (content, finish, input, output) = match number {
+            1 => {
+                assert!(request.contains("[SPINDLE_PROMPT_ID:planning_seed_v1]"));
+                received.take().unwrap().send(()).unwrap();
+                first_reply.recv_timeout(Duration::from_secs(10)).unwrap();
+                (
+                    r#"{"schema_version":1,"level":"cast_world""#.to_owned(),
+                    "length",
+                    80,
+                    30,
+                )
+            }
+            2 => {
+                assert!(request.contains("[SPINDLE_PROMPT_ID:planning_repair_v1]"));
+                assert!(request.contains("output_truncated"));
+                (cast.to_string(), "stop", 90, 40)
+            }
+            3 => {
+                assert!(request.contains("[SPINDLE_PROMPT_ID:planning_seed_v1]"));
+                return String::new();
+            }
+            4 => {
+                assert!(request.contains("Draft the night watch."));
+                ("Mara raised her lantern.".into(), "stop", 10, 5)
+            }
+            _ => return planning_wire_reply("400 Bad Request", "", "{}"),
+        };
+        let envelope = serde_json::json!({
+            "choices": [{"message": {"content": content}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": input, "completion_tokens": output}
+        });
+        planning_wire_reply("200 OK", "", &envelope.to_string())
+    });
+    let (tmp, svc) = service_with_toml(&format!(
+        r#"
+[health_check]
+enabled = false
+
+[[agents]]
+id = "ledger-fixture"
+name = "Ledger fixture"
+provider = "openai-compatible"
+endpoint = "{endpoint}"
+model = "fixture-ledger"
+ratings = ["general", "teen", "mature"]
+
+[[routing]]
+route = "plan"
+agent = "ledger-fixture"
+
+[[routing]]
+route = "draft"
+agent = "ledger-fixture"
+"#
+    ))
+    .await;
+    let project = svc
+        .create_project(CreateProjectInput {
+            name: "Night watch".into(),
+            genre: "mystery".into(),
+            project_type: "novel".into(),
+            reader_contract: ReaderContract {
+                promise: "Find the missing watchman.".into(),
+                style_notes: Vec::new(),
+                boundaries: Vec::new(),
+            },
+        })
+        .await
+        .unwrap()
+        .project_id;
+    let branch = svc
+        .repository
+        .active_branch_id_public(&project)
+        .await
+        .unwrap();
+    let session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Find the missing watchman.".into(),
+            scope: Some(PlanningScope {
+                project_id: project.clone(),
+                branch_id: branch,
+            }),
+        })
+        .await
+        .unwrap();
+    let advance = |key| planning_budget_test_advance(&session, PlanningLevel::CastWorld, key);
+    let mut initial = advance("repair-after-budget-edit");
+    initial.budget = Some(PlanningBudget {
+        max_model_calls: Some(1),
+        ..Default::default()
+    });
+    let running = svc.clone();
+    let task = tokio::spawn(async move { running.advance_planning(initial).await });
+    tokio::time::timeout(Duration::from_secs(10), first_request)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let editor = reopen_planning_budget_service(&tmp).await;
+    let changed = editor
+        .configure_planning_session(ConfigurePlanningSessionInput {
+            session_id: session.id.clone(),
+            scope: session.scope.clone(),
+            horizon: None,
+            budget: Some(PlanningBudget {
+                max_model_calls: Some(3),
+                ..Default::default()
+            }),
+            rating_ceiling: None,
+            allow_review_backend: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (changed.usage.model_calls, changed.usage.pending_model_calls),
+        (1, 1)
+    );
+    release.send(()).unwrap();
+
+    let repaired = task.await.unwrap().unwrap();
+    assert_eq!(
+        repaired.outcome,
+        PlanningSessionOutcome::Staged,
+        "{:?}",
+        repaired.findings
+    );
+    let proposal_id = repaired.proposal.as_ref().unwrap().id.clone();
+    let receipt = repaired.generation_receipt.as_ref().unwrap();
+    assert!(receipt.repaired);
+    assert_eq!(receipt.attempts_used, 2);
+    assert_eq!(
+        receipt
+            .calls
+            .iter()
+            .map(|call| (
+                call.attempt_number,
+                call.prompt_id,
+                call.configuration.as_ref().unwrap().budget.max_model_calls,
+                call.provider_reported_usage,
+                call.input_tokens,
+                call.output_tokens,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, PlanningPromptId::PlanningSeedV1, Some(1), true, 80, 30),
+            (2, PlanningPromptId::PlanningRepairV1, Some(3), true, 90, 40),
+        ]
+    );
+    assert_eq!(repaired.budget.max_model_calls, Some(3));
+    assert_eq!(
+        (
+            repaired.usage.model_calls,
+            repaired.usage.input_tokens,
+            repaired.usage.output_tokens
+        ),
+        (2, 170, 70)
+    );
+
+    let dropped = editor
+        .advance_planning(advance("dropped-response"))
+        .await
+        .unwrap();
+    assert_eq!(
+        dropped.usage.model_calls, 3,
+        "the third accepted POST spent the final slot"
+    );
+    // The connection loss qualifies for a transport retry, but only the
+    // first delivery can fit in the budget.
+    assert_eq!(dropped.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert!(dropped.proposal.is_none());
+    let receipt = dropped.generation_receipt.as_ref().unwrap();
+    assert_eq!(receipt.calls.len(), 1);
+    assert!(!receipt.calls[0].provider_reported_usage);
+    assert_eq!(
+        (dropped.usage.input_tokens, dropped.usage.output_tokens),
+        (
+            170 + receipt.calls[0].input_tokens,
+            70 + receipt.calls[0].output_tokens
+        )
+    );
+
+    drop(editor);
+    drop(svc);
+    let reopened = reopen_planning_budget_service(&tmp).await;
+    for (key, prior) in [
+        ("repair-after-budget-edit", &repaired),
+        ("dropped-response", &dropped),
+    ] {
+        let replay = reopened.advance_planning(advance(key)).await.unwrap();
+        assert_eq!(replay.attempt_id, prior.attempt_id);
+        assert_eq!(replay.outcome, prior.outcome);
+        assert_eq!(replay.generation_receipt, prior.generation_receipt);
+        assert_eq!(
+            replay.proposal.map(|proposal| proposal.id),
+            prior.proposal.as_ref().map(|proposal| proposal.id.clone())
+        );
+    }
+    let blocked = reopened
+        .advance_planning(advance("beyond-cap"))
+        .await
+        .unwrap();
+    assert_eq!(blocked.outcome, PlanningSessionOutcome::BudgetExhausted);
+    assert!(blocked.generation_receipt.is_none());
+
+    let draft = reopened
+        .test_agent(TestAgentInput {
+            agent_id: "ledger-fixture".into(),
+            route: Some("draft".into()),
+            rating: Some("general".into()),
+            test_prompt: Some("Draft the night watch.".into()),
+            project_id: Some(project),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(draft.output, "Mara raised her lantern.");
+    assert!(!draft.truncated);
+    drop(stop);
+    assert_eq!(
+        provider.join().unwrap(),
+        4,
+        "three planning POSTs and one draft POST"
+    );
+
+    let stored = reopened.get_planning_session(&session.id).await.unwrap();
+    assert_eq!(stored.budget.max_model_calls, Some(3));
+    assert_eq!(
+        (stored.usage.model_calls, stored.usage.pending_model_calls),
+        (3, 0)
+    );
+    assert_eq!(
+        stored.usage.cost_status,
+        PlanningCostStatus::UnknownMissingProviderUsage
+    );
+    let proposals = reopened
+        .list_planning_proposals(&session.id, session.scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].id, proposal_id);
+    let rows = reopened
+        .repository
+        .pool()
+        .read({
+            let session_id = session.id.clone();
+            move |conn| {
+                let mut query = conn.prepare(
+                    "SELECT a.id, w.delivery, w.settled_at IS NOT NULL
+                 FROM planning_wire_call w JOIN planning_generation_attempt a ON a.id = w.attempt_id
+                 WHERE a.session_id = ?1 ORDER BY a.id, w.delivery",
+                )?;
+                query
+                    .query_map([session_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<(String, String, bool)>>>()
+            }
+        })
+        .await
+        .unwrap();
+    let mut expected = vec![
+        (repaired.attempt_id.clone(), "responded".to_owned(), true),
+        (repaired.attempt_id, "responded".to_owned(), true),
+        (dropped.attempt_id, "possibly_sent".to_owned(), true),
+    ];
+    expected.sort_unstable();
+    assert_eq!(rows, expected);
 }

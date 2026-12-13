@@ -94,34 +94,35 @@ pub struct VoiceAnchor {
 pub struct SaveVoiceAnchorInput {
     /// Target project identifier.
     pub project_id: String,
-    /// Target branch identifier; defaults to the project's active branch when omitted.
+    /// Branch ID. Defaults to the project's active branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
-    /// Existing anchor identifier to update, pin, or archive; omit to create a new anchor.
+    /// Anchor ID. Omit to upsert by kind, character and excerpt within the branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_id: Option<String>,
-    /// Functional category for the anchor (required when creating a new anchor).
+    /// Anchor category, required on create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<VoiceAnchorKind>,
-    /// Optional character identifier when anchoring character-specific dialogue or chemistry.
+    /// Character ID for character-specific dialogue or chemistry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_id: Option<String>,
-    /// Optional source scene identifier where the excerpt was taken.
+    /// Source scene ID for the excerpt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_id: Option<String>,
-    /// Content rating of the excerpt (`general`, `teen`, `mature`, or `explicit`); defaults to `general` on create.
+    /// Excerpt rating, ignoring case. Defaults to `general` on create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::models::ContentRatingInput>")]
     pub content_rating: Option<ContentRating>,
-    /// Prose excerpt to store (required on create; trimmed length between 1 and 2000 characters).
+    /// Excerpt required on create (1-2000 characters after trimming).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
-    /// Author note clarifying why this excerpt works or what anti-pattern to avoid (up to 500 characters).
+    /// Why the excerpt works or the anti-pattern to avoid (500 characters max).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Pin this anchor so scene context always prioritizes it when rating-cleared.
+    /// Prioritize this anchor in scene context when rating permits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
-    /// Archive or unarchive this anchor without deleting its history.
+    /// Archive or restore while retaining history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
 }
@@ -140,19 +141,20 @@ pub struct SaveVoiceAnchorOutput {
 pub struct ListVoiceAnchorsInput {
     /// Target project identifier.
     pub project_id: String,
-    /// Branch identifier to inspect; defaults to the project's active branch when omitted.
+    /// Branch ID. Defaults to the project's active branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
-    /// Restrict results to one voice anchor category.
+    /// Filter by one anchor category.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<VoiceAnchorKind>,
-    /// Restrict results to anchors linked to a specific character identifier.
+    /// Filter by linked character ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_id: Option<String>,
-    /// Exclude anchors rated strictly above this content rating ceiling.
+    /// Exclude anchors above this rating, ignoring case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<crate::models::ContentRatingInput>")]
     pub max_rating: Option<ContentRating>,
-    /// Include archived anchors in the returned list; defaults to false.
+    /// Include archived anchors. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_archived: Option<bool>,
 }

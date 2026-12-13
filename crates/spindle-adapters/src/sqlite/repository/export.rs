@@ -1,4 +1,192 @@
 use super::*;
+use crate::sqlite::json_records::StoredPlannedScene;
+
+use std::collections::BTreeMap;
+
+pub(crate) struct ManuscriptSnapshot {
+    pub project_name: String,
+    pub min_scene_word_count: Option<i64>,
+    pub books: BTreeMap<i32, ManuscriptBook>,
+}
+
+#[derive(Default)]
+pub(crate) struct ManuscriptBook {
+    pub title: Option<String>,
+    pub chapters: BTreeMap<i32, ManuscriptChapter>,
+}
+
+#[derive(Default)]
+pub(crate) struct ManuscriptChapter {
+    pub title: Option<String>,
+    pub scenes: Vec<Scene>,
+    pub planned_slots: Vec<i32>,
+}
+
+impl Repository {
+    /// Read the publishing scope once so validation and rendering use identical prose.
+    pub(crate) async fn manuscript_snapshot(
+        &self,
+        project_id: &str,
+        book_number: Option<i32>,
+        start_chapter: Option<i32>,
+        end_chapter: Option<i32>,
+    ) -> Result<ManuscriptSnapshot> {
+        let project_id = project_id.to_owned();
+        self.pool()
+            .read(move |conn| {
+                let snapshot = conn.savepoint()?;
+                Ok(load_manuscript(
+                    &snapshot,
+                    &project_id,
+                    book_number,
+                    start_chapter,
+                    end_chapter,
+                ))
+            })
+            .await?
+    }
+}
+
+fn load_manuscript(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    book_number: Option<i32>,
+    start_chapter: Option<i32>,
+    end_chapter: Option<i32>,
+) -> Result<ManuscriptSnapshot> {
+    let (project_name, min_scene_word_count, active_branch_id) = conn
+        .query_row(
+            "SELECT name, min_scene_word_count, active_branch_id FROM project WHERE id = ?1",
+            [project_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?)),
+        )
+        .optional_inner()?
+        .context("project not found")?;
+    let branch_id: String = match active_branch_id {
+        Some(id) => conn
+            .query_row("SELECT id FROM bible_branch WHERE id = ?1", [&id], |row| {
+                row.get(0)
+            })
+            .optional_inner()?
+            .context("bible_branch not found")?,
+        None => conn
+            .query_row(
+                "SELECT id FROM bible_branch WHERE project_id = ?1 AND name = 'main'",
+                [project_id],
+                |row| row.get(0),
+            )
+            .optional_inner()?
+            .context("no main branch for project")?,
+    };
+
+    let mut books = conn
+        .prepare_cached(
+            "SELECT book_number, title FROM book
+             WHERE project_id = ?1 AND (?2 IS NULL OR book_number = ?2)",
+        )?
+        .query_map(rusqlite::params![project_id, book_number], |row| {
+            Ok((
+                row.get(0)?,
+                ManuscriptBook {
+                    title: row.get(1)?,
+                    ..Default::default()
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<i32, ManuscriptBook>>>()?;
+
+    let mut chapters = conn.prepare_cached(
+        "SELECT b.book_number, c.chapter_number, c.title FROM chapter AS c
+         JOIN book AS b ON b.id = c.book_id
+         WHERE b.project_id = ?1 AND (?2 IS NULL OR b.book_number = ?2)
+           AND (?3 IS NULL OR c.chapter_number >= ?3) AND (?4 IS NULL OR c.chapter_number <= ?4)",
+    )?;
+    for row in chapters.query_map(
+        rusqlite::params![project_id, book_number, start_chapter, end_chapter],
+        |row| Ok((row.get::<_, i32>(0)?, row.get(1)?, row.get(2)?)),
+    )? {
+        let (book, chapter, title) = row?;
+        if let Some(book) = books.get_mut(&book) {
+            book.chapters.insert(
+                chapter,
+                ManuscriptChapter {
+                    title,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let mut scenes = conn.prepare_cached(&format!(
+        "SELECT {SCENE_COLUMNS} FROM scene
+         WHERE project_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR book_number = ?3)
+           AND (?4 IS NULL OR chapter_number >= ?4) AND (?5 IS NULL OR chapter_number <= ?5)
+         ORDER BY book_number, chapter_number, scene_order"
+    ))?;
+    for row in scenes.query_map(
+        rusqlite::params![
+            project_id,
+            &branch_id,
+            book_number,
+            start_chapter,
+            end_chapter
+        ],
+        |row| Scene::try_from(row),
+    )? {
+        let scene = row?;
+        if let Some(chapter) = books
+            .get_mut(&scene.book_number)
+            .and_then(|book| book.chapters.get_mut(&scene.chapter_number))
+        {
+            chapter.scenes.push(scene);
+        }
+    }
+
+    // The nearest branch plan owns the entire chapter spine, including an empty override.
+    let mut plans_by_chapter = BTreeMap::new();
+    let mut plans = conn.prepare_cached(
+        "SELECT book_number, chapter_number, scenes FROM chapter_plan
+         WHERE project_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR book_number = ?3)
+           AND (?4 IS NULL OR chapter_number >= ?4) AND (?5 IS NULL OR chapter_number <= ?5)",
+    )?;
+    for candidate in resolve_branch_lineage_in_conn(conn, Some(project_id), &branch_id)? {
+        for row in plans.query_map(
+            rusqlite::params![
+                project_id,
+                candidate,
+                book_number,
+                start_chapter,
+                end_chapter
+            ],
+            |row| {
+                Ok((
+                    (row.get::<_, i32>(0)?, row.get::<_, i32>(1)?),
+                    crate::sqlite::row::json::<Vec<StoredPlannedScene>>(row, 2)?,
+                ))
+            },
+        )? {
+            let (position, planned) = row?;
+            plans_by_chapter.entry(position).or_insert(planned);
+        }
+    }
+    for ((book, chapter), planned) in plans_by_chapter {
+        if !planned.is_empty() {
+            books
+                .entry(book)
+                .or_default()
+                .chapters
+                .entry(chapter)
+                .or_default()
+                .planned_slots = planned.into_iter().map(|scene| scene.scene_order).collect();
+        }
+    }
+
+    Ok(ManuscriptSnapshot {
+        project_name,
+        min_scene_word_count,
+        books,
+    })
+}
 
 impl Repository {
     // =========================================================================

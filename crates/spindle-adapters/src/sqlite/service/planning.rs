@@ -232,12 +232,13 @@ impl SqliteSpindleService {
                             }
                         }
 
-                        let (loc_id, rating) = planned_scene_location_and_rating_for_prepare(
-                            scene.location_id.as_deref(),
-                            scene.content_rating.as_ref(),
-                            &scene.summary,
-                            &scene.purpose,
-                        );
+                        let (loc_id, rating) =
+                            spindle_core::models::planned_scene_location_and_rating(
+                                scene.location_id.as_deref(),
+                                scene.content_rating.as_ref(),
+                                &scene.summary,
+                                &scene.purpose,
+                            );
                         if loc_id.is_none() {
                             chapter_missing_items
                                 .push(format!("scene {}: missing location ID", scene.scene_order));
@@ -433,54 +434,5 @@ impl SqliteSpindleService {
     }
 }
 
-fn planned_scene_location_and_rating_for_prepare(
-    location_id: Option<&str>,
-    content_rating: Option<&spindle_core::models::ContentRating>,
-    summary: &str,
-    purpose: &str,
-) -> (Option<String>, Option<spindle_core::models::ContentRating>) {
-    let combined = format!("{} {}", summary, purpose).to_ascii_lowercase();
-    let combined_orig = format!("{} {}", summary, purpose);
-
-    let legacy_location_id = if let Some(idx) = combined.find("location:") {
-        let start = idx + "location:".len();
-        let remaining = &combined[start..];
-        let end = remaining
-            .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':')
-            .unwrap_or(remaining.len());
-        let id_str = &combined_orig[idx..idx + "location:".len() + end];
-        Some(id_str.trim().to_string())
-    } else {
-        None
-    };
-
-    let legacy_rating =
-        if combined.contains("rating:explicit") || combined.contains("explicit rating") {
-            Some(spindle_core::models::ContentRating::Explicit)
-        } else if combined.contains("rating:mature") || combined.contains("mature rating") {
-            Some(spindle_core::models::ContentRating::Mature)
-        } else if combined.contains("rating:teen") || combined.contains("teen rating") {
-            Some(spindle_core::models::ContentRating::Teen)
-        } else if combined.contains("rating:general") || combined.contains("general rating") {
-            Some(spindle_core::models::ContentRating::General)
-        } else if combined.contains("rating: explicit") {
-            Some(spindle_core::models::ContentRating::Explicit)
-        } else if combined.contains("rating: mature") {
-            Some(spindle_core::models::ContentRating::Mature)
-        } else if combined.contains("rating: teen") {
-            Some(spindle_core::models::ContentRating::Teen)
-        } else if combined.contains("rating: general") {
-            Some(spindle_core::models::ContentRating::General)
-        } else {
-            None
-        };
-
-    let location_id = location_id
-        .filter(|value| !value.trim().is_empty())
-        .map(ToString::to_string)
-        .or(legacy_location_id);
-    let rating = content_rating.cloned().or(legacy_rating);
-    (location_id, rating)
-}
 #[cfg(test)]
 mod tests;

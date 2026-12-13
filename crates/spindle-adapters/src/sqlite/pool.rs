@@ -20,8 +20,12 @@ use rusqlite::Connection;
 use tokio_rusqlite::Connection as AsyncConnection;
 
 use super::error::SqlResultExt;
-use super::migrations;
+use super::migration_repair::migrate_preserving_fact_links;
 mod application;
+
+tokio::task_local! {
+    static SNAPSHOT_READER: (usize, AsyncConnection);
+}
 
 /// Number of dedicated reader connections. SQLite serializes writes regardless,
 /// so this bounds *reader* concurrency only. Four matches a typical desktop CLI
@@ -64,20 +68,16 @@ impl SqlitePool {
             .await
             .context("opening writer connection")?;
 
-        // Migrations run synchronously on the writer thread while holding the
-        // cross-process file lock so concurrent fresh starts never race
-        // refinery's history check against table creation.
+        // Once queued, the writer owns the file lock through migration and
+        // reconciliation, even if the caller drops this open future.
         writer
-            .call(|conn| {
-                migrations::runner()
-                    .run(conn)
-                    .map_err(|e| tokio_rusqlite::Error::Other(Box::new(e)))?;
-                Ok(())
+            .call(move |conn| {
+                let _migration_lock = migration_lock;
+                migrate_preserving_fact_links(conn)
+                    .map_err(|error| tokio_rusqlite::Error::Other(error.into()))
             })
             .await
             .context("running refinery migrations")?;
-
-        drop(migration_lock);
 
         let mut readers = Vec::with_capacity(READER_COUNT);
         for _ in 0..READER_COUNT {
@@ -114,6 +114,10 @@ impl SqlitePool {
         F: FnOnce(&mut Connection) -> rusqlite::Result<R> + Send + 'static,
         R: Send + 'static,
     {
+        anyhow::ensure!(
+            !self.in_read_snapshot(),
+            "writes are unavailable inside a pinned read snapshot"
+        );
         let application = self.in_application_transaction();
         let _gate = if application {
             None
@@ -130,6 +134,30 @@ impl SqlitePool {
             })
             .await
             .with_sql_context("writer call")
+    }
+
+    pub(crate) fn in_read_snapshot(&self) -> bool {
+        SNAPSHOT_READER
+            .try_with(|(id, _)| *id == Arc::as_ptr(&self.inner) as usize)
+            .unwrap_or(false)
+    }
+
+    /// Pin a group of async reads to one WAL snapshot. The connection is
+    /// dedicated to this request and drops on cancellation.
+    pub(crate) async fn read_snapshot<T>(
+        &self,
+        action: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let reader = open_connection(self.db_path(), true).await?;
+        reader
+            .call(|conn| {
+                conn.execute_batch("BEGIN DEFERRED")?;
+                Ok(())
+            })
+            .await?;
+        SNAPSHOT_READER
+            .scope((Arc::as_ptr(&self.inner) as usize, reader), action)
+            .await
     }
 
     /// Run a closure with read-only access. Round-robin over the reader pool;
@@ -152,6 +180,18 @@ impl SqlitePool {
                 })
                 .await
                 .with_sql_context("transaction readback");
+        }
+        let snapshot_reader = SNAPSHOT_READER
+            .try_with(|(id, reader)| {
+                (*id == Arc::as_ptr(&self.inner) as usize).then(|| reader.clone())
+            })
+            .ok()
+            .flatten();
+        if let Some(reader) = snapshot_reader {
+            return reader
+                .call(move |conn| f(conn).map_err(tokio_rusqlite::Error::from))
+                .await
+                .with_sql_context("read snapshot");
         }
         let idx = self.inner.next_reader.fetch_add(1, Ordering::Relaxed) % self.inner.readers.len();
         self.inner.readers[idx]
@@ -257,7 +297,7 @@ fn register_sqlite_vec_once() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use tempfile::TempDir;
 
@@ -422,5 +462,345 @@ mod tests {
             .await
             .expect("query project");
         assert_eq!(count, 0);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MigrationPauseAt {
+        Staged,
+        Rebuilt,
+    }
+
+    struct MigrationPause {
+        path: std::path::PathBuf,
+        at: MigrationPauseAt,
+        reached: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    static MIGRATION_PAUSES: std::sync::Mutex<Vec<MigrationPause>> =
+        std::sync::Mutex::new(Vec::new());
+
+    pub(in crate::sqlite) fn pause_after_staging_fact_links(conn: &Connection) {
+        pause_migration(conn, MigrationPauseAt::Staged);
+    }
+
+    pub(in crate::sqlite) fn pause_after_v38_rebuild(conn: &Connection) {
+        pause_migration(conn, MigrationPauseAt::Rebuilt);
+    }
+
+    fn pause_migration(conn: &Connection, at: MigrationPauseAt) {
+        let pause = {
+            let mut pauses = MIGRATION_PAUSES.lock().unwrap();
+            let position = pauses.iter().position(|pause| {
+                pause.at == at && conn.path().map(Path::new) == Some(pause.path.as_path())
+            });
+            position.map(|position| pauses.swap_remove(position))
+        };
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.release.recv();
+        }
+    }
+
+    fn hold_migration_at(
+        path: &Path,
+        at: MigrationPauseAt,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        MIGRATION_PAUSES.lock().unwrap().push(MigrationPause {
+            path: path.to_path_buf(),
+            at,
+            reached: reached_tx,
+            release: release_rx,
+        });
+        (reached_rx, release_tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceled_opener_keeps_migration_lock_until_writer_finishes() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join("canceled.db");
+        register_sqlite_vec_once();
+        {
+            let mut legacy = Connection::open(&path).unwrap();
+            crate::sqlite::migrations::runner()
+                .set_target(refinery::Target::Version(37))
+                .run(&mut legacy)
+                .unwrap();
+        }
+        let (reached_rx, release_tx) = hold_migration_at(&path, MigrationPauseAt::Staged);
+
+        let first = tokio::spawn({
+            let path = path.clone();
+            async move { SqlitePool::open(&path).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached_rx)
+            .await
+            .expect("writer staged the V37 links")
+            .unwrap();
+        {
+            let observer = Connection::open(&path).unwrap();
+            let (version, pending): (u32, u32) = observer
+                .query_row(
+                    "SELECT source_version, pending_pairs FROM spindle_v38_fact_link_status",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((version, pending), (37, 0));
+        }
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+
+        let probe = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(migration_lock_path(&path))
+            .unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "canceling the opener released the lock while its writer was still migrating"
+        );
+
+        let (starting_tx, starting_rx) = tokio::sync::oneshot::channel();
+        let mut second = tokio::spawn(async move {
+            starting_tx.send(()).unwrap();
+            SqlitePool::open(&path).await
+        });
+        starting_rx.await.unwrap();
+        let waiting =
+            tokio::time::timeout(std::time::Duration::from_millis(150), &mut second).await;
+        assert!(waiting.is_err(), "second opener must wait for the writer");
+        release_tx.send(()).unwrap();
+        let pool = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+            .await
+            .expect("second opener completes after migration")
+            .unwrap()
+            .unwrap();
+        let count: u32 = pool
+            .read(|conn| conn.query_row("SELECT count(*) FROM project", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    async fn legacy_writer_fixture(
+        name: &str,
+    ) -> (
+        TempDir,
+        std::path::PathBuf,
+        Connection,
+        tokio::task::JoinHandle<Result<SqlitePool>>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().canonicalize().unwrap().join(name);
+        register_sqlite_vec_once();
+        let mut legacy = Connection::open(&path).unwrap();
+        crate::sqlite::migrations::runner()
+            .set_target(refinery::Target::Version(37))
+            .run(&mut legacy)
+            .unwrap();
+        legacy.execute_batch(r#"
+    PRAGMA foreign_keys=ON;
+    INSERT INTO project (id,name,project_type,genre,reader_contract,created_at,updated_at)
+    VALUES ('project:t','T','novel','fantasy','{"promise":"p","style_notes":[],"boundaries":[]}',1,1);
+    INSERT INTO bible_branch (id,project_id,name,status,created_at)
+    VALUES ('bible_branch:t','project:t','main','active',1);
+    UPDATE project SET active_branch_id='bible_branch:t' WHERE id='project:t';
+    INSERT INTO book (id,project_id,book_number,created_at) VALUES ('book:t','project:t',1,1);
+    INSERT INTO chapter (id,project_id,book_id,book_number,chapter_number,created_at)
+    VALUES ('chapter:t','project:t','book:t',1,1,1);
+    INSERT INTO scene (id,project_id,branch_id,book_id,chapter_id,book_number,chapter_number,scene_order,full_text,summary,content_rating,created_at,updated_at)
+    VALUES ('scene:t','project:t','bible_branch:t','book:t','chapter:t',1,1,1,'prose','sum','General',1,1);
+    INSERT INTO canonical_fact (id,project_id,branch_id,scene_id,book_number,chapter_number,subject_table,predicate,value_kind,value_text,aliases,scope,superseded_by,created_at,updated_at)
+    VALUES ('canonical_fact:new','project:t','bible_branch:t','scene:t',1,1,'project','motto','string','After','[]','invariant',NULL,2,2),
+    ('canonical_fact:old','project:t','bible_branch:t','scene:t',1,1,'project','motto','string','Before','[]','invariant','canonical_fact:new',1,2);
+    "#).unwrap();
+
+        let (reached_rx, release_tx) = hold_migration_at(&path, MigrationPauseAt::Staged);
+        let opener = tokio::spawn({
+            let path = path.clone();
+            async move { SqlitePool::open(&path).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), reached_rx)
+            .await
+            .expect("writer staged the V37 links")
+            .unwrap();
+        let snapshot: (u32, u32) = legacy
+            .query_row(
+                "SELECT source_version, pending_pairs FROM spindle_v38_fact_link_status",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(snapshot, (37, 1));
+        (tmp, path, legacy, opener, release_tx)
+    }
+
+    fn successor(conn: &Connection, id: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT superseded_by FROM canonical_fact WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn commit_fact_supersession(legacy: &Connection) {
+        legacy.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO canonical_fact (id, project_id, branch_id, scene_id, book_number, chapter_number,
+                                         subject_table, predicate, value_kind, value_text, aliases, scope,
+                                         superseded_by, created_at, updated_at)
+             SELECT 'canonical_fact:newest', project_id, branch_id, scene_id, book_number, chapter_number,
+                    subject_table, predicate, value_kind, 'Latest', aliases, scope, NULL, 3, 3
+             FROM canonical_fact WHERE id = 'canonical_fact:new';
+             UPDATE canonical_fact SET superseded_by = 'canonical_fact:newest' WHERE id = 'canonical_fact:new';
+             COMMIT;",
+        ).unwrap();
+        assert_eq!(
+            successor(legacy, "canonical_fact:new").as_deref(),
+            Some("canonical_fact:newest"),
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v38_preserves_supersession_committed_after_initial_capture() {
+        let (_tmp, path, mut legacy, opener, release) =
+            legacy_writer_fixture("concurrent-writer.db").await;
+        let (rebuilt, reconcile) = hold_migration_at(&path, MigrationPauseAt::Rebuilt);
+        // This is a committed supersession by a workspace connection opened at V37,
+        // after the capture transaction and before the V38 rebuild transaction.
+        commit_fact_supersession(&legacy);
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), rebuilt)
+            .await
+            .expect("writer applied the V38 rebuild")
+            .unwrap();
+        legacy.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let error = legacy
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect_err("an existing writer must wait through reconciliation");
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        reconcile.send(()).unwrap();
+        let pool = opener.await.unwrap().unwrap();
+        legacy
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("the existing writer can run after the repair commits")
+            .rollback()
+            .unwrap();
+        drop(pool);
+        let reopened = Connection::open(&path).unwrap();
+        assert_eq!(
+            successor(&reopened, "canonical_fact:old").as_deref(),
+            Some("canonical_fact:new"),
+        );
+        let (version, pending): (u32, Option<u32>) = reopened
+            .query_row(
+                "SELECT source_version, pending_pairs FROM spindle_v38_fact_link_status",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((version, pending), (37, None));
+        assert_eq!(
+            successor(&reopened, "canonical_fact:new").as_deref(),
+            Some("canonical_fact:newest"),
+            "V38 silently erased a supersession committed after the snapshot",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_v38_repair_rolls_back_and_retry_captures_new_writes() {
+        let (_tmp, path, legacy, opener, release) =
+            legacy_writer_fixture("interrupted-replay.db").await;
+        legacy
+            .execute_batch(
+                "CREATE TRIGGER reject_repair_commit
+             BEFORE UPDATE OF pending_pairs ON spindle_v38_fact_link_status
+             WHEN NEW.pending_pairs IS NULL BEGIN
+                 SELECT RAISE(ABORT, 'injected interruption at reconciliation');
+             END;",
+            )
+            .unwrap();
+        release.send(()).unwrap();
+        let err = opener.await.unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("injected interruption at reconciliation"));
+
+        let version: u32 = legacy
+            .query_row(
+                "SELECT max(version) FROM refinery_schema_history",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 37);
+        assert_eq!(
+            successor(&legacy, "canonical_fact:old").as_deref(),
+            Some("canonical_fact:new")
+        );
+        let pair: (String, String) = legacy
+            .query_row(
+                "SELECT old_id, new_id FROM spindle_v38_fact_link_journal",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            pair,
+            ("canonical_fact:old".into(), "canonical_fact:new".into())
+        );
+        legacy
+            .execute_batch("DROP TRIGGER reject_repair_commit;")
+            .unwrap();
+        drop(legacy);
+        let restarted_writer = Connection::open(&path).unwrap();
+        restarted_writer
+            .pragma_update(None, "foreign_keys", true)
+            .unwrap();
+        commit_fact_supersession(&restarted_writer);
+        restarted_writer.execute(
+            "UPDATE canonical_fact SET superseded_by = 'canonical_fact:newest' WHERE id = 'canonical_fact:old'",
+            [],
+        ).unwrap();
+
+        for _ in 0..2 {
+            let pool = SqlitePool::open(&path).await.unwrap();
+            assert_eq!(
+                pool.read(|conn| Ok(successor(conn, "canonical_fact:old")))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("canonical_fact:newest")
+            );
+            assert_eq!(
+                pool.read(|conn| Ok(successor(conn, "canonical_fact:new")))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("canonical_fact:newest")
+            );
+            let state: (Option<u32>, bool) = pool
+                .read(|conn| {
+                    conn.query_row(
+                        "SELECT pending_pairs, EXISTS (
+                        SELECT 1 FROM sqlite_schema WHERE name = 'spindle_v38_fact_link_journal'
+                    ) FROM spindle_v38_fact_link_status",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(state, (None, false));
+        }
     }
 }

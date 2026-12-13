@@ -13,7 +13,7 @@ List available skills and references with `list_skills`, then load only what the
 
 - **Start a new book, or plan a new book in an existing series**: `new-book`
 - **Draft or continue prose**: `scene-writer`
-- **Multi-chapter supervised runs**: `authoring-supervisor` (plus `scene-writer` for host drafts)
+- **Multi-chapter supervised runs and serial releases**: `authoring-supervisor` (plus `scene-writer` for host drafts). Use `workflow-authoring` or `full`.
 - **Series, book, or chapter planning**: `plot-architect`
 - **World and setting canon**: `worldbuilder`
 - **Characters, arcs, and voice profiles**: `character-creator`
@@ -35,16 +35,18 @@ List available skills and references with `list_skills`, then load only what the
 
 ## Branch 2: New Book
 
-1. Load `get_skill(name="new-book")` for the host-neutral premise-to-ready flow: intake, project selection, human-approved planning gates, and a real readiness report. It needs the `new-book` profile; if `required_profile` differs, switch to it with `use_profile`.
+1. Load `get_skill(name="new-book")` for the host-neutral premise-to-ready flow: intake, project selection, human-approved planning gates, and a real readiness report. If the response reports missing coverage, request `new-book` with `use_profile`.
 2. `new-book` keeps every level human-gated and never drafts. Existing-series books pass the project and branch to reuse accepted canon.
 3. For smaller manual setup, load `get_reference(name="spindle/setup")` to create and select the project, confirm the opening book and chapter, and prepare the first scene.
 4. Setup tools belong to `spindle/setup`; switch to `workflow-write` or `setup` if needed.
 
 ## Tool Profiles and Response Contracts
 
-Select the initial profile via `SPINDLE_TOOL_PROFILE` (inspect with `spindle-mcp profiles`). `get_skill` and `get_reference` report `covered`, `required_profile`, `available_units`, and `missing_capabilities`; reading a skill never mutates the profile or grants tool access.
+Set `SPINDLE_TOOL_PROFILE` at startup (see `spindle-mcp profiles`). `get_skill` and `get_reference` report `covered`, `required_profile`, `available_units`, and `missing_capabilities` without changing access.
 
-To switch without reconnecting, call `use_profile` with the `required_profile` name. It returns the new tool list and emits `notifications/tools/list_changed`; the switch is session-scoped and not persisted, so `SPINDLE_TOOL_PROFILE` remains the initial profile. Out-of-profile calls stay denied. Prefer the smallest profile and use `full` only when one session must reach every skill-declared workflow.
+Call `use_profile` with `required_profile` to switch the session. It returns tool names in discovery order and emits `notifications/tools/list_changed`.
+
+A secondary can switch within the catalog it requests from the primary at startup. After `profile_not_available`, set `SPINDLE_TOOL_PROFILE` for that secondary and restart it. Prefer the smallest profile that covers the work.
 
 Generated profiles omit large output schemas from `tools/list` without changing results. Load `get_reference(name="contracts/tools/v1")` (`bible://contracts/tools/v1`) for the index or `contracts/tools/v1/<tool>` for a full schema.
 

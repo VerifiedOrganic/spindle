@@ -263,24 +263,82 @@ async fn non_prose_audit_input_edit_starts_a_fresh_job() {
 #[tokio::test]
 async fn old_failed_job_reaper_does_not_evict_a_replacement() {
     let (_tmp, mut svc, project_id) = service_with_scene("reaper-job").await;
-    svc.set_consistency_job_join_wait(Duration::from_millis(50));
-    svc.set_consistency_job_retention(Duration::from_millis(50));
+    svc.set_consistency_job_join_wait(Duration::ZERO);
+    let (key, _) = svc
+        .consistency_job_key(&deep_input(&project_id))
+        .await
+        .unwrap();
+    let retention = Duration::from_secs(3600);
+    svc.set_consistency_job_retention(retention);
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    svc.set_consistency_job_gate(Some(gate.clone()));
     svc.fail_next_consistency_job();
+    let first = svc
+        .check_consistency(deep_input(&project_id))
+        .await
+        .unwrap();
+    assert_eq!(first.status, ConsistencyStatus::InProgress);
+    let mut old = svc.lookup_consistency_job(&key).unwrap().unwrap();
+    assert_eq!(first.job_id.as_deref(), Some(old.job_id.as_str()));
+    gate.add_permits(1);
+    let failure = tokio::time::timeout(
+        Duration::from_secs(10),
+        old.state
+            .wait_for(|s| !matches!(s, ConsistencyJobState::Running)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert!(matches!(failure, ConsistencyJobState::Failed(_)));
+    let failed = svc
+        .check_consistency(deep_input(&project_id))
+        .await
+        .unwrap_err();
+    assert!(
+        failed
+            .to_string()
+            .contains("injected deep consistency failure")
+    );
+    assert!(svc.lookup_consistency_job(&key).unwrap().is_none());
 
-    let failed = svc.check_consistency(deep_input(&project_id)).await;
-    assert!(failed.is_err(), "injected job failure must surface");
-
-    // Let the replacement keep its result long enough to observe the old
-    // failed job's reaper firing.
-    svc.set_consistency_job_retention(Duration::from_secs(10));
+    svc.set_consistency_job_retention(retention * 2);
+    svc.set_consistency_job_gate(None);
+    let replacement = svc
+        .check_consistency(deep_input(&project_id))
+        .await
+        .unwrap();
+    let replacement_id = replacement.job_id.expect("replacement job id");
+    assert_ne!(old.job_id, replacement_id);
+    let mut current = svc.lookup_consistency_job(&key).unwrap().unwrap();
+    assert_eq!(current.job_id, replacement_id);
+    let done = tokio::time::timeout(
+        Duration::from_secs(10),
+        current
+            .state
+            .wait_for(|s| !matches!(s, ConsistencyJobState::Running)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert!(matches!(done, ConsistencyJobState::Done));
     let replacement = svc
         .check_consistency(deep_input(&project_id))
         .await
         .unwrap();
     assert_eq!(replacement.status, ConsistencyStatus::Complete);
-    let replacement_id = replacement.job_id.expect("replacement job id");
+    assert_eq!(replacement.job_id.as_deref(), Some(replacement_id.as_str()));
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Advance only the failed job past its retention window, then prove
+    // the reaper actually ran by observing its watch sender close.
+    tokio::time::pause();
+    tokio::time::advance(retention + Duration::from_secs(1)).await;
+    tokio::time::timeout(Duration::from_secs(1), old.state.changed())
+        .await
+        .expect("failed-job reaper did not run")
+        .expect_err("unexpected second terminal event");
+    tokio::time::resume();
 
     let collected = svc
         .check_consistency(deep_input(&project_id))

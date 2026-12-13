@@ -21,18 +21,18 @@ require, without opening a project database. Unset, Spindle starts
 
 | Profile | Enabled work | Tools | Input bytes | Input tokens | Full bytes | Full tokens |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `workflow-write` | Scene-writer core + craft/packet/research refs + setup (incl. voice anchors) | 48 | 67,455 | 16,864 | 147,267 | 36,817 |
-| `workflow-authoring` | Scene-writer (all refs) + authoring-supervisor + setup | 80 | 100,957 | 25,240 | 222,945 | 55,737 |
-| `workflow-import` | Manuscript importer and source sync | 21 | 15,052 | 3,763 | 33,983 | 8,496 |
-| `revision` | Branch/revision/history workflow | 35 | 27,332 | 6,833 | 79,398 | 19,850 |
-| `worldbuilding` | Worldbuilder + character creator | 52 | 55,981 | 13,996 | 105,911 | 26,478 |
-| `planning` | Plot architect | 40 | 37,606 | 9,402 | 83,122 | 20,781 |
-| `new-book` | New-book entry: planning sessions, human gates and handoff | 15 | 22,528 | 5,632 | 29,348 | 7,337 |
-| `research` | Researcher | 16 | 8,118 | 2,030 | 21,075 | 5,269 |
-| `style` | Editor core + style reference (incl. voice anchors) | 44 | 40,573 | 10,144 | 113,918 | 28,480 |
-| `release` | Editor + bible librarian | 64 | 51,136 | 12,784 | 111,622 | 27,906 |
-| `setup` | New-book setup reference | 10 | 4,696 | 1,174 | 10,080 | 2,520 |
-| `full` | Every model-facing skill and reference unit | 179 | 183,750 | 45,938 | 395,885 | 98,972 |
+| `workflow-write` | Scene-writer core + craft/packet/research refs + setup (incl. voice anchors) | 48 | 63,860 | 15,965 | 138,763 | 34,691 |
+| `workflow-authoring` | Scene-writer (all refs) + authoring-supervisor + setup | 80 | 98,025 | 24,507 | 215,643 | 53,911 |
+| `workflow-import` | Manuscript importer and source sync | 21 | 14,817 | 3,705 | 33,748 | 8,437 |
+| `revision` | Branch/revision/history workflow | 35 | 24,832 | 6,208 | 78,120 | 19,530 |
+| `worldbuilding` | Worldbuilder + character creator | 52 | 51,880 | 12,970 | 96,687 | 24,172 |
+| `planning` | Plot architect | 40 | 34,668 | 8,667 | 76,723 | 19,181 |
+| `new-book` | New-book entry: planning sessions, human gates and handoff | 15 | 21,798 | 5,450 | 28,618 | 7,155 |
+| `research` | Researcher | 16 | 7,514 | 1,879 | 20,471 | 5,118 |
+| `style` | Editor core + style reference (incl. voice anchors) | 44 | 37,551 | 9,388 | 109,331 | 27,333 |
+| `release` | Editorial review, export, and bible lookup | 64 | 48,193 | 12,049 | 107,114 | 26,779 |
+| `setup` | New-book setup reference | 10 | 4,092 | 1,023 | 9,476 | 2,369 |
+| `full` | Every model-facing skill and reference unit | 179 | 182,498 | 45,625 | 392,803 | 98,201 |
 
 Input bytes measure each tool's name, description, and input schema as
 compact JSON; full bytes measure the whole tool entry, output schema
@@ -44,7 +44,7 @@ Every profile includes the `spindle` entry core, seven tools: `get_reference`,
 `set_active_project`, and `use_profile`. `workflow-write`,
 `workflow-authoring`, `style`, and `full` also include `save_voice_anchor` and
 `list_voice_anchors`. Import doesn't depend on style; `style` is a separate
-profile.
+profile. For serial releases, use `workflow-authoring` or `full`.
 
 ### Startup names
 
@@ -62,15 +62,16 @@ are not profiles and fail the same way. The manifest label `default` means
 
 ## Switch profiles in a session
 
-Start one server with any profile, then switch without reconnecting by calling
-`use_profile`:
+To switch a running session, call `use_profile`. On a secondary, the requested
+profile must fit the upstream catalog described [below](#profiles-across-processes).
 
 ```json
 {"profile": "full"}
 ```
 
 `use_profile` checks the name against the generated catalog and returns
-`{profile, tool_count, tools}` for the new profile. The server declares
+`{profile, tool_count, tools}` for the new profile. `tools` lists the names
+in the same order as `tools/list`. The server declares
 `tools.listChanged` and sends `notifications/tools/list_changed` after a
 switch, so clients that support it refresh `tools/list`. Calls outside the new
 profile are refused. An unknown name returns an error result with
@@ -84,9 +85,8 @@ keep their profiles, and a restart returns to the startup profile.
 `full` composes every model-facing skill and reference unit: the union of all
 other profiles plus the `continuity-editor` and `canon-steward` units that no
 smaller profile enables. Use it when one session needs every workflow at once
-without switching. It is also the largest: 179 tools, 183,750 input bytes
-(about 45,938 proxy tokens), and 395,885 full bytes (about 98,972 proxy
-tokens). Prefer the smallest profile that covers the work.
+without switching. It has 179 tools and the highest context cost in the table
+above. Prefer the smallest profile that covers the work.
 
 ### Skills outside the active profile
 
@@ -108,12 +108,20 @@ invocation; it is not operator authentication.
 
 ## Profiles across processes
 
-Stdio, HTTP, and secondary proxies apply the same profile gate. A secondary
-filters the primary's catalog and refuses out-of-profile calls before
-forwarding them, and the primary may restrict further. A secondary's
-`use_profile` can narrow within the primary's catalog, but a profile that
-needs tools the primary doesn't expose returns `profile_not_available`;
-reconnect to a broader primary to widen it.
+A primary's `SPINDLE_TOOL_PROFILE` sets the initial profile for its direct
+stdio or HTTP clients. A secondary also reads `SPINDLE_TOOL_PROFILE` at
+startup and requests that profile for its upstream session with the primary.
+Both the secondary's active profile and the catalog that the primary serves
+to that upstream session limit the tools a secondary client can use.
+
+`use_profile` on a secondary can switch to a profile whose tools are all in
+its upstream catalog. If any are missing, `profile_not_available` leaves the
+active profile in place. Even with a primary that starts in `full`, a
+secondary that starts in `workflow-write` requests a `workflow-write`
+upstream session. To use `new-book` in that case, set
+`SPINDLE_TOOL_PROFILE=new-book` for the secondary in your MCP client
+configuration before restarting its server connection. If the primary still
+cannot serve the requested profile, connect to a primary that supports it.
 
 ## How profiles are built
 
@@ -129,7 +137,7 @@ reports which profiles include each unit.
 file to edit. Regenerate it and the embedded skill metadata with:
 
 ```sh
-SPINDLE_UPDATE_SKILL_SNAPSHOT=1 cargo test -p spindle-mcp metadata_matches_snapshot
+SPINDLE_UPDATE_SKILL_SNAPSHOT=1 cargo test --locked -p spindle-mcp metadata_matches_snapshot
 ```
 
 Review every profile's `tools/list` snapshot and measured caps in the same

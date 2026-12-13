@@ -69,12 +69,124 @@ The seven categories are `character_attribute`, `dead_character_acting`,
 `timeline_chronology_rewind`, `knowledge_leak_before_learned`,
 `world_rule_cost_violation`, `quantity_affordability`, and `secret_leak`.
 
+### Which scores are comparable
+
+The deterministic runner records `scorer_version`. The default
+`localized-v2` requires a matching scene or position and a compatible
+warning or error. It checks structured location fields and recognized
+detector message headers. In a chronology pair the second scene is the
+rewind. When the report includes a verdict, only `contradiction` qualifies.
+Multiple diagnostics for the same source span or an aliased detector
+finding can earn one credit between them.
+
+For held-out-2 attribute warnings without a canonical fact ID, the scorer
+checks the registered predicate and canonical value. When the actor ID is
+also absent, the source quote must attribute the reported observation to the
+planted subject. The quote fallback recognizes supported claims with modifiers
+and checks who owns the body part when the claim depends on ownership. It
+requires an asserted observation in the matched clause, so a conditional
+qualification or an indirect question cannot supply the observation. A
+leading containment phrase can place the action in a separate narrative frame.
+An attached landmark can locate the setting or the medium, so this construction
+requires typed evidence for claims within that frame. A coordinated clause
+can explicitly name the enclosing frame and place a direct assertion outside
+it. Leaving an inner setting within the same sentence leaves any enclosing
+frame in force. A description can name an enclosing work, building or
+vessel. A person's possession or the subject matter of a dream can describe
+the same frame. When an `of` attachment leaves the enclosure unresolved,
+the fallback requires typed evidence. The fallback uses sentence-local
+frames. It recognizes a self-contained conditional
+aside when it finds both an antecedent predicate and a complete internal
+consequence or question. An interrogative phrase can have multiple words.
+Comma-delimited supplements can intervene, and unfamiliar constructions
+can still require typed evidence.
+
+Each manuscript report counts adverse quantity findings without a usable
+location in `unlocated_quantity_findings`. Held-out-2 also reports the
+corpus total and identifies each plant by manuscript, chapter, position
+within the chapter's plant list, and contradiction type.
+
+Use `--scorer legacy-v1` to reproduce historical results. Treat the earlier
+snapshots and the figures below as historical. The
+[paired rescore](results/continuity_localization_rescore.json) records
+both binary hashes, the two scorer versions and reasons for changed credit.
+Both `cd1a74d` and `e596c77` gave the following deterministic results.
+
+| Corpus | Historical | Localized |
+| --- | ---: | ---: |
+| Baseline | 28/28 | 26/28 |
+| Held-out | 54/56 | 38/56 |
+| Held-out-2 | 55/56 | 53/56 |
+| Held-out-3 | 26/56 | 22/56 |
+| Held-out-4 with the published exclusion | 29/55 | 22/55 |
+
+These changes measure the effect of scoring alone. For a detector comparison,
+use the same checkout of this evaluator for both binaries. Run each of
+`run`, `held-out`, `held-out-2`, `held-out-3` and `held-out-4` with
+`--binary`, `--output` and the default deterministic localized scorer.
+Write the results into separate directories as `baseline.json`,
+`held-out.json`, `held-out-2.json`, `held-out-3.json` and `held-out-4.json`.
+
+```sh
+python3 evals/compare_continuity.py \
+  --baseline /tmp/continuity-before --candidate /tmp/continuity-after \
+  --report /tmp/continuity-comparison.json
+```
+
+The report pairs stable plant IDs and records the corpus and scorer
+fingerprints, fixture counts, exclusions, evidence and control severity.
+The command exits nonzero when evidence is missing or incompatible, when
+a localized hit is lost, or when an additional warning or error appears on
+a control. It preserves the case diff when the gate fails. Compare changes
+in context, including whether the earlier warning was grounded. Control
+identity uses the manuscript, check, diagnostic, typed references and
+available span. Legacy diagnostics with opaque IDs and no location can
+distinguish occurrences only by their counts. The
+[versioned generalization comparison](results/continuity_generalization_v1.json)
+records the measured case changes, including two earlier credits withdrawn
+for insufficient evidence. Its strict gate reports those cases as losses.
+
+Development fixtures live in `continuity_development.json` and run through
+the built server using the deterministic MCP client. They cover secret
+access, spending from recorded balances, scope-aware chronology, and
+actor-specific knowledge and handedness. Run them before comparing blind
+corpora.
+
+```sh
+cargo build --locked -p spindle-mcp
+python3 -m unittest discover -s evals -p test_continuity_generalization.py
+```
+
+The native-unit balance check uses an opening numeric stamp for a single
+matching account and one directly attributed payment in the scene. Other
+mentions of the same unit can indicate an unrecorded balance change, and
+multiple accounts can leave the payer's source unresolved. These cases need
+human review or explicit state. The attributed dialogue lane recognizes
+adjacent speaker tags with bounded manner modifiers. A quote can assert
+the exact wording of a recorded negative fact, while questions and
+conditions on the act of speaking leave the assertion unresolved. This
+includes a proviso attached by a dash, comma or parenthesis. Past and present
+speech grounded in the scene can retain a temporal modifier. A detached
+conditional can describe a distinct actor's reaction, including an
+observer identified by a role and a bodily action. A condition or
+consequence that reopens whether the line was spoken can qualify the disclosure.
+Knowledge references keep the proposition and the speech act's polarity
+with the actor of its clause. A source's uncertainty can qualify the whole
+report or a particular event. An imagined event can govern multiple
+clauses, including when its subject is an action such as opening a door.
+An overheard speech pronoun can resolve when the preceding clause names a
+single foreground antecedent and supplies no competing explicit reference.
+A simple predicate with a personal garment leaves the named owner as the
+foreground antecedent when the possessive and speech pronoun agree.
+Unresolved attribution, ambiguous paraphrases and unrecorded acquisition
+can still require review.
+
 ### Run the baseline
 
 ```sh
 cargo build -p spindle-mcp
 python3 evals/continuity_recall.py self-test
-python3 evals/continuity_recall.py --output evals/results/continuity_recall_baseline.json
+python3 evals/continuity_recall.py --output /tmp/continuity_recall_baseline.json
 ```
 
 The checked-in deterministic baseline is
@@ -109,9 +221,9 @@ detectors to test generalization. None of them is a release gate.
 
 ```sh
 python3 evals/continuity_recall.py held-out
-python3 evals/continuity_recall.py held-out --output evals/results/continuity_recall_held_out.json
+python3 evals/continuity_recall.py held-out --output /tmp/continuity_recall_held_out.json
 python3 evals/continuity_recall.py held-out-2
-python3 evals/continuity_recall.py held-out-2 --output evals/results/continuity_recall_held_out_2.json
+python3 evals/continuity_recall.py held-out-2 --output /tmp/continuity_recall_held_out_2.json
 python3 evals/continuity_recall.py held-out-3
 python3 evals/continuity_recall.py held-out-4
 ```

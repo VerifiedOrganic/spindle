@@ -44,8 +44,8 @@ impl SqliteSpindleService {
                         reader_source(
                             &tx,
                             &ReadEpisodeInput {
-                                project_id: input.project_id,
-                                branch_id: Some(branch),
+                                project_id: input.project_id.clone(),
+                                branch_id: Some(branch.clone()),
                                 book_number: last.book_number,
                                 chapter_number: last.chapter_number,
                                 force: false,
@@ -62,14 +62,29 @@ impl SqliteSpindleService {
                             let current_source_hash = hashes
                                 .get(&(item.book_number, item.chapter_number))
                                 .cloned();
-                            EditorialItemView {
+                            let chapter_preview = if input.preview_item_id.as_ref()
+                                == Some(&item.id)
+                                && item.project_id == input.project_id
+                                && item.branch_id == branch
+                            {
+                                // The prose, plan and reader-source hash share this snapshot.
+                                let markdown = current_source_hash
+                                    .as_ref()
+                                    .map(|_| editorial_chapter_markdown(&tx, &item))
+                                    .transpose()?;
+                                Some(EditorialChapterPreview { markdown })
+                            } else {
+                                None
+                            };
+                            Ok(EditorialItemView {
                                 source_changed: current_source_hash.as_ref()
                                     != Some(&item.source_hash),
                                 current_source_hash,
                                 item,
-                            }
+                                chapter_preview,
+                            })
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
                     tx.commit()?;
                     Ok(EditorialQueueOutput {
                         items,
@@ -211,24 +226,43 @@ impl SqliteSpindleService {
         let branch_id = branch_id.to_string();
         let target_explicit =
             target_rating.is_some_and(|r| r.trim().eq_ignore_ascii_case("explicit"));
+        let signature = reader_model_signature(self)?;
         self.repository()
             .pool()
             .read(move |conn| {
                 Ok((|| -> Result<_> {
-                    let mut stmt = conn.prepare(
-                        "SELECT payload FROM reader_memory \
+                    // No inference and no hash walk for projects without an
+                    // earlier reading. Validate the candidate and all fallback
+                    // readings in the same snapshot as the prose they saw.
+                    let tx = conn.transaction()?;
+                    let last = tx
+                        .query_row(
+                            &format!(
+                                "SELECT book_number, chapter_number FROM reader_memory \
                          WHERE project_id = ?1 AND branch_id = ?2 \
-                           AND (book_number < ?3 OR (book_number = ?3 AND chapter_number < ?4)) \
-                         ORDER BY book_number DESC, chapter_number DESC LIMIT 1",
-                    )?;
-                    let record = stmt
-                        .query_map(
+                           AND {READER_CACHE_CURSOR} AND (book_number, chapter_number) < (?3, ?4) \
+                         ORDER BY book_number DESC, chapter_number DESC LIMIT 1"
+                            ),
                             rusqlite::params![project_id, branch_id, book, chapter],
-                            |r| super::row::json::<ReaderMemoryRecord>(r, 0),
-                        )?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                        .into_iter()
-                        .next();
+                            |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i32>(1)?)),
+                        )
+                        .optional()?;
+                    let Some((book_number, chapter_number)) = last else {
+                        return Ok(Vec::new());
+                    };
+                    let record = reader_source(
+                        &tx,
+                        &ReadEpisodeInput {
+                            project_id,
+                            branch_id: Some(branch_id),
+                            book_number,
+                            chapter_number,
+                            force: false,
+                        },
+                        &signature,
+                    )?
+                    .prior;
+                    tx.commit()?;
                     let Some(record) = record else {
                         return Ok(Vec::new());
                     };
@@ -809,6 +843,68 @@ fn editorial_items(
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+fn editorial_chapter_markdown(
+    tx: &rusqlite::Transaction<'_>,
+    item: &EditorialItem,
+) -> Result<String> {
+    use super::json_records::StoredPlannedScene;
+    use super::repository::resolve_branch_lineage_in_conn;
+    use std::fmt::Write;
+
+    let EditorialItem {
+        project_id,
+        branch_id,
+        book_number,
+        chapter_number,
+        ..
+    } = item;
+    let mut stmt = tx.prepare_cached(
+        "SELECT scene_order, full_text FROM scene
+         WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
+    )?;
+    let mut scenes = stmt
+        .query_map(
+            rusqlite::params![project_id, branch_id, book_number, chapter_number],
+            |row| Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+
+    let lineage = resolve_branch_lineage_in_conn(tx, Some(project_id), branch_id)?;
+    let mut plan = tx.prepare_cached(
+        "SELECT scenes FROM chapter_plan
+         WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
+    )?;
+    for branch in lineage {
+        let planned = plan
+            .query_row(
+                rusqlite::params![project_id, branch, book_number, chapter_number],
+                |row| super::row::json::<Vec<StoredPlannedScene>>(row, 0),
+            )
+            .optional()?;
+        if let Some(planned) = planned {
+            // The closest plan replaces the ancestor's whole scene spine.
+            for scene in planned {
+                scenes.entry(scene.scene_order).or_default();
+            }
+            break;
+        }
+    }
+
+    let mut markdown = format!("## Chapter {chapter_number}\n\n");
+    for (order, text) in scenes {
+        writeln!(markdown, "### Scene {chapter_number}.{order}\n")?;
+        if text.trim().is_empty() {
+            writeln!(
+                markdown,
+                "[Scene {chapter_number}.{order} not yet drafted]\n"
+            )?;
+        } else {
+            writeln!(markdown, "{text}\n")?;
+        }
+    }
+    Ok(markdown)
+}
+
 fn stage_reader_concerns(
     conn: &rusqlite::Connection,
     memory: &ReaderMemoryRecord,
@@ -876,6 +972,15 @@ fn reader_model_signature(svc: &SqliteSpindleService) -> Result<String> {
         sha2::Sha256::digest(serde_json::to_vec(&routes)?)
     ))
 }
+
+// Legacy reader caches have no schema constraint on the position or SQLite
+// storage class. Only positions the public reader can represent can bound a
+// digest walk or supply a fallback. A zero chapter is a valid prologue.
+const READER_CACHE_CURSOR: &str = "typeof(book_number) = 'integer'
+    AND book_number BETWEEN 1 AND 2147483647
+    AND typeof(chapter_number) = 'integer'
+    AND chapter_number BETWEEN 0 AND 2147483647
+    AND typeof(id) = 'text' AND typeof(payload) = 'text'";
 
 struct ReaderSource {
     branch_id: String,
@@ -953,9 +1058,12 @@ fn reader_source(
     )? {
         chapters.entry(position?).or_default();
     }
+    let mut chapter_ratings = BTreeMap::new();
     for (position, scenes) in chapters {
         hash.update(serde_json::to_vec(&position)?);
+        let mut rating = 0;
         for scene in scenes {
+            rating = rating.max(serial_rating_rank(&scene.content_rating));
             hash.update(serde_json::to_vec(&(
                 &scene.id,
                 scene.scene_order,
@@ -970,34 +1078,84 @@ fn reader_source(
                 source.scene_ids.push(scene.id);
             }
         }
+        chapter_ratings.insert(format!("{}:{}", position.0, position.1), (position, rating));
         source
             .hashes
             .insert(position, format!("{:x}", hash.clone().finalize()));
     }
-    let mut stmt = conn.prepare("SELECT payload FROM reader_memory WHERE project_id = ?1 AND branch_id = ?2 AND (book_number, chapter_number) <= (?3, ?4) ORDER BY book_number DESC, chapter_number DESC")?;
-    let records = stmt.query_map(
-        rusqlite::params![
-            input.project_id,
-            source.branch_id,
-            input.book_number,
-            input.chapter_number
-        ],
-        |r| super::row::json::<ReaderMemoryRecord>(r, 0),
+    source.prior = valid_reader_memory_at(
+        conn,
+        input,
+        &source.branch_id,
+        &source.hashes,
+        &chapter_ratings,
+        &mut source.stale_records,
     )?;
-    for record in records {
-        let record = record?;
-        let position = (record.book_number, record.chapter_number);
-        if source.hashes.get(&position) != Some(&record.source_hash) {
-            source.stale_records += 1;
+    Ok(source)
+}
+
+// Cache reuse and the drafting context must agree on the entire cumulative
+// basis of a reading, including earlier books and the reader contract.
+fn valid_reader_memory_at(
+    conn: &rusqlite::Connection,
+    input: &ReadEpisodeInput,
+    branch_id: &str,
+    hashes: &BTreeMap<(i32, i32), String>,
+    chapter_ratings: &BTreeMap<String, ((i32, i32), u8)>,
+    stale: &mut usize,
+) -> Result<Option<ReaderMemoryRecord>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, book_number, chapter_number, payload FROM reader_memory
+         WHERE project_id = ?1 AND branch_id = ?2 AND {READER_CACHE_CURSOR}
+           AND (book_number, chapter_number) <= (?3, ?4)
+         ORDER BY book_number DESC, chapter_number DESC",
+    ))?;
+    let mut records = stmt.query(rusqlite::params![
+        input.project_id,
+        branch_id,
+        input.book_number,
+        input.chapter_number
+    ])?;
+    while let Some(row) = records.next()? {
+        let position = (row.get::<_, i32>(1)?, row.get::<_, i32>(2)?);
+        let id = row.get::<_, String>(0)?;
+        let payload = row.get::<_, String>(3)?;
+        let Ok(record) = serde_json::from_str::<ReaderMemoryRecord>(&payload) else {
+            // Incomplete cache rows cannot support a reading. Database
+            // failures still propagate to the caller.
+            *stale += 1;
+            continue;
+        };
+        // A reader can carry forward material from every chapter it read.
+        // The digest validates the source but does not cover the answer label.
+        let label = record.rating.trim().to_ascii_lowercase();
+        let rank = serial_rating_rank(&label);
+        let current = format!("{}:{}", position.0, position.1);
+        if !matches!(label.as_str(), "general" | "teen" | "mature" | "explicit")
+            || record
+                .chapters_read
+                .iter()
+                .chain(std::iter::once(&current))
+                .any(|key| {
+                    chapter_ratings
+                        .get(key)
+                        .is_none_or(|(read, minimum)| *read > position || rank < *minimum)
+                })
+            || record.id != id
+            || record.project_id != input.project_id
+            || record.branch_id != branch_id
+            || (record.book_number, record.chapter_number) != position
+            || hashes.get(&position) != Some(&record.source_hash)
+        {
+            *stale += 1;
             continue;
         }
         if input.force && position == (input.book_number, input.chapter_number) {
             continue;
         }
-        source.prior = Some(record);
-        break;
+        return Ok(Some(record));
     }
-    Ok(source)
+    Ok(None)
 }
 
 fn latest_episode_release(
@@ -1057,10 +1215,14 @@ fn episode_preview(
     if planned.as_ref().is_none_or(|p| p.is_empty()) {
         blocking_issues.push("No scene plan; plan the episode before releasing it".into());
     }
-    for planned in planned.iter().flatten() {
-        if !scenes.iter().any(|s| s.scene_order == planned.scene_order) {
-            blocking_issues.push(format!("Scene {} is not drafted", planned.scene_order));
-        }
+    let plan_orders = planned
+        .iter()
+        .flatten()
+        .map(|s| s.scene_order)
+        .collect::<Vec<_>>();
+    let drafted_orders = scenes.iter().map(|s| s.scene_order).collect::<Vec<_>>();
+    for order in super::service::missing_planned_slots(&plan_orders, &drafted_orders) {
+        blocking_issues.push(format!("Scene {order} is not drafted"));
     }
     for scene in &scenes {
         if scene.chapter_id != chapter.id || scene.book_id != chapter.book_id {
@@ -1208,6 +1370,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn editorial_preview_combines_the_requested_branch_plan_and_persisted_scenes() {
+        let (_tmp, svc, project_id) = service().await;
+        let repo = svc.repository();
+        let main = repo.get_active_branch(&project_id).await.unwrap().id;
+        plan(&svc, &project_id, 1, &[1, 2, 3]).await;
+        let child = repo
+            .create_branch(&project_id, &main, "Alternate", "revision", None)
+            .await
+            .unwrap()
+            .id;
+        let main_text = "MOCK_READER_DIP. Mara took the key from the guard and promised to return it before the market closed.";
+        let child_text =
+            "MOCK_READER_DIP. Mara left the key with her brother, who knew which gate it opened.";
+        draft(&svc, &project_id, 1, 1, main_text).await;
+        repo.switch_active_branch(&project_id, &child)
+            .await
+            .unwrap();
+        draft(&svc, &project_id, 1, 1, child_text).await;
+        draft(&svc, &project_id, 1, 3, " \n\t ").await;
+        let extra = "Her brother crossed the river and heard the bell for curfew.";
+        draft(&svc, &project_id, 1, 4, extra).await;
+
+        let mut inputs = Vec::new();
+        for branch in [&main, &child] {
+            let reading = svc
+                .read_episode(ReadEpisodeInput {
+                    project_id: project_id.clone(),
+                    branch_id: Some(branch.clone()),
+                    book_number: 1,
+                    chapter_number: 1,
+                    force: false,
+                })
+                .await
+                .unwrap();
+            let input = GetEditorialQueueInput {
+                project_id: project_id.clone(),
+                branch_id: Some(branch.clone()),
+                status: None,
+                offset: None,
+                limit: None,
+                preview_item_id: None,
+            };
+            let queue = svc.get_editorial_queue(input.clone()).await.unwrap();
+            assert_eq!(queue.items.len(), 1);
+            let row = &queue.items[0];
+            assert!(!row.source_changed);
+            assert!(row.chapter_preview.is_none());
+            assert_eq!(
+                row.current_source_hash.as_deref(),
+                Some(reading.memory.source_hash.as_str())
+            );
+            inputs.push((
+                GetEditorialQueueInput {
+                    preview_item_id: Some(row.item.id.clone()),
+                    ..input
+                },
+                row.current_source_hash.clone(),
+            ));
+        }
+        let [(main_input, main_hash), (child_input, child_hash)] = inputs.try_into().unwrap();
+        repo.switch_active_branch(&project_id, &main).await.unwrap();
+        let inherited = svc.get_editorial_queue(child_input.clone()).await.unwrap();
+        let row = inherited.items.into_iter().next().unwrap();
+        assert_eq!(row.current_source_hash, child_hash);
+        let markdown = row.chapter_preview.unwrap().markdown.unwrap();
+        assert!(markdown.contains(child_text));
+        assert!(
+            markdown.contains("[Scene 1.2 not yet drafted]"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("[Scene 1.3 not yet drafted]"),
+            "{markdown}"
+        );
+        assert!(markdown.contains(extra));
+        assert!(!markdown.contains(main_text));
+        assert_eq!(
+            markdown
+                .lines()
+                .filter_map(|line| line.strip_prefix("### Scene "))
+                .collect::<Vec<_>>(),
+            ["1.1", "1.2", "1.3", "1.4"]
+        );
+
+        repo.switch_active_branch(&project_id, &child)
+            .await
+            .unwrap();
+        plan(&svc, &project_id, 1, &[5, 1, 3]).await;
+        let inverse = svc.get_editorial_queue(main_input).await.unwrap();
+        let row = inverse.items.into_iter().next().unwrap();
+        assert_eq!(row.current_source_hash, main_hash);
+        let markdown = row.chapter_preview.unwrap().markdown.unwrap();
+        assert!(markdown.contains(main_text));
+        assert!(
+            markdown.contains("[Scene 1.2 not yet drafted]"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("Scene 1.5"), "{markdown}");
+        assert!(!markdown.contains(child_text));
+
+        repo.switch_active_branch(&project_id, &main).await.unwrap();
+        let overridden = svc.get_editorial_queue(child_input).await.unwrap();
+        let row = overridden.items.into_iter().next().unwrap();
+        assert_eq!(
+            row.current_source_hash, child_hash,
+            "a plan-only edit preserves the reader hash"
+        );
+        assert!(!row.source_changed);
+        let markdown = row.chapter_preview.unwrap().markdown.unwrap();
+        assert!(
+            markdown.contains("[Scene 1.5 not yet drafted]"),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("Scene 1.2"), "{markdown}");
+        assert_eq!(
+            markdown
+                .lines()
+                .filter_map(|line| line.strip_prefix("### Scene "))
+                .collect::<Vec<_>>(),
+            ["1.1", "1.3", "1.4", "1.5"]
+        );
+    }
+
+    #[tokio::test]
     async fn editorial_decisions_require_reviewed_source_and_preserve_author_revision_intent() {
         let (_tmp, svc, project_id) = service().await;
         let text = "MOCK_READER_DIP. Mara went back to the market and bargained for the same key. Nobody remembered yesterday, and the gate was still locked when she returned.";
@@ -1227,12 +1513,37 @@ mod tests {
             status: None,
             offset: None,
             limit: None,
+            preview_item_id: None,
         };
         let queue = svc.get_editorial_queue(queue_input.clone()).await.unwrap();
         assert_eq!(queue.total, 1);
         let view = &queue.items[0];
         assert!(!view.source_changed);
         assert_eq!(view.item.scene_ids.len(), 1);
+        assert!(view.chapter_preview.is_none());
+        let preview_input = GetEditorialQueueInput {
+            branch_id: Some(view.item.branch_id.clone()),
+            preview_item_id: Some(view.item.id.clone()),
+            ..queue_input.clone()
+        };
+        let preview = svc
+            .get_editorial_queue(preview_input.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            preview.items[0].current_source_hash,
+            view.current_source_hash
+        );
+        assert!(
+            preview.items[0]
+                .chapter_preview
+                .as_ref()
+                .unwrap()
+                .markdown
+                .as_ref()
+                .unwrap()
+                .contains(text)
+        );
         let decision = DecideEditorialItemInput {
             project_id: project_id.clone(),
             item_id: view.item.id.clone(),
@@ -1293,8 +1604,21 @@ mod tests {
             svc.decide_editorial_item(resolve.clone()).await.is_err(),
             "an old preview cannot approve newly changed prose"
         );
-        let changed = svc.get_editorial_queue(queue_input.clone()).await.unwrap();
+        let changed = svc
+            .get_editorial_queue(preview_input.clone())
+            .await
+            .unwrap();
         assert!(changed.items[0].source_changed);
+        assert!(
+            changed.items[0]
+                .chapter_preview
+                .as_ref()
+                .unwrap()
+                .markdown
+                .as_ref()
+                .unwrap()
+                .contains("The revision changes her choice.")
+        );
         let resolved = svc
             .decide_editorial_item(DecideEditorialItemInput {
                 reviewed_source_hash: changed.items[0].current_source_hash.clone(),
@@ -1335,6 +1659,26 @@ mod tests {
             scene.full_text.starts_with("The revision changes"),
             "editorial decisions never rewrite prose"
         );
+        svc.repository()
+            .pool()
+            .write(move |conn| {
+                conn.execute("DELETE FROM chapter WHERE id = ?1", [&scene.chapter_id])
+            })
+            .await
+            .unwrap();
+        let removed = svc
+            .get_editorial_queue(GetEditorialQueueInput {
+                status: Some(EditorialStatus::Resolved),
+                ..preview_input
+            })
+            .await
+            .unwrap();
+        assert_eq!(removed.items[0].current_source_hash, None);
+        assert_eq!(
+            removed.items[0].chapter_preview.as_ref().unwrap().markdown,
+            None
+        );
+        assert_eq!(removed.items[0].item.revision, resolved.revision);
     }
 
     #[tokio::test]
@@ -1608,4 +1952,98 @@ mod tests {
         );
         assert_eq!(series.next_offset, Some(2));
     }
+
+    #[tokio::test]
+    async fn drafting_context_drops_stale_reader_questions_after_retcon() {
+        let (_tmp, svc, project_id) = service().await;
+        let location = svc
+            .create_location(CreateLocationInput {
+                project_id: project_id.clone(),
+                name: "Relay dock".into(),
+                kind: "station".into(),
+                realm: None,
+                summary: "Cold mooring ring.".into(),
+                initial_state: Default::default(),
+            })
+            .await
+            .unwrap();
+
+        draft(
+                &svc,
+                &project_id,
+                1,
+                1,
+                "Mara found the sabotaged relay. She wondered who had broken its lock. She sent a note to the guard.",
+            )
+            .await;
+        let reading_input = ReadEpisodeInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            branch_id: None,
+            force: false,
+        };
+        let reading = svc.read_episode(reading_input).await.unwrap();
+        assert_eq!(reading.outcome.status, "read");
+        let memory_id = reading.memory.stored_memory_id.unwrap();
+
+        // The local reader adapter returns no questions. Simulate a question
+        // in its response while preserving the genuine source hash.
+        const QUESTION: &str = "Who sabotaged the relay lock?";
+        svc.repository()
+                .pool()
+                .write(move |conn| {
+                    let updated = conn.execute(
+                        "UPDATE reader_memory SET payload = json_set(payload, '$.open_questions', json_array(?1)) WHERE id = ?2",
+                        rusqlite::params![QUESTION, memory_id],
+                    )?;
+                    assert_eq!(updated, 1);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+        let context_input = GetSceneContextInput {
+            project_id: project_id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            chapter_id: None,
+            scene_order: 1,
+            character_ids: vec![],
+            max_character_count: None,
+            location_id: location.location_id,
+            format: Some(ContextFormat::Json),
+            budget_tokens: None,
+            token_budget: None,
+            sections: None,
+        };
+        let before = svc.get_scene_context(context_input.clone()).await.unwrap();
+        assert!(
+            before
+                .novel
+                .active_threads
+                .iter()
+                .any(|thread| { thread.kind == "reader_question" && thread.statement == QUESTION })
+        );
+
+        draft(
+                &svc,
+                &project_id,
+                1,
+                1,
+                "Mara walked past the intact relay. The lock worked normally. No one had opened the outer gate that night.",
+            )
+            .await;
+        let after = svc.get_scene_context(context_input).await.unwrap();
+        assert!(
+            !after
+                .novel
+                .active_threads
+                .iter()
+                .any(|thread| { thread.kind == "reader_question" && thread.statement == QUESTION }),
+            "drafting context must discard reader questions tied to superseded prose",
+        );
+    }
+
+    mod reader_questions;
 }

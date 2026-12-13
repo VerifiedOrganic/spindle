@@ -12,7 +12,7 @@ pub(crate) fn enum_to_sql_str<T: serde::Serialize>(value: T) -> Result<String> {
         .ok_or_else(|| anyhow!("expected string-serialized enum variant"))
 }
 
-fn check_branch_in_project(
+pub(super) fn check_branch_in_project(
     conn: &rusqlite::Connection,
     project_id: &str,
     branch_id: &str,

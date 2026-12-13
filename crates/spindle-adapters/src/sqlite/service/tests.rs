@@ -983,40 +983,6 @@ async fn spine_chapter_with_unresolved_alternatives() -> (
     (_tmp, svc, proj, spine_ids, alt_ids)
 }
 
-/// Ad-hoc RAII guard that scopes `SPINDLE_DATA_DIR` to a fresh temp dir.
-/// Restored on drop so other tests aren't affected.
-struct ScopedDataDir {
-    previous: Option<std::ffi::OsString>,
-    _tmp: TempDir,
-}
-
-impl ScopedDataDir {
-    fn new() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let previous = std::env::var_os("SPINDLE_DATA_DIR");
-        // SAFETY: only one import_manuscript test sets this; tests are
-        // run serially per-thread by tokio's default current-thread
-        // executor, and the guard restores on drop.
-        unsafe { std::env::set_var("SPINDLE_DATA_DIR", tmp.path()) };
-        Self {
-            previous,
-            _tmp: tmp,
-        }
-    }
-}
-
-impl Drop for ScopedDataDir {
-    fn drop(&mut self) {
-        unsafe {
-            if let Some(prev) = self.previous.take() {
-                std::env::set_var("SPINDLE_DATA_DIR", prev);
-            } else {
-                std::env::remove_var("SPINDLE_DATA_DIR");
-            }
-        }
-    }
-}
-
 /// Helper: project + opening scene + an Economy + a named price fact scoped
 /// to that economy, plus a location to draft against. Returns the ids needed
 /// to call `get_scene_context`.

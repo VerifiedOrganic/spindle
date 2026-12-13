@@ -5,6 +5,9 @@
 Install `spindle-mcp`, give a book its own workspace, connect your AI client,
 and commit a first scene.
 
+If you already have a Spindle workspace, follow [Upgrade and recovery](upgrade-and-recovery.md)
+before opening it with 0.4.5.
+
 | You'll | With |
 |---|---|
 | Install the server | A release archive or `cargo build` |
@@ -14,9 +17,9 @@ and commit a first scene.
 | Plan a book and draft a scene | The `spindle` and `new-book` skills, `prepare_scene`, `commit_scene` |
 
 > [!NOTE]
-> The output below comes from running these commands with `spindle-mcp`
-> 0.4.4. Home-directory paths are shortened to `~`, and long output is
-> trimmed with `...`.
+> The release checksum example shows 0.4.5. The command output was captured
+> with `spindle-mcp` 0.4.4. Home-directory paths are shortened to `~`, and
+> long output is trimmed with `...`.
 
 ## Prerequisites
 
@@ -57,7 +60,7 @@ cp spindle-v*-aarch64-apple-darwin/spindle-mcp ~/.local/bin/
 The checksum line should end in `OK`:
 
 ```text
-spindle-v0.4.4-aarch64-apple-darwin.tar.gz: OK
+spindle-v0.4.5-aarch64-apple-darwin.tar.gz: OK
 ```
 
 You can also download both files from the Releases page in a browser. On
@@ -213,7 +216,8 @@ directory. If your client can't set a working directory, set both
 > The server starts in the `workflow-write` profile (48 tools). To start in
 > another, set `SPINDLE_TOOL_PROFILE` in the server's environment, for example
 > `claude mcp add --scope project spindle -e SPINDLE_TOOL_PROFILE=new-book -- spindle-mcp`.
-> A running session can switch with the `use_profile` tool.
+> A running session can switch with `use_profile` if its upstream catalog
+> covers the profile. See [Tool profiles](tool-profiles.md#profiles-across-processes).
 
 ## Step 4: Check the connection
 
@@ -241,12 +245,14 @@ Use Spindle to start a new book. Walk me through the premise and the
 planning gates before we draft anything.
 ```
 
-The client loads the `spindle` entry skill, which routes to `new-book` and
-has the client switch the session to the `new-book` profile with
-`use_profile`. It asks about the premise, then creates the project (book 1 and chapter 1 come
-with it) and starts a planning session with `planning_begin`. Each planning
-level (premise, arcs, chapter plans) is staged for review, and nothing is
-accepted until you say so through `planning_decide`.
+The client loads the `spindle` entry skill, which routes to `new-book`. If
+it needs to switch profiles, it calls `use_profile` with
+`{"profile":"new-book"}`. If a secondary returns `profile_not_available`,
+set `SPINDLE_TOOL_PROFILE=new-book` on that secondary before restarting its
+server connection. The skill asks about the premise and starts a planning
+session with `planning_begin`. For a new project, Spindle creates the project,
+book 1, and chapter 1 when you approve the Contract level. Each planning level
+is staged for review and waits for your decision through `planning_decide`.
 
 If you already have a draft, ask the client to import it with the
 `manuscript-importer` skill instead. Switch to the `workflow-import` profile
@@ -336,7 +342,9 @@ data directory: the new `.spindle/` would be an empty workspace.
 
 It belongs to another profile. Ask the client to call `use_profile`, for
 example with `{"profile": "workflow-authoring"}`, or `{"profile": "full"}` for
-every tool. [Tool profiles](tool-profiles.md) lists what each profile holds.
+every tool. For serial releases, request `workflow-authoring` or `full`. If a
+secondary returns `profile_not_available`, set `SPINDLE_TOOL_PROFILE` on the
+secondary before restarting the server connection. See [Tool profiles](tool-profiles.md).
 
 </details>
 

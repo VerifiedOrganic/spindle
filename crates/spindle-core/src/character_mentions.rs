@@ -26,6 +26,7 @@ pub struct CharacterMentionResolver {
     aliases_by_id: BTreeMap<String, Vec<String>>,
     patterns_by_id: BTreeMap<String, Vec<Regex>>,
     ambiguous_aliases: BTreeSet<String>,
+    ambiguous_patterns: Vec<Regex>,
     ids_by_alias: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -75,10 +76,15 @@ impl CharacterMentionResolver {
             patterns_by_id.insert(id, patterns);
         }
 
+        let ambiguous_patterns = ambiguous_aliases
+            .iter()
+            .filter_map(|alias| build_alias_regex(alias))
+            .collect();
         Self {
             aliases_by_id,
             patterns_by_id,
             ambiguous_aliases,
+            ambiguous_patterns,
             ids_by_alias,
         }
     }
@@ -160,6 +166,30 @@ impl CharacterMentionResolver {
         }
     }
 
+    /// The sole named character in a local antecedent, provided every shared
+    /// alias occurrence is contained within a longer, unambiguous name.
+    pub(crate) fn sole_named_character(&self, text: &str) -> Option<String> {
+        let id = self.single_mentioned_character(text)?;
+        let names = self.patterns_by_id.get(&id)?;
+        let unresolved = self
+            .ambiguous_patterns
+            .iter()
+            .flat_map(|pattern| pattern.find_iter(text))
+            .filter(|shared| starts_with_uppercase(shared.as_str()))
+            .any(|shared| {
+                !names
+                    .iter()
+                    .flat_map(|pattern| pattern.find_iter(text))
+                    .any(|name| {
+                        starts_with_uppercase(name.as_str())
+                            && name.start() <= shared.start()
+                            && shared.end() <= name.end()
+                            && (name.start() < shared.start() || shared.end() < name.end())
+                    })
+            });
+        (!unresolved).then_some(id)
+    }
+
     pub fn is_ambiguous(&self, alias: &str) -> bool {
         self.ambiguous_aliases.contains(&normalize_alias(alias))
     }
@@ -235,12 +265,12 @@ fn usable_name_part(part: &str) -> bool {
         )
 }
 
-fn normalize_alias(alias: &str) -> String {
-    alias
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+pub(crate) fn normalize_alias(alias: &str) -> String {
+    normalize_name_spacing(alias).to_ascii_lowercase()
+}
+
+pub(crate) fn normalize_name_spacing(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn starts_with_uppercase(text: &str) -> bool {

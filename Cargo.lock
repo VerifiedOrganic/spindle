@@ -2505,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "spindle-adapters"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2537,7 +2537,7 @@ dependencies = [
 
 [[package]]
 name = "spindle-core"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "chrono",
  "regex",
@@ -2550,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "spindle-harness"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "spindle-mcp"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -2576,9 +2576,12 @@ dependencies = [
  "futures-core",
  "futures-util",
  "jsonschema",
+ "refinery",
  "regex",
  "reqwest 0.12.28",
  "rmcp",
+ "roxmltree",
+ "rusqlite",
  "schemars",
  "serde",
  "serde_json",
@@ -2595,11 +2598,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "zip",
 ]
 
 [[package]]
 name = "spindle-skills"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "serde",
  "tempfile",

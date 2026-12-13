@@ -39,6 +39,15 @@ impl SqliteSpindleService {
             .collect())
     }
 
+    pub fn draft_dispatch_snapshot(
+        &self,
+        rating: spindle_core::models::ContentRating,
+    ) -> Result<spindle_core::models::DraftDispatchSnapshot> {
+        self.repository
+            .model_router()
+            .draft_dispatch_snapshot(rating.as_str())
+    }
+
     pub fn configure_agents(&self, input: ConfigureAgentsInput) -> Result<ConfigureAgentsOutput> {
         self.repository
             .model_router()
@@ -46,7 +55,7 @@ impl SqliteSpindleService {
     }
 
     pub async fn test_agent(&self, input: TestAgentInput) -> Result<TestAgentOutput> {
-        let context = crate::ai::RequestContext {
+        let mut context = crate::ai::RequestContext {
             project_id: input.project_id.clone(),
             book_id: input.book_id.clone(),
             chapter_id: input.chapter_id.clone(),
@@ -56,6 +65,8 @@ impl SqliteSpindleService {
             prompt_version: input.prompt_version.clone(),
             context_packet_hash: input.context_packet_hash.clone(),
         };
+        self.resolve_generation_run(&mut context).await?;
+        let scope = crate::sqlite::repository::GenerationScope::from(&context);
         let context = (!context.is_empty()).then_some(context);
         let (mut output, call_id) = self
             .repository
@@ -66,16 +77,19 @@ impl SqliteSpindleService {
                 input.route.as_deref(),
                 input.rating.as_deref(),
                 context,
+                true,
             )
             .await?;
         if output.route_name == "draft" && !output.output.trim().is_empty() {
             let receipt = self
-                .register_generation_receipt_with_calls(
+                .register_scoped_generation_receipt(
                     &output.route_name,
                     input.rating.as_deref(),
                     &output.model_name,
                     &output.output,
                     call_id.into_iter().collect(),
+                    scope,
+                    None,
                 )
                 .await?;
             output.generation_id = Some(receipt.id);

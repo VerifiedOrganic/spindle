@@ -1,17 +1,69 @@
+mod atomic;
 mod legacy_extraction;
+pub use atomic::write_json_atomic;
+mod ownership;
 pub use legacy_extraction::LegacyPackageExtractor;
+pub use ownership::{ArtifactOwner, new_artifact_run_id, run_artifacts_dir};
+pub(crate) use ownership::{digest as content_digest, legacy_artifact_run_id};
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use spindle_core::models::{
     AnnotateSceneBeatsOutput, AnnotatedBeatInput, CanonicalFactEntry, CharacterStatePatchEntry,
-    CommitSceneChangesOutput, CreateSavePointOutput, RelationshipUpdateEntry, ResearchClaim,
-    ResearchNote, ResearchSource, SaveSceneDraftOutput, SaveSummaryOutput,
+    CommitSceneChangesOutput, RelationshipUpdateEntry, ResearchClaim, ResearchNote, ResearchSource,
+    SaveSceneDraftOutput, SaveSummaryOutput,
 };
+
+pub use spindle_core::models::{
+    CheckpointReaderSimChapter, CheckpointReaderSimSection, CheckpointReportArtifact,
+    ReaderSimConcernEntry,
+};
+
+/// Mint one draft operation identity bound to the exact serialized input.
+pub fn new_manuscript_revision<T: Serialize>(input: &T) -> Result<String> {
+    let digest = ownership::digest(&serde_json::to_vec(input)?);
+    Ok(format!("{}.{digest}", ownership::unique_suffix()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RevisionSlot {
+    pub run_id: String,
+    pub project_id: String,
+    pub branch_id: String,
+    pub book_number: i32,
+    pub chapter_number: i32,
+    pub scene_order: i32,
+    pub attempt: i32,
+    pub scene_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RevisionIdentity {
+    pub slot: RevisionSlot,
+    pub source_revision: String,
+    pub plan_digest: String,
+    pub prompt_digest: String,
+    pub findings_digest: String,
+    pub draft_inputs_digest: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RevisionSave {
+    pub operation_id: String,
+    pub request_digest: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HostDraftMetadata {
+    pub source_path: Option<String>,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SceneGenerationArtifact {
@@ -23,6 +75,32 @@ pub struct SceneGenerationArtifact {
     #[serde(default)]
     pub rating: Option<String>,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    /// Plan provenance for a staged supervisor generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_plan: Option<spindle_core::models::AuthoringDraftPlan>,
+    /// Source manuscript revision for an explicit replacement generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_for_revision: Option<i32>,
+    /// Exact authoring manuscript write that consumed this package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manuscript_revision: Option<String>,
+    /// A host handoff records the submitted path, including a cleared path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_draft_metadata: Option<HostDraftMetadata>,
+    /// The next bounded revision pass when this prompt was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_attempt: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_identity: Option<RevisionIdentity>,
+    /// The accepted package to reselect if the pending revision is no longer needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_base_artifact_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_package_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_save: Option<RevisionSave>,
     #[serde(default)]
     pub completion_fragments: Vec<String>,
     #[serde(default)]
@@ -45,6 +123,9 @@ pub struct SceneGenerationArtifact {
     pub save_draft_output: Option<SaveSceneDraftOutput>,
     #[serde(default)]
     pub commit_output: Option<CommitSceneChangesOutput>,
+    /// Prior successful pairs that a partial repair keeps in the scene ledger.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_relationship_pairs: Vec<(String, String)>,
     #[serde(default)]
     pub beat_annotation_output: Option<AnnotateSceneBeatsOutput>,
     #[serde(default)]
@@ -98,6 +179,16 @@ impl SceneGenerationArtifact {
             agent_id,
             rating,
             prompt,
+            source_revision: None,
+            source_plan: None,
+            replacement_for_revision: None,
+            manuscript_revision: None,
+            host_draft_metadata: None,
+            revision_attempt: None,
+            revision_identity: None,
+            revision_base_artifact_path: None,
+            revision_package_digest: None,
+            revision_save: None,
             completion_fragments: Vec::new(),
             adapter_kind: None,
             model_name: None,
@@ -109,6 +200,7 @@ impl SceneGenerationArtifact {
             package: None,
             save_draft_output: None,
             commit_output: None,
+            preserved_relationship_pairs: Vec::new(),
             beat_annotation_output: None,
             research_source_ids: Vec::new(),
             research_note_ids: Vec::new(),
@@ -129,12 +221,59 @@ impl SceneGenerationArtifact {
         }
     }
 
+    /// A pointer can survive a later manuscript edit or an interrupted
+    /// authoring save. Only reuse its continuity package for the saved prose.
+    pub fn verify_saved_prose(&self, scene_id: &str, full_text: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.save_draft_output
+                .as_ref()
+                .is_none_or(|saved| saved.scene_id == scene_id),
+            "scene artifact refers to a different manuscript scene"
+        );
+        anyhow::ensure!(
+            self.package
+                .as_ref()
+                .is_none_or(|package| package.full_text == full_text),
+            "saved prose differs from the selected scene artifact; re-save with authoring_save_scene_draft using _keep_existing_ and the verified continuity package"
+        );
+        Ok(())
+    }
+
     pub fn combined_output(&self) -> String {
         self.completion_fragments.concat()
     }
 
     pub fn combined_prose(&self) -> String {
         stitch_prose_fragments(&self.completion_fragments)
+    }
+
+    pub(crate) fn package_digest(&self) -> Result<String> {
+        anyhow::ensure!(
+            self.package.is_some(),
+            "generated revision package is missing"
+        );
+        Ok(content_digest(&serde_json::to_vec(&(
+            &self.package,
+            &self.plain_text_prose,
+            &self.generation_id,
+            &self.generation_agent_id,
+            &self.generation_output_sha256,
+        ))?))
+    }
+
+    pub(crate) fn seal_revision_package(&mut self) -> Result<()> {
+        if self.revision_identity.is_some() {
+            self.revision_package_digest = Some(self.package_digest()?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_revision_package(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.revision_package_digest.as_deref() == Some(self.package_digest()?.as_str()),
+            "generated revision package is corrupt; restore the verified package or explicitly redraft"
+        );
+        Ok(())
     }
 
     pub fn is_ready(&self) -> bool {
@@ -158,7 +297,10 @@ impl SceneGenerationArtifact {
         self.generation_agent_id = None;
         self.generation_output_sha256 = None;
         self.package = None;
-        self.draft_mode = None;
+        self.host_draft_metadata = None;
+        self.revision_package_digest = None;
+        self.revision_save = None;
+        // draft_mode describes the retained prompt, not its discarded output.
         self.plain_text_prose = None;
         self.extraction_route_name = None;
         self.extraction_agent_id = None;
@@ -236,8 +378,12 @@ pub struct ChapterSummaryArtifact {
     #[serde(default)]
     pub rating: Option<String>,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
     #[serde(default)]
     pub completion_fragments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
     #[serde(default)]
     pub adapter_kind: Option<String>,
     #[serde(default)]
@@ -268,7 +414,9 @@ impl ChapterSummaryArtifact {
             agent_id,
             rating: None,
             prompt,
+            source_revision: None,
             completion_fragments: Vec::new(),
+            generation_id: None,
             adapter_kind: None,
             model_name: None,
             truncated: true,
@@ -301,6 +449,7 @@ impl ChapterSummaryArtifact {
     /// completion forever (BUG 3, mirror of the scene path).
     pub fn clear_generation(&mut self) {
         self.completion_fragments.clear();
+        self.generation_id = None;
         self.truncated = true;
         self.adapter_kind = None;
         self.model_name = None;
@@ -323,78 +472,8 @@ pub struct GeneratedChapterSummaryPackage {
     pub promise_events: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CheckpointReportArtifact {
-    pub version: u32,
-    pub start_chapter: i32,
-    pub end_chapter: i32,
-    pub save_point: CreateSavePointOutput,
-    pub consistency: serde_json::Value,
-    #[serde(default)]
-    pub deep_consistency: Option<serde_json::Value>,
-    #[serde(default)]
-    pub deep_consistency_status: String,
-    #[serde(default)]
-    pub deep_consistency_instruction: String,
-    #[serde(default)]
-    pub sampled_reviews: Vec<serde_json::Value>,
-    #[serde(default)]
-    pub sampled_review_status: String,
-    #[serde(default)]
-    pub sampled_review_instruction: String,
-    pub pacing_overview: serde_json::Value,
-    pub chapter_summaries: serde_json::Value,
-    pub narrative_promises: serde_json::Value,
-    #[serde(default)]
-    pub sampled_scene_ids: Vec<String>,
-    /// Cumulative reader-simulation section (evolution §3.6, R3). Additive,
-    /// serde-default so a pre-reader-sim report round-trips unchanged. Populated
-    /// by the auto-checkpoint automation after the sampled reviews and before the
-    /// verdict; report-only (reader-sim concerns never fold into the verdict
-    /// counts, matching the sampled-review outcomes). `None` on a report that
-    /// never ran the pass (manual policy, or an older report).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reader_sim: Option<CheckpointReaderSimSection>,
-}
-
-/// The reader-simulation section of a checkpoint report (evolution §3.6). One
-/// per-chapter entry in checkpoint-range order plus the path to the run's
-/// rolling reader-sim notes artifact, so an operator can read the reader's full
-/// cumulative memory. Enums/ids/concern-text only — never committed prose (I8).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CheckpointReaderSimSection {
-    #[serde(default)]
-    pub chapters: Vec<CheckpointReaderSimChapter>,
-    /// Path (relative to the run's artifacts dir) to `reader-sim-notes.json`.
-    pub notes_artifact_path: String,
-}
-
-/// One chapter's reader-sim result inside a checkpoint report (evolution §3.6).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct CheckpointReaderSimChapter {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory: Option<spindle_core::serial::ReaderMemoryTrace>,
-    pub chapter: i32,
-    /// `high` | `steady` | `dipping` | `unparsed` | `skipped`.
-    pub engagement: String,
-    #[serde(default)]
-    pub concerns: Vec<ReaderSimConcernEntry>,
-    /// Present only when this chapter's pass was skipped; names the route+rating
-    /// that was uncleared or the transport failure. Never carries prose.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skipped_reason: Option<String>,
-}
-
-/// A reader-sim concern as recorded in a checkpoint report (evolution §3.6).
-/// `severity` is `info` | `warning`; report-only, never a gate.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ReaderSimConcernEntry {
-    pub severity: String,
-    pub description: String,
-}
-
 /// The run's rolling reader-simulation notes artifact (evolution §3.6, R1):
-/// one `reader-sim-notes.json` per run in the run's artifacts dir. Carries the
+/// the checkpoint reports select the generation for each range. Carries the
 /// reader's cumulative craft memory (the model's own notes, NOT committed
 /// prose) plus a per-range history. `updated_through_chapter` is the highest
 /// chapter whose read landed into `notes` (`0` before any read). The notes are
@@ -457,11 +536,37 @@ pub fn cap_reader_sim_notes(notes: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct ArtifactStore {
     root: PathBuf,
+    scope: Option<ownership::RunScope>,
+    published: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl ArtifactStore {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            scope: None,
+            published: Default::default(),
+        }
+    }
+
+    pub fn for_state(state_path: &Path, state: &crate::state::HarnessState) -> Self {
+        let parent = state_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Self {
+            root: parent.join(&state.artifacts_dir),
+            scope: Some(ownership::RunScope::new(state_path, state)),
+            published: Default::default(),
+        }
+    }
+
+    pub fn published_path(&self, relative_path: &str) -> Option<String> {
+        self.published
+            .lock()
+            .expect("artifact publication lock")
+            .get(relative_path)
+            .cloned()
     }
 
     pub fn root(&self) -> &Path {
@@ -470,6 +575,47 @@ impl ArtifactStore {
 
     pub fn scene_relative_path(chapter_number: i32, scene_order: i32) -> String {
         format!("scenes/chapter-{chapter_number:04}/scene-{scene_order:03}.json")
+    }
+
+    pub fn scene_path_for_plan_revision(
+        chapter_number: i32,
+        scene_order: i32,
+        plan_revision: Option<i64>,
+    ) -> String {
+        match plan_revision.filter(|&revision| revision > 0) {
+            Some(revision) => {
+                format!(
+                    "scenes/chapter-{chapter_number:04}/scene-{scene_order:03}-r{revision}.json"
+                )
+            }
+            None => Self::scene_relative_path(chapter_number, scene_order),
+        }
+    }
+
+    pub(crate) fn is_plan_revision_scene_path(
+        path: &str,
+        chapter_number: i32,
+        scene_order: i32,
+    ) -> bool {
+        let canonical = Self::scene_relative_path(chapter_number, scene_order);
+        path.strip_prefix(canonical.trim_end_matches(".json"))
+            .and_then(|suffix| suffix.strip_prefix("-r"))
+            .and_then(|suffix| suffix.strip_suffix(".json"))
+            .is_some_and(|revision| revision.parse::<u64>().is_ok())
+    }
+
+    /// Identify the exact scene generations used as input for a chapter summary.
+    pub fn summary_source_revision(chapter: &crate::state::ChapterState) -> String {
+        let paths = chapter
+            .scenes
+            .iter()
+            .map(|scene| scene.scene_artifact_path.as_deref())
+            .collect::<Vec<_>>();
+        ownership::digest(
+            serde_json::to_string(&paths)
+                .expect("serialize scene paths")
+                .as_bytes(),
+        )
     }
 
     pub fn summary_relative_path(chapter_number: i32) -> String {
@@ -484,25 +630,110 @@ impl ArtifactStore {
     where
         T: DeserializeOwned,
     {
-        let full_path = self.root.join(relative_path);
-        let raw = fs::read_to_string(&full_path)
-            .with_context(|| format!("failed to read artifact {}", full_path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse artifact {}", full_path.display()))
+        let (value, _) = self.read_document(relative_path)?;
+        serde_json::from_value(value)
+            .with_context(|| format!("failed to decode artifact {relative_path}"))
+    }
+
+    pub fn load_optional_json<T>(&self, relative_path: &str) -> Result<Option<T>>
+    where
+        T: DeserializeOwned,
+    {
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.is_selected(relative_path))
+            && self.published_path(relative_path).is_none()
+        {
+            return Ok(None);
+        }
+        match self.load_json(relative_path) {
+            Ok(value) => Ok(Some(value)),
+            Err(error)
+                if ownership::generation_digest(relative_path).is_none()
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn load_reader_notes(&self, relative_path: &str) -> Result<ReaderSimNotesArtifact> {
+        let logical = self
+            .scope
+            .as_ref()
+            .map(|scope| scope.logical_path(relative_path));
+        anyhow::ensure!(
+            logical.as_deref().unwrap_or(relative_path) == READER_SIM_NOTES_PATH,
+            "checkpoint report does not select a reader notes artifact"
+        );
+        self.load_json(relative_path)
+    }
+
+    /// The manual CLI advance may detach an unstamped legacy scene file after
+    /// an explicit acknowledgement. This grants no right to consume its data.
+    pub(crate) fn may_detach_legacy_scene(&self, error: &anyhow::Error) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(ownership::RunScope::is_legacy_standalone)
+            && error.is::<ownership::UnownedLegacyArtifact>()
+    }
+
+    pub fn verify(&self, relative_path: &str) -> Result<()> {
+        self.read_document(relative_path)?;
+        Ok(())
+    }
+
+    fn read_document(&self, selected: &str) -> Result<(Value, Option<ArtifactOwner>)> {
+        let published = self.published_path(selected);
+        let relative = published.as_deref().unwrap_or(selected);
+        let path = ownership::checked_path(&self.root, relative)?;
+        let raw = fs::read(&path)
+            .with_context(|| format!("failed to read artifact {}", path.display()))?;
+        let value = serde_json::from_slice(&raw)
+            .with_context(|| format!("failed to parse artifact {}", path.display()))?;
+        let owner = self
+            .scope
+            .as_ref()
+            .map(|scope| scope.validate(selected, relative, &raw, &value))
+            .transpose()?
+            .flatten();
+        Ok((value, owner))
     }
 
     pub fn save_json<T>(&self, relative_path: &str, value: &T) -> Result<()>
     where
         T: Serialize,
     {
-        let full_path = self.root.join(relative_path);
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create artifact dir {}", parent.display()))?;
+        if let Some(scope) = &self.scope {
+            let previous_owner = self
+                .read_document(relative_path)
+                .ok()
+                .and_then(|(_, owner)| owner);
+            let (published, stamped) =
+                scope.stamp(relative_path, serde_json::to_value(value)?, previous_owner)?;
+            let path = ownership::checked_path(&self.root, &published)?;
+            if path.exists() {
+                let raw = fs::read(&path)?;
+                scope.validate(relative_path, &published, &raw, &stamped)?;
+                atomic::sync_directory_ancestry(
+                    path.parent()
+                        .context("artifact has no containing directory")?,
+                )?;
+            } else {
+                write_json_atomic(&path, &stamped)?;
+            }
+            self.published
+                .lock()
+                .expect("artifact publication lock")
+                .insert(relative_path.to_owned(), published);
+        } else {
+            let path = ownership::checked_path(&self.root, relative_path)?;
+            write_json_atomic(&path, value)?;
         }
-        let json = serde_json::to_string_pretty(value)?;
-        fs::write(&full_path, json)
-            .with_context(|| format!("failed to write artifact {}", full_path.display()))?;
         Ok(())
     }
 }
@@ -711,8 +942,11 @@ mod packet_package_tests {
 }
 
 /// Stitch continuation prose fragments into clean UTF-8 narrative prose.
-/// Skips empty fragments, trims exact tail-to-head overlap emitted by
-/// continuation calls, and repairs missing seam whitespace between standalone
+/// Skips empty fragments and trims exact tail-to-head replay. At an
+/// explicit separator we keep short repetitions, finished sentences and
+/// Unicode line breaks. Replay requires an unfinished multiword clause
+/// followed by actual continuation text. Original fragments are kept for review.
+/// Repairs missing seam whitespace between standalone
 /// words, punctuation, or adjoining quoted dialogue lines without breaking
 /// mid-word continuations.
 pub fn stitch_prose_fragments(fragments: &[String]) -> String {
@@ -771,10 +1005,34 @@ fn is_overlap_start_boundary(ch: char) -> bool {
         )
 }
 
+/// Without a provider replay marker, preserve a separated fragment that
+/// repeats in full or is a short refrain. Require an unfinished clause,
+/// at least four words with three distinct words, and a continuation.
+fn continued_clause(overlap: &str, remainder: &str) -> bool {
+    let words = overlap.split_whitespace();
+    remainder.contains(char::is_alphanumeric)
+        && overlap.trim_end().ends_with(char::is_alphanumeric)
+        && words.clone().nth(3).is_some()
+        && words
+            .map(str::to_lowercase)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            >= 3
+}
+
+fn is_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{000b}' | '\u{000c}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
 fn trim_overlapping_prefix<'a>(acc: &str, frag: &'a str) -> &'a str {
     let (tail_base, tail) = tail_chars(acc, 512);
     let trimmed = frag.trim_start();
-    let check_trimmed = !acc.ends_with(char::is_whitespace) && trimmed.len() != frag.len();
+    let leading = &frag[..frag.len() - trimmed.len()];
+    let trailing = &acc[acc.trim_end().len()..];
+    let check_trimmed = trailing.is_empty() && !leading.is_empty();
 
     let best_for = |cand: &'a str| -> Option<(usize, &'a str)> {
         let cand_head = head_chars(cand, 512);
@@ -802,6 +1060,23 @@ fn trim_overlapping_prefix<'a>(acc: &str, frag: &'a str) -> &'a str {
                 if overlap_chars >= 4
                     || (overlap_chars >= 2 && starts_on_boundary && ends_on_boundary)
                 {
+                    if !leading.is_empty() || !trailing.is_empty() {
+                        // Never fall back to a shorter match after declining
+                        // an ambiguous one. Keep every byte of the separator.
+                        let strong_replay = (starts_on_boundary
+                            || overlap.starts_with(char::is_whitespace))
+                            && ends_on_boundary
+                            && !leading.contains(is_line_break)
+                            && !trailing.contains(is_line_break)
+                            && continued_clause(overlap, &cand[overlap.len()..]);
+                        if !strong_replay {
+                            tracing::debug!(
+                                overlap_chars,
+                                "Preserved ambiguous prose overlap at an explicit separator"
+                            );
+                            return Some((overlap_chars, frag));
+                        }
+                    }
                     return Some((overlap_chars, &cand[overlap.len()..]));
                 }
             }
@@ -940,5 +1215,202 @@ mod stitch_prose_tests {
             stitch_prose_fragments(&["She checked the".into(), "latch twice.".into()]),
             "She checked the latch twice."
         );
+    }
+
+    #[test]
+    fn stitch_preserves_repeated_words_at_explicit_boundaries() {
+        assert_eq!(
+            stitch_prose_fragments(&["He had".into(), " had enough.".into()]),
+            "He had had enough.",
+        );
+    }
+
+    #[test]
+    fn stitch_preserves_repeated_paragraphs_at_explicit_boundaries() {
+        assert_eq!(
+            stitch_prose_fragments(&["No.".into(), "\n\nNo. There was no choice.".into()]),
+            "No.\n\nNo. There was no choice.",
+        );
+    }
+
+    #[test]
+    fn explicit_separators_preserve_short_refrains_and_punctuation() {
+        for (left, right) in [
+            ("It was very", "\tvery dark."),
+            ("He had ", "had enough."),
+            ("They kept moving on", " moving on along the road."),
+            ("Never again.", "\n\nNever again. The promise stuck."),
+            (
+                "“It will come back to us!”",
+                "\r\n\r\n“It will come back to us!” she insisted.",
+            ),
+            ("Encore", "\u{a0}Encore et encore."),
+            ("静かに。", "\n\n静かに。次へ。"),
+            ("…", " … again."),
+            ("🌿🌿", " 🌿🌿"),
+            ("go go", " go go"),
+            (
+                "We waited until all the lights went out.",
+                " We waited until all the lights went out. No one came.",
+            ),
+        ] {
+            assert_eq!(
+                stitch_prose_fragments(&[left.into(), right.into()]),
+                format!("{left}{right}"),
+                "{left:?} then {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_repeated_response_and_chants_are_ambiguous() {
+        let line = "We will come home";
+        assert_eq!(
+            stitch_prose_fragments(&[line.into(), format!(" {line}")]),
+            "We will come home We will come home"
+        );
+        assert_eq!(
+            stitch_prose_fragments(&[
+                "Run run run run".into(),
+                " Run run run run they shouted.".into()
+            ]),
+            "Run run run run Run run run run they shouted."
+        );
+        assert_eq!(
+            stitch_prose_fragments(&[
+                "Keep on keep on".into(),
+                " Keep on keep on into the morning.".into()
+            ]),
+            "Keep on keep on Keep on keep on into the morning."
+        );
+    }
+
+    #[test]
+    fn punctuation_alone_does_not_justify_removing_a_refrain() {
+        let refrain = "We will come home";
+        for suffix in [".", "!", "…", "?”", " — ", "。", "!\n\n"] {
+            let right = format!(" {refrain}{suffix}");
+            assert_eq!(
+                stitch_prose_fragments(&[refrain.into(), right.clone()]),
+                format!("{refrain}{right}")
+            );
+        }
+        assert_eq!(
+            stitch_prose_fragments(&[refrain.into(), format!(" {refrain}, she said.")]),
+            "We will come home, she said."
+        );
+    }
+
+    #[test]
+    fn unicode_line_breaks_on_either_side_preserve_the_repeat() {
+        let phrase = "I thought I could forget";
+        for gap in [
+            "\r\n", "\n\n", "\u{000b}", "\u{000c}", "\u{0085}", "\u{2028}", "\u{2029}",
+        ] {
+            for (left, right) in [
+                (
+                    phrase.to_owned(),
+                    format!("{gap}{phrase} until I heard the bells."),
+                ),
+                (
+                    format!("{phrase}{gap}"),
+                    format!("{phrase}{gap}until I heard the bells."),
+                ),
+            ] {
+                let expected = format!("{left}{right}");
+                assert_eq!(stitch_prose_fragments(&[left, right]), expected);
+            }
+        }
+        assert_eq!(
+            stitch_prose_fragments(&[phrase.into(), format!(" {phrase} until I heard the bells.")]),
+            "I thought I could forget until I heard the bells."
+        );
+    }
+
+    #[test]
+    fn exact_replay_and_split_words_survive_the_guard() {
+        for (left, right, expected) in [
+            (
+                "They waited at the end of the long road",
+                " at the end of the long road before leaving.",
+                "They waited at the end of the long road before leaving.",
+            ),
+            ("She inter", "interrupted him.", "She interrupted him."),
+            ("The café au", "jourd’hui.", "The café aujourd’hui."),
+            ("No", ". Then?", "No. Then?"),
+            ("A", " ", "A "),
+        ] {
+            assert_eq!(
+                stitch_prose_fragments(&[left.into(), right.into()]),
+                expected,
+                "{left:?} then {right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reopened_prose_keeps_the_original_seams_and_raw_fragments() {
+        let dir = std::env::temp_dir().join(format!(
+            "spindle-stitch-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut draft = SceneGenerationArtifact::new(
+            1,
+            1,
+            "draft".into(),
+            "writer".into(),
+            None,
+            "draft".into(),
+        );
+        let raw = [
+            "He had",
+            "",
+            " had enough.\n\nNo.",
+            "\n\nNo.",
+            " He inter",
+            "rupted.",
+        ]
+        .map(String::from);
+        for (i, fragment) in raw.iter().enumerate() {
+            draft.completion_fragments.push(fragment.clone());
+            let store = ArtifactStore::new(dir.clone());
+            store.save_json("restart.json", &draft).unwrap();
+            drop(store);
+            draft = ArtifactStore::new(dir.clone())
+                .load_json("restart.json")
+                .unwrap();
+            assert_eq!(draft.completion_fragments, &raw[..=i]);
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                draft.combined_prose(),
+                "He had had enough.\n\nNo.\n\nNo. He interrupted."
+            );
+            assert_eq!(draft.combined_output(), raw.concat());
+            assert_eq!(draft.completion_fragments, raw);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_artifact_does_not_change_previous_document() {
+        let root = std::env::temp_dir().join(format!("spindle-replacement-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let store = ArtifactStore::new(root.clone());
+        let old = serde_json::json!({"owner": "book-one", "summary": "Original prose"});
+        let new = serde_json::json!({"owner": "book-one", "summary": "Revised prose"});
+        store.save_json("summary.json", &old).unwrap();
+        fs::hard_link(root.join("summary.json"), root.join("previous.json")).unwrap();
+        store.save_json("summary.json", &new).unwrap();
+        let reopened = store.load_json::<serde_json::Value>("previous.json");
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(reopened.unwrap(), old);
     }
 }

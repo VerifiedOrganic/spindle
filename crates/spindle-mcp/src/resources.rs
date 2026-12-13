@@ -681,6 +681,14 @@ impl ResourceRouter {
             ]));
         }
 
+        if let Some(rating) = uri.strip_prefix("bible://system/draft-dispatch/") {
+            let rating = serde_json::from_value(serde_json::Value::String(rating.to_owned()))?;
+            let content = serde_json::to_string(&self.service.draft_dispatch_snapshot(rating)?)?;
+            return Ok(ReadResourceResult::new(vec![
+                ResourceContents::text(content, uri).with_mime_type("application/json"),
+            ]));
+        }
+
         if uri == "bible://system/model-routes" {
             let content = serde_json::to_string_pretty(&self.service.model_routes()?)?;
             return Ok(ReadResourceResult::new(vec![
@@ -802,6 +810,7 @@ mod tests {
         let saved = router
             .service
             .save_scene_draft(SaveSceneDraftInput {
+                save_operation: None,
                 authorship: Default::default(),
                 project_id,
                 book_number: 1,

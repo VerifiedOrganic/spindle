@@ -1,64 +1,261 @@
 use super::*;
+use spindle_adapters::sqlite::error::InvalidContinuityItem;
+use spindle_adapters::sqlite::repository::{
+    AcceptedAuthoringRevision, AuthoringArtifactGuard, AuthoringDraftWrite, AuthoringWriteTarget,
+    HostDraftSnapshot, LegacyDraftSelection,
+};
+use spindle_harness::execution::{RevisionRecovery, recover_accepted_revision};
+use std::sync::atomic::{AtomicI64, Ordering};
 
-pub(super) fn extract_scene_location_and_rating(
-    summary: &str,
-    purpose: &str,
-) -> (Option<String>, Option<spindle_core::models::ContentRating>) {
-    let combined = format!("{} {}", summary, purpose).to_ascii_lowercase();
-    let combined_orig = format!("{} {}", summary, purpose);
-
-    // 1. Extract location
-    let location_id = if let Some(idx) = combined.find("location:") {
-        let start = idx + "location:".len();
-        let remaining = &combined[start..];
-        let end = remaining
-            .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':')
-            .unwrap_or(remaining.len());
-        let id_str = &combined_orig[idx..idx + "location:".len() + end];
-        Some(id_str.trim().to_string())
-    } else {
-        None
+fn authoring_write_target(
+    state: &HarnessState,
+    chapter: i32,
+    order: i32,
+    plan_revision: Option<i64>,
+) -> anyhow::Result<AuthoringWriteTarget> {
+    use spindle_harness::state::ScenePhase;
+    let (chapter_index, scene_index) = authoring_scene_indices(state, chapter, order)
+        .context("authoring scene is missing from the selected run")?;
+    let scene = &state.chapters[chapter_index].scenes[scene_index];
+    let expected_phase = match scene.phase {
+        ScenePhase::Pending => "pending",
+        ScenePhase::DraftSaved => "draft_saved",
+        ScenePhase::ChangesCommitted => "changes_committed",
+        ScenePhase::BeatsAnnotated => "beats_annotated",
     };
-
-    // 2. Extract content rating
-    let rating = if combined.contains("rating:explicit") || combined.contains("explicit rating") {
-        Some(spindle_core::models::ContentRating::Explicit)
-    } else if combined.contains("rating:mature") || combined.contains("mature rating") {
-        Some(spindle_core::models::ContentRating::Mature)
-    } else if combined.contains("rating:teen") || combined.contains("teen rating") {
-        Some(spindle_core::models::ContentRating::Teen)
-    } else if combined.contains("rating:general") || combined.contains("general rating") {
-        Some(spindle_core::models::ContentRating::General)
-    } else {
-        if combined.contains("rating: explicit") {
-            Some(spindle_core::models::ContentRating::Explicit)
-        } else if combined.contains("rating: mature") {
-            Some(spindle_core::models::ContentRating::Mature)
-        } else if combined.contains("rating: teen") {
-            Some(spindle_core::models::ContentRating::Teen)
-        } else if combined.contains("rating: general") {
-            Some(spindle_core::models::ContentRating::General)
-        } else {
-            None
-        }
-    };
-
-    (location_id, rating)
+    Ok(AuthoringWriteTarget {
+        run_id: state
+            .artifact_run_id
+            .clone()
+            .context("authoring state has no durable run identity")?,
+        project_id: state.project_id.clone(),
+        branch_id: state.active_branch_id.clone(),
+        book_number: state.book_number,
+        chapter_number: chapter,
+        scene_order: order,
+        expected_phase: expected_phase.to_owned(),
+        expected_scene_id: scene.scene_id.clone(),
+        replacement_for_revision: scene.replacement_for_revision,
+        plan_revision,
+        handoff_plan: None,
+        draft_plan: None,
+    })
 }
 
-pub(super) fn planned_scene_location_and_rating(
-    location_id: Option<&str>,
-    content_rating: Option<&spindle_core::models::ContentRating>,
-    summary: &str,
-    purpose: &str,
-) -> (Option<String>, Option<spindle_core::models::ContentRating>) {
-    let (legacy_location_id, legacy_rating) = extract_scene_location_and_rating(summary, purpose);
-    let location_id = location_id
-        .filter(|value| !value.trim().is_empty())
-        .map(ToString::to_string)
-        .or(legacy_location_id);
-    let rating = content_rating.cloned().or(legacy_rating);
-    (location_id, rating)
+fn issue_host_handoff(
+    diagnostics: &mut spindle_harness::state::SceneDraftDiagnostics,
+    plan_revision: Option<i64>,
+    plan: &AuthoringHandoffPlan,
+    replacement_plan: Option<AuthoringDraftPlan>,
+) -> Option<String> {
+    let handoff_id = match diagnostics.host_revision_handoff.as_ref() {
+        Some(HostRevisionHandoff::Issued(id))
+            if diagnostics.handoff_plan.as_ref() == Some(plan)
+                && diagnostics.handoff_plan_revision == plan_revision
+                && diagnostics.handoff_draft_plan == replacement_plan
+                && diagnostics.superseded_handoff_plan_revision.is_none() =>
+        {
+            Some(id.clone())
+        }
+        None if replacement_plan.is_none() => None,
+        _ => Some(ulid::Ulid::new().to_string()),
+    };
+    diagnostics.handoff_plan_revision = plan_revision;
+    diagnostics.handoff_plan = Some(plan.clone());
+    diagnostics.handoff_draft_plan = replacement_plan;
+    diagnostics.superseded_handoff_plan_revision = None;
+    diagnostics.host_revision_handoff = handoff_id.clone().map(HostRevisionHandoff::Issued);
+    handoff_id
+}
+
+fn draft_action_position(action: &NextAction) -> Option<(i32, i32)> {
+    match action {
+        NextAction::DraftScene {
+            chapter_number,
+            scene_order,
+        }
+        | NextAction::ReviseScene {
+            chapter_number,
+            scene_order,
+            ..
+        } => Some((*chapter_number, *scene_order)),
+        _ => None,
+    }
+}
+
+fn new_host_artifact(input: &AuthoringSaveSceneDraftInput) -> SceneGenerationArtifact {
+    SceneGenerationArtifact::new(
+        input.chapter_number,
+        input.scene_order,
+        "host".to_string(),
+        "interactive-host".to_string(),
+        Some(input.content_rating.as_str().to_string()),
+        "Host-drafted scene saved through authoring_save_scene_draft.".to_string(),
+    )
+}
+
+fn prepare_host_artifact(
+    artifact: &mut SceneGenerationArtifact,
+    input: &AuthoringSaveSceneDraftInput,
+    write: &AuthoringDraftWrite,
+    plan_revision: Option<i64>,
+) {
+    artifact.rating = Some(input.content_rating.as_str().to_string());
+    artifact.manuscript_revision = Some(write.revision.clone());
+    artifact.replacement_for_revision = write.target.replacement_for_revision;
+    artifact.source_plan = write.target.draft_plan.clone();
+    artifact.source_revision = plan_revision.map(|revision| revision.to_string());
+    artifact.completion_fragments = vec![input.full_text.clone()];
+    artifact.adapter_kind = Some("host".to_string());
+    artifact.host_draft_metadata = Some(spindle_harness::artifacts::HostDraftMetadata {
+        source_path: input.source_path.clone(),
+    });
+    artifact.model_name = Some("interactive-host".to_string());
+    artifact.truncated = false;
+    artifact.last_parse_error = None;
+    artifact.package = Some(GeneratedScenePackage {
+        full_text: input.full_text.clone(),
+        summary: input.summary.clone(),
+        tone: input.tone.clone(),
+        character_states: input.character_states.clone(),
+        canonical_facts: input.canonical_facts.clone(),
+        relationship_updates: input.relationship_updates.clone(),
+        beats: input.beats.clone(),
+        continuity_notes: input.continuity_notes.clone(),
+    });
+    artifact.research_source_ids = input.research_source_ids.clone();
+    artifact.research_note_ids = input.research_note_ids.clone();
+    artifact.research_claim_ids = input.research_claim_ids.clone();
+    artifact.research_query_pack_input = input.research_query_pack_input.clone();
+    artifact.research_context_hash = input.research_context_hash.clone();
+}
+
+fn apply_host_draft_metadata(
+    scene: &mut spindle_harness::state::SceneState,
+    artifact: &SceneGenerationArtifact,
+) {
+    if let Some((metadata, package)) = artifact
+        .host_draft_metadata
+        .as_ref()
+        .zip(artifact.package.as_ref())
+    {
+        scene.tone = package.tone.clone();
+        scene.source_path = metadata.source_path.clone();
+    }
+}
+
+// Normal publication and restart must retire the same handoff. Discarding
+// the diagnostics wholesale would allow an old response without an ID.
+fn finish_host_selection(scene: &mut spindle_harness::state::SceneState) {
+    let replaced = scene.replacement_for_revision.take().is_some();
+    let diagnostics = scene.draft_diagnostics.get_or_insert_with(Default::default);
+    diagnostics.handoff_plan_revision = None;
+    diagnostics.handoff_plan = None;
+    diagnostics.handoff_draft_plan = None;
+    diagnostics.superseded_handoff_plan_revision = None;
+    diagnostics.selected_draft_save = Some(SelectedDraftSave::Ordinary);
+    if replaced || diagnostics.host_revision_handoff.is_some() {
+        diagnostics.host_revision_handoff = Some(HostRevisionHandoff::Retired);
+    }
+}
+
+fn recover_pending_draft(
+    state: &mut HarnessState,
+    pending: &spindle_harness::plan::PendingDraftRecovery,
+    state_path: &Path,
+    plan_revision: Option<i64>,
+) -> anyhow::Result<AuthoringArtifactGuard> {
+    use spindle_harness::state::ScenePhase;
+
+    let chapter = pending.chapter_number;
+    let order = pending.scene_order;
+    let (chapter_index, scene_index) = authoring_scene_indices(state, chapter, order)
+        .context("reconciled scene is missing from the authoring run")?;
+    let scene = &state.chapters[chapter_index].scenes[scene_index];
+    let path = scene
+        .scene_artifact_path
+        .as_ref()
+        .context("pending draft lost its selected package")?;
+    let artifact: SceneGenerationArtifact =
+        ArtifactStore::for_state(state_path, state).load_json(path).context(
+            "restore the selected draft package and call authoring_execute_next to recover the saved draft",
+        )?;
+    let mut target = authoring_write_target(state, chapter, order, plan_revision)?;
+    if target.replacement_for_revision.is_some() {
+        anyhow::ensure!(
+            artifact.replacement_for_revision == target.replacement_for_revision
+                && artifact.source_plan.is_some(),
+            "selected package does not match the requested replacement; inspect the manuscript and use authoring_resolve_block with target_phase=redraft"
+        );
+        target.draft_plan = artifact.source_plan.clone();
+    }
+    let revision = artifact.manuscript_revision.clone().filter(|_| artifact.package.is_some()).context(
+        "the selected draft has no verified manuscript identity; re-save with authoring_save_scene_draft using _keep_existing_ and the verified package",
+    )?;
+    let guard = AuthoringArtifactGuard {
+        target,
+        scene_id: pending.scene_id.clone(),
+        revision: Some(revision),
+        selected_path: Some(path.clone()),
+    };
+    let chapter = &mut state.chapters[chapter_index];
+    let scene = &mut chapter.scenes[scene_index];
+    scene.scene_id = Some(pending.scene_id.clone());
+    apply_host_draft_metadata(scene, &artifact);
+    if scene.replacement_for_revision.is_some() {
+        finish_host_selection(scene);
+    }
+    scene.phase = ScenePhase::DraftSaved;
+    scene.blocked_reason = None;
+    chapter.recompute_status();
+    Ok(guard)
+}
+
+fn retry_artifact_pointer<'a>(
+    state: &'a mut HarnessState,
+    action: &NextAction,
+) -> Option<&'a mut Option<String>> {
+    let scene_position = draft_action_position(action).or(match action {
+        NextAction::CommitSceneChanges {
+            chapter_number,
+            scene_order,
+            ..
+        } => Some((*chapter_number, *scene_order)),
+        _ => None,
+    });
+    if let Some((chapter, order)) = scene_position {
+        let (chapter, order) = authoring_scene_indices(state, chapter, order)?;
+        return Some(&mut state.chapters[chapter].scenes[order].scene_artifact_path);
+    }
+    if let NextAction::SaveChapterSummary { chapter_number } = action {
+        let chapter = state
+            .chapters
+            .iter_mut()
+            .find(|chapter| chapter.chapter_number == *chapter_number)?;
+        return Some(&mut chapter.summary_artifact_path);
+    }
+    None
+}
+
+fn adopt_retry_artifact(
+    state: &mut HarnessState,
+    recovery: &HarnessState,
+    state_path: &Path,
+    action: &NextAction,
+) -> anyhow::Result<bool> {
+    let Some(previous) = retry_artifact_pointer(state, action) else {
+        return Ok(false);
+    };
+    let mut recovered = recovery.clone();
+    let Some(candidate) = retry_artifact_pointer(&mut recovered, action)
+        .and_then(|path| path.as_ref())
+        .filter(|path| previous.as_ref() != Some(*path))
+    else {
+        return Ok(false);
+    };
+    ArtifactStore::for_state(state_path, recovery).verify(candidate)?;
+    *previous = Some(candidate.clone());
+    Ok(true)
 }
 
 /// Resolve a plan scene's seed location + rating for `authoring_start_run`.
@@ -75,8 +272,12 @@ pub(super) fn require_planned_scene_location_and_rating(
     summary: &str,
     purpose: &str,
 ) -> anyhow::Result<(String, ContentRating)> {
-    let (loc_id, rating) =
-        planned_scene_location_and_rating(location_id, content_rating, summary, purpose);
+    let (loc_id, rating) = spindle_core::models::planned_scene_location_and_rating(
+        location_id,
+        content_rating,
+        summary,
+        purpose,
+    );
     let loc_id = loc_id.with_context(|| {
         format!(
             "Chapter {chapter_number} scene {scene_order}: missing location ID; \
@@ -92,8 +293,31 @@ pub(super) fn require_planned_scene_location_and_rating(
     Ok((loc_id, rating))
 }
 
-pub(super) fn authoring_execute_uses_agent_drafting(mode: Option<AuthoringMode>) -> bool {
-    mode.is_some_and(|mode| mode.uses_agent_drafting())
+enum DraftOwner {
+    Host { rating: &'static str },
+    Agent,
+}
+
+fn draft_owner(
+    state: &HarnessState,
+    action: &NextAction,
+    mode: Option<AuthoringMode>,
+) -> anyhow::Result<Option<DraftOwner>> {
+    let Some((chapter, order)) = draft_action_position(action) else {
+        return Ok(None);
+    };
+    let scene = find_harness_scene(state, chapter, order)
+        .context("authoring scene is missing from the selected run")?;
+    let rating = &scene.content_rating;
+    if rating == &spindle_core::models::ContentRating::Explicit
+        || mode.unwrap_or_default().uses_agent_drafting()
+    {
+        Ok(Some(DraftOwner::Agent))
+    } else {
+        Ok(Some(DraftOwner::Host {
+            rating: rating.as_str(),
+        }))
+    }
 }
 
 pub(super) fn find_harness_scene(
@@ -125,33 +349,51 @@ pub(super) fn authoring_commit_output_has_errors(output: &CommitSceneChangesOutp
             .any(|item| item.error.is_some())
 }
 
-pub(super) fn authoring_commit_error_summary(output: &CommitSceneChangesOutput) -> String {
-    let mut errors = Vec::new();
-    for item in &output.character_states {
-        if let Some(error) = item.error.as_deref() {
-            errors.push(format!("character_state {}: {}", item.character_id, error));
+/// A continuity step can finish without being safe to advance. Only these
+/// domain outcomes may publish a blocked run. Storage/provider failures keep
+/// the original selection and retry through the existing continuity receipt.
+enum ContinuityStep {
+    Advanced {
+        step: ExecutionResult,
+        guard: Box<AuthoringArtifactGuard>,
+    },
+    Blocked {
+        state: HarnessState,
+        guard: Box<AuthoringArtifactGuard>,
+        problem: ContinuityProblem,
+    },
+}
+
+enum ContinuityProblem {
+    MissingPackage,
+    PartialResults,
+    InvalidPackage {
+        diagnosis: &'static str,
+        error: anyhow::Error,
+    },
+}
+
+impl ContinuityProblem {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::MissingPackage => "missing_continuity_package",
+            Self::PartialResults => "continuity_item_errors",
+            Self::InvalidPackage { .. } => "invalid_continuity_package",
         }
     }
-    for item in &output.canonical_facts {
-        if let Some(error) = item.error.as_deref() {
-            errors.push(format!(
-                "canonical_fact {}:{}: {}",
-                item.fact_type, item.key, error
-            ));
+
+    fn reason(&self) -> String {
+        match self {
+            Self::MissingPackage => {
+                "This scene is missing its structured continuity package. Call authoring_save_scene_draft with full_text set to _keep_existing_ and the verified continuity package before resuming.".to_owned()
+            }
+            Self::PartialResults => {
+                "commit_scene_changes reported per-item errors and saved partial results. Inspect commit_output in the selected scene artifact. Call authoring_save_scene_draft with full_text set to _keep_existing_ and only the remaining corrections before resuming.".to_owned()
+            }
+            Self::InvalidPackage { diagnosis, .. } => format!(
+                "The continuity transaction rolled back because the structured continuity package contains an {diagnosis}. Call authoring_save_scene_draft with full_text set to _keep_existing_ and the complete corrected package before resuming."
+            ),
         }
-    }
-    for item in &output.relationship_updates {
-        if let Some(error) = item.error.as_deref() {
-            errors.push(format!(
-                "relationship {} -> {}: {}",
-                item.character_a_id, item.character_b_id, error
-            ));
-        }
-    }
-    if errors.is_empty() {
-        "no item-level errors were reported".to_string()
-    } else {
-        errors.join("; ")
     }
 }
 
@@ -159,6 +401,7 @@ pub(super) fn authoring_save_scene_input(
     input: &AuthoringSaveSceneDraftInput,
 ) -> SaveSceneDraftInput {
     SaveSceneDraftInput {
+        save_operation: None,
         project_id: input.project_id.clone(),
         book_number: input.book_number,
         chapter_number: input.chapter_number,
@@ -202,14 +445,13 @@ impl ToolRouter {
     pub(crate) async fn handle_authoring_execute_next_with_seam<H, Fut>(
         &self,
         input: AuthoringExecuteNextInput,
-        mut before_handoff_persist: H,
+        mut before_publish: H,
     ) -> anyhow::Result<AuthoringExecuteNextOutput>
     where
         H: FnMut() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         let project_id = input.project_id.clone();
-        let agent_mode = authoring_execute_uses_agent_drafting(input.mode);
         let repo = self.service.repository();
 
         let run_id = match input.run_id {
@@ -224,7 +466,15 @@ impl ToolRouter {
         let mut handoff_seam_fired = false;
         let mut attempts = 0usize;
 
-        let (run, dispatch_state, action_to_execute) = loop {
+        let (
+            run,
+            dispatch_state,
+            action_to_execute,
+            run_updated_at_micros,
+            plan_revisions,
+            draft_plan,
+            recovered_revision,
+        ) = loop {
             attempts += 1;
             if attempts > 4 {
                 anyhow::bail!(
@@ -240,6 +490,7 @@ impl ToolRouter {
 
             if run.status == "completed" {
                 return Ok(AuthoringExecuteNextOutput {
+                    handoff_id: None,
                     run_id: run_id.clone(),
                     next_action: "complete".to_string(),
                     executed_action: "none".to_string(),
@@ -249,6 +500,7 @@ impl ToolRouter {
             }
             if run.status == "paused" {
                 return Ok(AuthoringExecuteNextOutput {
+                    handoff_id: None,
                     run_id: run_id.clone(),
                     next_action: "paused".to_string(),
                     executed_action: "none".to_string(),
@@ -259,10 +511,73 @@ impl ToolRouter {
                 });
             }
 
-            let harness_state = map_records_to_harness(&run, &chapters, &scenes, &checkpoints);
+            let mut harness_state = map_records_to_harness(&run, &chapters, &scenes, &checkpoints);
 
             let snapshot = self.authoring_project_snapshot(&harness_state).await?;
-            let outcome = reconcile_state(harness_state.clone(), &snapshot);
+            let mut outcome = reconcile_state(harness_state.clone(), &snapshot);
+
+            // The reconciler can see a saved manuscript before the staged
+            // package's final run update committed. Publish that transition
+            // against the still-pending row before dispatching any consumer.
+            if let Some(pending) = outcome.pending_draft_recovery() {
+                let chapter = pending.chapter_number;
+                let order = pending.scene_order;
+                let guard = recover_pending_draft(
+                    &mut harness_state,
+                    pending,
+                    &authoring_state_path(data_dir, &run_id),
+                    plan_revisions.get(&chapter).copied(),
+                )?;
+                let recovered = reconcile_state(harness_state.clone(), &snapshot);
+                let status = if recovered.has_errors()
+                    || matches!(
+                        recovered.next_action,
+                        NextAction::AwaitCheckpointReview { .. } | NextAction::AwaitResearch { .. }
+                    ) {
+                    "blocked"
+                } else if recovered.next_action == NextAction::Complete {
+                    "completed"
+                } else {
+                    "active"
+                };
+                let (updated_run, updated_ch, updated_sc, updated_cp) =
+                    map_harness_to_records(&run_id, &harness_state, status, Some(run.created_at));
+                if !repo
+                    .try_publish_authoring_run(
+                        updated_run,
+                        updated_ch,
+                        updated_sc,
+                        updated_cp,
+                        run_updated_at_micros,
+                        plan_revisions,
+                        Some(guard),
+                    )
+                    .await?
+                {
+                    continue;
+                }
+                let action = NextAction::DraftScene {
+                    chapter_number: chapter,
+                    scene_order: order,
+                };
+                authoring_emit_step_events(
+                    repo,
+                    &run_id,
+                    &action,
+                    &harness_state,
+                    &run.status,
+                    status,
+                )
+                .await;
+                return Ok(AuthoringExecuteNextOutput {
+                    handoff_id: None,
+                    run_id,
+                    next_action: recovered.next_action.to_string(),
+                    executed_action: action.to_string(),
+                    message: format!("Recovered saved draft for chapter {chapter} scene {order}"),
+                    status: status.to_owned(),
+                });
+            }
 
             if outcome.has_errors() {
                 let (updated_run, updated_ch, updated_sc, updated_cp) = map_harness_to_records(
@@ -271,13 +586,32 @@ impl ToolRouter {
                     "blocked",
                     Some(run.created_at),
                 );
-                repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-                    .await?;
+                if !repo
+                    .try_save_authoring_run_handoff(
+                        updated_run,
+                        updated_ch,
+                        updated_sc,
+                        updated_cp,
+                        run_updated_at_micros,
+                        plan_revisions,
+                    )
+                    .await?
+                {
+                    continue;
+                }
                 return Ok(AuthoringExecuteNextOutput {
+                    handoff_id: None,
                     run_id: run_id.clone(),
                     next_action: outcome.next_action.to_string(),
                     executed_action: "none".to_string(),
-                    message: "Execution blocked by errors.".to_string(),
+                    message: outcome
+                        .findings
+                        .iter()
+                        .find(|finding| finding.code == "replacement_source_changed")
+                        .map_or_else(
+                            || "Execution blocked by errors.".to_owned(),
+                            |finding| finding.message.clone(),
+                        ),
                     status: "blocked".to_string(),
                 });
             }
@@ -331,8 +665,23 @@ impl ToolRouter {
                         auto_status,
                         Some(run.created_at),
                     );
-                    repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-                        .await?;
+                    if !repo
+                        .try_save_authoring_checkpoint_review(
+                            updated_run,
+                            updated_ch,
+                            updated_sc,
+                            updated_cp,
+                            run_updated_at_micros,
+                            plan_revisions,
+                            auto.sampled_review_fingerprints,
+                            CHECKPOINT_REVIEW_ROUNDS,
+                        )
+                        .await?
+                    {
+                        anyhow::bail!(
+                            "authoring run or sampled reviews changed while publishing checkpoint approval; reload before retrying"
+                        );
+                    }
 
                     let journal = RunJournal::new(repo);
                     journal
@@ -367,6 +716,7 @@ impl ToolRouter {
                     }
 
                     return Ok(AuthoringExecuteNextOutput {
+                        handoff_id: None,
                         run_id: run_id.clone(),
                         next_action: auto_outcome.next_action.to_string(),
                         executed_action: format!(
@@ -390,8 +740,21 @@ impl ToolRouter {
                     .unwrap_or_else(|| "auto_checkpoint_blocked".to_string());
                 let (updated_run, updated_ch, updated_sc, updated_cp) =
                     map_harness_to_records(&run_id, &auto_state, "blocked", Some(run.created_at));
-                repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-                    .await?;
+                if !repo
+                    .try_save_authoring_run_handoff(
+                        updated_run,
+                        updated_ch,
+                        updated_sc,
+                        updated_cp,
+                        run_updated_at_micros,
+                        plan_revisions,
+                    )
+                    .await?
+                {
+                    anyhow::bail!(
+                        "authoring run changed while publishing checkpoint artifacts; reload before retrying"
+                    );
+                }
 
                 let journal = RunJournal::new(repo);
                 journal
@@ -424,6 +787,7 @@ impl ToolRouter {
                     )
                 };
                 return Ok(AuthoringExecuteNextOutput {
+                    handoff_id: None,
                     run_id: run_id.clone(),
                     next_action: outcome.next_action.to_string(),
                     executed_action: format!(
@@ -457,8 +821,19 @@ impl ToolRouter {
                                 status_str,
                                 Some(run.created_at),
                             );
-                        repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-                            .await?;
+                        if !repo
+                            .try_save_authoring_run_handoff(
+                                updated_run,
+                                updated_ch,
+                                updated_sc,
+                                updated_cp,
+                                run_updated_at_micros,
+                                plan_revisions,
+                            )
+                            .await?
+                        {
+                            continue;
+                        }
 
                         // Journal (ADR D2): a genuine run-status transition persisted
                         // WITHOUT executing a step. Diff-derived from prev vs new
@@ -510,6 +885,7 @@ impl ToolRouter {
                         }
                     }
                     return Ok(AuthoringExecuteNextOutput {
+                        handoff_id: None,
                         run_id: run_id.clone(),
                         next_action: outcome.next_action.to_string(),
                         executed_action: "none".to_string(),
@@ -524,33 +900,90 @@ impl ToolRouter {
             }
 
             let action_to_execute = outcome.next_action.clone();
+            if let Some((chapter, order)) = draft_action_position(&action_to_execute)
+                && let Some(scene) = find_harness_scene(&outcome.state, chapter, order)
+                && scene.draft_diagnostics.as_ref().is_some_and(|diagnostics| {
+                    diagnostics.host_revision_handoff == Some(HostRevisionHandoff::Publishing)
+                })
+            {
+                if scene.replacement_for_revision.is_some() {
+                    anyhow::bail!(
+                        "the saved host replacement for scene {chapter}.{order} is awaiting publication; restore its selected draft package and call authoring_execute_next"
+                    );
+                }
+                anyhow::bail!(
+                    "the saved host draft for scene {chapter}.{order} is awaiting publication; if the save was interrupted, use authoring_save_scene_draft with _keep_existing_ and its continuity package"
+                );
+            }
+            let (recovered_revision, awaiting_receipt) = match recover_accepted_revision(
+                &authoring_state_path(data_dir, &run_id),
+                &mut outcome.state,
+                &action_to_execute,
+                |project, resource| async move {
+                    self.service
+                        .read_project_resource(&project, &resource)
+                        .await
+                },
+                |scene_id| async move { self.service.read_entity_by_id(&scene_id).await },
+            )
+            .await?
+            {
+                RevisionRecovery::Recovered { message, receipt } => {
+                    (Some((message, receipt)), None)
+                }
+                RevisionRecovery::AwaitingReceipt { operation_id } => (None, Some(operation_id)),
+                RevisionRecovery::NoPendingSave => (None, None),
+            };
+            let owner = if recovered_revision.is_some() {
+                None
+            } else {
+                draft_owner(&outcome.state, &action_to_execute, input.mode)?
+            };
             if let NextAction::DraftScene {
                 chapter_number,
                 scene_order,
             } = &action_to_execute
-                && !agent_mode
-                && let Some(scene) =
-                    find_harness_scene(&outcome.state, *chapter_number, *scene_order)
-                && scene.content_rating != spindle_core::models::ContentRating::Explicit
+                && let Some(DraftOwner::Host {
+                    rating: scene_rating,
+                }) = owner
             {
-                let scene_rating = scene.content_rating.as_str().to_string();
-                let current_plan_revision =
-                    plan_revisions.get(chapter_number).copied().unwrap_or(0);
+                let current_plan_revision = plan_revisions.get(chapter_number).copied();
+                let chapter_snapshot = snapshot.chapters.get(chapter_number);
+                let handoff_plan = AuthoringHandoffPlan::from(
+                    chapter_snapshot
+                        .and_then(|chapter| chapter.chapter_plan.as_ref())
+                        .and_then(|plan| plan.plan_id.clone()),
+                );
                 let mut handoff_state = outcome.state.clone();
+                let mut handoff_id = None;
                 if let Some(ch_state) = handoff_state
                     .chapters
                     .iter_mut()
                     .find(|ch| ch.chapter_number == *chapter_number)
                 {
                     for sc_state in &mut ch_state.scenes {
-                        if let Some(ref mut diag) = sc_state.draft_diagnostics {
-                            diag.superseded_handoff_plan_revision = None;
-                        }
                         if sc_state.scene_order == *scene_order {
+                            let replacement_plan = if sc_state.replacement_for_revision.is_some() {
+                                Some(
+                                    chapter_snapshot
+                                        .and_then(|chapter| chapter.draft_plan.clone())
+                                        .context(
+                                            "cannot verify the plan for the host replacement",
+                                        )?,
+                                )
+                            } else {
+                                None
+                            };
                             let diag = sc_state
                                 .draft_diagnostics
                                 .get_or_insert_with(Default::default);
-                            diag.handoff_plan_revision = Some(current_plan_revision);
+                            handoff_id = issue_host_handoff(
+                                diag,
+                                current_plan_revision,
+                                &handoff_plan,
+                                replacement_plan,
+                            );
+                        } else if let Some(ref mut diag) = sc_state.draft_diagnostics {
                             diag.superseded_handoff_plan_revision = None;
                         }
                     }
@@ -563,22 +996,27 @@ impl ToolRouter {
                 );
                 if !handoff_seam_fired {
                     handoff_seam_fired = true;
-                    before_handoff_persist().await;
+                    before_publish().await;
                 }
                 if !repo
-                    .try_save_authoring_run_handoff(
+                    .try_issue_authoring_run_handoff(
                         updated_run,
                         updated_ch,
                         updated_sc,
                         updated_cp,
                         run_updated_at_micros,
                         plan_revisions,
+                        (*chapter_number, handoff_plan),
                     )
                     .await?
                 {
                     continue;
                 }
+                let handoff_hint = handoff_id.as_ref().map_or_else(String::new, |id| {
+                    format!(" Pass handoff_id={id} with this fresh host draft.")
+                });
                 return Ok(AuthoringExecuteNextOutput {
+                    handoff_id,
                     run_id: run_id.clone(),
                     next_action: action_to_execute.to_string(),
                     executed_action: "none".to_string(),
@@ -592,7 +1030,7 @@ impl ToolRouter {
                          relationship_updates, beats, and continuity_notes. This structured continuity package is required; \
                          use continuity_notes to explicitly say when the scene introduces no durable canon changes. \
                          Then call authoring_execute_next again. Use mode='agent' only when you explicitly \
-                         want Spindle to offload non-explicit drafting to the configured draft route.",
+                         want Spindle to offload non-explicit drafting to the configured draft route.{handoff_hint}",
                         project_id,
                         run_id,
                         outcome.state.book_number,
@@ -604,37 +1042,42 @@ impl ToolRouter {
                 });
             }
 
-            // Hybrid-mode revision hand-off (evolution §3.2, I2). VerifyScene runs
-            // host-independently (it falls through to the executor below), but a
-            // ReviseScene in hybrid mode means the HOST is the revision agent: list
-            // the scene-scoped findings and instruct a revise + re-save. The re-save
-            // through authoring_save_scene_draft resets verify_status and counts the
-            // attempt, so the loop re-verifies exactly as the agent path does. In
-            // agent mode this arm is skipped and ReviseScene re-drafts automatically.
+            // A host re-save counts the attempt and resets verification.
+            // Routed revisions use the executor below, just like initial drafts.
             if let NextAction::ReviseScene {
                 chapter_number,
                 scene_order,
                 attempt,
             } = &action_to_execute
-                && !agent_mode
+                && matches!(owner, Some(DraftOwner::Host { .. }))
             {
-                let current_plan_revision =
-                    plan_revisions.get(chapter_number).copied().unwrap_or(0);
+                let current_plan_revision = plan_revisions.get(chapter_number).copied();
+                let handoff_plan = AuthoringHandoffPlan::from(
+                    snapshot
+                        .chapters
+                        .get(chapter_number)
+                        .and_then(|chapter| chapter.chapter_plan.as_ref())
+                        .and_then(|plan| plan.plan_id.clone()),
+                );
                 let mut handoff_state = outcome.state.clone();
+                let mut handoff_id = None;
                 if let Some(ch_state) = handoff_state
                     .chapters
                     .iter_mut()
                     .find(|ch| ch.chapter_number == *chapter_number)
                 {
                     for sc_state in &mut ch_state.scenes {
-                        if let Some(ref mut diag) = sc_state.draft_diagnostics {
-                            diag.superseded_handoff_plan_revision = None;
-                        }
                         if sc_state.scene_order == *scene_order {
                             let diag = sc_state
                                 .draft_diagnostics
                                 .get_or_insert_with(Default::default);
-                            diag.handoff_plan_revision = Some(current_plan_revision);
+                            handoff_id = issue_host_handoff(
+                                diag,
+                                current_plan_revision,
+                                &handoff_plan,
+                                None,
+                            );
+                        } else if let Some(ref mut diag) = sc_state.draft_diagnostics {
                             diag.superseded_handoff_plan_revision = None;
                         }
                     }
@@ -647,16 +1090,18 @@ impl ToolRouter {
                 );
                 if !handoff_seam_fired {
                     handoff_seam_fired = true;
-                    before_handoff_persist().await;
+                    before_publish().await;
                 }
                 if !repo
-                    .try_save_authoring_run_handoff(
+                    .try_issue_authoring_revision_handoff(
                         updated_run,
                         updated_ch,
                         updated_sc,
                         updated_cp,
                         run_updated_at_micros,
                         plan_revisions,
+                        (*chapter_number, handoff_plan),
+                        awaiting_receipt,
                     )
                     .await?
                 {
@@ -682,7 +1127,11 @@ impl ToolRouter {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
+                let handoff_hint = handoff_id.as_ref().map_or_else(String::new, |id| {
+                    format!(" Pass handoff_id={id} with this fresh host draft.")
+                });
                 return Ok(AuthoringExecuteNextOutput {
+                    handoff_id,
                     run_id: run_id.clone(),
                     next_action: action_to_execute.to_string(),
                     executed_action: "none".to_string(),
@@ -694,7 +1143,7 @@ impl ToolRouter {
                          run_id={run_id}, book_number={}, chapter_number={chapter_number}, \
                          scene_order={scene_order}) and call authoring_execute_next again. The re-save \
                          re-verifies the revised draft; if the same findings persist the scene is \
-                         parked at the checkpoint rather than revised again.",
+                         parked at the checkpoint rather than revised again.{handoff_hint}",
                         outcome.state.book_number,
                     ),
                     status: run.status.clone(),
@@ -702,22 +1151,29 @@ impl ToolRouter {
             }
 
             let mut dispatch_state = outcome.state;
-            if let NextAction::DraftScene { chapter_number, .. }
-            | NextAction::ReviseScene { chapter_number, .. } = &action_to_execute
+            if recovered_revision.is_none()
+                && let Some((chapter_number, _)) = draft_action_position(&action_to_execute)
             {
                 let mut cleared = false;
                 if let Some(ch_state) = dispatch_state
                     .chapters
                     .iter_mut()
-                    .find(|ch| ch.chapter_number == *chapter_number)
+                    .find(|ch| ch.chapter_number == chapter_number)
                 {
                     for sc_state in &mut ch_state.scenes {
                         if let Some(ref mut diag) = sc_state.draft_diagnostics
                             && (diag.handoff_plan_revision.is_some()
+                                || diag.handoff_plan.is_some()
+                                || diag.handoff_draft_plan.is_some()
                                 || diag.superseded_handoff_plan_revision.is_some())
                         {
                             diag.handoff_plan_revision = None;
+                            diag.handoff_plan = None;
+                            diag.handoff_draft_plan = None;
                             diag.superseded_handoff_plan_revision = None;
+                            if diag.host_revision_handoff.is_some() {
+                                diag.host_revision_handoff = Some(HostRevisionHandoff::Retired);
+                            }
                             cleared = true;
                         }
                     }
@@ -729,59 +1185,175 @@ impl ToolRouter {
                         &run.status,
                         Some(run.created_at),
                     );
-                    if !repo
-                        .try_save_authoring_run_handoff(
-                            updated_run,
-                            updated_ch,
-                            updated_sc,
-                            updated_cp,
-                            run_updated_at_micros,
-                            plan_revisions,
-                        )
-                        .await?
-                    {
-                        continue;
-                    }
+                    repo.try_save_authoring_run_handoff(
+                        updated_run,
+                        updated_ch,
+                        updated_sc,
+                        updated_cp,
+                        run_updated_at_micros,
+                        plan_revisions,
+                    )
+                    .await?;
+                    continue;
                 }
             }
 
-            break (run, dispatch_state, action_to_execute);
+            let plan_chapter = match &action_to_execute {
+                NextAction::CommitSceneChanges { chapter_number, .. } => Some(*chapter_number),
+                action => draft_action_position(action).map(|(chapter, _)| chapter),
+            };
+            let draft_plan = plan_chapter
+                .and_then(|chapter| snapshot.chapters.get(&chapter))
+                .and_then(|chapter| chapter.draft_plan.clone());
+            break (
+                run,
+                dispatch_state,
+                action_to_execute,
+                run_updated_at_micros,
+                plan_revisions,
+                draft_plan,
+                recovered_revision,
+            );
         };
 
-        let state_path = authoring_state_path(data_dir, &run_id);
+        let state_path = temporary_authoring_state_path(data_dir, &run_id);
+        let mut before = dispatch_state.clone();
         dispatch_state.save(&state_path)?;
 
-        let exec_result = match &action_to_execute {
-            NextAction::RunCheckpoint {
-                start_chapter,
-                end_chapter,
-            } => {
-                self.execute_authoring_run_checkpoint(
+        let draft_target = draft_action_position(&action_to_execute)
+            .map(|(chapter, order)| -> anyhow::Result<_> {
+                let mut target = authoring_write_target(
+                    &before,
+                    chapter,
+                    order,
+                    plan_revisions.get(&chapter).copied(),
+                )?;
+                target.draft_plan = Some(
+                    draft_plan
+                        .clone()
+                        .context("authoring draft has no observed plan source")?,
+                );
+                Ok(target)
+            })
+            .transpose()?;
+
+        let expected_run_revision = std::sync::Arc::new(AtomicI64::new(run_updated_at_micros));
+        let mut checkpoint_key = None;
+        let mut continuity_guard = None;
+        let (recovery_message, accepted_receipt) = match recovered_revision {
+            Some((message, receipt)) => (Some(message), Some(receipt)),
+            None => (None, None),
+        };
+        let exec_result = match (&action_to_execute, recovery_message) {
+            (_, Some(message)) => Ok(ExecutionResult {
+                state: dispatch_state,
+                message,
+            }),
+            (
+                NextAction::RunCheckpoint {
+                    start_chapter,
+                    end_chapter,
+                },
+                None,
+            ) => {
+                before_publish().await;
+                Box::pin(self.execute_authoring_run_checkpoint(
                     &state_path,
                     dispatch_state,
+                    &run_id,
                     *start_chapter,
                     *end_chapter,
-                )
+                ))
                 .await
+                .map(|(step, key)| {
+                    checkpoint_key = Some(key);
+                    step
+                })
             }
-            NextAction::CommitSceneChanges {
-                chapter_number,
-                scene_order,
-                ..
-            } => {
-                self.execute_authoring_commit_scene_changes(
-                    &state_path,
-                    dispatch_state,
+            (
+                NextAction::CommitSceneChanges {
+                    chapter_number,
+                    scene_order,
+                    ..
+                },
+                None,
+            ) => {
+                let mut target = authoring_write_target(
+                    &before,
                     *chapter_number,
                     *scene_order,
-                )
-                .await
+                    plan_revisions.get(chapter_number).copied(),
+                )?;
+                target.draft_plan =
+                    Some(draft_plan.context("continuity step has no observed plan source")?);
+                match self
+                    .execute_authoring_commit_scene_changes(&state_path, dispatch_state, target)
+                    .await
+                {
+                    Ok(ContinuityStep::Advanced { step, guard }) => {
+                        continuity_guard = Some(*guard);
+                        Ok(step)
+                    }
+                    Ok(ContinuityStep::Blocked {
+                        state,
+                        guard,
+                        problem,
+                    }) => {
+                        // This path publishes the last safe phase, not a successful
+                        // step. Never allow generic artifact recovery to select a
+                        // partial result separately from its review requirement.
+                        before_publish().await;
+                        let (blocked, chapters, scenes, checkpoints) = map_harness_to_records(
+                            &run_id,
+                            &state,
+                            "blocked",
+                            Some(run.created_at),
+                        );
+                        let published = repo
+                            .try_publish_authoring_continuity_block(
+                                blocked,
+                                chapters,
+                                scenes,
+                                checkpoints,
+                                run_updated_at_micros,
+                                plan_revisions,
+                                *guard,
+                            )
+                            .await;
+                        let _ = std::fs::remove_file(&state_path);
+                        anyhow::ensure!(
+                            published?,
+                            "authoring run changed while recording the continuity block; reload before retrying"
+                        );
+                        if run.status != "blocked" {
+                            RunJournal::new(repo)
+                                .emit(
+                                    &run_id,
+                                    "run_blocked",
+                                    run_journal::run_status_payload(Some(problem.code())),
+                                )
+                                .await;
+                        }
+                        let message = format!(
+                            "authoring scene {chapter_number}.{scene_order}: {}",
+                            problem.reason()
+                        );
+                        if let ContinuityProblem::InvalidPackage { error, .. } = problem {
+                            return Err(error.context(message));
+                        }
+                        anyhow::bail!("{message}");
+                    }
+                    Err(error) => Err(error),
+                }
             }
-            NextAction::AnnotateSceneBeats {
-                chapter_number,
-                scene_order,
-                ..
-            } => {
+            (
+                NextAction::AnnotateSceneBeats {
+                    chapter_number,
+                    scene_order,
+                    ..
+                },
+                None,
+            ) => {
                 self.execute_authoring_annotate_scene_beats(
                     &state_path,
                     dispatch_state,
@@ -790,7 +1362,7 @@ impl ToolRouter {
                 )
                 .await
             }
-            NextAction::SaveChapterSummary { chapter_number } => {
+            (NextAction::SaveChapterSummary { chapter_number }, None) => {
                 self.execute_authoring_save_chapter_summary(
                     &state_path,
                     dispatch_state,
@@ -814,6 +1386,69 @@ impl ToolRouter {
                     internal_token_guard.token()
                 );
                 let client = McpHarnessClient::connect(&TransportConfig::Http { url }).await?;
+                let client = if let Some(target) = draft_target.clone() {
+                    let service = self.service.clone();
+                    let expected_revision = expected_run_revision.clone();
+                    let (chapter, order) =
+                        authoring_scene_indices(&before, target.chapter_number, target.scene_order)
+                            .context("missing selected authoring draft slot")?;
+                    let selected = before.chapters[chapter].scenes[order]
+                        .scene_artifact_path
+                        .clone();
+                    let briefing_service = service.clone();
+                    let client = client
+                        .with_authoring_plan_revision(target.plan_revision)
+                        .with_authoring_draft_plan(
+                            target
+                                .draft_plan
+                                .clone()
+                                .context("authoring draft has no observed plan source")?,
+                            move |input| {
+                                let briefing_service = briefing_service.clone();
+                                async move {
+                                    briefing_service.get_authoring_chapter_briefing(input).await
+                                }
+                            },
+                        );
+                    client.with_authoring_draft_writer(move |input, revision, path| {
+                        let service = service.clone();
+                        let expected_revision = expected_revision.clone();
+                        let selected = selected.clone();
+                        let operation = AuthoringDraftWrite {
+                            target: target.clone(),
+                            revision,
+                            staged_path: Some(path.clone()),
+                            host: None,
+                            manuscript_to_keep: None,
+                        };
+                        async move {
+                            let current = expected_revision.load(Ordering::Acquire);
+                            let revision_operation =
+                                input.save_operation.as_ref().map(|save| save.id.clone());
+                            let new_revision = service
+                                .repository()
+                                .select_generated_authoring_draft(
+                                    operation.target.clone(),
+                                    current,
+                                    selected,
+                                    path,
+                                    revision_operation,
+                                )
+                                .await?;
+                            expected_revision.store(new_revision, Ordering::Release);
+                            #[cfg(test)]
+                            if let Ok(barrier) =
+                                AUTHORING_DRAFT_SELECTION_BARRIER.try_with(Clone::clone)
+                            {
+                                barrier.wait().await;
+                                barrier.wait().await;
+                            }
+                            operation.scope(service.save_scene_draft(input)).await
+                        }
+                    })
+                } else {
+                    client
+                };
                 execute_one(
                     &state_path,
                     dispatch_state,
@@ -824,8 +1459,50 @@ impl ToolRouter {
             }
         };
 
+        // A handled provider failure may have left a verified, complete
+        // recovery generation in the temporary state. Only its pointer can be
+        // adopted here. An interrupted publication never reaches this step.
+        let current_run_revision = expected_run_revision.load(Ordering::Acquire);
+        let recovery = exec_result
+            .is_err()
+            .then(|| HarnessState::load(&state_path))
+            .and_then(Result::ok);
         let _ = std::fs::remove_file(&state_path);
-
+        if current_run_revision == run_updated_at_micros
+            && let Some(recovery) = recovery
+        {
+            let previous = retry_artifact_pointer(&mut before, &action_to_execute)
+                .cloned()
+                .flatten();
+            if adopt_retry_artifact(&mut before, &recovery, &state_path, &action_to_execute)? {
+                if let Some(target) = draft_target.clone() {
+                    let candidate = retry_artifact_pointer(&mut before, &action_to_execute)
+                        .cloned()
+                        .flatten()
+                        .context("draft recovery has no artifact generation")?;
+                    repo.select_generated_authoring_draft(
+                        target,
+                        run_updated_at_micros,
+                        previous,
+                        candidate,
+                        None,
+                    )
+                    .await?;
+                } else {
+                    let (updated_run, updated_ch, updated_sc, updated_cp) =
+                        map_harness_to_records(&run_id, &before, &run.status, Some(run.created_at));
+                    repo.try_save_authoring_run_handoff(
+                        updated_run,
+                        updated_ch,
+                        updated_sc,
+                        updated_cp,
+                        run_updated_at_micros,
+                        plan_revisions.clone(),
+                    )
+                    .await?;
+                }
+            }
+        }
         let exec_res = exec_result?;
 
         let updated_snapshot = self.authoring_project_snapshot(&exec_res.state).await?;
@@ -853,14 +1530,132 @@ impl ToolRouter {
             final_status = "blocked".to_string();
         }
 
+        let artifact_guard = draft_target
+            .map(|target| -> anyhow::Result<_> {
+                let (chapter, order) = authoring_scene_indices(
+                    &exec_res.state,
+                    target.chapter_number,
+                    target.scene_order,
+                )
+                .context("saved draft is missing from the run state")?;
+                let scene = &exec_res.state.chapters[chapter].scenes[order];
+                let scene_id = scene
+                    .scene_id
+                    .clone()
+                    .context("saved draft has no scene ID")?;
+                let relative = scene
+                    .scene_artifact_path
+                    .as_deref()
+                    .context("saved draft has no selected package")?;
+                let store = ArtifactStore::for_state(&state_path, &exec_res.state);
+                let artifact: SceneGenerationArtifact = store.load_json(relative)?;
+                if target.replacement_for_revision.is_some() {
+                    anyhow::ensure!(
+                        artifact.replacement_for_revision == target.replacement_for_revision,
+                        "saved package does not match the requested replacement; reopen the run"
+                    );
+                }
+                let revision = artifact
+                    .manuscript_revision
+                    .context("saved draft has no manuscript write identity")?;
+                Ok(AuthoringArtifactGuard {
+                    target,
+                    scene_id,
+                    revision: Some(revision),
+                    selected_path: None,
+                })
+            })
+            .transpose()?
+            .or(continuity_guard);
+
         let (updated_run, updated_ch, updated_sc, updated_cp) = map_harness_to_records(
             &run_id,
             &exec_res.state,
             &final_status,
             Some(run.created_at),
         );
-        repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-            .await?;
+        let published = if let Some(key) = checkpoint_key {
+            let save_point_id = updated_cp
+                .iter()
+                .find(|checkpoint| {
+                    checkpoint.start_chapter == key.start_chapter
+                        && checkpoint.end_chapter == key.end_chapter
+                })
+                .context("new checkpoint was missing from the run")?
+                .save_point_id
+                .clone();
+            if repo
+                .try_publish_authoring_checkpoint(
+                    updated_run,
+                    updated_ch,
+                    updated_sc,
+                    updated_cp,
+                    current_run_revision,
+                    plan_revisions,
+                    key,
+                    save_point_id.clone(),
+                )
+                .await?
+            {
+                true
+            } else if let Some((current, chapters, scenes, checkpoints)) =
+                repo.get_authoring_run(&run_id).await?
+                && checkpoints
+                    .iter()
+                    .any(|checkpoint| checkpoint.save_point_id == save_point_id)
+            {
+                let state = map_records_to_harness(&current, &chapters, &scenes, &checkpoints);
+                let snapshot = self.authoring_project_snapshot(&state).await?;
+                let outcome = reconcile_state(state, &snapshot);
+                return Ok(AuthoringExecuteNextOutput {
+                    handoff_id: None,
+                    run_id,
+                    next_action: outcome.next_action.to_string(),
+                    executed_action: "none".to_string(),
+                    message: format!("Checkpoint already created ({save_point_id})"),
+                    status: current.status,
+                });
+            } else {
+                false
+            }
+        } else if let Some(receipt) = accepted_receipt {
+            let mut artifact =
+                artifact_guard.context("accepted revision has no authoring artifact guard")?;
+            artifact.selected_path = Some(receipt.staged_path);
+            if !handoff_seam_fired {
+                before_publish().await;
+            }
+            repo.try_publish_accepted_authoring_revision(
+                updated_run,
+                updated_ch,
+                updated_sc,
+                updated_cp,
+                current_run_revision,
+                plan_revisions,
+                AcceptedAuthoringRevision {
+                    artifact,
+                    attempt: receipt.attempt,
+                    operation_id: receipt.save.operation_id,
+                    request_digest: receipt.save.request_digest,
+                },
+            )
+            .await?
+        } else {
+            repo.try_publish_authoring_run(
+                updated_run,
+                updated_ch,
+                updated_sc,
+                updated_cp,
+                current_run_revision,
+                plan_revisions,
+                artifact_guard,
+            )
+            .await?
+        };
+        anyhow::ensure!(
+            published,
+            "authoring run changed while publishing artifacts; reload the run before retrying"
+        );
 
         // Journal (ADR D2): step events derived from the executed action + the
         // committed after-state, plus any run-status transition. Emitted AFTER
@@ -876,6 +1671,7 @@ impl ToolRouter {
         .await;
 
         Ok(AuthoringExecuteNextOutput {
+            handoff_id: None,
             run_id: run_id.clone(),
             next_action: updated_outcome.next_action.to_string(),
             executed_action: action_to_execute.to_string(),
@@ -894,12 +1690,28 @@ impl ToolRouter {
 
     pub(crate) async fn handle_authoring_save_scene_draft_with_seam<H, Fut>(
         &self,
-        mut input: AuthoringSaveSceneDraftInput,
+        input: AuthoringSaveSceneDraftInput,
         before_scene_write: H,
     ) -> anyhow::Result<AuthoringSaveSceneDraftOutput>
     where
         H: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
+    {
+        self.handle_authoring_save_scene_draft_with_seams(input, before_scene_write, || async {})
+            .await
+    }
+
+    pub(crate) async fn handle_authoring_save_scene_draft_with_seams<H, Fut, P, After>(
+        &self,
+        mut input: AuthoringSaveSceneDraftInput,
+        before_scene_write: H,
+        after_manuscript_write: P,
+    ) -> anyhow::Result<AuthoringSaveSceneDraftOutput>
+    where
+        H: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+        P: FnOnce() -> After,
+        After: std::future::Future<Output = ()>,
     {
         let structured_update_count = authoring_structured_update_count(&input);
         if structured_update_count == 0 {
@@ -921,10 +1733,18 @@ impl ToolRouter {
                 .context("No active or latest authoring run found for project")?,
         };
 
-        let (run, chapters, scenes, checkpoints) = repo
-            .get_authoring_run(&run_id)
+        let (run, chapters, scenes, checkpoints, run_revision, expected_plans) = repo
+            .get_authoring_run_with_plan_revisions(&run_id)
             .await?
             .with_context(|| format!("Authoring run {} not found", run_id))?;
+        if input.book_number <= 0 && input.chapter_id.is_some() {
+            // The draft service verifies the chapter record against the resolved book.
+            input.book_number = run.book_number;
+        }
+        anyhow::ensure!(
+            run.project_id == project_id && run.book_number == input.book_number,
+            "authoring run does not match the requested project and book"
+        );
         if run.status == "completed" || run.status == "paused" {
             anyhow::bail!(
                 "authoring run {} is {}; cannot save a scene draft",
@@ -943,10 +1763,9 @@ impl ToolRouter {
                     )
                 })?;
 
-        let expected_rating = harness_state.chapters[chapter_index].scenes[scene_index]
-            .content_rating
-            .clone();
-        if expected_rating != input.content_rating {
+        let run_scene = &harness_state.chapters[chapter_index].scenes[scene_index];
+        let expected_rating = &run_scene.content_rating;
+        if expected_rating != &input.content_rating {
             anyhow::bail!(
                 "scene {}.{} is planned as {}, but draft was saved as {}",
                 input.chapter_number,
@@ -956,43 +1775,129 @@ impl ToolRouter {
             );
         }
 
-        if input.full_text.trim() == "_keep_existing_" {
-            let existing_scene_id = harness_state.chapters[chapter_index].scenes[scene_index]
-                .scene_id
-                .clone()
-                .with_context(|| {
-                    format!(
-                        "scene {}.{} has no saved scene text to keep; provide full_text",
-                        input.chapter_number, input.scene_order
-                    )
-                })?;
-            let existing_scene = repo.get_scene(&existing_scene_id).await?;
-            if existing_scene.project_id != project_id {
-                anyhow::bail!(
-                    "scene {} does not belong to project {}; cannot keep existing text",
-                    existing_scene_id,
-                    project_id
-                );
-            }
-            input.full_text = existing_scene.full_text;
-        }
-
-        repo.check_active_run_scene_handoff_plan_revision(
-            &project_id,
-            &harness_state.active_branch_id,
-            input.book_number,
+        let mut target = authoring_write_target(
+            &harness_state,
             input.chapter_number,
             input.scene_order,
-        )
-        .await?;
+            expected_plans.get(&input.chapter_number).copied(),
+        )?;
+        target.handoff_plan = Some(repo.authoring_handoff_plan(&target).await?);
+        let keep_existing = input.full_text.trim() == "_keep_existing_";
+        let replacing = target.replacement_for_revision.is_some();
+        let diagnostics = run_scene.draft_diagnostics.as_ref();
+        anyhow::ensure!(
+            !replacing || !keep_existing,
+            "call authoring_execute_next to recover an interrupted replacement or retrieve its handoff_id for fresh prose"
+        );
+        let previous_path = run_scene.scene_artifact_path.clone();
+        let manuscript_to_keep = if keep_existing {
+            let (full_text, manuscript) = repo
+                .authoring_manuscript_to_keep(target.clone(), previous_path.clone())
+                .await?;
+            input.full_text = full_text;
+            Some(manuscript)
+        } else {
+            None
+        };
 
-        let save_output = self
-            .service
-            .save_scene_draft_with_seam(authoring_save_scene_input(&input), before_scene_write)
-            .await?;
+        // Older selections predate the database receipt locator. Read those
+        // packages when available; the writer checks any ambiguous loss in SQLite.
+        let legacy_selection = if let Some(path) = previous_path.as_deref()
+            && run_scene.phase == ScenePhase::DraftSaved
+            && run_scene.verify_status.as_deref() == Some("findings")
+            && run_scene
+                .draft_diagnostics
+                .as_ref()
+                .is_none_or(|diag| diag.selected_draft_save.is_none())
+        {
+            let state_path = authoring_state_path(repo.data_dir(), &run_id);
+            let store = ArtifactStore::for_state(&state_path, &harness_state);
+            match store.load_optional_json::<SceneGenerationArtifact>(path) {
+                Ok(Some(artifact)) => artifact
+                    .revision_save
+                    .filter(|_| {
+                        artifact.save_draft_output.is_none()
+                            && artifact.revision_identity.as_ref().is_some_and(|identity| {
+                                let slot = &identity.slot;
+                                slot.run_id == run_id
+                                    && slot.project_id == project_id
+                                    && slot.branch_id == run.active_branch_id
+                                    && slot.book_number == input.book_number
+                                    && slot.chapter_number == input.chapter_number
+                                    && slot.scene_order == input.scene_order
+                                    && Some(slot.attempt)
+                                        == run_scene.revise_attempts.checked_add(1)
+                                    && Some(&slot.scene_id) == run_scene.scene_id.as_ref()
+                            })
+                    })
+                    .map(|save| LegacyDraftSelection::PreparedRevision(save.operation_id)),
+                Ok(None) => Some(LegacyDraftSelection::MissingLogicalPath),
+                Err(_) => Some(LegacyDraftSelection::Unreadable),
+            }
+        } else {
+            None
+        };
+        let host = HostDraftSnapshot {
+            selected_path: previous_path.clone(),
+            legacy_selection,
+            handoff_id: input.handoff_id.clone(),
+        };
+        if replacing {
+            host.verify_reply(
+                diagnostics.and_then(|diag| diag.host_revision_handoff.as_ref()),
+                true,
+            )?;
+            target.draft_plan = Some(
+                diagnostics
+                    .and_then(|diag| diag.handoff_draft_plan.clone())
+                    .context("call authoring_execute_next for a fresh host replacement handoff before saving")?,
+            );
+        }
+        let mut draft_write = AuthoringDraftWrite {
+            target,
+            revision: spindle_harness::artifacts::new_manuscript_revision(&input)?,
+            staged_path: None,
+            host: Some(host),
+            manuscript_to_keep,
+        };
+        if replacing {
+            // Make the replacement recoverable if the manuscript commits
+            // before this process can publish the final run phase.
+            let state_path = authoring_state_path(repo.data_dir(), &run_id);
+            let store = ArtifactStore::for_state(&state_path, &harness_state);
+            let relative = ArtifactStore::scene_path_for_plan_revision(
+                input.chapter_number,
+                input.scene_order,
+                draft_write.target.plan_revision,
+            );
+            let mut artifact = new_host_artifact(&input);
+            prepare_host_artifact(
+                &mut artifact,
+                &input,
+                &draft_write,
+                draft_write.target.plan_revision,
+            );
+            store.save_json(&relative, &artifact)?;
+            let staged_path = store
+                .published_path(&relative)
+                .context("replacement scene package was not published")?;
+            draft_write = repo
+                .select_host_replacement(draft_write, run_revision, staged_path)
+                .await?;
+        }
+        let save_output =
+            draft_write
+                .clone()
+                .scope(self.service.save_scene_draft_with_seam(
+                    authoring_save_scene_input(&input),
+                    before_scene_write,
+                ))
+                .await?;
 
-        let (run, chapters, scenes, checkpoints) = repo
-            .get_authoring_run(&run_id)
+        after_manuscript_write().await;
+
+        let (run, chapters, scenes, checkpoints, revision, plan_revisions) = repo
+            .get_authoring_run_with_plan_revisions(&run_id)
             .await?
             .with_context(|| format!("Authoring run {} not found", run_id))?;
         let mut harness_state = map_records_to_harness(&run, &chapters, &scenes, &checkpoints);
@@ -1006,52 +1911,65 @@ impl ToolRouter {
                 })?;
 
         let state_path = authoring_state_path(repo.data_dir(), &run_id);
-        let artifact_store =
-            ArtifactStore::new(authoring_artifacts_root(&state_path, &harness_state));
-        let artifact_rel = harness_state.chapters[chapter_index].scenes[scene_index]
-            .scene_artifact_path
-            .clone()
-            .unwrap_or_else(|| {
-                ArtifactStore::scene_relative_path(input.chapter_number, input.scene_order)
-            });
+        let artifact_store = ArtifactStore::for_state(&state_path, &harness_state);
+        let selected_path =
+            &harness_state.chapters[chapter_index].scenes[scene_index].scene_artifact_path;
+        let expected_path = if replacing {
+            &draft_write.staged_path
+        } else {
+            &previous_path
+        };
+        anyhow::ensure!(
+            !(replacing || keep_existing) || selected_path == expected_path,
+            "selected authoring scene artifact changed; reopen the run before retrying"
+        );
+        let plan_revision = plan_revisions.get(&input.chapter_number).copied();
+        let artifact_rel = selected_path.clone().unwrap_or_else(|| {
+            ArtifactStore::scene_path_for_plan_revision(
+                input.chapter_number,
+                input.scene_order,
+                plan_revision,
+            )
+        });
 
         let mut artifact = artifact_store
             .load_json::<SceneGenerationArtifact>(&artifact_rel)
-            .unwrap_or_else(|_| {
-                SceneGenerationArtifact::new(
-                    input.chapter_number,
-                    input.scene_order,
-                    "host".to_string(),
-                    "interactive-host".to_string(),
-                    Some(input.content_rating.as_str().to_string()),
-                    "Host-drafted scene saved through authoring_save_scene_draft.".to_string(),
-                )
-            });
-        artifact.rating = Some(input.content_rating.as_str().to_string());
-        artifact.completion_fragments = vec![input.full_text.clone()];
-        artifact.adapter_kind = Some("host".to_string());
-        artifact.model_name = Some("interactive-host".to_string());
-        artifact.truncated = false;
-        artifact.last_parse_error = None;
-        artifact.package = Some(GeneratedScenePackage {
-            full_text: input.full_text.clone(),
-            summary: input.summary.clone(),
-            tone: input.tone.clone(),
-            character_states: input.character_states.clone(),
-            canonical_facts: input.canonical_facts.clone(),
-            relationship_updates: input.relationship_updates.clone(),
-            beats: input.beats.clone(),
-            continuity_notes: input.continuity_notes.clone(),
-        });
+            .unwrap_or_else(|_| new_host_artifact(&input));
+        prepare_host_artifact(&mut artifact, &input, &draft_write, plan_revision);
+        // A keep-existing repair submits only outstanding corrections. Carry
+        // the successful pairs across provisional repair packages so their
+        // existing ledger entries survive reconciliation.
+        let repairing = keep_existing
+            && harness_state.chapters[chapter_index].scenes[scene_index].phase
+                == ScenePhase::DraftSaved;
+        if repairing {
+            if let Some(output) = artifact
+                .commit_output
+                .as_ref()
+                .filter(|output| authoring_commit_output_has_errors(output))
+            {
+                artifact.preserved_relationship_pairs.extend(
+                    output
+                        .relationship_updates
+                        .iter()
+                        .filter(|item| item.error.is_none() && item.relationship_id.is_some())
+                        .map(|item| (item.character_a_id.clone(), item.character_b_id.clone())),
+                );
+                artifact.preserved_relationship_pairs.sort_unstable();
+                artifact.preserved_relationship_pairs.dedup();
+            }
+        } else {
+            artifact.preserved_relationship_pairs.clear();
+        }
         artifact.save_draft_output = Some(save_output.clone());
+        artifact.revision_identity = None;
+        artifact.revision_save = None;
         artifact.commit_output = None;
         artifact.beat_annotation_output = None;
-        artifact.research_source_ids = input.research_source_ids.clone();
-        artifact.research_note_ids = input.research_note_ids.clone();
-        artifact.research_claim_ids = input.research_claim_ids.clone();
-        artifact.research_query_pack_input = input.research_query_pack_input.clone();
-        artifact.research_context_hash = input.research_context_hash.clone();
         artifact_store.save_json(&artifact_rel, &artifact)?;
+        let artifact_rel = artifact_store
+            .published_path(&artifact_rel)
+            .context("scene artifact was not published")?;
 
         let live_scene = &mut harness_state.chapters[chapter_index].scenes[scene_index];
         // In-run verify/revise (evolution §3.2, hybrid mode): a re-save that
@@ -1071,62 +1989,58 @@ impl ToolRouter {
         live_scene.phase = ScenePhase::DraftSaved;
         live_scene.scene_id = Some(save_output.scene_id.clone());
         live_scene.scene_artifact_path = Some(artifact_rel.clone());
-        live_scene.tone = input.tone.clone();
-        live_scene.source_path = input.source_path.clone();
+        apply_host_draft_metadata(live_scene, &artifact);
         live_scene.blocked_reason = None;
-        if let Some(ref mut diag) = live_scene.draft_diagnostics {
-            diag.handoff_plan_revision = None;
-            diag.superseded_handoff_plan_revision = None;
-        }
+        finish_host_selection(live_scene);
 
-        // Summary invalidation (defect item 3): re-saving a scene in a chapter
-        // whose summary was already persisted (the documented revise-during-
-        // checkpoint flow) leaves that summary describing prose that no longer
-        // exists. Delete the row and the summary artifact and clear the harness
-        // flags so the pipeline regenerates both after the scene recommits —
-        // otherwise the next execute blocks on the summary residue rule.
-        let chapter_state = &mut harness_state.chapters[chapter_index];
-        let persisted_summary = repo
-            .get_chapter_summary(
-                &project_id,
-                &harness_state.active_branch_id,
-                input.book_number,
-                input.chapter_number,
-            )
-            .await?;
-        if chapter_state.summary_saved || persisted_summary.is_some() {
-            repo.delete_chapter_summaries_for_chapter(
-                &project_id,
-                &harness_state.active_branch_id,
-                input.book_number,
-                input.chapter_number,
-            )
-            .await?;
-            let summary_rel = chapter_state
-                .summary_artifact_path
-                .clone()
-                .unwrap_or_else(|| ArtifactStore::summary_relative_path(input.chapter_number));
-            let summary_path = artifact_store.root().join(&summary_rel);
-            match std::fs::remove_file(&summary_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!(
-                            "failed to remove stale summary artifact at {}",
-                            summary_path.display()
-                        )
-                    });
-                }
+        // Detach any summary of the old prose. Its generation stays readable
+        // for recovery and cannot be selected by the current chapter.
+        if !replacing {
+            let chapter_state = &mut harness_state.chapters[chapter_index];
+            let persisted_summary = repo
+                .get_chapter_summary(
+                    &project_id,
+                    &harness_state.active_branch_id,
+                    input.book_number,
+                    input.chapter_number,
+                )
+                .await?;
+            if chapter_state.summary_saved || persisted_summary.is_some() {
+                repo.delete_chapter_summaries_for_chapter(
+                    &project_id,
+                    &harness_state.active_branch_id,
+                    input.book_number,
+                    input.chapter_number,
+                )
+                .await?;
+                chapter_state.summary_saved = false;
+                chapter_state.summary_artifact_path = None;
             }
-            chapter_state.summary_saved = false;
-            chapter_state.summary_artifact_path = None;
         }
 
         let (updated_run, updated_ch, updated_sc, updated_cp) =
             map_harness_to_records(&run_id, &harness_state, &run.status, Some(run.created_at));
-        repo.save_authoring_run(updated_run, updated_ch, updated_sc, updated_cp)
-            .await?;
+        if !repo
+            .try_publish_authoring_run(
+                updated_run,
+                updated_ch,
+                updated_sc,
+                updated_cp,
+                revision,
+                plan_revisions,
+                Some(AuthoringArtifactGuard {
+                    target: draft_write.target,
+                    scene_id: save_output.scene_id.clone(),
+                    revision: Some(draft_write.revision),
+                    selected_path: draft_write.staged_path.or(previous_path),
+                }),
+            )
+            .await?
+        {
+            anyhow::bail!(
+                "authoring run changed while publishing the draft artifact; reload the run before retrying"
+            );
+        }
 
         // Journal (ADR D2, emitted AFTER the save commits — D3.3). The host path
         // always persists a draft; a re-save after a `findings` verify is ALSO
@@ -1244,14 +2158,39 @@ impl ToolRouter {
         Ok(findings)
     }
 
-    pub(super) async fn execute_authoring_commit_scene_changes(
+    async fn verify_authoring_scene_artifact_prose(
+        &self,
+        state: &HarnessState,
+        scene_id: &str,
+        artifact: &SceneGenerationArtifact,
+    ) -> anyhow::Result<()> {
+        if artifact.package.is_some() {
+            let saved = self.service.repository().get_scene(scene_id).await?;
+            artifact.verify_saved_prose(scene_id, &saved.full_text)?;
+            let run_id = state
+                .artifact_run_id
+                .as_deref()
+                .context("authoring state has no run identity")?;
+            self.service
+                .repository()
+                .verify_authoring_manuscript_revision(
+                    run_id,
+                    scene_id,
+                    artifact.manuscript_revision.as_deref(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn execute_authoring_commit_scene_changes(
         &self,
         state_path: &Path,
         mut state: HarnessState,
-        chapter_number: i32,
-        scene_order: i32,
-    ) -> anyhow::Result<ExecutionResult> {
-        let artifact_store = ArtifactStore::new(authoring_artifacts_root(state_path, &state));
+        target: AuthoringWriteTarget,
+    ) -> anyhow::Result<ContinuityStep> {
+        let (chapter_number, scene_order) = (target.chapter_number, target.scene_order);
+        let artifact_store = ArtifactStore::for_state(state_path, &state);
         let (chapter_index, scene_index) =
             authoring_scene_indices(&state, chapter_number, scene_order).with_context(|| {
                 format!("scene {chapter_number}.{scene_order} not found in authoring run state")
@@ -1266,39 +2205,52 @@ impl ToolRouter {
             .as_ref()
             .map(|path| artifact_store.load_json::<SceneGenerationArtifact>(path))
             .transpose()?;
+        if let Some(artifact) = artifact.as_ref() {
+            self.verify_authoring_scene_artifact_prose(&state, &scene_id, artifact)
+                .await?;
+        }
+        let guard = AuthoringArtifactGuard {
+            target,
+            scene_id: scene_id.clone(),
+            revision: artifact
+                .as_ref()
+                .and_then(|artifact| artifact.manuscript_revision.clone()),
+            selected_path: artifact_path.clone(),
+        };
         let mut commit_output = artifact
             .as_ref()
             .and_then(|artifact| artifact.commit_output.clone());
 
         if commit_output.is_none() {
-            let package = match artifact
-                .as_ref()
-                .and_then(|artifact| artifact.package.as_ref())
-            {
-                Some(package) => package,
-                None => {
-                    let live_scene = &mut state.chapters[chapter_index].scenes[scene_index];
-                    live_scene.blocked_reason = Some(
-                        "missing structured continuity package; save host-authored scenes with authoring_save_scene_draft before committing".to_string(),
-                    );
-                    state.save(state_path)?;
-                    anyhow::bail!(
-                        "authoring scene {}.{} is missing its structured continuity package; \
-                         call authoring_save_scene_draft with character_states, canonical_facts, \
-                         relationship_updates, beats, and/or continuity_notes before resuming",
-                        chapter_number,
-                        scene_order
-                    );
-                }
-            };
+            let (package, preserved_relationship_pairs) =
+                match artifact.as_ref().and_then(|artifact| {
+                    artifact
+                        .package
+                        .as_ref()
+                        .map(|package| (package, artifact.preserved_relationship_pairs.clone()))
+                }) {
+                    Some(package) => package,
+                    None => {
+                        let problem = ContinuityProblem::MissingPackage;
+                        state.chapters[chapter_index].scenes[scene_index].blocked_reason =
+                            Some(problem.reason());
+                        // An independently adopted manuscript may have no selected
+                        // generation. It can be blocked, but it cannot commit changes.
+                        return Ok(ContinuityStep::Blocked {
+                            state,
+                            problem,
+                            guard: Box::new(guard),
+                        });
+                    }
+                };
             let (character_states, canonical_facts, relationship_updates) = (
                 package.character_states.clone(),
                 package.canonical_facts.clone(),
                 package.relationship_updates.clone(),
             );
-            let new_commit_output = self
+            let result = self
                 .service
-                .commit_scene_changes(CommitSceneChangesInput {
+                .commit_authoring_scene_changes_with_preserved_relationships(CommitSceneChangesInput {
                     project_id: state.project_id.clone(),
                     scene_id: scene_id.clone(),
                     character_states,
@@ -1309,13 +2261,32 @@ impl ToolRouter {
                     // the output without halting the run.
                     accept_continuity_risks: false,
                     continuity_gate: Some(spindle_core::models::CommitContinuityGate::WarnOnly),
-                })
+                }, guard.clone(), preserved_relationship_pairs)
                 .await
                 .with_context(|| {
                     format!(
                         "failed to commit scene changes for chapter {chapter_number} scene {scene_order}"
                     )
-                })?;
+                });
+            let new_commit_output = match result {
+                Ok(output) => output,
+                Err(error) => {
+                    let Some(invalid) = error.downcast_ref::<InvalidContinuityItem>() else {
+                        return Err(error);
+                    };
+                    let problem = ContinuityProblem::InvalidPackage {
+                        diagnosis: invalid.diagnosis(),
+                        error,
+                    };
+                    state.chapters[chapter_index].scenes[scene_index].blocked_reason =
+                        Some(problem.reason());
+                    return Ok(ContinuityStep::Blocked {
+                        state,
+                        problem,
+                        guard: Box::new(guard),
+                    });
+                }
+            };
             if let (Some(path), Some(artifact)) = (artifact_path.as_ref(), artifact.as_mut()) {
                 artifact.commit_output = Some(new_commit_output.clone());
                 artifact_store.save_json(path, artifact)?;
@@ -1328,31 +2299,27 @@ impl ToolRouter {
             .context("scene artifact missing commit output")?;
         let live_scene = &mut state.chapters[chapter_index].scenes[scene_index];
         if authoring_commit_output_has_errors(commit_output) {
-            let inspect_target = artifact_path
-                .as_ref()
-                .map(|path| artifact_store.root().join(path).display().to_string())
-                .unwrap_or_else(|| scene_id.clone());
-            let error_summary = authoring_commit_error_summary(commit_output);
-            live_scene.blocked_reason = Some(format!(
-                "commit_scene_changes applied partial results: {error_summary}. inspect {inspect_target} before continuing",
-            ));
-            state.save(state_path)?;
-            anyhow::bail!(
-                "commit_scene_changes reported per-item errors for chapter {} scene {}: {}",
-                chapter_number,
-                scene_order,
-                error_summary
-            );
+            let problem = ContinuityProblem::PartialResults;
+            live_scene.blocked_reason = Some(problem.reason());
+            state.save_with_artifacts(state_path, &artifact_store)?;
+            return Ok(ContinuityStep::Blocked {
+                state,
+                problem,
+                guard: Box::new(guard),
+            });
         }
 
         live_scene.phase = ScenePhase::ChangesCommitted;
         live_scene.blocked_reason = None;
-        state.save(state_path)?;
-        Ok(ExecutionResult {
-            state,
-            message: format!(
-                "Committed scene changes for chapter {chapter_number} scene {scene_order}"
-            ),
+        state.save_with_artifacts(state_path, &artifact_store)?;
+        Ok(ContinuityStep::Advanced {
+            step: ExecutionResult {
+                state,
+                message: format!(
+                    "Committed scene changes for chapter {chapter_number} scene {scene_order}"
+                ),
+            },
+            guard: Box::new(guard),
         })
     }
 
@@ -1363,7 +2330,7 @@ impl ToolRouter {
         chapter_number: i32,
         scene_order: i32,
     ) -> anyhow::Result<ExecutionResult> {
-        let artifact_store = ArtifactStore::new(authoring_artifacts_root(state_path, &state));
+        let artifact_store = ArtifactStore::for_state(state_path, &state);
         let (chapter_index, scene_index) =
             authoring_scene_indices(&state, chapter_number, scene_order).with_context(|| {
                 format!("scene {chapter_number}.{scene_order} not found in authoring run state")
@@ -1378,6 +2345,10 @@ impl ToolRouter {
             .as_ref()
             .map(|path| artifact_store.load_json::<SceneGenerationArtifact>(path))
             .transpose()?;
+        if let Some(artifact) = artifact.as_ref() {
+            self.verify_authoring_scene_artifact_prose(&state, &scene_id, artifact)
+                .await?;
+        }
         let mut beat_annotation_output = artifact
             .as_ref()
             .and_then(|artifact| artifact.beat_annotation_output.clone());
@@ -1416,7 +2387,7 @@ impl ToolRouter {
         let live_scene = &mut state.chapters[chapter_index].scenes[scene_index];
         live_scene.phase = ScenePhase::BeatsAnnotated;
         live_scene.blocked_reason = None;
-        state.save(state_path)?;
+        state.save_with_artifacts(state_path, &artifact_store)?;
         Ok(ExecutionResult {
             state,
             message: format!("Annotated beats for chapter {chapter_number} scene {scene_order}"),
@@ -1430,7 +2401,7 @@ impl ToolRouter {
         chapter_number: i32,
         run_id: &str,
     ) -> anyhow::Result<ExecutionResult> {
-        let artifact_store = ArtifactStore::new(authoring_artifacts_root(state_path, &state));
+        let artifact_store = ArtifactStore::for_state(state_path, &state);
         let chapter_index = state
             .chapters
             .iter()
@@ -1439,22 +2410,32 @@ impl ToolRouter {
                 format!("chapter {chapter_number} not found in authoring run state")
             })?;
 
+        for scene in &state.chapters[chapter_index].scenes {
+            if let (Some(path), Some(scene_id)) = (&scene.scene_artifact_path, &scene.scene_id) {
+                let artifact = artifact_store.load_json::<SceneGenerationArtifact>(path)?;
+                self.verify_authoring_scene_artifact_prose(&state, scene_id, &artifact)
+                    .await?;
+            }
+        }
+
         if state.chapters[chapter_index]
             .summary_artifact_path
             .is_none()
         {
             state.chapters[chapter_index].summary_artifact_path =
                 Some(ArtifactStore::summary_relative_path(chapter_number));
-            state.save(state_path)?;
         }
 
-        let artifact_path = state.chapters[chapter_index]
+        let mut artifact_path = state.chapters[chapter_index]
             .summary_artifact_path
             .clone()
             .context("summary artifact path missing after initialization")?;
+        let source_revision =
+            ArtifactStore::summary_source_revision(&state.chapters[chapter_index]);
         let mut artifact = artifact_store
-            .load_json::<ChapterSummaryArtifact>(&artifact_path)
-            .unwrap_or_else(|_| {
+            .load_optional_json::<ChapterSummaryArtifact>(&artifact_path)
+            .unwrap_or_default()
+            .unwrap_or_else(|| {
                 ChapterSummaryArtifact::new(
                     chapter_number,
                     "in-process".to_string(),
@@ -1495,12 +2476,17 @@ impl ToolRouter {
             }
             _ => false,
         };
-        if foreign_run || dangling_output {
+        let stale_input = artifact
+            .source_revision
+            .as_ref()
+            .is_some_and(|revision| revision != &source_revision);
+        if foreign_run || dangling_output || stale_input {
             artifact.clear_generation();
             artifact.save_summary_output = None;
             artifact.last_parse_error = None;
         }
         artifact.run_id = Some(run_id.to_string());
+        artifact.source_revision = Some(source_revision);
 
         let package = match artifact.package.clone() {
             Some(package) => package,
@@ -1518,6 +2504,10 @@ impl ToolRouter {
         };
 
         if artifact.save_summary_output.is_none() {
+            if let Some(published) = artifact_store.published_path(&artifact_path) {
+                state.save_with_artifacts(state_path, &artifact_store)?;
+                artifact_path = published;
+            }
             let save_output = self
                 .service
                 .save_summary(SaveSummaryInput {
@@ -1540,7 +2530,7 @@ impl ToolRouter {
         }
 
         state.chapters[chapter_index].summary_saved = true;
-        state.save(state_path)?;
+        state.save_with_artifacts(state_path, &artifact_store)?;
         Ok(ExecutionResult {
             state,
             message: format!("Saved chapter summary for chapter {chapter_number}"),

@@ -156,6 +156,26 @@ impl Repository {
             .await
     }
 
+    /// Check the project-wide unique name key independently of branch visibility.
+    pub(crate) async fn character_name_is_reserved(
+        &self,
+        project_id: &str,
+        normalized_name: &str,
+    ) -> Result<bool> {
+        let project_id = project_id.to_owned();
+        let normalized_name = normalized_name.to_owned();
+        self.pool()
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM character
+                     WHERE project_id = ?1 AND normalized_name = ?2)",
+                    [project_id, normalized_name],
+                    |row| row.get(0),
+                )
+            })
+            .await
+    }
+
     pub async fn list_characters_by_project_and_branch(
         &self,
         project_id: &str,
@@ -227,6 +247,15 @@ impl Repository {
         input: &CreateCharacterArcInput,
     ) -> Result<CharacterArc> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_character_arc_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_character_arc_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateCharacterArcInput,
+    ) -> Result<CharacterArc> {
+        let branch_id = branch_id.to_owned();
         let id = mint_id("character_arc");
         let id_out = id.clone();
         let project_id = input.project_id.clone();
@@ -305,6 +334,20 @@ impl Repository {
         CharacterState,
     )> {
         let branch_id = self.active_branch_id(&input.project_id).await?;
+        self.create_character_on_branch(&branch_id, input).await
+    }
+
+    pub(crate) async fn create_character_on_branch(
+        &self,
+        branch_id: &str,
+        input: &CreateCharacterInput,
+    ) -> Result<(
+        Character,
+        CharacterVoiceProfile,
+        CharacterEmotionalProfile,
+        CharacterState,
+    )> {
+        let branch_id = branch_id.to_owned();
         let character_id = mint_id("character");
         let voice_id = mint_id("character_voice_profile");
         let emotional_id = mint_id("character_emotional_profile");

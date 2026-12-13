@@ -19,10 +19,26 @@ When imported chapters also live in local manuscript files:
 
 ## Reviewable Import Pipeline
 
-After each pass, inspect progress with `import_status` (or `bible://projects/{project_id}/imports/{session_id}` and `/review-items`) and resolve open review items with `import_apply_review_decisions` (`accepted`, `rejected`, `corrected`, `deferred`) before hydrating.
+After each pass, inspect progress with `import_status` (or `bible://projects/{project_id}/imports/{session_id}` and `/review-items`). A review item with status `open` is pending. Use `import_apply_review_decisions` with `applied`, `resolved`, or `skipped` for reviewed items. Include `correction` when a reviewed item needs a structured edit. Check `remaining_open_items` before hydrating.
+
+Example arguments for `import_apply_review_decisions` with IDs from the import session:
+
+```json
+{
+  "project_id": "project:example",
+  "session_id": "import_session:example",
+  "decisions": [
+    {"review_item_id": "import_review_item:applied_example", "resolution": "applied"},
+    {"review_item_id": "import_review_item:resolved_example", "resolution": "resolved"},
+    {"review_item_id": "import_review_item:skipped_example", "resolution": "skipped"}
+  ]
+}
+```
 
 ### Pass 0: Structural Ingestion (`import_manuscript`)
 Call `import_manuscript` with `source_paths`, destination (`create_project_name` or `target_project_id`), optional `source_format_hint`, and `duplicate_strategy` (`reject` or `create_new_session`). Splits chapters and scenes, detects POV characters, and reports counts (`bible://projects/{project_id}/imports/{session_id}/structure`). Confirm chapter/scene splits with the author before extraction.
+
+For structural corrections, keep `project_id` set to the session owner. Set `placement_target` to `{"hydrate_mode":"existing_project","target_project_id":"project:example"}` with optional `target_branch_id`, or to `{"hydrate_mode":"new_project"}`. Omit it to use the session default. Use the same mode and target IDs in `import_hydrate_bible` to recheck placement and create a fresh project when requested.
 
 ### Pass 1: Entity Extraction (`import_extract_entities`)
 Call `import_extract_entities` (optional `segment_ids`, `limit`) to extract per-chapter characters, aliases, locations, key events, information exchanged, and relationship shifts. Present extracted entities to the author to catch missing characters or split aliases.
@@ -43,7 +59,35 @@ Call `import_analyze_narrative` to identify active vs. resolved plot lines, unfu
 Call `import_compute_final_state` to compute end-of-manuscript character locations, conditions, goals, knowledge boundaries, relationship levels, active thread tension, and world state. Resolve all remaining review items via `import_apply_review_decisions`.
 
 ### Pass 7: Bible Hydration (`import_hydrate_bible`)
-Call `import_hydrate_bible` (`project_id`, `session_id`, required `include_scenes: true | false`, `hydrate_mode: "new_project" | "existing_project_branch"`, and target IDs). Materializes books, chapters, scenes, entities, voice profiles, arcs, promises, relationships, and final snapshots (`bible://projects/{project_id}/imports/{session_id}/hydration-report`).
+Call `import_hydrate_bible` with `project_id`, `session_id`, and the required `include_scenes` boolean. Use `hydrate_mode: "existing_project"` with the destination project and, if needed, branch IDs. To create a destination during hydration, use `hydrate_mode: "new_project"` with `create_project_name`. Hydration materializes books, chapters, scenes, entities, voice profiles, arcs, promises, relationships, and final snapshots (`bible://projects/{project_id}/imports/{session_id}/hydration-report`).
+
+Give a hydration operation a session-scoped `operation_key` and retry with that key and the same options to reuse its destination. Use a fresh key for a deliberate clone in `new_project` mode. A new-project request without a key can create another project when retried after a lost response. To add sections to an allocated destination, make a separate `existing_project` request with its reported project and branch IDs. Use a fresh key if you key that request.
+
+Example arguments for `import_hydrate_bible` to hydrate an existing branch:
+
+```json
+{
+  "project_id": "project:example",
+  "session_id": "import_session:example",
+  "target_project_id": "project:example",
+  "target_branch_id": "bible_branch:example",
+  "hydrate_mode": "existing_project",
+  "include_scenes": true
+}
+```
+
+Example arguments for `import_hydrate_bible` to create a destination:
+
+```json
+{
+  "project_id": "project:example",
+  "session_id": "import_session:example",
+  "create_project_name": "The Harbor Map",
+  "hydrate_mode": "new_project",
+  "operation_key": "harbor-map-destination",
+  "include_scenes": false
+}
+```
 
 ## Post-Import Continuation and Targeted Fixes
 

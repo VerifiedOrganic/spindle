@@ -7,6 +7,48 @@ on:
       - main
 
 jobs:
+  supervisor-stack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Exercise the supervisor on an ordinary 2 MiB test stack
+        env:
+          RUST_MIN_STACK: "2097152"
+        run: |
+          set -o pipefail
+          flow=sqlite_integration_tests::authoring_supervisor_integration_flow
+          cargo test --locked -p spindle-mcp --bin spindle-mcp "$flow" -- --exact --format pretty | tee supervisor.log
+          grep -Fx "test $flow ... ok" supervisor.log
+
+  windows-save-points:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Exercise save-point interruption and restore on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_module=sqlite::service::tests::branch_snapshots::restore_tests
+          test_log=$(mktemp)
+          trap 'rm -f "$test_log"' EXIT
+          for test_name in \
+            save_point_publication_recovers_after_file_only_interruption \
+            save_point_restore_rewinds_authored_dependents_and_backup_replays_them
+          do
+            test_path="$test_module::$test_name"
+            cargo test --locked -p spindle-adapters --lib "$test_path" -- --exact --format pretty --color never \
+              | tr -d '\r' | tee "$test_log"
+            # libtest can exit successfully when an exact filter matches nothing.
+            if ! grep -Fxq "test $test_path ... ok" "$test_log"; then
+              printf 'Required test did not pass: %s\n' "$test_path" >&2
+              exit 1
+            fi
+          done
+
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -17,13 +59,15 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      # Pre-existing on feat/automated (Phase 0 CI overflowed the same way):
-      # sqlite_integration_tests::authoring_supervisor_integration_flow
-      # stack-overflows in GitHub's default debug stack. Not introduced by
-      # Phase 1; skip it so workspace CI can land the anti-slop scanner.
-      - run: cargo test --workspace -- --skip authoring_supervisor_integration_flow
-      - run: cargo build -p spindle-mcp
-      - run: python3 -m unittest discover -s tools -p 'test_*.py'
+      - run: cargo test --locked --workspace
+        env:
+          RUST_MIN_STACK: "4194304"
+      - run: cargo build --locked -p spindle-mcp
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Run Python and browser console tests
+        run: python3 tools/run_test_suites.py
       - run: python3 tools/profile_snapshot_probe.py
       - run: python3 evals/anti_slop.py self-test
       - run: python3 evals/anti_slop.py drift
@@ -33,5 +77,4 @@ jobs:
       - run: python3 evals/continuity_recall.py self-test
       - run: python3 evals/continuity_recall.py
       - run: python3 evals/continuity_recall.py held-out
-      - run: node crates/spindle-mcp/tests/console_antislop_timeline.cjs
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings

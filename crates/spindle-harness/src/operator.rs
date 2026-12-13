@@ -154,7 +154,7 @@ pub fn review_checkpoint(
     end_chapter: i32,
     directives: &[String],
 ) -> Result<String> {
-    let artifacts_root = artifacts_root(state_path, state);
+    let artifacts = crate::artifacts::ArtifactStore::for_state(state_path, state);
     let checkpoint = state
         .checkpoint_history
         .iter_mut()
@@ -183,15 +183,7 @@ pub fn review_checkpoint(
             start_chapter, end_chapter
         )
     })?;
-    let report_path = artifacts_root.join(report_artifact_path);
-    if !report_path.exists() {
-        anyhow::bail!(
-            "checkpoint {}-{} report artifact does not exist at {}",
-            start_chapter,
-            end_chapter,
-            report_path.display()
-        );
-    }
+    artifacts.load_json::<crate::artifacts::CheckpointReportArtifact>(&report_artifact_path)?;
 
     checkpoint.status = CheckpointStatus::Reviewed;
     let added_directives =
@@ -224,7 +216,45 @@ pub fn resolve_scene_block(
     target_phase: ScenePhase,
     run_level_blocked: bool,
 ) -> Result<String> {
-    let artifacts_root = artifacts_root(state_path, state);
+    resolve_scene_block_inner(
+        state,
+        state_path,
+        chapter_number,
+        scene_order,
+        target_phase,
+        run_level_blocked,
+        false,
+    )
+}
+
+pub fn acknowledge_standalone_scene_block(
+    state: &mut HarnessState,
+    state_path: &Path,
+    chapter_number: i32,
+    scene_order: i32,
+    target_phase: ScenePhase,
+) -> Result<String> {
+    resolve_scene_block_inner(
+        state,
+        state_path,
+        chapter_number,
+        scene_order,
+        target_phase,
+        false,
+        true,
+    )
+}
+
+fn resolve_scene_block_inner(
+    state: &mut HarnessState,
+    state_path: &Path,
+    chapter_number: i32,
+    scene_order: i32,
+    target_phase: ScenePhase,
+    run_level_blocked: bool,
+    standalone_acknowledgement: bool,
+) -> Result<String> {
+    let artifacts = crate::artifacts::ArtifactStore::for_state(state_path, state);
     let chapter = state
         .chapters
         .iter_mut()
@@ -241,6 +271,10 @@ pub fn resolve_scene_block(
             )
         })?;
 
+    anyhow::ensure!(
+        scene.replacement_for_revision.is_none(),
+        "scene {chapter_number}.{scene_order} has a pending replacement; call authoring_execute_next to draft it"
+    );
     let blocked_reason = scene.blocked_reason.clone();
     if blocked_reason.is_none() && !run_level_blocked {
         anyhow::bail!(
@@ -268,30 +302,25 @@ pub fn resolve_scene_block(
         );
     }
 
-    // A scene-level block always has a run-recorded artifact and must keep it.
-    // Under a run-level block the scene may predate the run (no artifact); when
-    // one IS recorded it still has to exist — a dangling path is corruption.
-    match scene.scene_artifact_path.clone() {
-        Some(artifact_path) => {
-            let full_artifact_path = artifacts_root.join(artifact_path);
-            if !full_artifact_path.exists() {
-                anyhow::bail!(
-                    "scene {}.{} artifact does not exist at {}",
-                    chapter_number,
-                    scene_order,
-                    full_artifact_path.display()
-                );
+    let detach_legacy = match scene.scene_artifact_path.as_deref() {
+        Some(path) => {
+            match artifacts.load_json::<crate::artifacts::SceneGenerationArtifact>(path) {
+                Ok(_) => false,
+                Err(error)
+                    if standalone_acknowledgement && artifacts.may_detach_legacy_scene(&error) =>
+                {
+                    true
+                }
+                Err(error) => return Err(error),
             }
         }
         None if blocked_reason.is_some() => {
             anyhow::bail!(
-                "scene {}.{} has no artifact path; cannot advance safely",
-                chapter_number,
-                scene_order
+                "scene {chapter_number}.{scene_order} has no artifact path; cannot advance safely"
             );
         }
-        None => {}
-    }
+        None => false,
+    };
 
     if scene.scene_id.is_none() {
         anyhow::bail!(
@@ -301,16 +330,24 @@ pub fn resolve_scene_block(
         );
     }
 
+    if detach_legacy {
+        scene.scene_artifact_path = None;
+    }
     scene.phase = target_phase;
     scene.blocked_reason = None;
     state.save(state_path)?;
 
     Ok(format!(
-        "Advanced scene {}.{} to {} after operator review. Previous block: {}",
+        "Advanced scene {}.{} to {} after operator review. Previous block: {}{}",
         chapter_number,
         scene_order,
         phase_label(target_phase),
-        blocked_reason.unwrap_or_else(|| "run-level block (reconcile findings)".to_string())
+        blocked_reason.unwrap_or_else(|| "run-level block (reconcile findings)".to_string()),
+        if detach_legacy {
+            ". The unstamped package was detached and preserved for inspection."
+        } else {
+            ""
+        }
     ))
 }
 
@@ -320,11 +357,11 @@ pub fn resolve_scene_block(
 /// (e.g. the operator wants a clean re-draft after editing config).
 ///
 /// Semantics:
-/// - phase → `Pending`, `blocked_reason`, `scene_id`, and `draft_diagnostics`
-///   cleared;
-/// - the on-disk scene artifact is deleted so `load_or_create_scene_artifact`
-///   rebuilds it fresh (a stale artifact would otherwise resurrect the poisoned
-///   generation or a stale save-draft output on reuse);
+/// - phase becomes pending, with the source scene ID retained for a scoped
+///   replacement. A displaced handoff stays retired. Blocks and the old
+///   draft's diagnostics are cleared.
+/// - the scene artifact pointer is cleared so the next draft starts fresh;
+///   prior generations remain available for deliberate recovery;
 /// - verify state (`verify_status`, `verify_detail`, `last_finding_fingerprint`,
 ///   `revise_attempts`, `revision_directives`) is cleared per the established
 ///   column semantics — the prior draft's verify outcome no longer applies.
@@ -338,7 +375,6 @@ pub fn redraft_scene_block(
     chapter_number: i32,
     scene_order: i32,
 ) -> Result<String> {
-    let artifacts_root = artifacts_root(state_path, state);
     let chapter = state
         .chapters
         .iter_mut()
@@ -355,42 +391,56 @@ pub fn redraft_scene_block(
             )
         })?;
 
-    // Delete the on-disk artifact so the reuse path rebuilds it fresh. Absence
-    // is fine (nothing to resurrect); other IO errors are real failures. A
-    // parse-failed draft writes the artifact to its deterministic path but never
-    // persists that path to the run tables (the error aborts before the run-state
-    // save), so fall back to the deterministic path when the state has no
-    // recorded artifact path — otherwise a poisoned artifact would survive.
-    let artifact_rel = scene.scene_artifact_path.clone().unwrap_or_else(|| {
-        crate::artifacts::ArtifactStore::scene_relative_path(chapter_number, scene_order)
-    });
-    let full_artifact_path = artifacts_root.join(&artifact_rel);
-    match std::fs::remove_file(&full_artifact_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to remove scene {}.{} artifact at {}",
-                    chapter_number,
-                    scene_order,
-                    full_artifact_path.display()
-                )
-            });
-        }
-    }
-
     let previous_phase = phase_label(scene.phase);
     scene.phase = ScenePhase::Pending;
     scene.blocked_reason = None;
-    scene.scene_id = None;
-    scene.draft_diagnostics = None;
+    if scene.replacement_for_revision.is_none() {
+        scene.scene_id = None;
+    }
+    scene.scene_artifact_path = None;
+    // A reply to a displaced handoff can still be in flight, including
+    // between a manuscript save and its publication. Retire that offer
+    // without carrying its plan or package into the replacement.
+    let displaced_handoff = scene.draft_diagnostics.as_ref().is_some_and(|diag| {
+        diag.host_revision_handoff.is_some()
+            || diag.handoff_plan.is_some()
+            || diag.handoff_plan_revision.is_some()
+            || diag.handoff_draft_plan.is_some()
+            || diag.superseded_handoff_plan_revision.is_some()
+    });
+    scene.draft_diagnostics =
+        (scene.replacement_for_revision.is_some() || displaced_handoff).then(|| {
+            crate::state::SceneDraftDiagnostics {
+                host_revision_handoff: Some(spindle_core::models::HostRevisionHandoff::Retired),
+                ..Default::default()
+            }
+        });
+    scene.mine_status = None;
+    scene.mine_detail = None;
     // Verify state no longer applies to a scene being re-drafted from scratch.
     scene.verify_status = None;
     scene.verify_detail = None;
     scene.last_finding_fingerprint = None;
     scene.revise_attempts = 0;
     scene.revision_directives = None;
+    chapter.summary_saved = false;
+    chapter.summary_artifact_path = None;
+    chapter.replan_status = None;
+    chapter.replan_detail = None;
+    chapter.recompute_status();
+
+    // Review evidence at and after this chapter depends on the previous draft.
+    // Detach these windows while retaining their save points and report artifacts.
+    for checkpoint in &state.checkpoint_history {
+        if checkpoint.end_chapter >= chapter_number {
+            state.last_checkpoint_end_chapter = state
+                .last_checkpoint_end_chapter
+                .min(checkpoint.start_chapter.saturating_sub(1));
+        }
+    }
+    state
+        .checkpoint_history
+        .retain(|checkpoint| checkpoint.end_chapter < chapter_number);
 
     state.save(state_path)?;
 
@@ -582,9 +632,21 @@ mod tests {
         let state_path = temp_state_path("checkpoint-review");
         let mut state = HarnessState::from_seed(seed(), "branch:main".to_string());
         let report_rel = "checkpoints/chapter-0001-0001.json".to_string();
-        let report_path = artifacts_root(&state_path, &state).join(&report_rel);
-        fs::create_dir_all(report_path.parent().expect("report parent")).expect("mkdirs");
-        fs::write(&report_path, "{}").expect("write report");
+        let artifacts = crate::artifacts::ArtifactStore::for_state(&state_path, &state);
+        artifacts
+            .save_json(
+                &report_rel,
+                &serde_json::json!({
+                    "start_chapter": 1,
+                    "end_chapter": 1,
+                    "version": 1,
+                    "save_point": { "save_point_id": "save_point:1", "branch_id": "branch:main" },
+                    "consistency": null, "pacing_overview": null,
+                    "chapter_summaries": null, "narrative_promises": null,
+                }),
+            )
+            .unwrap();
+        let report_rel = artifacts.published_path(&report_rel).unwrap();
         state.checkpoint_history.push(CheckpointRecord {
             start_chapter: 1,
             end_chapter: 1,
@@ -620,9 +682,21 @@ mod tests {
         let state_path = temp_state_path("resolve-scene-block");
         let mut state = HarnessState::from_seed(seed(), "branch:main".to_string());
         let artifact_rel = "scenes/chapter-0001/scene-001.json".to_string();
-        let artifact_path = artifacts_root(&state_path, &state).join(&artifact_rel);
-        fs::create_dir_all(artifact_path.parent().expect("artifact parent")).expect("mkdirs");
-        fs::write(&artifact_path, "{}").expect("write artifact");
+        let artifacts = crate::artifacts::ArtifactStore::for_state(&state_path, &state);
+        artifacts
+            .save_json(
+                &artifact_rel,
+                &crate::artifacts::SceneGenerationArtifact::new(
+                    1,
+                    1,
+                    "draft".to_owned(),
+                    "agent:test".to_owned(),
+                    None,
+                    "Test opening".to_owned(),
+                ),
+            )
+            .unwrap();
+        let artifact_rel = artifacts.published_path(&artifact_rel).unwrap();
 
         let scene = &mut state.chapters[0].scenes[0];
         *scene = SceneState {
@@ -659,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn redraft_scene_block_resets_to_pending_and_deletes_artifact() {
+    fn redraft_scene_block_resets_to_pending_and_preserves_artifact() {
         let state_path = temp_state_path("redraft-scene-block");
         let mut state = HarnessState::from_seed(seed(), "branch:main".to_string());
         let artifact_rel = "scenes/chapter-0001/scene-001.json".to_string();
@@ -700,8 +774,11 @@ mod tests {
         assert!(scene.last_finding_fingerprint.is_none());
         assert_eq!(scene.revise_attempts, 0);
         assert!(scene.revision_directives.is_none());
-        // The poisoned artifact is gone so the reuse path rebuilds fresh.
-        assert!(!artifact_path.exists(), "artifact must be deleted");
+        assert!(scene.scene_artifact_path.is_none());
+        assert_eq!(
+            fs::read_to_string(&artifact_path).unwrap(),
+            "{\"poisoned\": true}"
+        );
     }
 
     // ── Run-level-block override (defect item 1c) ──

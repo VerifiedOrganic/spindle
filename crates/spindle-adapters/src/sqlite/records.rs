@@ -13,6 +13,7 @@
 use rusqlite::Row;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use spindle_core::models::{AuthoringDraftPlan, ChapterPlanBriefing};
 use std::collections::BTreeMap;
 
 use super::row::{self, Timestamp};
@@ -1334,6 +1335,32 @@ pub struct ChapterPlan {
     pub plan_revision: Option<i64>,
 }
 
+impl ChapterPlan {
+    pub fn draft_plan_identity(&self) -> serde_json::Result<AuthoringDraftPlan> {
+        Ok(AuthoringDraftPlan::ChapterPlan {
+            id: self.id.clone(),
+            content_sha256: ChapterPlanBriefing::from(self.clone()).draft_content_sha256()?,
+        })
+    }
+}
+
+impl From<ChapterPlan> for ChapterPlanBriefing {
+    fn from(plan: ChapterPlan) -> Self {
+        Self {
+            synopsis: plan.synopsis,
+            pov_character_id: plan.pov_character_id,
+            target_theme_ids: plan.target_theme_ids,
+            target_conflict_ids: plan.target_conflict_ids,
+            target_plot_line_ids: plan.target_plot_line_ids,
+            scenes: plan
+                .scenes
+                .into_iter()
+                .map(StoredPlannedScene::into_core)
+                .collect(),
+        }
+    }
+}
+
 impl<'a> TryFrom<&Row<'a>> for ChapterPlan {
     type Error = rusqlite::Error;
     fn try_from(r: &Row<'a>) -> Result<Self, Self::Error> {
@@ -1784,6 +1811,9 @@ impl<'a> TryFrom<&Row<'a>> for Knows {
 // DualPersonaReview / RevisionMarker / SceneVersion / ValidatorFinding
 // =============================================================================
 
+/// Version tag on the unambiguously framed fingerprints used for scene evidence.
+pub(crate) const SCENE_REVISION_FINGERPRINT_PREFIX: &str = "v2:";
+
 pub const DUAL_PERSONA_REVIEW_COLUMNS: &str = "id, project_id, branch_id, scene_id, scene_revision_fingerprint, rounds_completed, \
      status, review_rounds, created_at, updated_at";
 
@@ -2159,6 +2189,36 @@ impl<'a> TryFrom<&Row<'a>> for SceneSourceLink {
 // =============================================================================
 // SearchEmbedding (embedding stored as BLOB of packed f32, 64-dim)
 // =============================================================================
+
+/// The source of an indexed document, independently of its projection branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum SearchDocumentSource {
+    #[default]
+    Legacy,
+    Independent,
+    Authored(String),
+}
+
+impl SearchDocumentSource {
+    pub(crate) fn read(row: &Row<'_>, offset: usize) -> rusqlite::Result<Self> {
+        let kind: String = row.get(offset)?;
+        let branch: Option<String> = row.get(offset + 1)?;
+        match (kind.as_str(), branch) {
+            ("legacy", None) => Ok(Self::Legacy),
+            ("independent", None) => Ok(Self::Independent),
+            ("authored", Some(branch)) => Ok(Self::Authored(branch)),
+            _ => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+
+    pub(crate) fn columns(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::Legacy => ("legacy", None),
+            Self::Independent => ("independent", None),
+            Self::Authored(branch) => ("authored", Some(branch)),
+        }
+    }
+}
 
 pub const SEARCH_EMBEDDING_COLUMNS: &str = "id, project_id, branch_id, entity_table, entity_id, title, excerpt, content, \
      generation_id, embedding_version, dimension, embedding, updated_at";
@@ -2586,7 +2646,7 @@ impl<'a> TryFrom<&Row<'a>> for ImportResumeSnapshot {
 
 pub const IMPORT_REVIEW_ITEM_COLUMNS: &str = "id, session_id, pass_name, item_kind, severity, status, title, description, \
      related_segment_ids, related_entity_ids, confidence, proposed_correction, \
-     resolver_notes, created_at, updated_at";
+     resolver_notes, created_at, updated_at, structural_placement_accepted";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportReviewItem {
@@ -2605,6 +2665,8 @@ pub struct ImportReviewItem {
     pub resolver_notes: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+    #[serde(skip)]
+    pub(crate) structural_placement_accepted: bool,
 }
 
 impl<'a> TryFrom<&Row<'a>> for ImportReviewItem {
@@ -2626,6 +2688,7 @@ impl<'a> TryFrom<&Row<'a>> for ImportReviewItem {
             resolver_notes: row::opt_text(r, 12)?,
             created_at: row::time(r, 13)?,
             updated_at: row::time(r, 14)?,
+            structural_placement_accepted: row::boolean(r, 15)?,
         })
     }
 }
@@ -2739,7 +2802,16 @@ impl<'a> TryFrom<&Row<'a>> for AuthoringRunChapter {
     }
 }
 
-pub const AUTHORING_RUN_SCENE_COLUMNS: &str = "authoring_run_id, chapter_number, scene_order, character_ids, location_id, content_rating, tone, source_path, phase, scene_id, scene_artifact_path, draft_diagnostics, blocked_reason, research_required, research_tags, explicit_query, mine_status, mine_detail, verify_status, verify_detail, revise_attempts, last_finding_fingerprint";
+#[derive(Debug)]
+pub struct AuthoringSceneSource {
+    pub id: String,
+    pub chapter_number: i32,
+    pub scene_order: i32,
+    pub revision: i32,
+    pub run_id: Option<String>,
+}
+
+pub const AUTHORING_RUN_SCENE_COLUMNS: &str = "authoring_run_id, chapter_number, scene_order, character_ids, location_id, content_rating, tone, source_path, phase, scene_id, scene_artifact_path, draft_diagnostics, blocked_reason, research_required, research_tags, explicit_query, mine_status, mine_detail, verify_status, verify_detail, revise_attempts, last_finding_fingerprint, replacement_for_revision";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthoringRunScene {
@@ -2774,6 +2846,8 @@ pub struct AuthoringRunScene {
     /// Deterministic digest of the last verify's warning-or-worse finding set
     /// (V0026 convergence guard). `None` until the first `findings` verify.
     pub last_finding_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_for_revision: Option<i32>,
 }
 
 impl<'a> TryFrom<&Row<'a>> for AuthoringRunScene {
@@ -2802,6 +2876,7 @@ impl<'a> TryFrom<&Row<'a>> for AuthoringRunScene {
             verify_detail: row::opt_text(r, 19)?,
             revise_attempts: row::int(r, 20)? as i32,
             last_finding_fingerprint: row::opt_text(r, 21)?,
+            replacement_for_revision: r.get(22)?,
         })
     }
 }
@@ -3429,7 +3504,8 @@ impl<'a> TryFrom<&Row<'a>> for StoredRunEvent {
 
 pub const GENERATION_RECEIPT_COLUMNS: &str = "id, project_id, branch_id, route, \
      agent_id, rating, explicit_capable, output_sha256, output_text, created_at, \
-     expires_at, claimed_scene_key";
+     expires_at, claimed_scene_key, parent_generation_id, run_id, scene_id, \
+     non_draft_template, model_call_ids, parent_is_revision";
 
 /// One persisted generation receipt (migration V0032, live-run bug 4c). Rows
 /// are written by `register_generation_receipt` and read back — with expiry
@@ -3459,6 +3535,16 @@ pub struct StoredGenerationReceipt {
     /// authorize a chapter. See the migration for why binding happens on first
     /// use rather than at mint time.
     pub claimed_scene_key: Option<String>,
+    pub parent_generation_id: Option<String>,
+    /// The parent supplied source prose to a fresh revision dispatch.
+    pub parent_is_revision: bool,
+    pub run_id: Option<String>,
+    pub scene_id: Option<String>,
+    /// Distinguishes auxiliary harness calls even when they use the draft route.
+    pub non_draft_template: Option<String>,
+    /// Calls recorded at this receipt. Legacy receipts may already include
+    /// ancestor IDs, so consumers deduplicate the IDs across the lineage.
+    pub model_call_ids: Vec<String>,
 }
 
 impl<'a> TryFrom<&Row<'a>> for StoredGenerationReceipt {
@@ -3477,6 +3563,12 @@ impl<'a> TryFrom<&Row<'a>> for StoredGenerationReceipt {
             created_at: row::time(r, 9)?,
             expires_at: row::time(r, 10)?,
             claimed_scene_key: row::opt_text(r, 11)?,
+            parent_generation_id: row::opt_text(r, 12)?,
+            run_id: row::opt_text(r, 13)?,
+            scene_id: row::opt_text(r, 14)?,
+            non_draft_template: row::opt_text(r, 15)?,
+            model_call_ids: serde_json::from_str(&row::text(r, 16)?).unwrap_or_default(),
+            parent_is_revision: row::int(r, 17)? != 0,
         })
     }
 }

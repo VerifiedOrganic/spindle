@@ -41,9 +41,26 @@ impl Repository {
         subjects: &[Subject],
         placement: &StoryPlacement,
     ) -> Result<Vec<SubjectSnapshot>> {
-        let batch = self
-            .load_snapshot_batch_context(project_id, branch_id)
+        self.assemble_subject_snapshots_with_knowledge(
+            project_id, branch_id, subjects, placement, None,
+        )
+        .await
+    }
+
+    pub(crate) async fn assemble_subject_snapshots_with_knowledge(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        subjects: &[Subject],
+        placement: &StoryPlacement,
+        knowledge: Option<&[KnowledgeFact]>,
+    ) -> Result<Vec<SubjectSnapshot>> {
+        let mut batch = self
+            .load_snapshot_batch_context(project_id, branch_id, Some(placement))
             .await?;
+        if let Some(knowledge) = knowledge {
+            batch.knowledge_facts = knowledge.to_vec();
+        }
         subjects
             .iter()
             .map(|subject| assemble_subject_snapshot_from_batch(&batch, subject, placement))
@@ -61,6 +78,7 @@ impl Repository {
         &self,
         project_id: &str,
         branch_id: &str,
+        placement: Option<&StoryPlacement>,
     ) -> Result<SnapshotBatchContext> {
         let project = self.get_project(project_id).await?;
         let books = self.list_books_by_project(project_id).await?;
@@ -114,9 +132,13 @@ impl Repository {
         let scenes = self
             .list_scenes_by_project_and_branch(project_id, branch_id)
             .await?;
-        let canonical_facts = self
-            .list_active_canonical_facts_by_project_and_branch(project_id, branch_id)
-            .await?;
+        let canonical_facts = match placement {
+            Some(at) => self.effective_facts_at(project_id, branch_id, at).await?,
+            None => {
+                self.list_active_canonical_facts_by_project_and_branch(project_id, branch_id)
+                    .await?
+            }
+        };
         let knowledge_facts = self
             .list_knowledge_facts_by_project_and_branch(project_id, branch_id)
             .await?;
