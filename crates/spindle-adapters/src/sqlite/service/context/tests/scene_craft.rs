@@ -5887,3 +5887,236 @@ async fn t64_accepted_inherited_restriction_survives_same_slot_replays() {
     );
     assert!(archived_replay.contains(replacement));
 }
+
+async fn t73_patch_state(
+    f: &CraftFixture,
+    scene_id: Option<&str>,
+    goals: Option<&str>,
+    status: Option<&str>,
+) {
+    use spindle_core::models::{CharacterStateAnchor, CommitCharacterStateInput};
+
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: scene_id.map(str::to_owned),
+            anchor: scene_id
+                .is_none()
+                .then_some(CharacterStateAnchor::StoryStart),
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: goals.map(|goal| vec![goal.into()]),
+                status: status.map(|status| vec![status.into()]),
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+}
+
+async fn t73_prepared_state(
+    f: &CraftFixture,
+    order: i32,
+) -> spindle_core::models::CharacterStateSummary {
+    let mut input = f.prepare_input(order);
+    input.character_ids = vec![f.inez.clone()];
+    f.svc
+        .prepare_scene(input)
+        .await
+        .unwrap()
+        .scene
+        .characters
+        .into_iter()
+        .find(|character| character.character_id == f.inez)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn t73_story_start_merge_preserves_the_authors_inherited_goal() {
+    let f = CraftFixture::new().await;
+    let goal = "Inez intends to identify the ferry's new owner.";
+    let status = "Inez has the pier assignment.";
+    t73_patch_state(&f, None, Some(goal), None).await;
+    let child = t54_child_branch(&f, "Story start status amendment").await;
+    t54_switch_branch(&f, &child).await;
+    t73_patch_state(&f, None, None, Some(status)).await;
+    let before = t73_prepared_state(&f, 8).await;
+    assert_eq!(before.goals, [goal]);
+    assert_eq!(before.status, [status]);
+
+    t54_merge_branch(&f, child, 0).await;
+    let raw = f
+        .svc
+        .repository()
+        .list_character_states_by_project_and_branch(&f.project.project_id, &f.project.branch_id)
+        .await
+        .unwrap();
+    let accepted = raw.iter().find(|state| state.scene_order == 0).unwrap();
+    assert_eq!(accepted.goals, [goal]);
+    assert_eq!(accepted.status, [status]);
+
+    let after = t73_prepared_state(&f, 8).await;
+    assert_eq!(after.status, [status]);
+    assert_eq!(after.goals, [goal]);
+}
+
+#[tokio::test]
+async fn t73_story_start_restore_and_remerge_preserve_legacy_goal() {
+    use spindle_core::models::{CreateSavePointInput, RestoreSavePointInput};
+
+    let f = CraftFixture::new().await;
+    let checkpoint = |name: &str| CreateSavePointInput {
+        project_id: f.project.project_id.clone(),
+        name: name.into(),
+        description: None,
+    };
+    let original = f
+        .svc
+        .create_save_point(checkpoint("Initial state"))
+        .await
+        .unwrap();
+    // The character's initial state has no authored-fields mask.
+    let child = t54_child_branch(&f, "Initial status").await;
+    t54_switch_branch(&f, &child).await;
+    t73_patch_state(&f, None, None, Some("Inez opens the ferry terminal.")).await;
+    t54_merge_branch(&f, child, 0).await;
+    let accepted = f
+        .svc
+        .create_save_point(checkpoint("Accepted state"))
+        .await
+        .unwrap();
+
+    for save_point_id in [original.save_point_id, accepted.save_point_id] {
+        f.svc
+            .restore_save_point(RestoreSavePointInput {
+                project_id: f.project.project_id.clone(),
+                save_point_id,
+            })
+            .await
+            .unwrap();
+    }
+    let restored = t73_prepared_state(&f, 8).await;
+
+    let replay = t54_child_branch(&f, "Replace restored status").await;
+    t54_switch_branch(&f, &replay).await;
+    let status = "Inez locks the terminal gate.";
+    t73_patch_state(&f, None, None, Some(status)).await;
+    t54_merge_branch(&f, replay, 0).await;
+    let remerged = t73_prepared_state(&f, 8).await;
+
+    assert_eq!(restored.status, ["Inez opens the ferry terminal."]);
+    assert_eq!(remerged.status, [status]);
+    let goal = "find the original log";
+    assert_eq!(
+        (restored.goals, remerged.goals),
+        (vec![goal.to_owned()], vec![goal.to_owned()])
+    );
+}
+
+#[tokio::test]
+async fn t73_story_start_merge_withholds_unverified_scene_less_sources() {
+    for unverified_child in [false, true] {
+        let f = CraftFixture::new().await;
+        let goal = "Inez can recite the sealed coordinates.";
+        t73_patch_state(&f, None, Some(goal), None).await;
+        let child = t54_child_branch(&f, "Status beside an unverified source").await;
+        t54_switch_branch(&f, &child).await;
+        let status = "Inez checks the time of the next ferry.";
+        t73_patch_state(&f, None, None, Some(status)).await;
+
+        // An old source link may survive after its scene no longer exists.
+        // The position alone cannot establish a scene-less row's provenance.
+        let branch_id = if unverified_child {
+            child.clone()
+        } else {
+            f.project.branch_id.clone()
+        };
+        let character_id = f.inez.clone();
+        let source_id = if unverified_child {
+            ""
+        } else {
+            "scene:missing"
+        };
+        f.svc
+            .repository()
+            .pool()
+            .write(move |conn| {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE character_state
+                         SET drafting_source = json_object('scene_id', ?3)
+                         WHERE id = (SELECT id FROM character_state
+                         WHERE branch_id = ?1 AND character_id = ?2 ORDER BY rowid DESC LIMIT 1)",
+                        [branch_id.as_str(), character_id.as_str(), source_id],
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        t54_merge_branch(&f, child, 0).await;
+        let after = t73_prepared_state(&f, 8).await;
+        assert!(after.goals.is_empty(), "{:?}", after.goals);
+        if unverified_child {
+            assert!(after.status.is_empty(), "{:?}", after.status);
+        } else {
+            assert_eq!(after.status, [status]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn t73_story_start_merge_keeps_scene_donors_separate_from_authored_fields() {
+    let f = CraftFixture::new().await;
+    let early = f.save_scene(1, ContentRating::Explicit).await;
+    let later = f.save_scene(3, ContentRating::Explicit).await;
+    let early_goal = "Inez means to burn the confiscated statement.";
+    let later_goal = "Inez plans to retrieve the blackmail letter.";
+    t73_patch_state(&f, Some(&early), Some(early_goal), None).await;
+    t73_patch_state(&f, Some(&later), Some(later_goal), None).await;
+
+    let goal = "Inez tries to identify the ferry's new owner.";
+    t73_patch_state(&f, None, Some(goal), None).await;
+    let child = t54_child_branch(&f, "Opening and handover status").await;
+    t54_switch_branch(&f, &child).await;
+    let opening = "Inez has the early shift.";
+    t73_patch_state(&f, None, None, Some(opening)).await;
+    let source = f.save_scene(2, ContentRating::General).await;
+    let handover = "Inez has signed for the keys.";
+    t73_patch_state(&f, Some(&source), None, Some(handover)).await;
+
+    t54_switch_branch(&f, &f.project.branch_id).await;
+    let merged = f
+        .svc
+        .merge_branch(spindle_core::models::MergeBranchInput {
+            project_id: f.project.project_id.clone(),
+            source_branch_id: child,
+            target_branch_id: Some(f.project.branch_id.clone()),
+            merge_type: "fast_forward".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!merged.has_conflicts);
+    assert_eq!(
+        (merged.applied_scenes, merged.applied_character_states),
+        (1, 2)
+    );
+    let raw = f
+        .svc
+        .repository()
+        .list_character_states_by_project_and_branch(&f.project.project_id, &f.project.branch_id)
+        .await
+        .unwrap();
+    let accepted = raw.iter().find(|state| state.scene_order == 2).unwrap();
+    assert_eq!(accepted.goals, [later_goal]);
+
+    let first = t73_prepared_state(&f, 1).await;
+    assert_eq!(first.status, [opening]);
+    assert_eq!(first.goals, [goal]);
+    let late = t73_prepared_state(&f, 8).await;
+    assert_eq!(late.status, [handover]);
+    assert_eq!(late.goals, [goal]);
+}

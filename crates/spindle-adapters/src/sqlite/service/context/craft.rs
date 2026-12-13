@@ -130,7 +130,7 @@ impl DraftingEvidenceScope<'_> {
                                 == position
                     })
             }
-            None => position == (1, 1, 0) && state.drafting_source.is_none(),
+            None => DraftingCueSource::has_story_start_anchor(state),
         }
     }
 

@@ -469,6 +469,9 @@ impl InheritedStateField {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct MergedStateEvidence {
     original_write_order: StateWriteOrder,
+    // The merge verified the scene-less anchor before adding provenance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    story_start: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     inherited_fields: BTreeMap<ObservedStateField, InheritedStateField>,
 }
@@ -520,6 +523,21 @@ impl DraftingCueSource {
         }
     }
 
+    pub(crate) fn has_story_start_anchor(state: &CharacterState) -> bool {
+        state.scene_id.is_none()
+            && state_position(state) == (1, 1, 0)
+            && state.drafting_source.as_ref().is_none_or(|source| {
+                source.scene_id.is_empty()
+                    && source.revision.is_none()
+                    && source.retained.is_empty()
+                    && !source.unresolved
+                    && source
+                        .merged_state_evidence
+                        .as_ref()
+                        .is_some_and(|evidence| evidence.story_start)
+            })
+    }
+
     pub(crate) fn state_write_order(state: &CharacterState) -> StateWriteOrder {
         state
             .drafting_source
@@ -550,10 +568,13 @@ impl DraftingCueSource {
         state: &CharacterState,
         inherited_fields: BTreeMap<ObservedStateField, InheritedStateField>,
     ) -> Option<Self> {
-        let mut source = Self::from_previous(state.scene_id.as_deref(), source)?;
+        let story_start = Self::has_story_start_anchor(state);
+        let mut source = Self::from_previous(state.scene_id.as_deref(), source)
+            .or_else(|| story_start.then(|| Self::new(String::new(), None)))?;
         let evidence = source.merged_state_evidence.get_or_insert_with(|| {
             Box::new(MergedStateEvidence {
                 original_write_order: Self::state_write_order(state),
+                story_start,
                 inherited_fields: BTreeMap::new(),
             })
         });
@@ -967,10 +988,7 @@ pub(super) fn collect_inherited_state_fields(
                 position,
                 next.drafting_source.as_ref(),
             )?,
-            None if position == (1, 1, 0) && next.drafting_source.is_none() => {
-                Some("general".into())
-            }
-            None => None,
+            None => DraftingCueSource::has_story_start_anchor(&next).then(|| "general".into()),
         };
         let replaced = will_replace(&next);
         for (field, mut trace) in std::mem::take(&mut pending) {
