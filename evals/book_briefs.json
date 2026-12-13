@@ -1,0 +1,389 @@
+[
+  {
+    "id": "lane",
+    "title": "The Adult Shallows",
+    "genre": "contemporary literary fiction",
+    "audience": "Readers of closely observed family stories who enjoy dry humor and a quiet, consequential ending.",
+    "promise": "Two adult sisters have one private hour at the town pool before it closes for renovations. A disputed swimming lesson will change who gets to offer help.",
+    "style": [
+      "Close third person through June, past tense. Give ordinary work and the body exact attention.",
+      "Find humor in the sisters’ unequal memories and leave room for silence."
+    ],
+    "boundaries": [
+      "No near-drowning or terminal illness. Keep the stakes domestic. No speech explaining the moral."
+    ],
+    "setting": {
+      "name": "Merrick municipal pool",
+      "kind": "recreation centre",
+      "summary": "A bright six-lane indoor pool. The adult lesson runs after the last public swim on a wet Thursday. A lifeguard is on duty."
+    },
+    "cast": [
+      {
+        "name": "June Rios",
+        "role": "protagonist",
+        "summary": "At fifty-two, June teaches adults to swim. Her sister taught her to read. June got the one practice hour with staff credit.",
+        "initial_state": {
+          "goals": [
+            "Get Kit comfortable floating before the pool shuts."
+          ]
+        },
+        "emotional_profile": {
+          "suppressed": [
+            "envy of Kit's authority",
+            "fear of being useful only when needed"
+          ],
+          "triggers": [
+            "Kit correcting a word in front of someone"
+          ],
+          "defense_mechanisms": [
+            "recites steps",
+            "assumes a student wants the same thing she would"
+          ]
+        },
+        "voice_profile": {
+          "tone": "wry and brisk",
+          "sentence_structure": [
+            "One physical instruction at a time. Questions become oddly formal when flustered."
+          ],
+          "vocabulary": [
+            "length",
+            "glide",
+            "chin"
+          ],
+          "forbidden_words": [
+            "closure"
+          ],
+          "example_lines": [
+            "Could you kindly return your feet to the floor?"
+          ]
+        }
+      },
+      {
+        "name": "Kit Rios",
+        "role": "supporting",
+        "summary": "June's older sister is the local school secretary and has brought her own yellow pencil. Her goal is to be able to go into the pool alone.",
+        "initial_state": {
+          "goals": [
+            "Learn to stand back up without a hand."
+          ]
+        },
+        "emotional_profile": {
+          "suppressed": [
+            "shame about asking"
+          ],
+          "triggers": [
+            "being held by the wrists"
+          ],
+          "defense_mechanisms": [
+            "negotiates tiny terms and writes them down"
+          ]
+        },
+        "voice_profile": {
+          "tone": "matter-of-fact",
+          "sentence_structure": [
+            "Corrects herself halfway through a sentence. Names unspoken conditions as if reading meeting minutes."
+          ],
+          "vocabulary": [
+            "provided",
+            "exception"
+          ],
+          "forbidden_words": [
+            "journey"
+          ],
+          "example_lines": [
+            "One hour, with a possible recess."
+          ]
+        }
+      }
+    ],
+    "relationship": "sisters",
+    "dynamics": [
+      "Kit is used to teaching June. June wants to reverse that bargain."
+    ],
+    "chapters": [
+      {
+        "summary": "Kit arrives in a suit under her office clothes. She wants an odd first lesson in how to stop swimming.",
+        "purpose": "Let Kit's request briefly sound like a joke. Establish the pencil and June's appetite for a success.",
+        "turn": "June takes the pencil from Kit and puts a line through the first box on her own lesson card."
+      },
+      {
+        "summary": "In the shallow lane June gets Kit afloat, at the price of holding on after Kit has asked her to let go.",
+        "purpose": "The successful float should feel like a small betrayal to the reader before June sees it.",
+        "turn": "Kit gets out and sits dripping on the dry side of the bench."
+      },
+      {
+        "summary": "The sisters disagree over how June learned to read. Kit makes a specific demand about what help will look like.",
+        "purpose": "Let their old roles show up in how they handle a wet page. Both versions should be credible.",
+        "turn": "Kit draws feet on the back of June's official card."
+      },
+      {
+        "summary": "They try the lesson Kit actually wants. June must give up the best place to observe the attempt.",
+        "purpose": "Make waiting feel consequential even with no physical danger.",
+        "turn": "From the wrong end of the lane June hears the sound of Kit standing up."
+      },
+      {
+        "summary": "The hour runs out. June has to sign off on the lesson, and Kit has a different use for the card.",
+        "purpose": "Earn a shift in their terms without reconciling their memories. End quietly.",
+        "turn": "Kit keeps the card. The pencil stays with June on terms neither sister had at the start."
+      }
+    ]
+  },
+  {
+    "id": "signal",
+    "title": "The Ninth Caller",
+    "genre": "fair-play comic mystery",
+    "audience": "Mystery readers who enjoy figuring out a small, ingenious deception before a likable amateur does.",
+    "promise": "During a live community-radio giveaway, a woman wins while standing in the studio with both hands busy. Explain the apparent impossibility using clues the audience can hear.",
+    "style": [
+      "First person through Noor. A lively Sunday morning voice with short stretches of on-air dialogue.",
+      "Play the puzzle straight. Let the comedy come from keeping a tiny institution afloat."
+    ],
+    "boundaries": [
+      "No twins, voice synthesis, secret confederate or supernatural explanation. Give the reader the clues before the solution."
+    ],
+    "setting": {
+      "name": "The converted post office",
+      "kind": "radio studio",
+      "summary": "A volunteer station has a booth, an open talkback hatch and a manual board. Its single broadcast phone line has a hold key. An isolated cart player airs prerecorded spots over the program bus."
+    },
+    "cast": [
+      {
+        "name": "Noor Iqbal",
+        "role": "protagonist",
+        "summary": "First-time live host and longtime editor of taped interviews. Noor counts contestants and takes the ninth call live. The prize is a year of free pie.",
+        "initial_state": {
+          "goals": [
+            "Run a clean competition without showing nerves."
+          ]
+        },
+        "emotional_profile": {
+          "suppressed": [
+            "irritation at doing unpaid cleanup"
+          ],
+          "triggers": [
+            "a correction on air"
+          ],
+          "defense_mechanisms": [
+            "keeps filling dead air",
+            "makes exact lists"
+          ]
+        },
+        "voice_profile": {
+          "tone": "quick and habitually courteous",
+          "sentence_structure": [
+            "Tidy balanced clauses on air. Thoughts run in fragments when the studio inexplicably sounds right."
+          ],
+          "vocabulary": [
+            "bed",
+            "cue",
+            "pot"
+          ],
+          "forbidden_words": [
+            "elementary"
+          ],
+          "example_lines": [
+            "Hold that thought. Hold everything, actually."
+          ]
+        }
+      },
+      {
+        "name": "Dolly Park",
+        "role": "supporting",
+        "summary": "The elderly founder still cuts radio spots with extravagant sound effects. She is sorting sticky donor labels in full view when her own voice wins.",
+        "initial_state": {
+          "goals": [
+            "Keep the station's annual drive on schedule."
+          ]
+        },
+        "emotional_profile": {
+          "suppressed": [
+            "worry that she is becoming an ornamental founder"
+          ],
+          "triggers": [
+            "being praised for the old days"
+          ],
+          "defense_mechanisms": [
+            "assigns small jobs to others"
+          ]
+        },
+        "voice_profile": {
+          "tone": "expansive and practical",
+          "sentence_structure": [
+            "Ends anecdotes with a job for the listener. Speaks in costs, quantities and useful names."
+          ],
+          "vocabulary": [
+            "cart",
+            "invoice",
+            "a gross"
+          ],
+          "forbidden_words": [
+            "impossible"
+          ],
+          "example_lines": [
+            "Fond memories cost us forty a month. Pass the stamps."
+          ]
+        }
+      }
+    ],
+    "relationship": "colleagues",
+    "dynamics": [
+      "Dolly trained Noor. Each believes the other needs rescuing from the live microphone."
+    ],
+    "chapters": [
+      {
+        "summary": "On pledge morning, a pie-shop spot plays. Its cash drawer sticks, makes a double click, and Dolly's recorded voice names her favourite pie. Noor explains the contest and operates the board.",
+        "purpose": "Plant the equipment and the sound under genuine comic business. Keep the rules simple and exact.",
+        "turn": "Noor promises the ninth caller on the prize line will get a year of pies for naming a favourite."
+      },
+      {
+        "summary": "At the ninth call Noor throws the phone fader up. Over the air Dolly gives her name and names a pie. The real Dolly stands at the hatch with both hands stuck to donor labels.",
+        "purpose": "Create a clean puzzle. Establish what the host actually touched, the two matching fader caps and the lit hold key.",
+        "turn": "Dolly hears Noor announce her as the winner."
+      },
+      {
+        "summary": "Dolly refuses to accept being called a cheat. Noor reconstructs the eight earlier calls. The phone line is still occupied. A recording of the winning audio contains two small clicks.",
+        "purpose": "Offer a plausible wrong theory and the last information required for a fair solution.",
+        "turn": "On the off-air phone a patient stranger asks how much longer the music will last."
+      },
+      {
+        "summary": "Noor reproduces the accident. The wrong fader started the pie-shop cart at Dolly's answer, while the real ninth caller was on hold.",
+        "purpose": "Explain the timing and the fragment already cued on the cart. Make the mechanical proof audible before the admission.",
+        "turn": "Noor has to choose between admitting a live mistake and handing the problem to Dolly."
+      },
+      {
+        "summary": "Noor corrects the result on air, gives the actual ninth caller a fair turn and faces Dolly during the next live spot.",
+        "purpose": "Pay off the difference between editing and hosting. Preserve the caller's humanity and the comic cost of keeping a promise.",
+        "turn": "End with a genuinely live exchange that could not have been on the cart."
+      }
+    ]
+  },
+  {
+    "id": "orchard",
+    "title": "The Long Crop",
+    "genre": "speculative fiction",
+    "audience": "Science fiction readers drawn to an unusual material constraint and a difficult choice between two defensible futures.",
+    "promise": "A freight orchard grows ceramic replacement parts in a few hours. Its last crop before winter can save the public tram or an apprentice's future. The decision has to cost something.",
+    "style": [
+      "Close third in the present tense through Eda. Let the technology emerge through practiced gestures.",
+      "A tactile, unsentimental voice. Allow wonder to interrupt practical work."
+    ],
+    "boundaries": [
+      "No secret spare capacity, miracle harvest or last-minute rescue. No familiar Earth cities."
+    ],
+    "setting": {
+      "name": "The lower freight orchard",
+      "kind": "industrial orchard",
+      "summary": "Grafted trees absorb mineral slurry and fruit as programmed ceramic shapes. The district's last warm shift lasts five hours. Each tree can set only once. After hardening, a crop cannot be reshaped."
+    },
+    "cast": [
+      {
+        "name": "Eda Sen",
+        "role": "protagonist",
+        "summary": "A public orchard keeper, on the verge of handing over her shift. Eda once used her own trial crop for a civic emergency.",
+        "initial_state": {
+          "goals": [
+            "Open the ridge tram before winter.",
+            "Keep the crop ledger honest."
+          ]
+        },
+        "emotional_profile": {
+          "suppressed": [
+            "resentment about how her sacrifice was celebrated"
+          ],
+          "triggers": [
+            "the phrase 'a good example'"
+          ],
+          "defense_mechanisms": [
+            "counts fruit by touch",
+            "turns requests into regulations"
+          ]
+        },
+        "voice_profile": {
+          "tone": "blunt and exact",
+          "sentence_structure": [
+            "Begins with the unit of measure. Uses passive constructions to dodge a personal request."
+          ],
+          "vocabulary": [
+            "set",
+            "glaze",
+            "slurry"
+          ],
+          "forbidden_words": [
+            "destiny"
+          ],
+          "example_lines": [
+            "Four trays. Two of those have been spoken for."
+          ]
+        }
+      },
+      {
+        "name": "Gio Vale",
+        "role": "supporting",
+        "summary": "An apprentice in the last season of a contract. Gio needs one signed private harvest to earn the right to tend a tree independently.",
+        "initial_state": {
+          "goals": [
+            "Set a crop of resonators under their own stamp."
+          ]
+        },
+        "emotional_profile": {
+          "suppressed": [
+            "fear of becoming indispensable and staying an apprentice"
+          ],
+          "triggers": [
+            "being asked to volunteer"
+          ],
+          "defense_mechanisms": [
+            "offers technically precise alternatives with personal costs left out"
+          ]
+        },
+        "voice_profile": {
+          "tone": "inquiring and spare",
+          "sentence_structure": [
+            "Lets the question stand. Gives a direct answer only after the other person names a cost."
+          ],
+          "vocabulary": [
+            "tuning",
+            "stamp"
+          ],
+          "forbidden_words": [
+            "sacrifice"
+          ],
+          "example_lines": [
+            "Whose name goes on the crate?"
+          ]
+        }
+      }
+    ],
+    "relationship": "mentor and apprentice",
+    "dynamics": [
+      "Eda expects to be obeyed in a crisis. Gio respects her work enough to know what it cost."
+    ],
+    "chapters": [
+      {
+        "summary": "Gio tunes their first private crop by ear. Eda receives a broken ridge-tram insulator. Only Gio's row remains unset.",
+        "purpose": "Give the orchard sensuous specificity and let the competing claims develop from its rules.",
+        "turn": "Eda fits the broken ceramic exactly into the empty trial form."
+      },
+      {
+        "summary": "They establish the last viable set time and the consequences of leaving the tram idle for winter. Freight could still go up by hand. Gio asks who would carry it.",
+        "purpose": "Make the human cost of each outcome concrete without declaring either claimant selfish.",
+        "turn": "Eda finds her own name on the old winter carrying rota."
+      },
+      {
+        "summary": "Gio finds the ledger entry from Eda's trial season. Eda has the authority to commandeer the row and signs the first line.",
+        "purpose": "Change what the reader thinks Eda wants. Allow Gio a decision that matters.",
+        "turn": "Gio hands over their stamp and stops assisting."
+      },
+      {
+        "summary": "Eda declines the compulsory set. Gio must choose what to grow under their name. They set the resonators. The tram will stay idle.",
+        "purpose": "Make both decisions active and irreversible. Avoid letting the machinery settle the argument.",
+        "turn": "At the first hard note, Eda sends the bad news up the ridge."
+      },
+      {
+        "summary": "The resonators come off the branch. Eda and Gio negotiate the first hard winter carry, with no way to recover the lost public crop.",
+        "purpose": "End in the cost of their choice, with a changed working relationship. Keep room for disagreement.",
+        "turn": "A resonator is properly signed before the first load goes on someone's back."
+      }
+    ]
+  }
+]
