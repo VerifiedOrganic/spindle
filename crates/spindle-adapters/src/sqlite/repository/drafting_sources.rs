@@ -1,6 +1,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const MAX_RETAINED_VOICE_SOURCES: usize = 7;
 
@@ -13,39 +13,121 @@ pub(super) fn normalized_voice_text<'a>(
         .collect()
 }
 
-pub(super) fn retains_voice_text(previous: &BTreeSet<String>, edited: &BTreeSet<String>) -> bool {
-    fn contains_cue(longer: &str, shorter: &str) -> bool {
-        // Short phrases need a sentence boundary as evidence. A common
-        // word inside another cue does not carry the previous source.
-        let substantial_phrase = shorter.split(' ').take(3).count() == 3 && shorter.len() >= 16;
-        let word_char = |ch: char| ch.is_alphanumeric() || ch == '_';
-        let sentence_end = |text: &str| text.ends_with(['.', '!', '?', '。', '！', '？', '…']);
-        longer.match_indices(shorter).any(|(at, cue)| {
-            let prefix = &longer[..at];
-            let suffix = &longer[at + cue.len()..];
-            let starts_with_word = cue.chars().next().is_some_and(word_char);
-            let ends_with_word = cue.chars().next_back().is_some_and(word_char);
-            let words_separated = (!starts_with_word
-                || !prefix.chars().next_back().is_some_and(word_char))
-                && (!ends_with_word || !suffix.chars().next().is_some_and(word_char));
-            words_separated
-                && (substantial_phrase
-                    || (sentence_end(cue)
-                        && (prefix.trim_end().is_empty() || sentence_end(prefix.trim_end()))))
+const SENTENCE_ENDS: &[char] = &['.', '!', '?', '。', '！', '？', '…'];
+const SENTENCE_WRAPPERS: &[(char, char)] = &[
+    ('"', '"'),
+    ('\'', '\''),
+    ('“', '”'),
+    ('‘', '’'),
+    ('«', '»'),
+    ('‹', '›'),
+    ('「', '」'),
+    ('『', '』'),
+    ('(', ')'),
+    ('[', ']'),
+];
+const MIN_PHRASE_WORDS: usize = 3;
+const MIN_PHRASE_BYTES: usize = 16;
+
+fn voice_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn complete_voice_sentences(text: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    text.char_indices()
+        .filter_map(move |(at, ch)| {
+            if !SENTENCE_ENDS.contains(&ch) {
+                return None;
+            }
+            let end = at + ch.len_utf8();
+            let suffix = &text[end..];
+            let rest = suffix
+                .trim_start_matches(|ch| SENTENCE_WRAPPERS.iter().any(|&(_, closer)| closer == ch));
+            if rest.starts_with(SENTENCE_ENDS)
+                || (!rest.is_empty()
+                    && !rest.starts_with(char::is_whitespace)
+                    && !matches!(ch, '。' | '！' | '？' | '…'))
+            {
+                return None;
+            }
+
+            let sentence = &text[start..end];
+            start = text.len() - rest.len();
+            let unwrapped = sentence.trim_start_matches(|ch: char| {
+                ch.is_whitespace() || SENTENCE_WRAPPERS.iter().any(|&(opener, _)| opener == ch)
+            });
+
+            // A terminal inside paired quotes can complete a sentence even
+            // when the quote follows an attribution in the surrounding text.
+            let quoted = suffix.chars().next().and_then(|closing_char| {
+                let &(opener, _) = SENTENCE_WRAPPERS
+                    .iter()
+                    .find(|&&(_, closer)| closer == closing_char)?;
+                let (at, _) = sentence
+                    .rmatch_indices(opener)
+                    .find(|&(at, _)| !sentence[..at].ends_with(voice_word_char))?;
+                Some(sentence[at + opener.len_utf8()..].trim_start())
+            });
+            Some(std::iter::once(unwrapped).chain(quoted))
         })
+        .flatten()
+        .filter(|sentence| sentence.chars().any(voice_word_char))
+}
+
+fn substantial_voice_phrases(text: &str) -> impl Iterator<Item = &str> {
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut end = 0;
+    for (at, ch) in text.char_indices() {
+        if voice_word_char(ch) {
+            start.get_or_insert(at);
+            end = at + ch.len_utf8();
+        } else if !matches!(ch, '\'' | '’' | '-')
+            && let Some(start) = start.take()
+        {
+            words.push((start, end));
+        }
+    }
+    if let Some(start) = start {
+        words.push((start, end));
     }
 
-    !previous.is_disjoint(edited)
-        || previous.iter().any(|old| {
-            edited.iter().any(|new| {
-                let (longer, shorter) = if old.len() > new.len() {
-                    (old, new)
-                } else {
-                    (new, old)
-                };
-                longer.len() > shorter.len() && contains_cue(longer, shorter)
-            })
-        })
+    // Pick the shortest qualifying span at each word. Any longer shared
+    // span contains one of these, so each start needs only bounded lookahead.
+    let extra_words = MIN_PHRASE_WORDS - 1;
+    (0..words.len().saturating_sub(extra_words)).filter_map(move |index| {
+        let (start, _) = words[index];
+        let &(_, end) = words[index + extra_words..]
+            .iter()
+            .find(|&&(_, end)| end - start >= MIN_PHRASE_BYTES)?;
+        Some(&text[start..end])
+    })
+}
+
+fn voice_fragments(text: &str) -> impl Iterator<Item = &str> {
+    complete_voice_sentences(text).chain(substantial_voice_phrases(text))
+}
+
+pub(super) fn retains_voice_text(previous: &BTreeSet<String>, edited: &BTreeSet<String>) -> bool {
+    if !previous.is_disjoint(edited) {
+        return true;
+    }
+    if previous.is_empty() || edited.is_empty() {
+        return false;
+    }
+
+    // The inputs already normalize whitespace. Index borrowed slices from
+    // one version so we compare both directions without scanning every pair
+    // of cues. Fragments preserve case and interior punctuation.
+    let previous: HashSet<_> = previous
+        .iter()
+        .flat_map(|text| voice_fragments(text))
+        .collect();
+    edited
+        .iter()
+        .flat_map(|text| voice_fragments(text))
+        .any(|fragment| previous.contains(fragment))
 }
 
 /// Source revision recorded with the cue at write time. A missing revision is

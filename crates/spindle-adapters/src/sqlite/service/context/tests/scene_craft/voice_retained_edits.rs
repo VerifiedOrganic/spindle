@@ -1,0 +1,167 @@
+use super::*;
+use spindle_core::models::{SaveVoiceAnchorInput, VoiceAnchorKind};
+
+async fn narrator_anchor(f: &CraftFixture, excerpt: &str) -> String {
+    f.svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            kind: Some(VoiceAnchorKind::NarratorVoice),
+            excerpt: Some(excerpt.into()),
+            content_rating: Some(ContentRating::Explicit),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .anchor
+        .id
+}
+
+async fn edit_anchor(f: &CraftFixture, id: &str, excerpt: &str) -> ContentRating {
+    f.svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            anchor_id: Some(id.into()),
+            excerpt: Some(excerpt.into()),
+            content_rating: Some(ContentRating::General),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .anchor
+        .content_rating
+}
+
+async fn draft_packet(f: &CraftFixture, scene_id: Option<&str>) -> String {
+    let mut input = f.prepare_input(if scene_id.is_some() { 9 } else { 8 });
+    input.scene_id = scene_id.map(str::to_owned);
+    input.character_ids = vec![f.inez.clone()];
+    serde_json::to_string(&f.svc.prepare_scene(input).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_keeps_original_sentence_after_suffix_replacement() {
+    let f = CraftFixture::new().await;
+    let original = "Follow the captain's private route past the submerged markers.";
+    let id = narrator_anchor(&f, original).await;
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+    assert!(draft_packet(&f, Some(&explicit)).await.contains(original));
+
+    let appended = format!("{original} Lower the first blue flag.");
+    assert_eq!(
+        edit_anchor(&f, &id, &appended).await,
+        ContentRating::Explicit
+    );
+    assert!(!draft_packet(&f, None).await.contains(original));
+
+    let revised = format!("{original} Count three white lanterns.");
+    let rating = edit_anchor(&f, &id, &revised).await;
+    let general_has_original = draft_packet(&f, None).await.contains(original);
+    assert!(draft_packet(&f, Some(&explicit)).await.contains(&revised));
+
+    let fresh = "Rusted chains rattle on the empty landing.";
+    assert_eq!(edit_anchor(&f, &id, fresh).await, ContentRating::General);
+    assert!(draft_packet(&f, None).await.contains(fresh));
+    assert_eq!(
+        (rating, general_has_original),
+        (ContentRating::Explicit, false),
+        "replacing an appended sentence changed clearance for the original cue"
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_original_sentence_after_suffix_replacement() {
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+    let original = "Follow the captain's private route past the submerged markers.";
+    let profile = |line: &str| CharacterVoiceProfileData {
+        established_in_scene_id: Some(source.clone()),
+        example_lines: vec![line.into()],
+        ..Default::default()
+    };
+
+    f.set_voice(&f.inez, profile(original)).await;
+    assert!(draft_packet(&f, Some(&explicit)).await.contains(original));
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+    let appended = format!("{original} Lower the first blue flag.");
+    f.set_voice(&f.inez, profile(&appended)).await;
+    assert!(!draft_packet(&f, None).await.contains(original));
+
+    let revised = format!("{original} Count three white lanterns.");
+    f.set_voice(&f.inez, profile(&revised)).await;
+    let general_has_original = draft_packet(&f, None).await.contains(original);
+    assert!(draft_packet(&f, Some(&explicit)).await.contains(&revised));
+
+    let fresh = "Rusted chains rattle on the empty landing.";
+    f.set_voice(&f.inez, profile(fresh)).await;
+    assert!(draft_packet(&f, None).await.contains(fresh));
+    assert!(
+        !general_has_original,
+        "replacing an appended sentence rebound the original profile example"
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_keeps_embedded_phrase_through_edits() {
+    let f = CraftFixture::new().await;
+    let original = "Someone spilled red dye underneath the bolted door last winter.";
+    let marker = "red dye underneath the bolted door";
+    let id = narrator_anchor(&f, original).await;
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+
+    for (edited, visible) in [
+        (
+            "Tess had hidden red dye underneath  the bolted door for Rowan.",
+            "red dye underneath  the bolted door",
+        ),
+        (
+            "In the end red dye underneath the bolted door had dried.",
+            marker,
+        ),
+        (marker, marker),
+    ] {
+        let rating = edit_anchor(&f, &id, edited).await;
+        let general_has_marker = draft_packet(&f, None).await.contains(visible);
+        assert!(draft_packet(&f, Some(&explicit)).await.contains(visible));
+        assert_eq!(
+            (rating, general_has_marker),
+            (ContentRating::Explicit, false)
+        );
+    }
+
+    let fresh = "The painted door rattled.";
+    assert_eq!(edit_anchor(&f, &id, fresh).await, ContentRating::General);
+    assert!(draft_packet(&f, None).await.contains(fresh));
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_short_quoted_dialogue_through_edits() {
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+    let profile = |line: &str| CharacterVoiceProfileData {
+        established_in_scene_id: Some(source.clone()),
+        example_lines: vec![line.into()],
+        ..Default::default()
+    };
+    f.set_voice(
+        &f.inez,
+        profile("The captain whispered, “Wait!” The waves rose."),
+    )
+    .await;
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+
+    for (edited, retained) in [
+        ("Inez cried, “Wait!” The shutters opened.", "“Wait!”"),
+        ("Wait!", "Wait!"),
+    ] {
+        f.set_voice(&f.inez, profile(edited)).await;
+        assert!(draft_packet(&f, Some(&explicit)).await.contains(retained));
+        assert!(!draft_packet(&f, None).await.contains(retained));
+    }
+
+    let fresh = "Leave before the last bell.";
+    f.set_voice(&f.inez, profile(fresh)).await;
+    assert!(draft_packet(&f, None).await.contains(fresh));
+}

@@ -1,3 +1,6 @@
+#[path = "scene_craft/voice_retained_edits.rs"]
+mod voice_retained_edits;
+
 use super::*;
 use spindle_core::models::{
     CharacterEmotionalProfileData, CharacterStatePatch, CharacterVoiceProfileData, ContentRating,
