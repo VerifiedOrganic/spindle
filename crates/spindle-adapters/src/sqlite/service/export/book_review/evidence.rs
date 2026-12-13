@@ -1,5 +1,5 @@
 use super::*;
-use crate::format::SCENE_RADIX;
+use crate::format::{SCENE_RADIX, story_index, story_index_from_placement};
 use crate::sqlite::records::{NarrativePromise, SceneBeatAnnotation};
 use spindle_core::drafting::BookAdvisoryPromiseV1;
 use spindle_core::models::{PromiseStatusEvent, StoryPlacement};
@@ -65,32 +65,24 @@ pub(super) fn opening_or_closing(
         }
         _ => return None,
     };
+    let mut boundaries = line
+        .match_indices(['.', '!', '?'])
+        .filter_map(|(offset, punctuation)| {
+            let remainder = line[offset + punctuation.len()..]
+                .trim_start_matches(['"', '\'', '”', '’', ')', ']', '}']);
+            remainder
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+                .then_some(line.len() - remainder.len())
+        });
     let (within, sentence) = match edge {
-        BookReviewEvidenceRole::Opening => line
-            .match_indices(['.', '!', '?'])
-            .find(|(offset, punctuation)| {
-                line[offset + punctuation.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(char::is_whitespace)
-            })
-            .map_or((0, line), |(offset, punctuation)| {
-                (0, &line[..offset + punctuation.len()])
-            }),
-        BookReviewEvidenceRole::Closing => line
-            .match_indices(['.', '!', '?'])
-            .rev()
-            .find_map(|(offset, punctuation)| {
-                let end = offset + punctuation.len();
-                let remainder =
-                    line[end..].trim_start_matches(['"', '\'', '”', '’', ')', ']', '}']);
-                remainder
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_whitespace)
-                    .then_some(line.len() - remainder.len())
-            })
-            .map_or((0, line), |offset| (offset, &line[offset..])),
+        BookReviewEvidenceRole::Opening => {
+            boundaries.next().map_or((0, line), |end| (0, &line[..end]))
+        }
+        BookReviewEvidenceRole::Closing => boundaries
+            .rfind(|&end| end < line.len())
+            .map_or((0, line), |start| (start, &line[start..])),
         _ => return None,
     };
     let exact = sentence.trim();
@@ -120,87 +112,137 @@ pub(super) struct PromiseReview {
     pub advisory: Option<BookAdvisoryPromiseV1>,
 }
 
+#[derive(Serialize)]
+pub(super) struct LinkedEventEvidence {
+    text_sha256: String,
+    readable: bool,
+}
+
+impl LinkedEventEvidence {
+    pub(super) fn from_prose(text: &str, min_scene_words: usize) -> Self {
+        Self {
+            text_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            readable: scene_stub_reason(text, min_scene_words).is_none(),
+        }
+    }
+}
+
+pub(super) struct PromiseScope<'a> {
+    pub book_number: i32,
+    pub last_readable: Option<(i32, i32)>,
+    pub chapters: &'a ChapterReferences,
+    pub complete_chapters: &'a BTreeSet<i32>,
+    pub scenes: &'a SceneReferences,
+    pub linked_events: &'a BTreeMap<String, LinkedEventEvidence>,
+}
+
+impl PromiseScope<'_> {
+    fn cursor(&self) -> Option<i64> {
+        self.last_readable.map(|(chapter, scene)| {
+            let order = if self.complete_chapters.contains(&chapter) {
+                SCENE_RADIX as i32 - 1
+            } else {
+                scene
+            };
+            story_index(self.book_number, chapter, order)
+        })
+    }
+
+    fn readable_placement(&self, at: &StoryPlacement) -> bool {
+        at.book_number == self.book_number
+            && match at.scene_order {
+                Some(order) => self
+                    .scenes
+                    .get(&(at.chapter_number, order))
+                    .is_some_and(|(state, _)| *state == BookReviewSceneState::Readable),
+                None => self.complete_chapters.contains(&at.chapter_number),
+            }
+    }
+
+    fn readable_event(&self, event: &PromiseStatusEvent) -> bool {
+        if event.source_scene_id.is_some() {
+            self.linked_events
+                .get(&event.id)
+                .is_some_and(|source| source.readable)
+        } else {
+            event
+                .at
+                .as_ref()
+                .is_some_and(|at| self.readable_placement(at))
+        }
+    }
+}
+
 pub(super) fn review_promise(
     promise: &NarrativePromise,
-    book_number: i32,
-    last_readable: Option<(i32, i32, bool)>,
-    chapters: &ChapterReferences,
-    scenes: &SceneReferences,
-    visible_events: &BTreeSet<String>,
+    scope: &PromiseScope<'_>,
 ) -> Result<PromiseReview> {
     let record_hash = source_hash(promise)?;
     let planting = promise.planted_at.clone().into_core();
     let payoff = promise.planned_payoff.clone().map(|p| p.into_core());
-    let at_or_before_manuscript = |placement: &StoryPlacement| {
-        last_readable.is_some_and(|(chapter, scene, _)| {
-            (
-                placement.book_number,
-                placement.chapter_number,
-                placement.scene_order.unwrap_or(0),
-            ) <= (book_number, chapter, scene)
-        })
-    };
-    let cursor = last_readable.map(|(chapter, scene, complete)| {
-        // A chapter-level status becomes visible when all known slots in
-        // that chapter have readable prose.
-        story_index(
-            book_number,
-            chapter,
-            if complete {
-                SCENE_RADIX as i32 - 1
-            } else {
-                scene
-            },
-        )
-    });
-    let event = cursor.and_then(|cursor| active_event(promise, cursor));
-    let event_location_visible = event
-        .is_none_or(|event| event.source_scene_id.is_none() || visible_events.contains(&event.id));
-    let status = cursor
-        .filter(|_| event_location_visible)
-        .and_then(|cursor| promise.status_at(cursor));
-    let planned_later = payoff.as_ref().is_some_and(|payoff| {
-        let due_at = story_index(
-            payoff.book_number,
-            payoff.chapter_number,
-            payoff.scene_order.unwrap_or(SCENE_RADIX as i32 - 1),
-        );
-        cursor.is_none_or(|cursor| due_at > cursor)
-    });
-    let event_note = event.filter(|_| status.is_some()).and_then(|event| {
+    let cursor = scope.cursor();
+    let planted =
+        cursor.is_some_and(|cursor| story_index_from_placement(&promise.planted_at) <= cursor);
+    let (recorded_status, event) = cursor
+        .filter(|_| planted)
+        .map(|cursor| scoped_status(promise, cursor, scope.linked_events))
+        .unwrap_or_default();
+    let status = recorded_status.filter(|_| event.is_none_or(|event| event.at.is_some()));
+    let planned_later = payoff
+        .as_ref()
+        .is_some_and(|payoff| cursor.is_none_or(|cursor| chapter_end_position(payoff) > cursor));
+    let event_note = event.and_then(|event| {
         nonblank(event.note.as_deref())
             .or_else(|| nonblank(event.at.as_ref().and_then(|at| at.note.as_deref())))
     });
     let intent_note = nonblank(planting.note.as_deref())
         .or_else(|| promise.notes.iter().find_map(|note| nonblank(Some(note))));
-    let state = if !at_or_before_manuscript(&planting) {
+    let state = if !planted {
         BookReviewPromiseState::Upcoming
     } else {
         match status
             .map(|status| status.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some(
-                "paid_off" | "paid" | "paid-off" | "payoff" | "fulfilled" | "resolved"
-                | "abandoned" | "abandon",
-            ) => BookReviewPromiseState::Resolved,
+            Some("paid_off" | "paid" | "paid-off" | "payoff" | "fulfilled" | "resolved") => {
+                if event.is_some_and(|event| scope.readable_event(event)) {
+                    BookReviewPromiseState::Resolved
+                } else {
+                    BookReviewPromiseState::Unknown
+                }
+            }
+            Some("abandoned" | "abandon") => BookReviewPromiseState::Resolved,
             Some("deferred" | "defer") if event_note.is_some() || planned_later => {
                 BookReviewPromiseState::Deferred
             }
             _ if planned_later => BookReviewPromiseState::Upcoming,
             None => BookReviewPromiseState::Unknown,
-            Some(_) if payoff.is_some() => BookReviewPromiseState::Due,
+            Some(_)
+                if payoff
+                    .as_ref()
+                    .is_some_and(|at| scope.readable_placement(at)) =>
+            {
+                BookReviewPromiseState::Due
+            }
+            Some(_) if payoff.is_some() => BookReviewPromiseState::Unknown,
             Some(_) if intent_note.is_some() => BookReviewPromiseState::Deferred,
             Some(_) => BookReviewPromiseState::Unscheduled,
         }
     };
     let evidence_at = |role, at: &StoryPlacement, event_id: Option<&str>| {
-        let mut reference = if at.book_number == book_number {
+        let mut reference = if at.book_number == scope.book_number {
             at.scene_order
-                .and_then(|order| scenes.get(&(at.chapter_number, order)))
-                .map(|(_, reference)| reference.clone())
+                .and_then(|order| scope.scenes.get(&(at.chapter_number, order)))
+                .map(|(state, reference)| {
+                    let mut reference = reference.clone();
+                    if *state != BookReviewSceneState::Readable {
+                        reference.text_sha256 = None;
+                    }
+                    reference
+                })
                 .or_else(|| {
-                    chapters
+                    scope
+                        .chapters
                         .get(&at.chapter_number)
                         .map(|(_, reference)| reference.clone())
                 })
@@ -225,19 +267,24 @@ pub(super) fn review_promise(
             None,
         ));
     }
-    if let Some(event) = event.filter(|_| status.is_some())
+    if let Some(event) = event
         && let Some(at) = &event.at
     {
         let mut reference = evidence_at(BookReviewEvidenceRole::StatusEvent, at, Some(&event.id));
         if let Some(scene_id) = &event.source_scene_id {
             reference.scene_id = Some(scene_id.clone());
+            reference.text_sha256 = scope
+                .linked_events
+                .get(&event.id)
+                .filter(|source| source.readable)
+                .map(|source| source.text_sha256.clone());
         }
         evidence.push(reference);
     }
     let advisory = if state == BookReviewPromiseState::Due {
         payoff
             .as_ref()
-            .filter(|payoff| payoff.book_number == book_number)
+            .filter(|payoff| payoff.book_number == scope.book_number)
             .and_then(|payoff| {
                 Some(BookAdvisoryPromiseV1 {
                     promise_id: promise.id.clone(),
@@ -257,7 +304,7 @@ pub(super) fn review_promise(
             description: excerpt(&promise.description),
             state,
             source_hash: record_hash,
-            recorded_status: status.map(excerpt),
+            recorded_status: recorded_status.map(excerpt),
             note: event_note.or(intent_note).map(excerpt),
             evidence,
         },
@@ -265,27 +312,67 @@ pub(super) fn review_promise(
     })
 }
 
-fn active_event(promise: &NarrativePromise, cursor: i64) -> Option<&PromiseStatusEvent> {
-    let superseded: BTreeSet<_> = promise
+fn chapter_end_position(at: &StoryPlacement) -> i64 {
+    story_index(
+        at.book_number,
+        at.chapter_number,
+        at.scene_order.unwrap_or(SCENE_RADIX as i32 - 1),
+    )
+}
+
+/// Apply branch visibility before interpreting corrections. A scoped undated
+/// transition can make the state unknown, while a foreign event can never
+/// cancel an applicable dated status.
+fn scoped_status<'a>(
+    promise: &'a NarrativePromise,
+    cursor: i64,
+    linked_events: &BTreeMap<String, LinkedEventEvidence>,
+) -> (Option<&'a str>, Option<&'a PromiseStatusEvent>) {
+    let visible = |event: &PromiseStatusEvent| {
+        event.source_scene_id.is_none() || linked_events.contains_key(&event.id)
+    };
+    let superseded: BTreeSet<&str> = promise
         .status_history
         .iter()
+        .filter(|event| visible(event))
         .filter_map(|event| event.replaces_event_id.as_deref())
         .collect();
-    promise
+    let mut selected = None;
+    let mut undated = None;
+    let mut foreign = false;
+    for (index, event) in promise.status_history.iter().enumerate() {
+        if superseded.contains(event.id.as_str()) {
+            continue;
+        }
+        let position = event.at.as_ref().map(chapter_end_position);
+        if position.is_some_and(|position| position > cursor) {
+            continue;
+        }
+        if !visible(event) {
+            foreign = true;
+        } else if let Some(position) = position {
+            if selected.is_none_or(|(last, _, _)| position >= last) {
+                selected = Some((position, index, event));
+            }
+        } else {
+            undated = Some((index, event));
+        }
+    }
+    let dated = selected.map(|(_, index, event)| (index, event));
+    if let Some((_, event)) = dated
+        .into_iter()
+        .chain(undated)
+        .max_by_key(|(index, _)| *index)
+    {
+        return (Some(&event.status), Some(event));
+    }
+    let initial = promise
         .status_history
-        .iter()
-        .filter(|event| !superseded.contains(event.id.as_str()))
-        .filter_map(|event| {
-            let at = event.at.as_ref()?;
-            let position = story_index(
-                at.book_number,
-                at.chapter_number,
-                at.scene_order.unwrap_or(SCENE_RADIX as i32 - 1),
-            );
-            (position <= cursor).then_some((position, event))
-        })
-        .max_by_key(|(position, _)| *position)
-        .map(|(_, event)| event)
+        .first()
+        .map_or(promise.status.as_str(), |event| {
+            event.previous_status.as_str()
+        });
+    ((!foreign && initial == "planted").then_some(initial), None)
 }
 
 fn nonblank(text: Option<&str>) -> Option<&str> {

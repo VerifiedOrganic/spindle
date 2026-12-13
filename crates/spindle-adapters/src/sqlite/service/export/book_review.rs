@@ -1,5 +1,5 @@
 use super::{SqliteSpindleService, manuscript_min_scene_words};
-use crate::format::{story_index, truncate_to_bytes};
+use crate::format::truncate_to_bytes;
 use crate::sqlite::records::Scene;
 use crate::sqlite::service::scene_stub_reason;
 use anyhow::{Context, Result, ensure};
@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod evidence;
 use evidence::{
-    ChapterReferences, PacingEvidence, PromiseReview, SceneReferences, opening_or_closing,
-    review_promise,
+    ChapterReferences, LinkedEventEvidence, PacingEvidence, PromiseReview, PromiseScope,
+    SceneReferences, opening_or_closing, review_promise,
 };
 
 const EXCERPT_BYTES: usize = 240;
@@ -104,7 +104,7 @@ impl SqliteSpindleService {
                     })
                     .collect();
                 let promise_events = repo
-                    .book_review_visible_promise_events(&input.project_id, branch_id, linked_events)
+                    .book_review_promise_event_sources(&input.project_id, branch_id, linked_events)
                     .await?;
                 let receipts = match book.chapters.last_key_value() {
                     Some((&chapter_number, _)) => {
@@ -131,6 +131,10 @@ impl SqliteSpindleService {
 
         let branch_id = manuscript.branch_id.clone();
         let min_scene_words = manuscript_min_scene_words(&manuscript);
+        let promise_events = promise_events
+            .into_iter()
+            .map(|(id, text)| (id, LinkedEventEvidence::from_prose(&text, min_scene_words)))
+            .collect();
         let book = &manuscript.books[&input.book_number];
         let mut coverage = BookReviewCoverage::default();
         let mut entries = Vec::new();
@@ -139,6 +143,7 @@ impl SqliteSpindleService {
         let mut pacing = BTreeMap::new();
         let mut repetitions: BTreeMap<_, Vec<BookReviewEvidence>> = BTreeMap::new();
         let mut last_readable = None;
+        let mut complete_chapters = BTreeSet::new();
         let mut scene_refs = SceneReferences::new();
         let mut source_chapters = Vec::new();
 
@@ -259,7 +264,10 @@ impl SqliteSpindleService {
                 scene_entries.push(BookReviewEntry::Scene(row));
             }
             if let Some(scene_order) = chapter_last_readable {
-                last_readable = Some((chapter_number, scene_order, complete_spine));
+                last_readable = Some((chapter_number, scene_order));
+            }
+            if complete_spine {
+                complete_chapters.insert(chapter_number);
             }
             coverage.chapters += 1;
             let state = if no_prose {
@@ -344,15 +352,16 @@ impl SqliteSpindleService {
 
         let mut promise_refs = BTreeMap::new();
         let mut advisory_promises = Vec::new();
+        let scope = PromiseScope {
+            book_number: input.book_number,
+            last_readable,
+            chapters: &chapter_refs,
+            complete_chapters: &complete_chapters,
+            scenes: &scene_refs,
+            linked_events: &promise_events,
+        };
         for promise in &promises {
-            let PromiseReview { row, advisory } = review_promise(
-                promise,
-                input.book_number,
-                last_readable,
-                &chapter_refs,
-                &scene_refs,
-                &promise_events,
-            )?;
+            let PromiseReview { row, advisory } = review_promise(promise, &scope)?;
             promise_refs.insert(row.source_hash.clone(), row.evidence.clone());
             entries.push(BookReviewEntry::Promise(row));
             advisory_promises.extend(advisory);
@@ -480,6 +489,7 @@ impl SqliteSpindleService {
             "This is a structural scan. Read the manuscript to assess character change, voice, momentum, revision priorities and the ending.".into(),
             "Model-read coverage uses successful saved records for matching cumulative prose and rating. Historical records leave some reader configuration unverified. Direct simulations and human readings lack a saved receipt.".into(),
             "Saved summaries and intensity annotations lack exact prose revision receipts. Timestamps can show an older summary, and intensity reflects only annotated readable scenes.".into(),
+            "A recorded payoff or due date can lack readable evidence at its placement. Chapter-level dates require a complete known chapter spine.".into(),
             "Repetition matches literal opening or closing lines across chapters. A refrain or quiet passage may serve the book.".into(),
         ];
         Ok(PrepareBookReviewOutput {

@@ -601,3 +601,288 @@ async fn book_review_links_closing_refrains_after_quoted_dialogue() {
         assert_eq!(end, text.len());
     }
 }
+
+#[tokio::test]
+async fn book_review_gaps_keep_payoff_evidence_unverified() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Ending gap probe").await;
+    let id = &project.project_id;
+    publication_plan(&svc, id, 1, 1, &[1]).await;
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_PROSE).await;
+    publication_plan(&svc, id, 1, 2, &[1, 2]).await;
+    let saved = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            scene_order: 1,
+            full_text: PUBLICATION_SECOND_PROSE.into(),
+            summary: "Keeper delivers the proof.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    publication_plan(&svc, id, 1, 3, &[1]).await;
+    publication_draft(&svc, id, 1, 3, 1, PUBLICATION_PROSE).await;
+    let placement = |chapter_number, scene_order| StoryPlacement {
+        book_number: 1,
+        chapter_number,
+        scene_order,
+        note: None,
+    };
+    let record = svc
+        .create_narrative_promise(CreateNarrativePromiseInput {
+            project_id: id.clone(),
+            promise_type: "mystery".into(),
+            description: "The keeper's proof".into(),
+            planted_at: placement(1, Some(1)),
+            planned_payoff: Some(placement(2, Some(1))),
+            notes: vec![],
+        })
+        .await
+        .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: record.narrative_promise_id.clone(),
+        status: "paid_off".into(),
+        source_scene_id: Some(saved.scene_id.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let deadline = svc
+        .create_narrative_promise(CreateNarrativePromiseInput {
+            project_id: id.clone(),
+            promise_type: "mystery".into(),
+            description: "The absent last page".into(),
+            planted_at: placement(1, Some(1)),
+            planned_payoff: Some(placement(2, None)),
+            notes: vec![],
+        })
+        .await
+        .unwrap();
+    let read = || async {
+        serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap()
+    };
+    let control = read().await;
+    let promised = |out: &Value, id: &str| {
+        out["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["promise_id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        promised(&control, &record.narrative_promise_id)["state"],
+        "resolved"
+    );
+    assert_eq!(item(&control, "scene", 2, Some(2))["state"], "missing");
+    assert_eq!(item(&control, "chapter", 2, None)["state"], "partial_prose");
+
+    let scene_id = saved.scene_id.clone();
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE scene SET full_text = 'placeholder' WHERE id = ?1",
+                [&scene_id],
+            )
+        })
+        .await
+        .unwrap();
+    let out = read().await;
+    let payoff = promised(&out, &record.narrative_promise_id);
+    let deadline = promised(&out, &deadline.narrative_promise_id);
+    assert_eq!(item(&out, "scene", 2, Some(1))["state"], "unreadable");
+    assert_ne!(out["source_snapshot_hash"], control["source_snapshot_hash"]);
+    assert_eq!(
+        (payoff["state"].as_str(), deadline["state"].as_str()),
+        (Some("unknown"), Some("unknown")),
+        "unreadable payoff and chapter deadline with missing slots: {payoff} {deadline}"
+    );
+    assert_eq!(payoff["recorded_status"], "paid_off");
+    let evidence = payoff["evidence"].as_array().unwrap();
+    let event = evidence
+        .iter()
+        .find(|item| item["role"] == "status_event")
+        .unwrap();
+    assert_eq!(event["scene_id"], saved.scene_id);
+    assert!(event["text_sha256"].is_null());
+    assert!(
+        !out["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["advisory_kind"] == "unresolved_promise")
+    );
+    publication_draft(&svc, id, 1, 2, 1, PUBLICATION_SECOND_PROSE).await;
+    publication_draft(&svc, id, 1, 2, 2, PUBLICATION_PROSE).await;
+    let complete = read().await;
+    assert!(
+        complete["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |item| item["advisory_kind"] == "unresolved_promise" && item["chapter_number"] == 2
+            )
+    );
+}
+
+#[tokio::test]
+async fn book_review_recognizes_quoted_openings_with_distinct_followups() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Quoted opening probe").await;
+    let refrain = "“Let the dead rest.”";
+    let first = format!("{refrain} {PUBLICATION_PROSE}");
+    let second = format!("{refrain} {PUBLICATION_SECOND_PROSE}");
+    let near_miss = format!("Marva disagreed. {refrain} {PUBLICATION_PROSE}");
+    for (chapter, text) in [(1, &first), (2, &second), (3, &near_miss)] {
+        publication_plan(&svc, &project.project_id, 1, chapter, &[1]).await;
+        publication_draft(&svc, &project.project_id, 1, chapter, 1, text).await;
+    }
+    let out =
+        serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
+    let finding = out["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["advisory_kind"] == "repeated_device"
+                && entry["evidence"][0]["role"] == "opening"
+                && entry["evidence"][0]["excerpt"] == refrain
+        })
+        .expect("opening sentence in quotes should be a repeated opening");
+    assert_eq!(finding["evidence_total"], 2);
+    for (index, (reference, text)) in finding["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([first, second])
+        .enumerate()
+    {
+        assert_eq!(reference["chapter_number"], index + 1);
+        let start = reference["start_byte"].as_u64().unwrap() as usize;
+        let end = reference["end_byte"].as_u64().unwrap() as usize;
+        assert_eq!(start, 0);
+        assert_eq!(&text[start..end], refrain);
+    }
+}
+
+#[tokio::test]
+async fn book_review_foreign_correction_preserves_local_deferral() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Independent endings").await;
+    let id = &project.project_id;
+    publication_plan(&svc, id, 1, 1, &[1, 2]).await;
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_PROSE).await;
+    publication_draft(&svc, id, 1, 1, 2, PUBLICATION_SECOND_PROSE).await;
+    let at = |scene_order| StoryPlacement {
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: Some(scene_order),
+        note: None,
+    };
+    let promise = svc
+        .create_narrative_promise(CreateNarrativePromiseInput {
+            project_id: id.clone(),
+            promise_type: "mystery".into(),
+            description: "The sealed chamber".into(),
+            planted_at: at(1),
+            planned_payoff: Some(at(2)),
+            notes: vec![],
+        })
+        .await
+        .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: promise.narrative_promise_id.clone(),
+        status: "deferred".into(),
+        at: Some(at(1)),
+        note: Some("Main keeps the chamber closed until the sequel.".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let parent_event_id = svc
+        .repository()
+        .get_narrative_promise(&promise.narrative_promise_id)
+        .await
+        .unwrap()
+        .status_history[0]
+        .id
+        .clone();
+    let state = |branch_id| async {
+        let out = serde_json::to_value(
+            svc.prepare_book_review(PrepareBookReviewInput {
+                branch_id,
+                ..input(&project)
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        out["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["promise_id"] == promise.narrative_promise_id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        state(Some(project.branch_id.clone())).await["state"],
+        "deferred"
+    );
+
+    let alternate = svc
+        .create_branch(CreateBranchInput {
+            project_id: id.clone(),
+            parent_branch_id: Some(project.branch_id.clone()),
+            name: "A resolved alternative".into(),
+            branch_type: "alternative".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: id.clone(),
+        branch_id: alternate.branch_id,
+    })
+    .await
+    .unwrap();
+    publication_draft(&svc, id, 1, 1, 1, PUBLICATION_PROSE).await;
+    let ending = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 2,
+            full_text: PUBLICATION_SECOND_PROSE.into(),
+            summary: "The chamber opens.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: promise.narrative_promise_id.clone(),
+        status: "paid_off".into(),
+        source_scene_id: Some(ending.scene_id),
+        replaces_event_id: Some(parent_event_id),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(state(None).await["state"], "resolved");
+    let main = state(Some(project.branch_id.clone())).await;
+    assert_eq!(
+        main["state"], "deferred",
+        "a visible deferral remains in force: {main}"
+    );
+    assert_eq!(main["recorded_status"], "deferred");
+    assert_eq!(
+        main["note"],
+        "Main keeps the chamber closed until the sequel."
+    );
+}

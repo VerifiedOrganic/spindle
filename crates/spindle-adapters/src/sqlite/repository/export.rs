@@ -1,6 +1,6 @@
 use super::*;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(crate) struct ManuscriptSnapshot {
     pub project_name: String,
@@ -226,44 +226,44 @@ fn load_manuscript(
 impl Repository {
     /// A journal entry can refer to a scene on a different branch even when
     /// the promise itself is inherited. Match both branch and placement.
-    pub(crate) async fn book_review_visible_promise_events(
+    pub(crate) async fn book_review_promise_event_sources(
         &self,
         project_id: &str,
         branch_id: &str,
         events: Vec<(String, String, spindle_core::models::StoryPlacement)>,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<BTreeMap<String, String>> {
         if events.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(BTreeMap::new());
         }
         let project_id = project_id.to_owned();
         let branch_id = branch_id.to_owned();
         self.pool()
             .read(move |conn| {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM scene
-                        WHERE id = ?1 AND project_id = ?2 AND branch_id = ?3
-                          AND book_number = ?4 AND chapter_number = ?5 AND scene_order = ?6
-                    )",
+                    "SELECT full_text FROM scene
+                     WHERE id = ?1 AND project_id = ?2 AND branch_id = ?3
+                       AND book_number = ?4 AND chapter_number = ?5 AND scene_order = ?6",
                 )?;
-                let mut visible = BTreeSet::new();
+                let mut sources = BTreeMap::new();
                 for (event_id, scene_id, at) in events {
-                    let matched: bool = stmt.query_row(
-                        rusqlite::params![
-                            scene_id,
-                            project_id,
-                            branch_id,
-                            at.book_number,
-                            at.chapter_number,
-                            at.scene_order
-                        ],
-                        |row| row.get(0),
-                    )?;
-                    if matched {
-                        visible.insert(event_id);
+                    let text = stmt
+                        .query_row(
+                            rusqlite::params![
+                                scene_id,
+                                project_id,
+                                branch_id,
+                                at.book_number,
+                                at.chapter_number,
+                                at.scene_order
+                            ],
+                            |row| row.get(0),
+                        )
+                        .optional_inner()?;
+                    if let Some(text) = text {
+                        sources.insert(event_id, text);
                     }
                 }
-                Ok(visible)
+                Ok(sources)
             })
             .await
     }
