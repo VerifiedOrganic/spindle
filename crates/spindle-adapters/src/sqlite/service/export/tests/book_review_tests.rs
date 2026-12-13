@@ -590,6 +590,322 @@ async fn book_review_intensity_old_snapshot_does_not_inherit_live_provenance() {
     assert_review_without_intensity(&svc, &project).await;
 }
 
+enum SceneSnapshotFormat {
+    Current,
+    BeforeProseRevision,
+    Legacy,
+}
+
+enum LiveScene {
+    Deleted,
+    ChangedBeforeUpgrade,
+    ChangedAfterUpgrade,
+    Unchanged,
+}
+
+#[tokio::test]
+async fn restore_prose_revision_current_snapshot_reinserts_unknown() {
+    assert_unknown_scene_restore(SceneSnapshotFormat::Current, LiveScene::Deleted).await;
+}
+
+#[tokio::test]
+async fn restore_prose_revision_older_v2_snapshot_reinserts_unknown() {
+    assert_unknown_scene_restore(SceneSnapshotFormat::BeforeProseRevision, LiveScene::Deleted)
+        .await;
+}
+
+#[tokio::test]
+async fn restore_prose_revision_v2_rewinds_a_different_unknown_body() {
+    assert_unknown_scene_restore(
+        SceneSnapshotFormat::Current,
+        LiveScene::ChangedBeforeUpgrade,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn restore_prose_revision_older_v2_rewinds_a_different_unknown_body() {
+    assert_unknown_scene_restore(
+        SceneSnapshotFormat::BeforeProseRevision,
+        LiveScene::ChangedBeforeUpgrade,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn restore_prose_revision_v1_snapshot_reinserts_unknown() {
+    assert_unknown_scene_restore(SceneSnapshotFormat::Legacy, LiveScene::Deleted).await;
+}
+
+#[tokio::test]
+async fn restore_prose_revision_v1_rewinds_a_different_unknown_body() {
+    assert_unknown_scene_restore(SceneSnapshotFormat::Legacy, LiveScene::ChangedBeforeUpgrade)
+        .await;
+}
+
+#[tokio::test]
+async fn restore_prose_revision_unknown_snapshot_replaces_known_live_revision() {
+    assert_unknown_scene_restore(SceneSnapshotFormat::Current, LiveScene::ChangedAfterUpgrade)
+        .await;
+}
+
+#[tokio::test]
+async fn restore_prose_revision_unknown_scene_stays_unknown_when_unchanged() {
+    assert_unknown_scene_restore(SceneSnapshotFormat::Current, LiveScene::Unchanged).await;
+}
+
+#[tokio::test]
+async fn restore_prose_revision_known_scene_keeps_its_saved_evidence_when_reinserted() {
+    use spindle_core::models::{CreateSavePointInput, DeleteSceneInput, RestoreSavePointInput};
+
+    let (_tmp, svc, project, scene_id) = intensity_review_fixture().await;
+    let project_id = &project.project_id;
+    let repo = svc.repository();
+    let original = repo.get_scene(&scene_id).await.unwrap();
+    assert!(!original.prose_revision.is_empty());
+    let saved = svc
+        .create_save_point(CreateSavePointInput {
+            project_id: project_id.clone(),
+            name: "Measured prose".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    publication_draft(&svc, project_id, 1, 1, 1, PUBLICATION_SECOND_PROSE).await;
+    let changed = repo.get_scene(&scene_id).await.unwrap();
+    assert!(!changed.prose_revision.is_empty());
+    assert_ne!(changed.prose_revision, original.prose_revision);
+    assert_review_without_intensity(&svc, &project).await;
+
+    svc.delete_scene(DeleteSceneInput {
+        project_id: project_id.clone(),
+        scene_id: Some(scene_id.clone()),
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: 1,
+    })
+    .await
+    .unwrap();
+    let restored = svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: project_id.clone(),
+            save_point_id: saved.save_point_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.status, "restored");
+    let scene = repo.get_scene(&scene_id).await.unwrap();
+    assert_eq!(scene.full_text, PUBLICATION_PROSE);
+    assert_eq!(scene.prose_revision, original.prose_revision);
+    let review = svc.prepare_book_review(input(&project)).await.unwrap();
+    assert_eq!(review.coverage.pacing_points, 1);
+}
+
+#[tokio::test]
+async fn restore_prose_revision_v2_rejects_mixed_scene_column_sets() {
+    use spindle_core::models::{CreateSavePointInput, RestoreSavePointInput};
+
+    let (_tmp, svc, project, scene_id) = intensity_review_fixture().await;
+    let repo = svc.repository();
+    let project_id = &project.project_id;
+    publication_plan(&svc, project_id, 1, 2, &[1]).await;
+    publication_draft(&svc, project_id, 1, 2, 1, PUBLICATION_PROSE).await;
+    let saved = svc
+        .create_save_point(CreateSavePointInput {
+            project_id: project_id.clone(),
+            name: "Two scenes with revisions".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    let (path, mut payload) = read_scene_snapshot(
+        &svc,
+        project_id,
+        &saved.save_point_id,
+        SceneSnapshotFormat::Current,
+    )
+    .await;
+    let scenes = payload["tables"]["scene"].as_array_mut().unwrap();
+    assert_eq!(scenes.len(), 2);
+    assert!(scenes.iter().all(|row| {
+        row["prose_revision"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    }));
+    scenes[0].as_object_mut().unwrap().remove("prose_revision");
+    replace_scene_snapshot(repo, path, saved.save_point_id.clone(), &payload).await;
+
+    publication_draft(&svc, project_id, 1, 1, 1, PUBLICATION_SECOND_PROSE).await;
+    let live = repo.get_scene(&scene_id).await.unwrap();
+    let error = svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: project_id.clone(),
+            save_point_id: saved.save_point_id,
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("mixed prose revision column sets"));
+    let scene = repo.get_scene(&scene_id).await.unwrap();
+    assert_eq!(scene.full_text, PUBLICATION_SECOND_PROSE);
+    assert_eq!(scene.prose_revision, live.prose_revision);
+    assert_review_without_intensity(&svc, &project).await;
+}
+
+async fn assert_unknown_scene_restore(format: SceneSnapshotFormat, live: LiveScene) {
+    use spindle_core::models::{CreateSavePointInput, DeleteSceneInput, RestoreSavePointInput};
+
+    let (_tmp, svc) = legacy_intensity_fixture(78).await;
+    let (project_id, branch_id, scene_id) =
+        ("project:legacy", "bible_branch:legacy", "scene:legacy");
+    let repo = svc.repository();
+    assert!(
+        repo.get_scene(scene_id)
+            .await
+            .unwrap()
+            .prose_revision
+            .is_empty()
+    );
+    let saved = svc
+        .create_save_point(CreateSavePointInput {
+            project_id: project_id.into(),
+            name: "Before the edit to migrated prose".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    if !matches!(format, SceneSnapshotFormat::Current) {
+        let (path, mut payload) =
+            read_scene_snapshot(&svc, project_id, &saved.save_point_id, format).await;
+        payload["tables"]["scene"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("prose_revision");
+        replace_scene_snapshot(repo, path, saved.save_point_id.clone(), &payload).await;
+    }
+    match live {
+        LiveScene::Deleted => {
+            svc.delete_scene(DeleteSceneInput {
+                project_id: project_id.into(),
+                scene_id: Some(scene_id.into()),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+            })
+            .await
+            .unwrap();
+            assert!(repo.get_scene(scene_id).await.is_err());
+        }
+        LiveScene::ChangedBeforeUpgrade | LiveScene::ChangedAfterUpgrade => {
+            let unknown = matches!(live, LiveScene::ChangedBeforeUpgrade);
+            repo.pool()
+                .write(move |conn| {
+                    conn.execute(
+                        "UPDATE scene SET full_text = ?1 WHERE id = ?2",
+                        (PUBLICATION_SECOND_PROSE, scene_id),
+                    )?;
+                    if unknown {
+                        // Reconstruct live prose edited before revision tracking existed.
+                        conn.execute(
+                            "UPDATE scene SET prose_revision = '' WHERE id = ?1",
+                            [scene_id],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let scene = repo.get_scene(scene_id).await.unwrap();
+            assert_eq!(scene.full_text, PUBLICATION_SECOND_PROSE);
+            assert_eq!(scene.prose_revision.is_empty(), unknown);
+        }
+        LiveScene::Unchanged => {}
+    }
+
+    let restored = svc
+        .restore_save_point(RestoreSavePointInput {
+            project_id: project_id.into(),
+            save_point_id: saved.save_point_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.status, "restored");
+    let scene = repo.get_scene(scene_id).await.unwrap();
+    assert!(
+        scene.prose_revision.is_empty(),
+        "restored revision was {:?}",
+        scene.prose_revision
+    );
+    assert_eq!(scene.full_text, PUBLICATION_PROSE);
+    assert_eq!(
+        repo.get_scene_beat_annotation(branch_id, scene_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .intensity,
+        Some(0.88)
+    );
+    let review = svc
+        .prepare_book_review(PrepareBookReviewInput {
+            project_id: project_id.into(),
+            book_number: 1,
+            branch_id: None,
+            page_size: None,
+            continuation: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(review.coverage.readable_scenes, 1);
+    assert_eq!(review.coverage.pacing_points, 0);
+}
+
+async fn read_scene_snapshot(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    save_point_id: &str,
+    format: SceneSnapshotFormat,
+) -> (std::path::PathBuf, Value) {
+    let repo = svc.repository();
+    let saved = repo.get_save_point(save_point_id).await.unwrap();
+    let path = repo.data_dir().join(saved.snapshot_file_path.unwrap());
+    let payload = if matches!(format, SceneSnapshotFormat::Legacy) {
+        let mut export = svc
+            .build_project_export_payload(
+                project_id,
+                "spindle-save-point-v1",
+                std::collections::BTreeMap::new(),
+            )
+            .await
+            .unwrap()
+            .payload;
+        export["save_point_id"] = saved.id.into();
+        export
+    } else {
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+    };
+    (path, payload)
+}
+
+async fn replace_scene_snapshot(
+    repo: &Repository,
+    path: std::path::PathBuf,
+    save_point_id: String,
+    payload: &Value,
+) {
+    let bytes = serde_json::to_vec_pretty(payload).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    let digest = crate::sqlite::import::sha256_hex(&bytes);
+    let format = payload["format"].as_str().unwrap().to_owned();
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE save_point SET snapshot_sha256 = ?1, snapshot_format = ?2 WHERE id = ?3",
+                (digest, format, save_point_id),
+            )
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn book_review_intensity_v1_restore_cannot_borrow_a_live_prose_revision() {
     assert_review_without_intensity_after_omitting_scene_revision(true).await;
@@ -612,49 +928,18 @@ async fn assert_review_without_intensity_after_omitting_scene_revision(legacy: b
         })
         .await
         .unwrap();
-    let saved = svc
-        .repository()
-        .get_save_point(&out.save_point_id)
-        .await
-        .unwrap();
-    let path = svc
-        .repository()
-        .data_dir()
-        .join(saved.snapshot_file_path.unwrap());
-    let mut payload: Value = if legacy {
-        let mut export = svc
-            .build_project_export_payload(
-                &project.project_id,
-                "spindle-save-point-v1",
-                std::collections::BTreeMap::new(),
-            )
-            .await
-            .unwrap()
-            .payload;
-        export["save_point_id"] = saved.id.clone().into();
-        export
+    let format = if legacy {
+        SceneSnapshotFormat::Legacy
     } else {
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        SceneSnapshotFormat::BeforeProseRevision
     };
+    let (path, mut payload) =
+        read_scene_snapshot(&svc, &project.project_id, &out.save_point_id, format).await;
     payload["tables"]["scene"][0]
         .as_object_mut()
         .unwrap()
         .remove("prose_revision");
-    let bytes = serde_json::to_vec_pretty(&payload).unwrap();
-    std::fs::write(path, &bytes).unwrap();
-    let digest = crate::sqlite::import::sha256_hex(&bytes);
-    let format = payload["format"].as_str().unwrap().to_owned();
-    let save_point_id = out.save_point_id.clone();
-    svc.repository()
-        .pool()
-        .write(move |conn| {
-            conn.execute(
-                "UPDATE save_point SET snapshot_sha256 = ?1, snapshot_format = ?2 WHERE id = ?3",
-                (digest, format, save_point_id),
-            )
-        })
-        .await
-        .unwrap();
+    replace_scene_snapshot(svc.repository(), path, out.save_point_id.clone(), &payload).await;
     svc.restore_save_point(RestoreSavePointInput {
         project_id: project.project_id.clone(),
         save_point_id: out.save_point_id,

@@ -1535,7 +1535,7 @@ impl TablePlan {
             "retained identity {} changed during restore",
             key.join(", ")
         );
-        Ok(())
+        self.restore_unknown_scene_revision(conn, row)
     }
 
     fn park_row(&self, conn: &Connection, key: &RowKey, parking_id: i64) -> Result<()> {
@@ -1610,6 +1610,24 @@ impl TablePlan {
             "snapshot insert skipped in {}",
             self.table.name
         );
+        self.restore_unknown_scene_revision(conn, row)
+    }
+
+    fn restore_unknown_scene_revision(&self, conn: &Connection, row: &SnapshotRow) -> Result<()> {
+        if self.table.name == "scene"
+            && row.get("prose_revision").and_then(Value::as_str) == Some("")
+        {
+            // V0082 mints a revision on insert or a rewrite that keeps the old
+            // revision. Replay the saved unknown after those triggers run.
+            // A revision-only update leaves the other scene triggers intact.
+            let (filter, values) = self.identity_params(row)?;
+            conn.execute(
+                &format!(
+                    "UPDATE scene SET prose_revision = '' WHERE {filter} AND prose_revision <> ''"
+                ),
+                rusqlite::params_from_iter(values),
+            )?;
+        }
         Ok(())
     }
 }
