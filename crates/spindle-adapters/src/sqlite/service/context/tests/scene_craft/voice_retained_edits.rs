@@ -246,3 +246,93 @@ async fn scene_craft_voice_retention_profile_keeps_short_dialogue_before_adjacen
     f.set_voice(&f.inez, profile(fresh)).await;
     assert!(draft_packet(&f, None).await.contains(fresh));
 }
+
+async fn assert_short_quote_retention(original: &str, edited: &str, retained: &str, fresh: &str) {
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::Explicit).await;
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+    let profile = |line: &str| CharacterVoiceProfileData {
+        established_in_scene_id: Some(source.clone()),
+        example_lines: vec![line.into()],
+        ..Default::default()
+    };
+
+    f.set_voice(&f.inez, profile(original)).await;
+    assert!(draft_packet(&f, Some(&explicit)).await.contains(retained));
+    assert_eq!(f.save_scene(2, ContentRating::General).await, source);
+    assert!(!draft_packet(&f, None).await.contains(retained));
+
+    f.set_voice(&f.inez, profile(edited)).await;
+    assert!(
+        draft_packet(&f, Some(&explicit))
+            .await
+            .contains(&serde_json::to_string(edited).unwrap())
+    );
+    let general_has_retained = draft_packet(&f, None).await.contains(retained);
+
+    f.set_voice(&f.inez, profile(fresh)).await;
+    assert!(draft_packet(&f, None).await.contains(fresh));
+    assert!(
+        !general_has_retained,
+        "General drafting exposed {retained:?}"
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_short_multi_sentence_quote() {
+    assert_short_quote_retention(
+        "«Freeze! Row!»",
+        "Mara signaled «Freeze! Row!»—then snapped the lantern shut.",
+        "Freeze! Row!",
+        "The tide would freeze the harbor by morning.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_short_multi_sentence_quote_with_new_wrappers() {
+    assert_short_quote_retention(
+        r#"Alix called "Run! Hide!", and the sentries turned."#,
+        "‘Run! Hide!’ she called from under the quay.",
+        "Run! Hide!",
+        "The dog could run and hide beneath the wagon.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_profile_keeps_short_multi_sentence_quote_with_contraction() {
+    assert_short_quote_retention(
+        "'Don't! Wait', he said beside the fire.",
+        "The boy read ‘Don't! Wait’ carved beneath the lintel.",
+        "Don't! Wait",
+        "The drummer didn't wait for the signal.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scene_craft_voice_retention_anchor_allows_shared_words_without_a_quote_passage() {
+    let f = CraftFixture::new().await;
+    for (original, replacement) in [
+        (
+            "Bran preferred his masters' old dogs' company.",
+            "Jon boycotted his neighbors' old dogs' owners.",
+        ),
+        (
+            "Mara's sketch was titled ‘Dock’ beside the rusted crane.",
+            "A child's sock lay by the ‘Dock’ sign at the gate.",
+        ),
+        (
+            "The chalk mark read “3.5” before the match.",
+            "Inez saw “3.5” on the jar beside the door.",
+        ),
+    ] {
+        let id = narrator_anchor(&f, original).await;
+        assert_eq!(
+            edit_anchor(&f, &id, replacement).await,
+            ContentRating::General
+        );
+        assert!(draft_packet(&f, None).await.contains(replacement));
+    }
+}

@@ -83,6 +83,44 @@ fn complete_voice_sentences(text: &str) -> impl Iterator<Item = &str> {
         .filter(|sentence| sentence.chars().any(voice_word_char))
 }
 
+fn multi_sentence_voice_quotes(text: &str) -> impl Iterator<Item = &str> {
+    // An interior sentence break does not close a quotation. Track each
+    // delimiter pair independently so an inner quote can use another style.
+    let mut openings = [None; SENTENCE_WRAPPERS.len()];
+    text.char_indices().filter_map(move |(at, ch)| {
+        let (index, &(opener, closer)) =
+            SENTENCE_WRAPPERS
+                .iter()
+                .enumerate()
+                .find(|&(_, &(open, close))| {
+                    (ch == open || ch == close) && !matches!(open, '(' | '[')
+                })?;
+        let end = at + ch.len_utf8();
+        let before = &text[..at];
+        let after = &text[end..];
+        let follows_word = before.ends_with(voice_word_char);
+        // Keep contractions and plural possessives inside their quotation.
+        let within_word = after.starts_with(voice_word_char);
+        let plural_possessive =
+            before.ends_with(['s', 'S']) && after.trim_start().starts_with(voice_word_char);
+        if matches!(ch, '\'' | '’') && follows_word && (within_word || plural_possessive) {
+            return None;
+        }
+        if ch == closer
+            && let Some(start) = openings[index].take()
+        {
+            let passage = text[start..at].trim();
+            let first_sentence = complete_voice_sentences(passage).next()?;
+            let (_, rest) = passage.split_once(first_sentence)?;
+            return rest.chars().any(voice_word_char).then_some(passage);
+        }
+        if ch == opener && (!matches!(ch, '\'' | '"') || !follows_word) {
+            openings[index] = Some(end);
+        }
+        None
+    })
+}
+
 fn substantial_voice_phrases(text: &str) -> impl Iterator<Item = &str> {
     // A short, comma-delimited time expression can introduce unrelated
     // prose. Look for substantial phrases after it. Exact cue and sentence
@@ -128,7 +166,9 @@ fn substantial_voice_phrases(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn voice_fragments(text: &str) -> impl Iterator<Item = &str> {
-    complete_voice_sentences(text).chain(substantial_voice_phrases(text))
+    complete_voice_sentences(text)
+        .chain(multi_sentence_voice_quotes(text))
+        .chain(substantial_voice_phrases(text))
 }
 
 pub(super) fn retains_voice_text(previous: &BTreeSet<String>, edited: &BTreeSet<String>) -> bool {
