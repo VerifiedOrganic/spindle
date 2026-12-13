@@ -247,14 +247,13 @@ pub(in crate::sqlite) fn load_manuscript(
 }
 
 impl Repository {
-    /// A journal entry can refer to a scene on a different branch even when
-    /// the promise itself is inherited. Match both branch and placement.
+    /// Keep visible journal entries even when their recorded sources no longer match.
     pub(crate) async fn book_review_promise_event_sources(
         &self,
         project_id: &str,
         branch_id: &str,
-        events: Vec<(String, String, spindle_core::models::StoryPlacement)>,
-    ) -> Result<BTreeMap<String, String>> {
+        events: Vec<spindle_core::models::PromiseStatusEvent>,
+    ) -> Result<BTreeMap<String, Option<String>>> {
         if events.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -262,33 +261,57 @@ impl Repository {
         let branch_id = branch_id.to_owned();
         self.pool()
             .read(move |conn| {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT full_text FROM scene
-                     WHERE id = ?1 AND project_id = ?2 AND branch_id = ?3
-                       AND book_number = ?4 AND chapter_number = ?5 AND scene_order = ?6",
-                )?;
-                let mut sources = BTreeMap::new();
-                for (event_id, scene_id, at) in events {
-                    let text = stmt
-                        .query_row(
-                            rusqlite::params![
-                                scene_id,
-                                project_id,
-                                branch_id,
-                                at.book_number,
-                                at.chapter_number,
-                                at.scene_order
-                            ],
-                            |row| row.get(0),
-                        )
-                        .optional_inner()?;
-                    if let Some(text) = text {
-                        sources.insert(event_id, text);
+                Ok((|| -> Result<_> {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id FROM scene
+                         WHERE id = ?1 AND project_id = ?2 AND branch_id = ?3
+                           AND book_number = ?4 AND chapter_number = ?5 AND scene_order = ?6",
+                    )?;
+                    let mut sources = BTreeMap::new();
+                    for event in events {
+                        if event
+                            .source_branch_id
+                            .as_ref()
+                            .is_some_and(|id| *id != branch_id)
+                        {
+                            continue;
+                        }
+                        let source_id: Option<String> = if let (Some(scene_id), Some(at)) =
+                            (&event.source_scene_id, &event.at)
+                        {
+                            stmt.query_row(
+                                rusqlite::params![
+                                    scene_id,
+                                    project_id,
+                                    branch_id,
+                                    at.book_number,
+                                    at.chapter_number,
+                                    at.scene_order
+                                ],
+                                |row| row.get(0),
+                            )
+                            .optional_inner()?
+                        } else {
+                            None
+                        };
+                        if source_id.is_none() && event.source_branch_id.is_none() {
+                            continue;
+                        }
+                        let prose = if let (Some(scene_id), Some(expected)) =
+                            (source_id, event.source_scene_revision)
+                        {
+                            let (scene, revision) =
+                                super::scenes::read_draft_source_in_conn(conn, &scene_id)?;
+                            (revision == expected).then_some(scene.full_text)
+                        } else {
+                            None
+                        };
+                        sources.insert(event.id, prose);
                     }
-                }
-                Ok(sources)
+                    Ok(sources)
+                })())
             })
-            .await
+            .await?
     }
 }
 

@@ -492,7 +492,9 @@ impl Repository {
                         &format!("SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise WHERE id = ?1"),
                         [&input.narrative_promise_id], |row| NarrativePromise::try_from(row))?;
                     let mut at = input.at;
-                    if let Some(scene_id) = &input.source_scene_id {
+                    let mut source_scene_id = input.source_scene_id.clone();
+                    let normalized_status = input.status.trim().to_ascii_lowercase();
+                    let source_branch_id = if let Some(scene_id) = &input.source_scene_id {
                         let scene = if let Some(branch_id) = &mined_branch_id {
                             let scope = super::canon::mining::MiningScope::load(&tx, &promise.project_id, scene_id)?;
                             anyhow::ensure!(scope.branch_id == *branch_id && promise.branch_id == *branch_id,
@@ -517,7 +519,27 @@ impl Repository {
                         }
                         at = Some(StoryPlacement { book_number: scene.book_number, chapter_number: scene.chapter_number,
                             scene_order: Some(scene.scene_order), note: at.and_then(|p| p.note) });
-                    }
+                        Some(mined_branch_id.clone().unwrap_or(scene.branch_id))
+                    } else if let Some(at) = &at
+                        && matches!(normalized_status.as_str(), "payoff" | "paid" | "paid_off" | "paid-off" | "fulfilled" | "resolved")
+                    {
+                        let branch_id = resolve_effective_scene_branch_in_conn(
+                            &tx, &promise.project_id, &promise.branch_id,
+                        )?;
+                        if let Some(order) = at.scene_order {
+                            source_scene_id = tx
+                                .query_row(
+                                    "SELECT id FROM scene WHERE project_id = ?1 AND branch_id = ?2
+                                     AND book_number = ?3 AND chapter_number = ?4 AND scene_order = ?5",
+                                    rusqlite::params![promise.project_id, branch_id, at.book_number, at.chapter_number, order],
+                                    |row| row.get(0),
+                                )
+                                .optional_inner()?;
+                        }
+                        Some(branch_id)
+                    } else {
+                        None
+                    };
                     if let Some(at) = &at {
                         anyhow::ensure!(at.book_number > 0 && (0..CHAPTER_RADIX as i32).contains(&at.chapter_number)
                             && at.scene_order.is_none_or(|s| (0..SCENE_RADIX as i32).contains(&s)),
@@ -530,6 +552,10 @@ impl Repository {
                             && !promise.status_history.iter().any(|e| e.replaces_event_id.as_ref() == Some(id)),
                             "replacement must name a current event of this promise");
                     }
+                    let source_scene_revision = source_scene_id
+                        .as_deref()
+                        .map(|id| super::scenes::read_draft_source_in_conn(&tx, id).map(|(_, revision)| revision))
+                        .transpose()?;
                     let now = chrono::Utc::now();
                     let mirror_at = at.clone();
                     let mirror_project_id = promise.project_id.clone();
@@ -540,13 +566,13 @@ impl Repository {
                     let mirror_source_scene_id = input.source_scene_id.clone();
                     promise.status_history.push(PromiseStatusEvent {
                         id: mint_id("promise_event"), previous_status: promise.status.clone(),
-                        status: input.status.clone(), at, source_scene_id: input.source_scene_id,
+                        status: input.status.clone(), at, source_scene_id, source_branch_id, source_scene_revision,
                         note: input.note, replaces_event_id: input.replaces_event_id, recorded_at: now.to_rfc3339(),
                     });
                     let status = promise.status_at(i64::MAX).unwrap_or(&input.status);
                     tx.execute("UPDATE narrative_promise SET status = ?1, status_history = ?2, updated_at = ?3 WHERE id = ?4",
                         rusqlite::params![status, serde_json::to_string(&promise.status_history)?, timestamp_to_micros(now), &promise.id])?;
-                    let operation = match mirror_status.trim().to_ascii_lowercase().as_str() {
+                    let operation = match normalized_status.as_str() {
                         "plant" | "planted" => PromiseOperation::Plant,
                         "payoff" | "paid" | "paid_off" | "paid-off" | "fulfilled" => {
                             PromiseOperation::Payoff

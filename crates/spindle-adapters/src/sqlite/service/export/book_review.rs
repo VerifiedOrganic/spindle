@@ -95,13 +95,10 @@ impl SqliteSpindleService {
                 let linked_events = promises
                     .iter()
                     .flat_map(|promise| &promise.status_history)
-                    .filter_map(|event| {
-                        Some((
-                            event.id.clone(),
-                            event.source_scene_id.clone()?,
-                            event.at.clone()?,
-                        ))
+                    .filter(|event| {
+                        event.source_scene_id.is_some() || event.source_branch_id.is_some()
                     })
+                    .cloned()
                     .collect();
                 let promise_events = repo
                     .book_review_promise_event_sources(&input.project_id, branch_id, linked_events)
@@ -133,7 +130,12 @@ impl SqliteSpindleService {
         let min_scene_words = manuscript_min_scene_words(&manuscript);
         let promise_events = promise_events
             .into_iter()
-            .map(|(id, text)| (id, LinkedEventEvidence::from_prose(&text, min_scene_words)))
+            .map(|(id, text)| {
+                (
+                    id,
+                    LinkedEventEvidence::from_prose(text.as_deref(), min_scene_words),
+                )
+            })
             .collect();
         let book = &manuscript.books[&input.book_number];
         let mut coverage = BookReviewCoverage::default();

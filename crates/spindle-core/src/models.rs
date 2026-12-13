@@ -6170,6 +6170,12 @@ pub struct PromiseStatusEvent {
     pub status: String,
     pub at: Option<StoryPlacement>,
     pub source_scene_id: Option<String>,
+    /// Branch on which the source was recorded, even if its scene is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_branch_id: Option<String>,
+    /// Revision of the evidence scene at the time of this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scene_revision: Option<String>,
     pub note: Option<String>,
     pub replaces_event_id: Option<String>,
     pub recorded_at: String,

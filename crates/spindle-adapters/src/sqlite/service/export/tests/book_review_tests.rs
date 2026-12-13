@@ -646,6 +646,376 @@ async fn book_review_links_closing_refrains_after_quoted_dialogue() {
     }
 }
 
+struct PayoffReviewFixture {
+    project: CreateProjectOutput,
+    promise_id: String,
+    scene_id: String,
+}
+
+impl PayoffReviewFixture {
+    async fn new(svc: &SqliteSpindleService) -> Self {
+        let project = publication_project(svc, "The lost ledger").await;
+        publication_plan(svc, &project.project_id, 1, 1, &[1, 2]).await;
+        publication_draft(svc, &project.project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+        let scene_id = Self::save_ending(
+            svc,
+            &project,
+            PUBLICATION_SECOND_PROSE,
+            "The keeper returns the lost ledger.",
+        )
+        .await;
+        let at = |scene_order| StoryPlacement {
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: Some(scene_order),
+            note: None,
+        };
+        let promise = svc
+            .create_narrative_promise(CreateNarrativePromiseInput {
+                project_id: project.project_id.clone(),
+                promise_type: "mystery".into(),
+                description: "Recover the lost ledger".into(),
+                planted_at: at(1),
+                planned_payoff: Some(at(2)),
+                notes: vec![],
+            })
+            .await
+            .unwrap();
+        Self {
+            project,
+            promise_id: promise.narrative_promise_id,
+            scene_id,
+        }
+    }
+
+    async fn record(
+        &self,
+        svc: &SqliteSpindleService,
+        chapter_number: i32,
+        scene_order: Option<i32>,
+        source_scene_id: Option<String>,
+    ) {
+        svc.update_promise_status(UpdatePromiseStatusInput {
+            narrative_promise_id: self.promise_id.clone(),
+            status: "paid_off".into(),
+            at: Some(StoryPlacement {
+                book_number: 1,
+                chapter_number,
+                scene_order,
+                note: None,
+            }),
+            source_scene_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn save_ending(
+        svc: &SqliteSpindleService,
+        project: &CreateProjectOutput,
+        prose: &str,
+        summary: &str,
+    ) -> String {
+        svc.save_scene_draft(SaveSceneDraftInput {
+            project_id: project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 2,
+            full_text: prose.into(),
+            summary: summary.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .scene_id
+    }
+
+    async fn review(&self, svc: &SqliteSpindleService) -> (Value, Value) {
+        let review =
+            serde_json::to_value(svc.prepare_book_review(input(&self.project)).await.unwrap())
+                .unwrap();
+        assert_eq!(item(&review, "scene", 1, Some(2))["state"], "readable");
+        let promise = review["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["promise_id"] == self.promise_id)
+            .unwrap()
+            .clone();
+        let event = promise["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|evidence| evidence["role"] == "status_event")
+            .unwrap_or_else(|| panic!("missing recorded status event: {promise}"))
+            .clone();
+        assert_eq!(promise["recorded_status"], "paid_off");
+        assert_eq!(event["book_number"], 1);
+        (promise, event)
+    }
+}
+
+#[tokio::test]
+async fn book_review_does_not_credit_readable_replacement_as_recorded_payoff() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    fixture
+        .record(&svc, 1, Some(2), Some(fixture.scene_id.clone()))
+        .await;
+    let (before, initial) = fixture.review(&svc).await;
+    assert_eq!(before["state"], "resolved");
+    assert_eq!(initial["scene_id"], fixture.scene_id);
+    assert!(initial["text_sha256"].is_string());
+
+    let replacement = concat!(
+        "A tortoiseshell cat squeezed through the laundry window and perched on the folded towels. ",
+        "The floorboards warmed in the afternoon sun while she watched dust float slowly through the room.",
+    );
+    let rewritten_scene = PayoffReviewFixture::save_ending(
+        &svc,
+        &fixture.project,
+        replacement,
+        "A cat naps in the laundry room.",
+    )
+    .await;
+    assert_eq!(rewritten_scene, fixture.scene_id);
+    let (after, historical) = fixture.review(&svc).await;
+    assert_eq!(historical["record_id"], initial["record_id"]);
+    assert_eq!(after["state"], "unknown", "{historical}");
+    assert!(historical["text_sha256"].is_null());
+    assert!(historical["excerpt"].is_null());
+
+    // Even restoring the witnessed bytes does not restore the witnessed revision.
+    PayoffReviewFixture::save_ending(
+        &svc,
+        &fixture.project,
+        PUBLICATION_SECOND_PROSE,
+        "The keeper returns the lost ledger.",
+    )
+    .await;
+    let (restored, historical) = fixture.review(&svc).await;
+    assert_eq!(restored["state"], "unknown");
+    assert!(historical["text_sha256"].is_null());
+
+    // Re-recording payment against the current scene is a new author action.
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: fixture.promise_id.clone(),
+        status: "paid_off".into(),
+        source_scene_id: Some(fixture.scene_id.clone()),
+        replaces_event_id: Some(initial["record_id"].as_str().unwrap().to_owned()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (corrected, new_event) = fixture.review(&svc).await;
+    assert_eq!(corrected["state"], "resolved");
+    assert_ne!(new_event["record_id"], initial["record_id"]);
+    assert_eq!(new_event["text_sha256"], initial["text_sha256"]);
+}
+
+#[tokio::test]
+async fn book_review_requires_the_recorded_payoff_revision_even_with_identical_text() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    fixture.record(&svc, 1, Some(2), None).await;
+    let (before, initial) = fixture.review(&svc).await;
+    assert_eq!(before["state"], "resolved");
+
+    // The same prose bytes can belong to another saved revision.
+    let revised_scene = PayoffReviewFixture::save_ending(
+        &svc,
+        &fixture.project,
+        PUBLICATION_SECOND_PROSE,
+        "The keeper thinks about keeping the ledger.",
+    )
+    .await;
+    assert_eq!(revised_scene, fixture.scene_id);
+    let (after, historical) = fixture.review(&svc).await;
+    assert_eq!(historical["record_id"], initial["record_id"]);
+    assert_eq!(after["state"], "unknown");
+    assert!(historical["text_sha256"].is_null());
+}
+
+#[tokio::test]
+async fn book_review_does_not_borrow_prose_for_a_chapter_level_payoff() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    fixture.record(&svc, 1, None, None).await;
+    let (promise, event) = fixture.review(&svc).await;
+    assert_eq!(promise["state"], "unknown");
+    assert!(event["text_sha256"].is_null());
+    assert!(event["scene_id"].is_null());
+}
+
+#[tokio::test]
+async fn book_review_does_not_retroactively_bind_a_payoff_to_a_new_scene() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    publication_plan(&svc, &fixture.project.project_id, 1, 2, &[1]).await;
+    fixture.record(&svc, 2, Some(1), None).await;
+    publication_draft(
+        &svc,
+        &fixture.project.project_id,
+        1,
+        2,
+        1,
+        PUBLICATION_SECOND_PROSE,
+    )
+    .await;
+    let (promise, event) = fixture.review(&svc).await;
+    assert_eq!(event["chapter_number"], 2);
+    assert_eq!(promise["state"], "unknown");
+    assert!(event["text_sha256"].is_null());
+    assert!(event["scene_id"].is_null());
+}
+
+#[tokio::test]
+async fn book_review_preserves_legacy_payoff_status_without_retroactive_prose_evidence() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    let promise_id = fixture.promise_id.clone();
+    let scene_id = fixture.scene_id.clone();
+    svc.repository()
+        .pool()
+        .write(move |conn| {
+            let legacy = serde_json::json!([{
+                "id": "promise_event:legacy",
+                "previous_status": "planted",
+                "status": "paid_off",
+                "at": {"book_number": 1, "chapter_number": 1, "scene_order": 2, "note": null},
+                "source_scene_id": scene_id,
+                "note": null,
+                "replaces_event_id": null,
+                "recorded_at": "2026-01-01T00:00:00Z"
+            }]);
+            conn.execute(
+                "UPDATE narrative_promise SET status = 'paid_off', status_history = ?1 WHERE id = ?2",
+                rusqlite::params![legacy.to_string(), promise_id],
+            )
+        })
+        .await
+        .unwrap();
+    let (promise, event) = fixture.review(&svc).await;
+    assert_eq!(event["record_id"], "promise_event:legacy");
+    assert_eq!(event["scene_id"], fixture.scene_id);
+    assert_eq!(promise["state"], "unknown");
+    assert!(event["text_sha256"].is_null());
+}
+
+#[tokio::test]
+async fn book_review_keeps_payoff_history_after_its_scene_is_deleted() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let fixture = PayoffReviewFixture::new(&svc).await;
+    fixture
+        .record(&svc, 1, Some(2), Some(fixture.scene_id.clone()))
+        .await;
+    let (before, initial) = fixture.review(&svc).await;
+    assert_eq!(before["state"], "resolved");
+    svc.delete_scene(spindle_core::models::DeleteSceneInput {
+        project_id: fixture.project.project_id.clone(),
+        scene_id: Some(fixture.scene_id.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let replacement = PayoffReviewFixture::save_ending(
+        &svc,
+        &fixture.project,
+        PUBLICATION_SECOND_PROSE,
+        "The keeper returns the lost ledger.",
+    )
+    .await;
+    assert_ne!(replacement, fixture.scene_id);
+    let (after, historical) = fixture.review(&svc).await;
+    assert_eq!(historical["record_id"], initial["record_id"]);
+    assert_eq!(historical["scene_id"], fixture.scene_id);
+    assert_eq!(after["state"], "unknown");
+    assert!(historical["text_sha256"].is_null());
+}
+
+#[tokio::test]
+async fn book_review_only_credits_a_sequel_payoff_at_its_actual_book_position() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "A promise across books").await;
+    let project_id = &project.project_id;
+    let sequel = svc
+        .create_book(CreateBookInput {
+            project_id: project_id.clone(),
+            title: None,
+        })
+        .await
+        .unwrap();
+    publication_plan(&svc, project_id, sequel.book_number, 1, &[1]).await;
+    publication_draft(&svc, project_id, 1, 1, 1, PUBLICATION_PROSE).await;
+    publication_draft(
+        &svc,
+        project_id,
+        sequel.book_number,
+        1,
+        1,
+        PUBLICATION_SECOND_PROSE,
+    )
+    .await;
+    let at = |book_number| StoryPlacement {
+        book_number,
+        chapter_number: 1,
+        scene_order: Some(1),
+        note: None,
+    };
+    let promise = svc
+        .create_narrative_promise(CreateNarrativePromiseInput {
+            project_id: project_id.clone(),
+            promise_type: "mystery".into(),
+            description: "The captain's promise".into(),
+            planted_at: at(1),
+            planned_payoff: Some(at(sequel.book_number)),
+            notes: vec![],
+        })
+        .await
+        .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: promise.narrative_promise_id,
+        status: "paid_off".into(),
+        at: Some(at(sequel.book_number)),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for (book_number, state) in [(1, "upcoming"), (sequel.book_number, "resolved")] {
+        let review = serde_json::to_value(
+            svc.prepare_book_review(PrepareBookReviewInput {
+                book_number,
+                ..input(&project)
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let promise = review["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "promise")
+            .unwrap();
+        assert_eq!(promise["state"], state);
+        let event = promise["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["role"] == "status_event");
+        if book_number == 1 {
+            assert!(event.is_none());
+        } else {
+            let event = event.unwrap();
+            let scene = item(&review, "scene", 1, Some(1));
+            assert_eq!(event["book_number"], book_number);
+            assert_eq!(event["scene_id"], scene["scene_id"]);
+            assert_eq!(event["text_sha256"], scene["text_sha256"]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn book_review_gaps_keep_payoff_evidence_unverified() {
     let (_tmp, svc) = fresh_service_local().await;

@@ -114,15 +114,15 @@ pub(super) struct PromiseReview {
 
 #[derive(Serialize)]
 pub(super) struct LinkedEventEvidence {
-    text_sha256: String,
-    readable: bool,
+    text_sha256: Option<String>,
 }
 
 impl LinkedEventEvidence {
-    pub(super) fn from_prose(text: &str, min_scene_words: usize) -> Self {
+    pub(super) fn from_prose(text: Option<&str>, min_scene_words: usize) -> Self {
         Self {
-            text_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
-            readable: scene_stub_reason(text, min_scene_words).is_none(),
+            text_sha256: text
+                .filter(|text| scene_stub_reason(text, min_scene_words).is_none())
+                .map(|text| format!("{:x}", Sha256::digest(text.as_bytes()))),
         }
     }
 }
@@ -159,17 +159,8 @@ impl PromiseScope<'_> {
             }
     }
 
-    fn readable_event(&self, event: &PromiseStatusEvent) -> bool {
-        if event.source_scene_id.is_some() {
-            self.linked_events
-                .get(&event.id)
-                .is_some_and(|source| source.readable)
-        } else {
-            event
-                .at
-                .as_ref()
-                .is_some_and(|at| self.readable_placement(at))
-        }
+    fn event_text_sha256(&self, event: &PromiseStatusEvent) -> Option<&str> {
+        self.linked_events.get(&event.id)?.text_sha256.as_deref()
     }
 }
 
@@ -205,7 +196,10 @@ pub(super) fn review_promise(
             .as_deref()
         {
             Some("paid_off" | "paid" | "paid-off" | "payoff" | "fulfilled" | "resolved") => {
-                if event.is_some_and(|event| scope.readable_event(event)) {
+                if event
+                    .and_then(|event| scope.event_text_sha256(event))
+                    .is_some()
+                {
                     BookReviewPromiseState::Resolved
                 } else {
                     BookReviewPromiseState::Unknown
@@ -229,7 +223,7 @@ pub(super) fn review_promise(
             Some(_) => BookReviewPromiseState::Unscheduled,
         }
     };
-    let evidence_at = |role, at: &StoryPlacement, event_id: Option<&str>| {
+    let evidence_at = |role, at: &StoryPlacement| {
         let mut reference = if at.book_number == scope.book_number {
             at.scene_order
                 .and_then(|order| scope.scenes.get(&(at.chapter_number, order)))
@@ -252,33 +246,32 @@ pub(super) fn review_promise(
         };
         reference.role = role;
         reference.scene_order = at.scene_order;
-        reference.record_id = Some(event_id.unwrap_or(&promise.id).to_owned());
+        reference.record_id = Some(promise.id.clone());
         reference
     };
-    let mut evidence = vec![evidence_at(
-        BookReviewEvidenceRole::Planting,
-        &planting,
-        None,
-    )];
+    let mut evidence = vec![evidence_at(BookReviewEvidenceRole::Planting, &planting)];
     if let Some(payoff) = payoff.as_ref() {
-        evidence.push(evidence_at(
-            BookReviewEvidenceRole::PlannedPayoff,
-            payoff,
-            None,
-        ));
+        evidence.push(evidence_at(BookReviewEvidenceRole::PlannedPayoff, payoff));
     }
     if let Some(event) = event
         && let Some(at) = &event.at
     {
-        let mut reference = evidence_at(BookReviewEvidenceRole::StatusEvent, at, Some(&event.id));
-        if let Some(scene_id) = &event.source_scene_id {
-            reference.scene_id = Some(scene_id.clone());
-            reference.text_sha256 = scope
-                .linked_events
-                .get(&event.id)
-                .filter(|source| source.readable)
-                .map(|source| source.text_sha256.clone());
+        let mut reference = location(
+            BookReviewEvidenceRole::StatusEvent,
+            at.book_number,
+            at.chapter_number,
+            &record_hash,
+        );
+        if at.book_number == scope.book_number {
+            reference.chapter_id = scope
+                .chapters
+                .get(&at.chapter_number)
+                .and_then(|(_, chapter)| chapter.chapter_id.clone());
         }
+        reference.record_id = Some(event.id.clone());
+        reference.scene_order = at.scene_order;
+        reference.scene_id = event.source_scene_id.clone();
+        reference.text_sha256 = scope.event_text_sha256(event).map(str::to_owned);
         evidence.push(reference);
     }
     let advisory = if state == BookReviewPromiseState::Due {
@@ -329,7 +322,8 @@ fn scoped_status<'a>(
     linked_events: &BTreeMap<String, LinkedEventEvidence>,
 ) -> (Option<&'a str>, Option<&'a PromiseStatusEvent>) {
     let visible = |event: &PromiseStatusEvent| {
-        event.source_scene_id.is_none() || linked_events.contains_key(&event.id)
+        (event.source_scene_id.is_none() && event.source_branch_id.is_none())
+            || linked_events.contains_key(&event.id)
     };
     let superseded: BTreeSet<&str> = promise
         .status_history
