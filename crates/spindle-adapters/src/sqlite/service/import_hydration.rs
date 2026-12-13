@@ -1940,6 +1940,7 @@ impl SqliteSpindleService {
                     self.save_summary_on_branch(
                         &target_branch_id,
                         SaveSummaryInput {
+                            generated_for_branch: None,
                             project_id: target_project_id.clone(),
                             book_number: chapter.book_number,
                             chapter_number: chapter.chapter_number,

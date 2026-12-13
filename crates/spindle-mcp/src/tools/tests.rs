@@ -233,6 +233,7 @@ async fn prepare_run_project(router: &ToolRouter, name: &str) -> String {
 
 #[tokio::test]
 async fn editorial_queue_tool_shows_the_requested_branchs_undrafted_scene() {
+    use spindle_adapters::ai::reader_test_support::ReaderHttpFixture;
     use spindle_core::models::{PlanChapterInput, PlanChapterSceneInput, SaveSceneDraftInput};
     use spindle_core::serial::ReadEpisodeInput;
 
@@ -240,6 +241,8 @@ async fn editorial_queue_tool_shows_the_requested_branchs_undrafted_scene() {
     let project_id = prepare_run_project(&router, "Editorial preview").await;
     let service = router.service();
     let repo = service.repository();
+    let reader_config = tempdir().unwrap();
+    ReaderHttpFixture::install(repo.model_router(), reader_config.path(), "reader_sim").await;
     let main = repo.get_active_branch(&project_id).await.unwrap().id;
     let alternate = repo
         .create_branch(&project_id, &main, "Alternate", "revision", None)

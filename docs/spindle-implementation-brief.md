@@ -16,9 +16,9 @@ together the two pages are the source of truth for the current architecture.
 | Workspace | Five Rust crates: `spindle-core`, `spindle-adapters`, `spindle-skills`, `spindle-mcp`, `spindle-harness` |
 | Entry point | `spindle-mcp` |
 | Default transport | MCP over stdio, with optional Streamable HTTP |
-| Tools | 188 registered, 179 model-facing in `full`, 48 in the default `workflow-write` profile |
-| Profiles | 12 generated profiles from `skills/profiles.toml` |
-| Storage | SQLite, with 58 migrations in `crates/spindle-adapters/migrations/` |
+| Tools | [Registered tools by disposition](skill-manifests.md#tool-dispositions) |
+| Profiles | 12 generated profiles from `skills/profiles.toml`. See [Tool profiles](tool-profiles.md#profiles) |
+| Storage | SQLite, with 81 migrations through `V0083` in `crates/spindle-adapters/migrations/` |
 
 The service layer is split into modules under
 `crates/spindle-adapters/src/sqlite/service/`, rooted in `service.rs`, with
@@ -121,26 +121,26 @@ it, Spindle implements:
 The [migration ledger](spindle-architecture.md) in the architecture doc maps
 these to migration numbers, and the
 [migrations README](../crates/spindle-adapters/migrations/README.md) explains
-the gaps. Typed contracts stay preferred over loose JSON blobs.
+the two gaps. Typed contracts stay preferred over loose JSON blobs.
 
 ## MCP surface
 
-`tools/tool-dispositions.toml` registers 188 tools:
+The [tool disposition ledger](../tools/tool-dispositions.toml) records the
+shipped tools by classification.
 
-| Group | Count | Where |
-|---|---:|---|
-| Retained | 174 | Model-facing, owned by a skill or reference |
-| Skill-declared compatibility | 5 | Model-facing |
-| Unowned compatibility (`archive_entity`, `delete_scene`, `set_narrator_voice`) | 3 | Kept out of `full` in favor of canonical replacements |
-| Operator (`OPERATOR_ONLY_TOOLS`: `init_grok_skills`, `configure_agents`, `test_agent`, `rebuild_search_index`, `backfill_scene_source_offsets`, `operator_delete_scene`) | 6 | CLI subcommands only; absent from every model profile and refused on MCP transports |
+| Group | Where |
+|---|---|
+| Retained | Model-facing, owned by a skill or reference |
+| Skill-declared compatibility | Model-facing |
+| Unowned compatibility (`archive_entity`, `delete_scene`, `set_narrator_voice`) | Kept out of `full` in favor of canonical replacements |
+| Operator (`OPERATOR_ONLY_TOOLS`) | Available as CLI subcommands, omitted from every model profile, and refused on MCP transports. Includes `init_grok_skills`, `configure_agents`, `test_agent`, `rebuild_search_index`, `backfill_scene_source_offsets`, and `operator_delete_scene` |
 
-The 12 generated profiles switch live with `use_profile` and are listed by
-`spindle-mcp profiles`. Unset `SPINDLE_TOOL_PROFILE` starts `workflow-write`
-(48 tools), and `full` (179 tools) exposes the 174 retained tools plus the 5
-skill-declared compatibility tools. See [Tool profiles](tool-profiles.md) and
-[Tool migration](tool-migration-r.md).
+List the generated profiles with `spindle-mcp profiles` and switch live with
+`use_profile`. Unset `SPINDLE_TOOL_PROFILE` starts `workflow-write`. `full`
+exposes all retained and skill-declared compatibility tools. See
+[Tool profiles](tool-profiles.md) and [Tool migration](tool-migration-r.md).
 
-Main tool families across the 179 model-facing tools:
+### Main model-facing tool families
 
 | Family | Tools |
 |---|---|
@@ -149,6 +149,7 @@ Main tool families across the 179 model-facing tools:
 | World, characters, quantities, and time | `create_*`; `update_*` for `character`, `location`, `conflict`, `character_arc`, `world_rule`, `relationship`, and `promise_status`; batch `create_terms`, `create_motifs`, `create_narrative_promises`, `set_character_voice_profiles`; calendars and clocks (`set_project_calendar`, `set_scene_clock`, `set_timeline_event_clock`, `set_character_birth`); quantities (`set_project_quantity_scheme`, `commit_quantity_state`, `scan_scene_prices`, `derive_quantity_scheme_from_system_overlay`) |
 | Drafting and commits | `prepare_scene`, `commit_scene` (with `prose_path`), `save_voice_anchor`, `list_voice_anchors`, `continue_generation`, `revise_generation`, and the older `get_scene_context`, `get_chapter_briefing`, `save_scene_draft`, `commit_scene_changes`, `annotate_scene_beats`, `save_summary` |
 | Authoring runs and staging | The 9 `authoring_*` tools (with `draft_mode = "decoupled_prose"`), canon mining (`mine_scene_canon`, `list_canon_deltas`, `decide_canon_deltas`), and the living outline (`replan_chapter`, `list_plan_amendments`, `decide_plan_amendments`) |
+| Whole-book review | `prepare_book_review` provides read-only book evidence on `release` and `full` |
 | Serial releases | `get_series_status`, `prepare_episode_release`, `release_episode`, `get_episode_release`, `read_episode`, `get_editorial_queue`, `decide_editorial_item`, `get_model_usage` |
 | Style and research | 17 style-profile and revision-patch tools, and 9 `research_*` tools |
 | Continuity, branches, import, and export | `check_consistency` (background deep jobs and `semantic_mode`), `prepare_semantic_continuity`, `run_dual_persona_review` (background jobs), `search_bible`, `create_branch`, `switch_branch`, `diff_branches`, `merge_branch`, `create_save_point`, `restore_save_point`, `list_changes`, `undo_change`, `import_*`, `export_*`, `compile_manuscript`, `export_recap`, `export_series_bible` |

@@ -275,6 +275,14 @@ fn apply_pragmas(conn: &mut Connection, reader: bool) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Older schema fixtures need vec0 before opening a raw connection. Opening
+/// the pool here would also migrate the fixture past the version under test.
+#[cfg(test)]
+pub(super) fn open_legacy_database(path: &Path) -> rusqlite::Result<Connection> {
+    register_sqlite_vec_once();
+    Connection::open(path)
+}
+
 /// Register `sqlite-vec` as a SQLite auto-extension exactly once per process.
 ///
 /// `sqlite3_auto_extension` installs an entry-point hook that runs on every
@@ -300,6 +308,55 @@ fn register_sqlite_vec_once() {
 pub(super) mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn intensity_keeps_existing_v78_databases_upgradeable() {
+        register_sqlite_vec_once();
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::sqlite::migrations::runner()
+            .set_target(refinery::Target::Version(78))
+            .run(&mut db)
+            .unwrap();
+        let triggers = |db: &Connection| -> Vec<String> {
+            db.prepare(
+                "SELECT name FROM sqlite_schema WHERE type='trigger'
+                   AND (name LIKE 'scene_prose_revision_%' OR name='scene_intensity_source_on_rewrite')
+                   ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        // Checkouts from the feature branch may have already applied this
+        // exact migration. Replacing it in place breaks refinery validation.
+        assert_eq!(triggers(&db), ["scene_intensity_source_on_rewrite"]);
+        crate::sqlite::migrations::runner().run(&mut db).unwrap();
+        assert_eq!(
+            triggers(&db),
+            [
+                "scene_prose_revision_on_insert",
+                "scene_prose_revision_on_rewrite"
+            ]
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM pragma_table_info('scene') WHERE name='prose_revision'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            crate::sqlite::migrations::runner()
+                .run(&mut db)
+                .unwrap()
+                .applied_migrations()
+                .is_empty()
+        );
+    }
 
     /// Phase 2 exit criterion: a minimal test opens the pool, runs the
     /// migration, and round-trips a row.

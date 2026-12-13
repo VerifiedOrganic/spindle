@@ -76,8 +76,9 @@ mention no tools.
 
 ## Tool dispositions
 
-`tools/tool-dispositions.toml` freezes every shipped registry name: 188 tools,
-of which 174 are `retained`, 8 `compatibility`, and 6 `operator`.
+The [tool disposition ledger](../tools/tool-dispositions.toml) freezes every
+shipped registry name. It records 189 tools, including 175 `retained`,
+8 `compatibility`, and 6 `operator`.
 
 | Classification | Rule |
 |---|---|

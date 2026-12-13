@@ -291,6 +291,17 @@ async fn prepare_scene_single_call_assembles_ordinary_scene_without_mutating_cur
     assert!(prepared.novel.style_directive.is_none());
     assert!(prepared.novel.world_rules.is_empty());
 
+    // The stock writer sees this deduplicated preparation too.
+    let guidance = spindle_adapters::get_skill("scene-writer")
+        .unwrap()
+        .markdown;
+    for field in ["style_directive", "hard_constraints"] {
+        assert!(guidance.contains(&format!("`{field}`")), "missing {field}");
+    }
+    for stale in ["novel.style_directive", "novel.world_rules"] {
+        assert!(!guidance.contains(stale), "stale instruction for {stale}");
+    }
+
     // Draft intent omits existing_prose so fresh drafting is not primed with old prose.
     let draft_val = invoke_json(
         &router,
@@ -1191,6 +1202,19 @@ async fn prepare_scene_dependency_tokens_detect_scene_canon_style_and_plan_stale
     assert_eq!(after_style.stale_components, vec!["style".to_string()]);
 
     // 4. Re-prepare, then mutate chapter plan -> only "plan" is stale.
+    // The added plan matches the saved rating. Neither the character's
+    // existing profile nor this narrator sample changes eligibility.
+    invoke_json(
+        &router,
+        "save_voice_anchor",
+        json!({
+            "project_id": project_id,
+            "kind": "narrator_voice",
+            "content_rating": "general",
+            "excerpt": "The brass hands held their breath."
+        }),
+    )
+    .await;
     let prep4: PrepareSceneOutput = serde_json::from_value(
         invoke_json(
             &router,
@@ -1647,4 +1671,302 @@ async fn voice_anchors_mcp_crud_session_default_and_rating_gate() {
             .iter()
             .any(|e| e.item.text.contains("EXP_MCP_ANCHOR"))
     );
+}
+
+const GUARDED_PULL_SOURCE: &str = "She checked the brass lock one more time.";
+const GUARDED_PULL_REWRITE: &str = "She hid the brass lock beneath the broken tread.";
+
+async fn guarded_pull_fixture() -> (ToolRouter, Value, Value) {
+    let router = router().await;
+    let project = invoke_json(
+        &router,
+        "create_project",
+        json!({
+            "name": "Guarded scene pull", "project_type": "novel", "genre": "mystery",
+            "reader_contract": {"promise": "A fair clue", "style_notes": [], "boundaries": []}
+        }),
+    )
+    .await;
+    let location = invoke_json(
+        &router,
+        "create_location",
+        json!({
+            "project_id": project["project_id"], "name": "Stairwell", "kind": "interior",
+            "summary": "There is a brass lock on the side door."
+        }),
+    )
+    .await;
+    let save = json!({
+        "project_id": project["project_id"],
+        "book_number": 1, "chapter_number": 1, "scene_order": 8,
+        "location_id": location["location_id"],
+        "content_rating": "mature", "full_text": GUARDED_PULL_SOURCE,
+        "summary": "She checks the side door."
+    });
+    let request = json!({
+        "project_id": project["project_id"], "branch_id": project["branch_id"],
+        "book_number": 1, "chapter_number": 1, "scene_order": 8,
+        "location_id": location["location_id"], "intent": "revise", "budget_tokens": 7000
+    });
+    (router, save, request)
+}
+
+fn approve_pull(mut request: Value, preflight: &Value, cap: &str) -> Value {
+    request["approved_context"] = json!({
+        "expected_preparation_id": preflight["preparation_id"],
+        "expected_context_revision_token": preflight["context_revision_token"],
+        "max_content_rating": cap,
+    });
+    request
+}
+
+async fn assert_guarded_pull_refused(
+    router: &ToolRouter,
+    request: &Value,
+    forbidden: &str,
+    current_token: &Value,
+) {
+    let result = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    let response = serde_json::to_string(&result).unwrap();
+    assert_eq!(
+        result.is_error,
+        Some(true),
+        "guarded pull returned manuscript context before refusing the changed request"
+    );
+    assert!(response.contains("approved scene context"));
+    assert!(result.structured_content.is_none());
+    assert!(!response.contains(forbidden));
+    assert!(!response.contains(current_token.as_str().unwrap()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_scene_guarded_pull_blocks_same_rating_rewrite() {
+    let (router, mut save, request) = guarded_pull_fixture().await;
+    let saved = invoke_json(&router, "save_scene_draft", save.clone()).await;
+    let preflight = invoke_json(&router, "prepare_scene", request.clone()).await;
+    assert_eq!(preflight["existing_prose"], GUARDED_PULL_SOURCE);
+    let pull = approve_pull(request.clone(), &preflight, "Mature");
+    let unchanged = invoke_json(&router, "prepare_scene", pull.clone()).await;
+    assert_eq!(unchanged["existing_prose"], GUARDED_PULL_SOURCE);
+    assert_eq!(
+        unchanged["context_revision_token"],
+        preflight["context_revision_token"]
+    );
+
+    save["full_text"] = json!(GUARDED_PULL_REWRITE);
+    let updated = invoke_json(&router, "save_scene_draft", save).await;
+    assert_eq!(updated["scene_id"], saved["scene_id"]);
+    let standalone = invoke_json(&router, "prepare_scene", request).await;
+    assert_eq!(standalone["scene_purpose"]["content_rating"], "mature");
+    assert_eq!(standalone["existing_prose"], GUARDED_PULL_REWRITE);
+    assert_ne!(
+        standalone["context_revision_token"],
+        preflight["context_revision_token"]
+    );
+    assert_guarded_pull_refused(
+        &router,
+        &pull,
+        GUARDED_PULL_REWRITE,
+        &standalone["context_revision_token"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_scene_guarded_pull_blocks_rating_only_change() {
+    let (router, mut save, request) = guarded_pull_fixture().await;
+    let saved = invoke_json(&router, "save_scene_draft", save.clone()).await;
+    let preflight = invoke_json(&router, "prepare_scene", request.clone()).await;
+    assert_eq!(preflight["scene_purpose"]["content_rating"], "mature");
+    let pull = approve_pull(request.clone(), &preflight, "mature");
+
+    save["content_rating"] = json!("explicit");
+    let updated = invoke_json(&router, "save_scene_draft", save).await;
+    assert_eq!(updated["scene_id"], saved["scene_id"]);
+    let standalone = invoke_json(&router, "prepare_scene", request).await;
+    assert_eq!(standalone["scene_purpose"]["content_rating"], "explicit");
+    assert_eq!(standalone["existing_prose"], GUARDED_PULL_SOURCE);
+    assert_guarded_pull_refused(
+        &router,
+        &pull,
+        GUARDED_PULL_SOURCE,
+        &standalone["context_revision_token"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_scene_guarded_pull_enforces_cap_with_current_revision() {
+    let (router, mut save, request) = guarded_pull_fixture().await;
+    save["content_rating"] = json!("explicit");
+    save["full_text"] = json!(GUARDED_PULL_REWRITE);
+    invoke_json(&router, "save_scene_draft", save).await;
+    let preflight = invoke_json(&router, "prepare_scene", request.clone()).await;
+    assert_eq!(preflight["scene_purpose"]["content_rating"], "explicit");
+    assert_eq!(preflight["existing_prose"], GUARDED_PULL_REWRITE);
+    let pull = approve_pull(request, &preflight, "mature");
+    assert_guarded_pull_refused(
+        &router,
+        &pull,
+        GUARDED_PULL_REWRITE,
+        &preflight["context_revision_token"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_scene_guarded_pull_binds_preflight_intent() {
+    let (router, save, mut request) = guarded_pull_fixture().await;
+    invoke_json(&router, "save_scene_draft", save).await;
+    let preflight = invoke_json(&router, "prepare_scene", request.clone()).await;
+    request["intent"] = json!("continue");
+    let standalone = invoke_json(&router, "prepare_scene", request.clone()).await;
+    assert_eq!(
+        standalone["context_revision_token"],
+        preflight["context_revision_token"]
+    );
+    assert_eq!(standalone["existing_prose"], GUARDED_PULL_SOURCE);
+    let pull = approve_pull(request, &preflight, "mature");
+    assert_guarded_pull_refused(
+        &router,
+        &pull,
+        GUARDED_PULL_SOURCE,
+        &standalone["context_revision_token"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_scene_guarded_pull_binds_the_approved_packet_scope() {
+    let (router, save, request) = guarded_pull_fixture().await;
+    let extra = invoke_json(
+        &router,
+        "create_location",
+        json!({"project_id":request["project_id"], "name":"Tin-roofed waiting room",
+            "kind":"interior", "summary":"Another passenger's view of the pier."}),
+    )
+    .await;
+    let witness = invoke_json(
+        &router,
+        "create_character",
+        json!({"project_id":request["project_id"], "name":"The station porter",
+            "role":"supporting", "summary":"He watches the travellers."}),
+    )
+    .await;
+    invoke_json(&router, "save_scene_draft", save).await;
+    let preflight = invoke_json(&router, "prepare_scene", request.clone()).await;
+    let approved = approve_pull(request.clone(), &preflight, "mature");
+    let stable = invoke_json(&router, "prepare_scene", approved.clone()).await;
+    assert_eq!(stable["preparation_id"], preflight["preparation_id"]);
+    assert_eq!(stable["existing_prose"], GUARDED_PULL_SOURCE);
+    let mut changed = Vec::new();
+    for (field, value) in [
+        ("location_id", extra["location_id"].clone()),
+        ("character_ids", json!([witness["character_id"]])),
+        ("research_query", json!("unfiled tide records")),
+        ("budget_tokens", json!(7500)),
+    ] {
+        let mut alternative = request.clone();
+        alternative[field] = value;
+        let other = invoke_json(&router, "prepare_scene", alternative.clone()).await;
+        assert_eq!(
+            other["context_revision_token"],
+            preflight["context_revision_token"]
+        );
+        if field == "location_id" {
+            assert_eq!(other["scene_purpose"]["location_id"], extra["location_id"]);
+        }
+        // A caller may prepare and approve a different view of the same
+        // underlying manuscript. It needs that view's own preparation ID.
+        let own = approve_pull(alternative.clone(), &other, "mature");
+        let own_result = invoke_json(&router, "prepare_scene", own).await;
+        assert_eq!(own_result["preparation_id"], other["preparation_id"]);
+        alternative["approved_context"] = approved["approved_context"].clone();
+        let result = router
+            .call_tool("prepare_scene", alternative.as_object())
+            .await
+            .unwrap();
+        if result.is_error != Some(true) || other["preparation_id"] == preflight["preparation_id"] {
+            changed.push(field);
+            continue;
+        }
+        assert_guarded_pull_refused(
+            &router,
+            &alternative,
+            GUARDED_PULL_SOURCE,
+            &preflight["context_revision_token"],
+        )
+        .await;
+    }
+    assert!(
+        changed.is_empty(),
+        "original approval admitted changes to {changed:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn prepare_scene_guard_binds_normalized_query_and_populated_research() {
+    let (router, save, mut request) = guarded_pull_fixture().await;
+    invoke_json(&router, "save_scene_draft", save).await;
+    request["research_query"] = json!("  counterweights  ");
+    let before = invoke_json(&router, "prepare_scene", request.clone()).await;
+    assert!(
+        serde_json::from_value::<spindle_core::models::PrepareSceneOutput>(before.clone())
+            .unwrap()
+            .research
+            .is_empty()
+    );
+
+    let mut normalized = request.clone();
+    normalized["research_query"] = json!("counterweights");
+    let old = approve_pull(normalized.clone(), &before, "mature");
+    let same = invoke_json(&router, "prepare_scene", old.clone()).await;
+    assert_eq!(before["preparation_id"], same["preparation_id"]);
+
+    const WITNESS: &str = "Two brass counterweights hang inside the sluice gate.";
+    let source = invoke_json(
+        &router,
+        "research_add_source",
+        json!({
+            "project_id": request["project_id"],
+            "title": "Sluice maintenance log",
+            "source_type": "reference",
+            "reliability": "high",
+            "summary": WITNESS,
+            "tags": ["maintenance"]
+        }),
+    )
+    .await;
+    invoke_json(
+        &router,
+        "research_add_claim",
+        json!({
+            "project_id": request["project_id"],
+            "source_id": source["source_id"],
+            "claim": WITNESS,
+            "confidence": "high",
+            "tags": ["maintenance"]
+        }),
+    )
+    .await;
+
+    let after = invoke_json(&router, "prepare_scene", normalized.clone()).await;
+    assert!(after["research"].to_string().contains(WITNESS));
+    assert_eq!(
+        after["context_revision_token"],
+        before["context_revision_token"]
+    );
+    assert_ne!(after["preparation_id"], before["preparation_id"]);
+    assert_guarded_pull_refused(&router, &old, WITNESS, &after["context_revision_token"]).await;
+    let refreshed = invoke_json(
+        &router,
+        "prepare_scene",
+        approve_pull(normalized, &after, "mature"),
+    )
+    .await;
+    assert_eq!(refreshed["research"], after["research"]);
+    assert_eq!(refreshed["existing_prose"], GUARDED_PULL_SOURCE);
 }

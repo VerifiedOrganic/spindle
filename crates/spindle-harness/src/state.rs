@@ -597,6 +597,11 @@ pub struct SceneDraftDiagnostics {
     pub superseded_handoff_plan_revision: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_revision_handoff: Option<spindle_core::models::HostRevisionHandoff>,
+    /// Exact manuscript after a host save awaiting publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_publishing_source_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_draft_write_receipt: Option<spindle_core::models::HostDraftWriteReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_draft_save: Option<spindle_core::models::SelectedDraftSave>,
 }

@@ -141,6 +141,182 @@ async fn ordinary_host_can_repair_missing_selected_artifact_with_findings() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issued_host_revision_recovers_an_accepted_save_without_rewriting_prose() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let position = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+    let offer = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(offer["handoff_id"].is_string());
+    let saved_prose = "The warden made space beside the lamp.";
+    let mut reply = serde_json::json!({
+        "project_id": fx.project_id, "run_id": fx.run_id, "handoff_id": offer["handoff_id"],
+        "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": saved_prose, "summary": "The warden made space.",
+        "content_rating": "general", "tone": "solemn", "continuity_notes": ["No durable changes."]
+    });
+    let (published, committed) = tokio::sync::oneshot::channel();
+    let save = fx.router.handle_authoring_save_scene_draft_with_seams(
+        serde_json::from_value(reply.clone()).unwrap(),
+        || async {},
+        || async {
+            published.send(()).unwrap();
+            std::future::pending::<()>().await;
+        },
+    );
+    tokio::select! {
+        result = save => panic!("host save returned before publication: {result:?}"),
+        result = committed => result.unwrap(),
+    }
+
+    let repo = fx.svc.repository();
+    let (_, _, scenes, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    let scene_id = scenes[0].scene_id.as_deref().unwrap();
+    assert_eq!(scenes[0].revise_attempts, 0);
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        saved_prose
+    );
+    let status = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap();
+    assert_eq!(status.is_error, Some(true), "{status:?}");
+    assert!(format!("{status:?}").contains("_keep_existing_"));
+
+    reply["full_text"] = "A delayed host must not rewrite the accepted prose.".into();
+    let stale = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    assert_eq!(stale.is_error, Some(true), "{stale:?}");
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        saved_prose
+    );
+
+    reply["handoff_id"] = serde_json::Value::Null;
+    reply["full_text"] = "_keep_existing_".into();
+    let mut obsolete_package = reply.clone();
+    obsolete_package["continuity_notes"] = serde_json::json!(["An obsolete continuity claim."]);
+    let refused = fx
+        .router
+        .call_tool("authoring_save_scene_draft", obsolete_package.as_object())
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.is_error,
+        Some(true),
+        "recovery attached different continuity to the accepted manuscript: {refused:?}"
+    );
+    assert!(format!("{refused:?}").contains("does not match the accepted host save"));
+    assert_eq!(
+        verify_status(&fx).await["chapters"][0]["scenes"][0]["revise_attempts"],
+        0
+    );
+
+    let recovered = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    assert_eq!(recovered.is_error, Some(false), "{recovered:?}");
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        saved_prose
+    );
+    let (_, _, recovered, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(recovered[0].revise_attempts, 1);
+    assert!(recovered[0].verify_status.is_none());
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_host_revision_offer_requires_reissue_before_saving_fresh_prose() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let position = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+    let first = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    let repo = fx.svc.repository();
+    let id = fx.run_id.clone();
+    repo.pool()
+        .write(move |conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE authoring_run_scene SET draft_diagnostics =
+             json_remove(draft_diagnostics, '$.host_revision_handoff') WHERE authoring_run_id = ?1",
+                    [&id],
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (_, _, scenes, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    let scene_id = scenes[0].scene_id.as_deref().unwrap();
+    let original = repo.get_scene(scene_id).await.unwrap().full_text;
+    let mut reply = serde_json::json!({
+        "project_id": fx.project_id, "run_id": fx.run_id,
+        "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": "The warden made space beside the lamp.", "summary": "The warden made space.",
+        "content_rating": "general", "tone": "solemn", "continuity_notes": ["No durable changes."]
+    });
+    let refused = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert!(
+        format!("{refused:?}").contains("handoff bound to the saved scene"),
+        "{refused:?}"
+    );
+    assert_eq!(repo.get_scene(scene_id).await.unwrap().full_text, original);
+    assert_eq!(
+        verify_status(&fx).await["chapters"][0]["scenes"][0]["revise_attempts"],
+        0
+    );
+
+    let fresh = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(fresh["handoff_id"].is_string());
+    assert_ne!(fresh["handoff_id"], first["handoff_id"]);
+    reply["handoff_id"] = fresh["handoff_id"].clone();
+    let accepted = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    assert_eq!(accepted.is_error, Some(false), "{accepted:?}");
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        reply["full_text"].as_str().unwrap()
+    );
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_agent_revision_publication_rechecks_live_authority() {
     for race in [
         RecoveryPublicationRace::Plan,
@@ -1627,4 +1803,413 @@ fn scene_generation_files(original: &std::path::Path) -> Vec<std::ffi::OsString>
         .collect::<Vec<_>>();
     files.sort_unstable();
     files
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_revision_requires_handoff_after_findings() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let repo = fx.svc.repository();
+    let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(rows[0].verify_status.as_deref(), Some("findings"));
+    let scene_id = rows[0].scene_id.as_deref().unwrap();
+    let edit = "The author changed the description after the scene verification.";
+    assert_eq!(
+        fx.svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: fx.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+                full_text: edit.into(),
+                summary: "Independent General edit.".into(),
+                content_rating: ContentRating::General,
+                tone: Some("grim".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .scene_id,
+        scene_id
+    );
+    let reply = serde_json::json!({
+        "project_id": fx.project_id, "run_id": fx.run_id,
+        "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": "Stale revision that never acquired a source offer.",
+        "summary": "Unbound host revision.", "content_rating": "general", "tone": "solemn",
+        "continuity_notes": ["No durable changes."]
+    });
+    let result = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    let persisted = repo.get_scene(scene_id).await.unwrap();
+    assert_eq!(
+        persisted.full_text, edit,
+        "source-blind save replaced the author edit: {result:?}"
+    );
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(rows[0].revise_attempts, 0);
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keep_existing_cannot_relabel_after_independent_rating_change() {
+    for issue_offer in [false, true] {
+        let fx = verify_run_fixture(true, Some(2)).await;
+        verify_execute_next(&fx).await;
+        verify_execute_next(&fx).await;
+        let position = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+        let handoff_id = if issue_offer {
+            let offer = fx
+                .router
+                .call_tool("authoring_execute_next", position.as_object())
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert!(offer["handoff_id"].is_string());
+            offer["handoff_id"].clone()
+        } else {
+            serde_json::Value::Null
+        };
+        let repo = fx.svc.repository();
+        let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+        let scene_id = rows[0].scene_id.as_deref().unwrap();
+        let edit = "The author independently saved new Mature-rated prose.";
+        assert_eq!(
+            fx.svc
+                .save_scene_draft(SaveSceneDraftInput {
+                    project_id: fx.project_id.clone(),
+                    book_number: 1,
+                    chapter_number: 1,
+                    scene_order: 1,
+                    full_text: edit.into(),
+                    summary: "Independent Mature edit.".into(),
+                    content_rating: ContentRating::Mature,
+                    tone: Some("grim".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .scene_id,
+            scene_id
+        );
+
+        let reply = serde_json::json!({
+            "project_id": fx.project_id, "run_id": fx.run_id, "handoff_id": handoff_id,
+            "book_number": 1, "chapter_number": 1, "scene_order": 1,
+            "full_text": "_keep_existing_", "summary": "Stale continuity repair.",
+            "content_rating": "general", "tone": "solemn",
+            "continuity_notes": ["No durable changes."]
+        });
+        let result = fx
+            .router
+            .call_tool("authoring_save_scene_draft", reply.as_object())
+            .await
+            .unwrap();
+        let persisted = repo.get_scene(scene_id).await.unwrap();
+        assert_eq!(persisted.full_text, edit);
+        assert_eq!(
+            persisted.content_rating,
+            ContentRating::Mature.as_db_str(),
+            "keep-existing downgraded the author's manuscript: {result:?}"
+        );
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let reason = if issue_offer {
+            "host revision source changed"
+        } else {
+            "_keep_existing_ cannot lower the saved manuscript rating"
+        };
+        assert!(format!("{result:?}").contains(reason), "{result:?}");
+        let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+        assert_eq!(rows[0].revise_attempts, 0);
+        verify_shutdown(fx).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_host_recovery_rejects_a_changed_manuscript() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let position = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+    let offer = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(offer["handoff_id"].is_string());
+    let mut reply = serde_json::json!({
+        "project_id": fx.project_id, "run_id": fx.run_id, "handoff_id": offer["handoff_id"],
+        "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": "The warden waited in silence by the lamp.", "summary": "The warden stays.",
+        "content_rating": "general", "tone": "solemn",
+        "continuity_notes": ["The warden remains in the chamber."]
+    });
+    let (published, committed) = tokio::sync::oneshot::channel();
+    let save = fx.router.handle_authoring_save_scene_draft_with_seams(
+        serde_json::from_value(reply.clone()).unwrap(),
+        || async {},
+        || async {
+            published.send(()).unwrap();
+            std::future::pending::<()>().await;
+        },
+    );
+    tokio::select! {
+        result = save => panic!("host save returned before publication: {result:?}"),
+        result = committed => result.unwrap(),
+    }
+    let repo = fx.svc.repository();
+    let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    let scene_id = rows[0].scene_id.as_deref().unwrap();
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        reply["full_text"].as_str().unwrap()
+    );
+    let edit = "The warden left through the western door.";
+    let edit_summary = "The warden leaves.";
+    assert_eq!(
+        fx.svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: fx.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+                full_text: edit.into(),
+                summary: edit_summary.into(),
+                content_rating: ContentRating::General,
+                tone: Some("grim".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .scene_id,
+        scene_id
+    );
+
+    let status = fx
+        .router
+        .call_tool("authoring_execute_next", position.as_object())
+        .await
+        .unwrap();
+    assert!(
+        format!("{status:?}").contains("manuscript changed after the interrupted write"),
+        "{status:?}"
+    );
+    // Follow the production instructions with the interrupted save's continuity package.
+    reply["handoff_id"] = serde_json::Value::Null;
+    reply["full_text"] = "_keep_existing_".into();
+    let result = fx
+        .router
+        .call_tool("authoring_save_scene_draft", reply.as_object())
+        .await
+        .unwrap();
+    let persisted = repo.get_scene(scene_id).await.unwrap();
+    assert_eq!(persisted.full_text, edit);
+    assert_eq!(
+        persisted.summary, edit_summary,
+        "recovery rebound an obsolete package: {result:?}"
+    );
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(rows[0].revise_attempts, 0);
+    verify_shutdown(fx).await;
+}
+
+fn run_composite_commit_payload(fx: &VerifyRunFixture, key: &str) -> serde_json::Value {
+    serde_json::json!({
+        "project_id": fx.project_id, "run_id": format!(" {} ", fx.run_id),
+        "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": "Mara put down the lantern and left the gate before dawn.",
+        "summary": "Mara leaves.", "content_rating": "general",
+        "tone": "solemn", "authorship": "assistant", "idempotency_key": key
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_composite_commit_rejects_findings_before_host_offer() {
+    assert_composite_commit_preserves_pending_revision(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_composite_commit_rejects_findings_with_host_offer() {
+    assert_composite_commit_preserves_pending_revision(true).await;
+}
+
+async fn assert_composite_commit_preserves_pending_revision(issue_offer: bool) {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let position = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+    if issue_offer {
+        let offer = fx
+            .router
+            .call_tool("authoring_execute_next", position.as_object())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert!(offer["handoff_id"].is_string(), "{offer:?}");
+    }
+    let repo = fx.svc.repository();
+    let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    let before = &rows[0];
+    assert_eq!(before.phase, "draft_saved");
+    assert_eq!(before.verify_status.as_deref(), Some("findings"));
+    assert_eq!(before.replacement_for_revision, None);
+    let scene_id = before.scene_id.as_deref().unwrap();
+    let edit = "Mara refilled the lantern. She stayed to watch the old gate.";
+    assert_eq!(
+        fx.svc
+            .save_scene_draft(SaveSceneDraftInput {
+                project_id: fx.project_id.clone(),
+                book_number: 1,
+                chapter_number: 1,
+                scene_order: 1,
+                full_text: edit.into(),
+                summary: "Mara stays.".into(),
+                content_rating: ContentRating::Mature,
+                tone: Some("solemn".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .scene_id,
+        scene_id
+    );
+    let source = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    let versions_before = repo.list_scene_versions(scene_id).await.unwrap().len();
+    // Exercise the durable writer independently of the MCP preflight.
+    let direct = run_composite_commit_payload(&fx, "pending-revision-direct");
+    let writer = fx
+        .svc
+        .commit_scene(serde_json::from_value(direct).unwrap())
+        .await;
+    let after_writer = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    let routed = run_composite_commit_payload(&fx, "pending-revision-mcp");
+    let result = fx
+        .router
+        .call_tool("commit_scene", routed.as_object())
+        .await
+        .unwrap();
+    let mut preview = routed.clone();
+    preview["dry_run"] = true.into();
+    let preview = fx
+        .router
+        .call_tool("commit_scene", preview.as_object())
+        .await
+        .unwrap();
+    assert_eq!(preview.is_error, Some(false), "{preview:?}");
+    assert_eq!(preview.structured_content.unwrap()["dry_run"], true);
+    let saved = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    let (_, _, after, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(
+        after_writer["full_text"], edit,
+        "the writer overwrote the author's edit: {writer:?}"
+    );
+    assert_eq!(
+        saved, source,
+        "the composite commit changed the manuscript: {result:?}"
+    );
+    let error = writer.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("pending revision"),
+        "{error:#}"
+    );
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    assert!(
+        format!("{result:?}").contains("authoring_save_scene_draft"),
+        "{result:?}"
+    );
+    assert_eq!(after[0].phase, before.phase);
+    assert_eq!(after[0].verify_status, before.verify_status);
+    assert_eq!(after[0].revise_attempts, before.revise_attempts);
+    assert_eq!(after[0].draft_diagnostics, before.draft_diagnostics);
+    assert_eq!(
+        repo.list_scene_versions(scene_id).await.unwrap().len(),
+        versions_before
+    );
+    for key in ["pending-revision-direct", "pending-revision-mcp"] {
+        assert!(repo.find_scene_commit_receipt(key).await.unwrap().is_none());
+    }
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_composite_commit_preserves_the_ordinary_first_draft_and_receipt() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    let repo = fx.svc.repository();
+    let (_, _, before, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(before[0].phase, "pending");
+    let mut args = run_composite_commit_payload(&fx, "ordinary-first-draft");
+    args["expected_phase"] = "pending".into();
+    let result = fx
+        .router
+        .call_tool("commit_scene", args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(rows[0].phase, "beats_annotated", "{result:?}");
+    let scene_id = rows[0].scene_id.as_deref().unwrap();
+    assert_eq!(
+        repo.get_scene(scene_id).await.unwrap().full_text,
+        args["full_text"].as_str().unwrap()
+    );
+    let receipt = fx
+        .router
+        .call_tool("commit_scene", args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(receipt["idempotent_replay"], true);
+    assert_eq!(
+        receipt["operation_id"],
+        result.structured_content.unwrap()["operation_id"]
+    );
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_composite_commit_replays_an_accepted_receipt_without_consuming_current_findings() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    let repo = fx.svc.repository();
+    let mut args = run_composite_commit_payload(&fx, "receipt-before-findings");
+    args["expected_phase"] = "pending".into();
+    // A live service commit can succeed before MCP publishes the run phase.
+    let first = fx
+        .svc
+        .commit_scene(serde_json::from_value(args.clone()).unwrap())
+        .await
+        .unwrap();
+    let run_id = fx.run_id.clone();
+    let scene_id = first.scene_id.clone();
+    repo.pool().write(move |conn| {
+        conn.execute(
+            "UPDATE authoring_run_scene SET scene_id = ?1, phase = 'draft_saved', verify_status = 'findings'
+             WHERE authoring_run_id = ?2 AND chapter_number = 1 AND scene_order = 1",
+            [&scene_id, &run_id],
+        )
+    }).await.unwrap();
+    let replay = fx
+        .router
+        .call_tool("commit_scene", args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(replay["idempotent_replay"], true);
+    assert_eq!(replay["operation_id"], first.operation_id);
+    let (_, _, after, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert_eq!(after[0].phase, "draft_saved");
+    assert_eq!(after[0].verify_status.as_deref(), Some("findings"));
+    assert_eq!(after[0].revise_attempts, 0);
+    verify_shutdown(fx).await;
 }

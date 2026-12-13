@@ -70,40 +70,10 @@ impl CanonTransaction<'_> {
         character_id: &str,
         profile: &spindle_core::models::CharacterVoiceProfileData,
     ) -> Result<()> {
-        let new_id = mint_id("character_voice_profile");
-        let vocabulary = serde_json::to_string(&profile.vocabulary)?;
-        let sentence_structure = serde_json::to_string(&profile.sentence_structure)?;
-        let tics = serde_json::to_string(&profile.tics)?;
-        let forbidden_words = serde_json::to_string(&profile.forbidden_words)?;
-        let example_lines = serde_json::to_string(&profile.example_lines)?;
-        let now = timestamp_to_micros(chrono::Utc::now());
-        self.raw_tx().execute(
-            "INSERT INTO character_voice_profile (id, character_id, vocabulary, \
-             sentence_structure, tics, forbidden_words, example_lines, tone, \
-             established_in_scene_id, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
-             ON CONFLICT (character_id) DO UPDATE SET \
-                vocabulary = excluded.vocabulary, \
-                sentence_structure = excluded.sentence_structure, \
-                tics = excluded.tics, \
-                forbidden_words = excluded.forbidden_words, \
-                example_lines = excluded.example_lines, \
-                tone = excluded.tone, \
-                established_in_scene_id = excluded.established_in_scene_id, \
-                updated_at = excluded.updated_at",
-            rusqlite::params![
-                &new_id,
-                character_id,
-                &vocabulary,
-                &sentence_structure,
-                &tics,
-                &forbidden_words,
-                &example_lines,
-                &profile.tone,
-                &profile.established_in_scene_id,
-                now,
-            ],
-        )?;
-        Ok(())
+        super::characters::write_character_voice_profile_in_conn(
+            self.raw_tx(),
+            character_id,
+            profile,
+        )
     }
 }

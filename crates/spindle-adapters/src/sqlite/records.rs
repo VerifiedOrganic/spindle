@@ -197,7 +197,7 @@ impl<'a> TryFrom<&Row<'a>> for Chapter {
 // =============================================================================
 
 pub const SCENE_COLUMNS: &str = "id, project_id, branch_id, book_id, chapter_id, book_number, chapter_number, \
-     scene_order, full_text, summary, content_rating, tone, draft_origin, created_at, updated_at, location_id";
+     scene_order, full_text, summary, content_rating, tone, draft_origin, created_at, updated_at, location_id, prose_revision";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scene {
@@ -223,6 +223,9 @@ pub struct Scene {
     pub updated_at: Timestamp,
     /// Location (record id) this scene is set in, when declared. See V0021.
     pub location_id: Option<String>,
+    /// Intensity receipt identity for this physical revision. Empty for unknown legacy prose.
+    #[serde(skip)]
+    pub(crate) prose_revision: String,
 }
 
 impl<'a> TryFrom<&Row<'a>> for Scene {
@@ -246,6 +249,7 @@ impl<'a> TryFrom<&Row<'a>> for Scene {
             created_at: row::time(r, 13)?,
             updated_at: row::time(r, 14)?,
             location_id: row::opt_text(r, 15)?,
+            prose_revision: row::text(r, 16)?,
         })
     }
 }
@@ -303,7 +307,7 @@ impl<'a> TryFrom<&Row<'a>> for Character {
 // =============================================================================
 
 pub const CHARACTER_VOICE_PROFILE_COLUMNS: &str = "id, character_id, vocabulary, sentence_structure, tics, forbidden_words, \
-     example_lines, tone, established_in_scene_id, created_at, updated_at";
+     example_lines, tone, established_in_scene_id, created_at, updated_at, drafting_source";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterVoiceProfile {
@@ -318,6 +322,8 @@ pub struct CharacterVoiceProfile {
     pub established_in_scene_id: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) drafting_source: Option<super::repository::DraftingCueSource>,
 }
 
 impl<'a> TryFrom<&Row<'a>> for CharacterVoiceProfile {
@@ -336,6 +342,7 @@ impl<'a> TryFrom<&Row<'a>> for CharacterVoiceProfile {
             established_in_scene_id: row::opt_text(r, 8)?,
             created_at: row::time(r, 9)?,
             updated_at: row::opt_time(r, 10)?,
+            drafting_source: row::opt_json(r, 11)?,
         })
     }
 }
@@ -383,7 +390,7 @@ impl<'a> TryFrom<&Row<'a>> for CharacterEmotionalProfile {
 // =============================================================================
 
 pub const CHARACTER_STATE_COLUMNS: &str = "id, project_id, branch_id, character_id, scene_id, book_number, chapter_number, \
-     scene_order, emotional_state, goals, status, notes, source_summary, created_at, rowid";
+     scene_order, emotional_state, goals, status, notes, source_summary, created_at, rowid, drafting_source, authored_fields";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterState {
@@ -406,6 +413,10 @@ pub struct CharacterState {
     /// projection preserves the same recency ordering as the live table.
     #[serde(default)]
     pub rowid: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) drafting_source: Option<super::repository::DraftingCueSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authored_fields: Option<AuthoredCharacterStateFields>,
 }
 
 impl<'a> TryFrom<&Row<'a>> for CharacterState {
@@ -428,7 +439,31 @@ impl<'a> TryFrom<&Row<'a>> for CharacterState {
             source_summary: row::opt_text(r, 12)?,
             created_at: row::time(r, 13)?,
             rowid: r.get(14)?,
+            drafting_source: row::opt_json(r, 15)?,
+            authored_fields: row::opt_json(r, 16)?,
         })
+    }
+}
+
+/// The supplied fields of an exact patch, recorded beside its merged state.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub(crate) struct AuthoredCharacterStateFields {
+    pub emotional_state: bool,
+    pub goals: bool,
+    pub status: bool,
+    pub notes: bool,
+    pub source_summary: bool,
+}
+
+impl From<&spindle_core::models::CharacterStatePatch> for AuthoredCharacterStateFields {
+    fn from(patch: &spindle_core::models::CharacterStatePatch) -> Self {
+        Self {
+            emotional_state: !patch.emotional_state.is_empty(),
+            goals: patch.goals.is_some(),
+            status: patch.status.is_some(),
+            notes: patch.notes.is_some(),
+            source_summary: patch.source_summary.is_some(),
+        }
     }
 }
 
@@ -1055,27 +1090,59 @@ impl<'a> TryFrom<&Row<'a>> for NarrativePromise {
     }
 }
 
+/// Normalize known terminal spellings while preserving other authored statuses.
+pub(crate) fn canonical_promise_status(status: &str) -> &str {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "payoff" | "paid" | "paid_off" | "paid-off" | "fulfilled" | "resolved" => "paid_off",
+        "abandon" | "abandoned" => "abandoned",
+        _ => status,
+    }
+}
+
+pub(crate) fn promise_status_is_closed(status: &str) -> bool {
+    matches!(canonical_promise_status(status), "paid_off" | "abandoned")
+}
+
 impl NarrativePromise {
+    pub(crate) fn initial_status(&self) -> &str {
+        self.status_history
+            .first()
+            .map_or(self.status.as_str(), |event| event.previous_status.as_str())
+    }
+
     /// Reader-visible state at a story cursor. An undated transition cannot
     /// establish historical state; a later dated event can establish it again.
     pub fn status_at(&self, cursor: i64) -> Option<&str> {
+        let (status, event) = self.recorded_status_at(cursor);
+        status.filter(|_| event.is_none_or(|event| event.at.is_some()))
+    }
+
+    /// Reports the winning event even if undated so review can show the
+    /// author's decision while keeping its historical placement unverified.
+    pub(crate) fn recorded_status_at(
+        &self,
+        cursor: i64,
+    ) -> (
+        Option<&str>,
+        Option<&spindle_core::models::PromiseStatusEvent>,
+    ) {
         use crate::format::{SCENE_RADIX, story_index, story_index_from_placement};
         if story_index_from_placement(&self.planted_at) > cursor {
-            return None;
+            return (None, None);
         }
         let superseded: std::collections::HashSet<&str> = self
             .status_history
             .iter()
             .filter_map(|event| event.replaces_event_id.as_deref())
             .collect();
-        let mut selected = None;
-        let mut latest_unknown = None;
+        let mut dated = None;
+        let mut undated = None;
         for (index, event) in self.status_history.iter().enumerate() {
             if superseded.contains(event.id.as_str()) {
                 continue;
             }
             let Some(at) = &event.at else {
-                latest_unknown = Some(index);
+                undated = Some((index, event));
                 continue;
             };
             let position = story_index(
@@ -1083,21 +1150,20 @@ impl NarrativePromise {
                 at.chapter_number,
                 at.scene_order.unwrap_or((SCENE_RADIX - 1) as i32),
             );
-            if position <= cursor && selected.is_none_or(|(pos, _, _)| position >= pos) {
-                selected = Some((position, index, event.status.as_str()));
+            if position <= cursor && dated.is_none_or(|(last, _, _)| position >= last) {
+                dated = Some((position, index, event));
             }
         }
-        if let Some((_, index, status)) = selected {
-            return latest_unknown
-                .filter(|unknown| *unknown > index)
-                .is_none()
-                .then_some(status);
+        let dated = dated.map(|(_, index, event)| (index, event));
+        if let Some((_, event)) = dated
+            .into_iter()
+            .chain(undated)
+            .max_by_key(|(index, _)| *index)
+        {
+            return (Some(&event.status), Some(event));
         }
-        let initial = self
-            .status_history
-            .first()
-            .map_or(self.status.as_str(), |e| e.previous_status.as_str());
-        (latest_unknown.is_none() && initial == "planted").then_some(initial)
+        let initial = self.initial_status();
+        ((initial == "planted").then_some(initial), None)
     }
 }
 
@@ -1384,7 +1450,7 @@ impl<'a> TryFrom<&Row<'a>> for ChapterPlan {
 }
 
 pub const CHAPTER_SUMMARY_COLUMNS: &str = "id, project_id, branch_id, book_number, chapter_number, summary, key_events, \
-     character_changes, relationship_shifts, arc_advances, promise_events, created_at, updated_at";
+     character_changes, relationship_shifts, arc_advances, promise_events, created_at, updated_at, suppresses_inherited";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChapterSummary {
@@ -1401,6 +1467,23 @@ pub struct ChapterSummary {
     pub promise_events: Vec<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+impl ChapterSummary {
+    /// Only a standalone arc ID can carry an advance between generations.
+    /// Keep the original order and never put free-text notes into diagnostics.
+    pub(in crate::sqlite) fn recorded_arc_ids(&self) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.arc_advances
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("character_arc:")
+                    .is_some_and(|suffix| suffix.parse::<ulid::Ulid>().is_ok())
+                    && seen.insert(id.as_str())
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 impl<'a> TryFrom<&Row<'a>> for ChapterSummary {
@@ -1455,7 +1538,7 @@ impl<'a> TryFrom<&Row<'a>> for BookOutline {
 }
 
 pub const CHAPTER_OUTLINE_COLUMNS: &str =
-    "id, chapter_id, branch_id, format, content, beats, updated_at";
+    "id, chapter_id, branch_id, format, content, beats, updated_at, guidance_source_rating";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChapterOutline {
@@ -1466,6 +1549,8 @@ pub struct ChapterOutline {
     pub content: String,
     pub beats: Vec<StoredChapterOutlineBeat>,
     pub updated_at: Timestamp,
+    #[serde(skip)]
+    pub(crate) guidance_source_rating: Option<String>,
 }
 
 impl<'a> TryFrom<&Row<'a>> for ChapterOutline {
@@ -1479,12 +1564,13 @@ impl<'a> TryFrom<&Row<'a>> for ChapterOutline {
             content: row::text(r, 4)?,
             beats: row::json(r, 5)?,
             updated_at: row::time(r, 6)?,
+            guidance_source_rating: row::opt_text(r, 7)?,
         })
     }
 }
 
 pub const SCENE_BEAT_ANNOTATION_COLUMNS: &str = "id, project_id, branch_id, scene_id, beats, motif_ids, theme_ids, conflict_ids, \
-     created_at, updated_at, intensity";
+     created_at, updated_at, intensity, intensity_source";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneBeatAnnotation {
@@ -1498,8 +1584,49 @@ pub struct SceneBeatAnnotation {
     pub conflict_ids: Vec<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
-    /// Author-recorded 0.0-1.0 realized scene intensity (V0019); None when unset.
+    /// Recorded intensity, including historical rows with unknown or superseded prose.
     pub intensity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) intensity_source: Option<SceneIntensitySource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SceneIntensitySource {
+    // A child can annotate prose physically owned by its ancestor.
+    scene_branch_id: String,
+    text_sha256: String,
+    #[serde(default)]
+    prose_revision: String,
+}
+
+impl SceneIntensitySource {
+    pub(crate) fn for_scene(scene: &Scene, prose_revision: String) -> Self {
+        Self {
+            scene_branch_id: scene.branch_id.clone(),
+            text_sha256: super::import::sha256_hex(scene.full_text.as_bytes()),
+            prose_revision,
+        }
+    }
+}
+
+impl SceneBeatAnnotation {
+    pub(crate) fn current_intensity(&self, scene: &Scene) -> Option<f64> {
+        let value = self
+            .intensity
+            .filter(|&value| Self::is_valid_intensity(value))?;
+        let source = self.intensity_source.as_ref()?;
+        (!source.prose_revision.is_empty()
+            && source.prose_revision == scene.prose_revision
+            && self.scene_id == scene.id
+            && self.project_id == scene.project_id
+            && source.scene_branch_id == scene.branch_id
+            && source.text_sha256 == super::import::sha256_hex(scene.full_text.as_bytes()))
+        .then_some(value)
+    }
+
+    pub(crate) fn is_valid_intensity(value: f64) -> bool {
+        (0.0..=1.0).contains(&value)
+    }
 }
 
 impl<'a> TryFrom<&Row<'a>> for SceneBeatAnnotation {
@@ -1517,6 +1644,7 @@ impl<'a> TryFrom<&Row<'a>> for SceneBeatAnnotation {
             created_at: row::time(r, 8)?,
             updated_at: row::time(r, 9)?,
             intensity: row::opt_real(r, 10)?,
+            intensity_source: row::opt_json(r, 11)?,
         })
     }
 }

@@ -244,6 +244,10 @@ pub struct ProjectedPromiseTransitionV1 {
     pub operation: PromiseOperation,
     pub position: Option<CanonPositionV1>,
     pub within_scene_order: Option<u32>,
+    /// Current readable prose verified against the authored payoff receipt.
+    /// Historical replay has no current manuscript evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_payoff_scene_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -599,6 +603,37 @@ fn active_lineage_events_at_watermark<'a>(
         active_lineage_events.push((depth, event));
     }
 
+    // Suppress a discarded journal event before it can supersede another
+    // event. A later restore only changes this visibility, leaving ordinary
+    // withdrawals, coverage masks and the original decision tier in force.
+    let mut journal_visibility = BTreeMap::new();
+    for &(_, event) in &active_lineage_events {
+        if let CanonEventPayloadV1::PromiseJournalVisibility { visibility } = &event.payload {
+            let sequence = (event.decision_seq, event.append_seq);
+            for id in &visibility.event_ids {
+                let latest = journal_visibility
+                    .entry((
+                        event.project_id.as_str(),
+                        event.branch_id.as_str(),
+                        id.as_str(),
+                    ))
+                    .or_insert((sequence, visibility.visible));
+                if sequence > latest.0 {
+                    *latest = (sequence, visibility.visible);
+                }
+            }
+        }
+    }
+    active_lineage_events.retain(|(_, event)| {
+        journal_visibility
+            .get(&(
+                event.project_id.as_str(),
+                event.branch_id.as_str(),
+                event.event_id.as_str(),
+            ))
+            .is_none_or(|(_, visible)| *visible)
+    });
+
     (
         effective_lineage,
         max_decision_seq,
@@ -716,7 +751,8 @@ pub fn state_at(
             }
             CanonEventPayloadV1::Assertion { .. }
             | CanonEventPayloadV1::SourceInvalidation { .. }
-            | CanonEventPayloadV1::WatermarkRestore { .. } => {}
+            | CanonEventPayloadV1::WatermarkRestore { .. }
+            | CanonEventPayloadV1::PromiseJournalVisibility { .. } => {}
         }
     }
 
@@ -1539,6 +1575,7 @@ fn apply_event_to_view(
                 operation: *operation,
                 position: effective_pos,
                 within_scene_order: event.within_scene_order,
+                verified_payoff_scene_id: None,
             });
             push_unique_id(&mut proj.source_event_ids, &event.event_id);
         }
@@ -1690,6 +1727,20 @@ fn validate_event_batch_structure_and_conservation(
                         CanonAppendErrorCode::Precondition,
                         "watermark_restore",
                         "watermark restore sequence must be non-negative",
+                    )));
+                }
+            }
+            CanonEventPayloadV1::PromiseJournalVisibility { visibility } => {
+                if visibility.event_ids.is_empty()
+                    || visibility.event_ids.iter().any(|id| id.trim().is_empty())
+                    || event.policy_action != CanonPolicyAction::BranchMask
+                    || event.provenance != CanonProvenanceKind::SystemRestoration
+                    || event.tier != CanonTier::Ratified
+                {
+                    return Err(with_idx(append_error(
+                        CanonAppendErrorCode::Precondition,
+                        "promise_journal_visibility",
+                        "promise journal visibility requires event ids and a ratified system branch mask",
                     )));
                 }
             }
@@ -2348,7 +2399,8 @@ pub fn validate_event_batch_in_history(
             }
             CanonEventPayloadV1::Assertion { .. }
             | CanonEventPayloadV1::SourceInvalidation { .. }
-            | CanonEventPayloadV1::WatermarkRestore { .. } => {}
+            | CanonEventPayloadV1::WatermarkRestore { .. }
+            | CanonEventPayloadV1::PromiseJournalVisibility { .. } => {}
         }
     }
 
@@ -2637,7 +2689,8 @@ pub fn plan_canon_branch_merge(
             CanonEventPayloadV1::SourceInvalidation { .. }
             | CanonEventPayloadV1::CoverageMask { .. } => true,
             CanonEventPayloadV1::Assertion { .. } => is_withdrawal_only_event(ev),
-            CanonEventPayloadV1::WatermarkRestore { .. } => false,
+            CanonEventPayloadV1::WatermarkRestore { .. }
+            | CanonEventPayloadV1::PromiseJournalVisibility { .. } => false,
         };
         if is_control_or_removal {
             source_control_events.push(ev);
@@ -2701,7 +2754,8 @@ pub fn plan_canon_branch_merge(
                             mask_matches_event_target(mask, anc_ev)
                         }
                         CanonEventPayloadV1::Assertion { .. }
-                        | CanonEventPayloadV1::WatermarkRestore { .. } => false,
+                        | CanonEventPayloadV1::WatermarkRestore { .. }
+                        | CanonEventPayloadV1::PromiseJournalVisibility { .. } => false,
                     }
                 });
             if matches_ancestor || ctrl.subject_key() == entity_id {

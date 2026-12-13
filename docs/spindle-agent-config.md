@@ -250,6 +250,28 @@ The `embedding` route stays local by default. Bound to an HTTP agent, it calls
 the agent's OpenAI-compatible `POST /embeddings` endpoint with the configured
 model and normalizes the vector for cosine scoring.
 
+### Reader simulation
+
+Use a rating-cleared HTTP agent for `reader_sim`. A local inference server
+with a compatible chat completions endpoint works too. If there is no
+`reader_sim` route, Spindle tries `review` under the same rules. A selected
+but ineligible reader route skips the read.
+
+Treat `reader_contract.promise` as public-facing copy. The reader receives
+that pitch, selected reading questions, the available chapter text and
+reading context such as prior notes and gaps. Its questions can reflect
+genre and project type. Keep spoilers out of the pitch and any custom
+reader prompt. Spindle keeps the author's `style_notes` and `boundaries`
+out of the reader request.
+
+The reader receives text in a single request. Built-in placeholder agents,
+CLI and Grok CLI sessions cannot provide this reading. Leave `extra_body`
+empty or restrict it to supported sampling and response format settings
+such as numeric `top_k` and `response_format = { type = "json_object" }`.
+Tools and custom provider extensions can cause a skipped read. You can keep
+an agentic reviewer and configure a separate HTTP reader. Inspect the
+[book review](book-review.md) coverage before using its reactions.
+
 ## Providers
 
 ### OpenAI-compatible HTTP
@@ -373,10 +395,21 @@ Grok's system prompt is built in layers:
 1. The route's `system_prompt`.
 2. The explicit drafting directive, for `route = "draft"` with
    `rating = "explicit"`, the same one HTTP agents get.
-3. An MCP usage hint telling Grok to call `set_active_project` first and then
-   use the read tools as needed.
-4. A Spindle Context block with the request's `project_id`, `book_id`,
-   `chapter_id`, and `scene_id`.
+3. Instructions for the selected workflow. Standalone drafting includes
+   a Spindle Context block with the available project, book, chapter and
+   scene IDs. Grok can look up additional canon for that draft.
+
+For a supervised scene that pulls its own context, the manifest provides the
+project and branch. The writer must use the exact `prepare_scene_request`
+with `approved_context`. If that check fails, the writer must return the
+specified error and leave the draft unsaved. When the manifest requests
+research, `research_pack_for_scene` is limited to that scene after approval.
+The host handles saves. The writer returns a JSON scene package.
+
+When the host supplies the material for a JSON draft, continuity extraction
+or chapter summary, the instructions limit Grok to that material without
+additional tool calls. These instructions guide the model. They do not
+change the tools configured for the CLI.
 
 #### The `set_active_project` bootstrap
 
@@ -404,6 +437,8 @@ Spindle reports that error as is, and you can raise `max_turns` on the agent.
 Grok's headless `-p` mode cannot resume an earlier assistant message, so
 Spindle embeds the partial output in the prompt with an instruction to continue
 where it left off. The same `--max-turns`, system prompt, and MCP wiring apply.
+A supervised JSON continuation supplies only the missing portion of the
+object so the host can join it to the saved prefix.
 
 #### Output envelope
 
@@ -543,29 +578,41 @@ checkpoint policies.
 
 ### Context does not cross the rating boundary
 
-Drafting a general scene right after an explicit one builds context that
-includes the previous scene's closing prose, and sends it to the general
-route, an agent you never cleared for explicit content. Per-scene routing
-would mean little if that prose went along.
+A writer drafting a General scene can follow a more intense scene without
+receiving its closing prose. Both `get_scene_context` and `prepare_scene`
+compare the saved rating of each prior scene with the target rating.
+A higher-rated scene contributes only a labeled recap to the previous
+scene tail and recent prose window. For example, a Mature scene followed
+by a Teen scene gives the writer the stored summary in
+`previous_scene_tail.excerpt` and an explanation in `elided_reason`.
 
-So `get_scene_context` elides across the boundary. When the preceding scene is
-explicit and the scene being drafted is not, `previous_scene_tail.excerpt`
-carries the neighbour's stored summary instead of its prose, and
-`elided_reason` explains why. The Markdown rendering labels the substitution:
+Keep summaries suitable for use as lower-rated recaps. Spindle passes them
+through as written. If there is no recap, it omits that higher-rated excerpt.
+A scene with unknown source rating contributes no excerpt. When the target
+rating is unknown, only General prose can pass through. An equal or higher
+target rating allows the original prose. The drafting packet uses only cleared
+prose for its memory of earlier writing.
 
-```
-## PREVIOUS SCENE (closing)
-Ch 1.2 [prose withheld — previous scene is explicit; this scene is rated
-general and drafts on a route that may not be cleared for explicit content,
-so its closing prose is replaced by the scene summary]
-Summary: Mara and the smith finally give in.
-```
+Revising or continuing a saved scene uses its own rating. A more permissive
+plan for the same slot cannot supply its purpose, beats, or summary to a
+lower-rated revision. A chapter synopsis is shared across the plan, so every
+declared scene rating in it must fit. Check `coverage.unavailable_passes`
+for omitted guidance and keep intentional gaps intact.
 
-Elision applies only at the boundary. An explicit scene that follows an
-explicit one still gets the real closing prose, because it routes to the
-cleared agent. When the target scene has no planned rating and no draft, so
-its clearance can't be established, the explicit neighbour is elided. Planning
-scene ratings restores the full hand-off.
+### When a routed writer fetches its own context
+
+The authoring harness prepares a scene before it dispatches the writer. A
+writer with MCP access receives a manifest containing `prepare_scene_request`.
+Use that exact request, including `approved_context`. It carries the preparation
+ID, context revision token and highest approved content rating. Keep the cast,
+location, budget and research query unchanged. Preparing another view of the
+same scene requires a new approval.
+
+If the guard is unavailable, refuses the request, or returns a different
+view, return `{"error":"approved scene context is unavailable"}`. Stop there.
+The next authoring attempt requests fresh context. An ordinary interruption
+with an unchanged approval can still resume its existing prompt. A standalone
+author working directly with `prepare_scene` can omit `approved_context`.
 
 ## Explicit draft origin enforcement
 
@@ -674,7 +721,6 @@ route = "reader_sim"
 agent = "venice-explicit"
 rating = "explicit"
 max_tokens = 4096
-extra_body = { venice_parameters = { include_venice_system_prompt = false, disable_thinking = true } }
 purpose = "explicit reader simulation"
 
 [[routing]]

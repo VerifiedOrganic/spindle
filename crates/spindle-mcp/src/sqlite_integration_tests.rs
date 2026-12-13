@@ -449,6 +449,7 @@ async fn mcp_priority_flow_full_chapter_with_branching_and_search() {
     assert_eq!(updated.tension, 15);
 
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: project.project_id.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -2605,6 +2606,10 @@ EOF
   # a reader-sim fixture steers each chapter's committed prose purely via data in
   # the DB (this shared script is the single process-stable CLI command).
   READER=$(echo "$PROMPT" | grep -oE 'MOCK_READER_[A-Z_]+' | head -1)
+  READER_TAIL=""
+  if [ -n "$READER" ]; then
+    READER_TAIL=" The porter waited outside with the ledger open and waited for him to sign his name."
+  fi
   # Copy any per-scene sentinel the chapter synopsis carries into the prose. This
   # lets a fixture give one chapter DISTINCT committed prose (e.g. to prove an
   # explicit scene's prose is never dispatched to a review route) without the
@@ -2613,7 +2618,7 @@ EOF
   SCENE=$(echo "$PROMPT" | grep -oE 'MOCK_SCENE_[A-Z_]+' | head -1)
   cat <<EOF
 {
-  "full_text": "The grey-eyed stranger crossed the hall. MOCK_CANON_MINE $READER $SCENE as the door swung wide.",
+  "full_text": "The grey-eyed stranger crossed the hall. MOCK_CANON_MINE $READER $SCENE as the door swung wide.$READER_TAIL",
   "summary": "Stranger crosses",
   "tone": "$TONE",
   "character_states": [],
@@ -3439,6 +3444,20 @@ async fn checkpoint_revision_resave_invalidates_summary_and_pipeline_regenerates
         "summary row must exist before the revision"
     );
 
+    // The prose revision invalidates the summary. Surface any author's
+    // recorded evidence so it can be confirmed again after the change.
+    let prior_advance = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let reviewed = serde_json::json!({
+        "project_id": fx.project_id, "book_number": 1, "chapter_number": 1,
+        "summary": "The first pass.", "arc_advances":[prior_advance, "The old notes are private."]
+    });
+    let saved = fx
+        .router
+        .call_tool("save_summary", reviewed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(saved.is_error, Some(false), "{saved:?}");
+
     // Operator revises the scene during await_checkpoint_review.
     let resave_args = serde_json::json!({
         "project_id": fx.project_id,
@@ -3461,6 +3480,10 @@ async fn checkpoint_revision_resave_invalidates_summary_and_pipeline_regenerates
         .await
         .unwrap();
     assert_eq!(resaved.is_error, Some(false), "revision re-save failed");
+    let resaved = resaved.structured_content.unwrap();
+    let warnings = resaved["save_output"]["pacing_warnings"].to_string();
+    assert!(warnings.contains(prior_advance), "{warnings}");
+    assert!(!warnings.contains("old notes"));
 
     // The stale summary row is gone and the harness flag is reset.
     assert!(
@@ -5623,26 +5646,53 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
         "expected host-draft pause, got {host_exec:?}"
     );
 
-    // Host saves a draft with the violating "grim" tone.
+    // The source exceeds the small preparation budget and has an identifiable ending.
+    let incumbent = "The warden kept a grim vigil. ".repeat(400) + "\nÀ minuit, 雪が降った。";
     let save_grim = serde_json::json!({
         "project_id": fx.project_id,
         "run_id": fx.run_id,
         "book_number": 1,
         "chapter_number": 1,
         "scene_order": 1,
-        "full_text": "The warden kept a grim vigil.",
+        "full_text": incumbent,
         "summary": "s",
         "content_rating": "general",
         "tone": "grim",
         "continuity_notes": ["No durable canon."]
     });
-    fx.router
+    let saved_grim = fx
+        .router
         .call_tool(
             "authoring_save_scene_draft",
             Some(save_grim.as_object().unwrap()),
         )
         .await
+        .unwrap()
+        .structured_content
         .unwrap();
+    let scene_id = saved_grim["scene_id"].as_str().unwrap();
+    let prepared = fx
+        .svc
+        .prepare_scene(spindle_core::models::PrepareSceneInput {
+            project_id: fx.project_id.clone(),
+            scene_id: Some(scene_id.into()),
+            intent: Some(spindle_core::models::PrepareSceneIntent::Revise),
+            budget_tokens: Some(800),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        prepared
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "existing_prose")
+    );
+    assert_ne!(prepared.existing_prose.as_deref(), Some(incumbent.as_str()));
+    let source = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    assert_eq!(source["full_text"], incumbent);
+    assert_eq!(source["content_rating"], ContentRating::General.as_db_str());
 
     // Verify runs host-independently and finds the tone warning.
     let verify1 = fx
@@ -5667,6 +5717,60 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
         st["chapters"][0]["scenes"][0]["verify_status"].as_str(),
         Some("findings")
     );
+
+    // An independent operator can raise the manuscript rating while the run
+    // is still approved for General. The supervisor must withhold the handoff
+    // while keeping both the saved manuscript and the approved rating intact.
+    let mut independent_edit = SaveSceneDraftInput {
+        project_id: fx.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: 1,
+        full_text: "The unshared higher-rated edit.".into(),
+        summary: "s".into(),
+        content_rating: ContentRating::Mature,
+        tone: Some("grim".into()),
+        ..Default::default()
+    };
+    for rating in [ContentRating::Mature, ContentRating::Explicit] {
+        independent_edit.content_rating = rating.clone();
+        assert_eq!(
+            fx.svc
+                .save_scene_draft(independent_edit.clone())
+                .await
+                .unwrap()
+                .scene_id,
+            scene_id
+        );
+        let denied = fx
+            .router
+            .call_tool(
+                "authoring_execute_next",
+                Some(exec_args.as_object().unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.is_error, Some(true), "{denied:?}");
+        let detail = format!("{denied:?}");
+        assert!(detail.contains("revision source rating exceeds the run scene rating"));
+        assert!(!detail.contains("bible://"));
+        assert!(!detail.contains(&independent_edit.full_text));
+        let source = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+        assert_eq!(source["full_text"], independent_edit.full_text);
+        assert_eq!(source["content_rating"], rating.as_db_str());
+        let (_, _, scenes, _) = fx
+            .svc
+            .repository()
+            .get_authoring_run(&fx.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(scenes[0].content_rating.eq_ignore_ascii_case("general"));
+        assert_eq!(scenes[0].revise_attempts, 0);
+    }
+    independent_edit.full_text = incumbent.clone();
+    independent_edit.content_rating = ContentRating::General;
+    fx.svc.save_scene_draft(independent_edit).await.unwrap();
 
     // Next execute_next is the host-revision hand-off listing the findings.
     let handoff = fx
@@ -5694,9 +5798,57 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
         "hand-off must list the findings, got {handoff:?}"
     );
 
-    // Host re-saves with a fixed "solemn" tone: resets verify_status + counts.
-    let save_fixed = serde_json::json!({
+    let repeated_offer = fx
+        .router
+        .call_tool("authoring_execute_next", exec_args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(handoff["handoff_id"].is_string());
+    assert_eq!(repeated_offer["handoff_id"], handoff["handoff_id"]);
+    let handoff_text = handoff["message"].as_str().unwrap();
+    assert!(
+        handoff_text.contains(&format!("bible://{scene_id}")),
+        "{handoff_text}"
+    );
+    assert!(handoff_text.contains("intent=revise"), "{handoff_text}");
+    assert!(handoff_text.contains("truncated"), "{handoff_text}");
+    assert!(handoff_text.contains("full_text"), "{handoff_text}");
+    assert!(
+        handoff_text.contains("Preserve unaffected passages"),
+        "{handoff_text}"
+    );
+    assert!(
+        handoff_text.contains("content_rating=general"),
+        "{handoff_text}"
+    );
+    assert!(!handoff_text.contains("À minuit, 雪が降った。"));
+
+    // An independent save can change this exact slot while the host writes.
+    let mut intervening = SaveSceneDraftInput {
+        project_id: fx.project_id.clone(),
+        book_number: 1,
+        chapter_number: 1,
+        scene_order: 1,
+        full_text: "The author privately added this ending after the handoff.".into(),
+        summary: "Independent author edit.".into(),
+        content_rating: ContentRating::General,
+        tone: Some("grim".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        fx.svc
+            .save_scene_draft(intervening.clone())
+            .await
+            .unwrap()
+            .scene_id,
+        scene_id
+    );
+
+    let mut save_fixed = serde_json::json!({
         "project_id": fx.project_id,
+        "handoff_id": handoff["handoff_id"],
         "run_id": fx.run_id,
         "book_number": 1,
         "chapter_number": 1,
@@ -5707,13 +5859,114 @@ async fn hybrid_run_surfaces_findings_and_host_resave_resets_verify_state() {
         "tone": "solemn",
         "continuity_notes": ["No durable canon."]
     });
-    fx.router
-        .call_tool(
-            "authoring_save_scene_draft",
-            Some(save_fixed.as_object().unwrap()),
+    let stale = fx
+        .router
+        .call_tool("authoring_save_scene_draft", save_fixed.as_object())
+        .await
+        .unwrap();
+    let after = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    assert_eq!(
+        after["full_text"], intervening.full_text,
+        "stale reply overwrote the author's edit: {stale:?}"
+    );
+    assert_eq!(stale.is_error, Some(true), "{stale:?}");
+    assert!(format!("{stale:?}").contains("revision source changed"));
+    assert_eq!(
+        verify_status(&fx).await["chapters"][0]["scenes"][0]["revise_attempts"],
+        0
+    );
+
+    // A second same-rating edit wins after the issuer reads the scene but
+    // before it publishes authority. The returned offer must cover the edit.
+    intervening.full_text = "The author changed the saved line during handoff issuance.".into();
+    let fresh = fx
+        .router
+        .handle_authoring_execute_next_with_seam(
+            serde_json::from_value(exec_args.clone()).unwrap(),
+            || async {
+                fx.svc.save_scene_draft(intervening.clone()).await.unwrap();
+            },
         )
         .await
         .unwrap();
+    let source = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    let current_revision = source["draft_source_revision"].as_str().unwrap();
+    assert_eq!(source["full_text"], intervening.full_text);
+    assert!(
+        fresh
+            .message
+            .contains(&format!("draft_source_revision={current_revision}"))
+    );
+    let fresh = serde_json::to_value(fresh).unwrap();
+    assert!(fresh["handoff_id"].is_string());
+    assert_ne!(fresh["handoff_id"], handoff["handoff_id"]);
+    let repeated = fx
+        .router
+        .call_tool("authoring_save_scene_draft", save_fixed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(repeated.is_error, Some(true), "{repeated:?}");
+    save_fixed["handoff_id"] = serde_json::Value::Null;
+    let omitted = fx
+        .router
+        .call_tool("authoring_save_scene_draft", save_fixed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(omitted.is_error, Some(true), "{omitted:?}");
+    save_fixed["handoff_id"] = fresh["handoff_id"].clone();
+
+    // Change the rating and prose after preflight, inside the explicit seam
+    // between preliminary authorization and the SQLite write.
+    intervening.content_rating = ContentRating::Mature;
+    intervening.full_text = "The author made a newer, Mature-rated edit.".into();
+    let error = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seam(
+            serde_json::from_value(save_fixed.clone()).unwrap(),
+            || async {
+                // A new task represents the independent author and does not
+                // inherit the host write's task-local authority.
+                let svc = fx.svc.clone();
+                let edit = intervening.clone();
+                tokio::spawn(async move { svc.save_scene_draft(edit).await.unwrap() })
+                    .await
+                    .unwrap();
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("revision source changed"),
+        "{error:#}"
+    );
+    let after = fx.svc.read_entity_by_id(scene_id).await.unwrap();
+    assert_eq!(after["content_rating"], ContentRating::Mature.as_db_str());
+    assert_eq!(after["full_text"], intervening.full_text);
+    assert_eq!(
+        verify_status(&fx).await["chapters"][0]["scenes"][0]["revise_attempts"],
+        0
+    );
+
+    // An operator can reconcile the manuscript, acquire its current handoff,
+    // and resave with the repaired tone.
+    intervening.content_rating = ContentRating::General;
+    fx.svc.save_scene_draft(intervening).await.unwrap();
+    let fresh = fx
+        .router
+        .call_tool("authoring_execute_next", exec_args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(fresh["handoff_id"].is_string());
+    assert_ne!(fresh["handoff_id"], save_fixed["handoff_id"]);
+    save_fixed["handoff_id"] = fresh["handoff_id"].clone();
+    let saved = fx
+        .router
+        .call_tool("authoring_save_scene_draft", save_fixed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(saved.is_error, Some(false), "{saved:?}");
 
     let st = verify_status(&fx).await;
     let scene = &st["chapters"][0]["scenes"][0];
@@ -6843,6 +7096,31 @@ async fn reader_sim_fixture(
     // explicit chapter at checkpoint time.
     swap_review_to: Option<&[&str]>,
 ) -> AutoCheckpointFixture {
+    let reader = spindle_adapters::ai::reader_test_support::ReaderHttpFixture::start().await;
+    reader_sim_fixture_with_reader(
+        checkpoint_policy,
+        chapters,
+        ch1_sentinel,
+        ch2_sentinel,
+        explicit,
+        review_ratings,
+        swap_review_to,
+        &reader,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reader_sim_fixture_with_reader(
+    checkpoint_policy: &str,
+    chapters: i32,
+    ch1_sentinel: &str,
+    ch2_sentinel: &str,
+    explicit: bool,
+    review_ratings: &[&str],
+    swap_review_to: Option<&[&str]>,
+    reader: &spindle_adapters::ai::reader_test_support::ReaderHttpFixture,
+) -> AutoCheckpointFixture {
     use crate::tools::{ToolRouter, ToolSerializationState};
     use spindle_core::models::ConfigureAgentsInput;
     use std::sync::Arc;
@@ -6853,10 +7131,10 @@ async fn reader_sim_fixture(
     let data_dir = tmp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
 
-    // Reuse the shared universal mock via this fixture’s configured endpoint. The
-    // universal draft branch copies any MOCK_READER_* sentinel from the synopsis
-    // into the prose, and its review branch handles the reader-sim JSON.
+    // The draft fixture copies each chapter's sentinel into its prose. The
+    // loopback reader uses the sentinel to answer over the real HTTP path.
     let script_path = universal_mock_agent_path();
+    let reader_route = reader.route_config("reader_sim", "fixture-reader", review_ratings);
 
     let review_ratings_toml = review_ratings
         .iter()
@@ -6870,6 +7148,9 @@ async fn reader_sim_fixture(
     };
     let config_content = format!(
         r#"
+[health_check]
+enabled = false
+
 [[agents]]
 id = "cli-agent-draft"
 name = "CLI Agent Draft"
@@ -6893,6 +7174,8 @@ agent = "cli-agent-draft"
 [[routing]]
 route = "review"
 agent = "cli-agent-review"
+
+{reader_route}
 "#,
         script = script_path.display(),
     );
@@ -7045,8 +7328,12 @@ agent = "cli-agent-review"
             .map(|r| format!("\"{r}\""))
             .collect::<Vec<_>>()
             .join(", ");
+        let reader_route = reader.route_config("reader_sim", "fixture-reader", new_ratings);
         let swapped = format!(
             r#"
+[health_check]
+enabled = false
+
 [[agents]]
 id = "cli-agent-draft"
 name = "CLI Agent Draft"
@@ -7070,6 +7357,8 @@ agent = "cli-agent-draft"
 [[routing]]
 route = "review"
 agent = "cli-agent-review"
+
+{reader_route}
 "#,
             script = script_path.display(),
         );
@@ -7182,6 +7471,198 @@ async fn reader_sim_memory_flows_across_two_chapters() {
     assert_eq!(engagement.len(), 2);
     assert_eq!(engagement[0]["chapter"].as_i64(), Some(1));
     assert_eq!(engagement[0]["engagement"].as_str(), Some("steady"));
+    assert!(engagement[0].get("decision").is_none());
+    assert!(chs[0].get("decision").is_none());
+    assert!(chs[0].get("decision_reason").is_none());
+
+    auto_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_sim_checkpoint_preserves_decision_without_acting_on_it() {
+    use serde_json::json;
+    use spindle_adapters::ai::reader_test_support::ReaderHttpFixture;
+
+    const STOP_REASON: &str = "I stopped because the toll had no apparent cost.";
+    const UNKNOWN_REASON: &str = "I could not place the ferryman's last question.";
+    let reader = ReaderHttpFixture::start_with_response(|chapter| {
+        let (decision, reason) = if chapter.contains("MOCK_READER_STOP") {
+            ("stop", STOP_REASON)
+        } else if chapter.contains("MOCK_READER_UNKNOWN") {
+            ("undecided", UNKNOWN_REASON)
+        } else {
+            return None;
+        };
+        Some(json!({
+            "engagement": "steady",
+            "notes": "The ferryman asked for a toll.",
+            "concerns": [],
+            "reactions": {"decision": decision, "reason": reason, "observations": []}
+        }))
+    })
+    .await;
+    let fx = reader_sim_fixture_with_reader(
+        "auto_advisory",
+        2,
+        "MOCK_READER_STOP",
+        "MOCK_READER_UNKNOWN",
+        false,
+        &["general"],
+        None,
+        &reader,
+    )
+    .await;
+
+    let final_res = auto_drive_to_block_or_complete(&fx).await;
+    assert_eq!(final_res["status"], "completed", "{final_res:?}");
+    assert_eq!(reader.requests().len(), 2, "one reader call per chapter");
+
+    // The public reader tool reuses the exact readings that the checkpoint recorded.
+    for (chapter, decision, reason) in [(1, Some("stop"), STOP_REASON), (2, None, UNKNOWN_REASON)] {
+        let args =
+            json!({"project_id": fx.project_id, "book_number": 1, "chapter_number": chapter});
+        let result = fx
+            .router
+            .call_tool("read_episode", args.as_object())
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(result["memory"]["cached"], true);
+        assert_eq!(result["outcome"]["status"], "read");
+        assert_eq!(result["outcome"]["engagement"], "steady");
+        assert_eq!(
+            result["outcome"]["reactions"]["decision"].as_str(),
+            decision
+        );
+        assert_eq!(result["outcome"]["reactions"]["reason"], reason);
+    }
+
+    let status = auto_status(&fx).await;
+    let cp = &status["checkpoint_reports"][0];
+    assert_eq!(cp["auto_outcome"], "approved");
+    assert_eq!(cp["status"], "reviewed");
+    assert_eq!(cp["sampled_review_status"], "complete");
+    assert_eq!(cp["sampled_review_count"], 2);
+    let report_rel = cp["report_artifact_path"].as_str().unwrap();
+    let report = reader_sim_report_section(&fx, report_rel).await;
+    let chapters = report["chapters"].as_array().unwrap();
+    assert_eq!(
+        chapters.len(),
+        2,
+        "stop must leave later readings advisory and available"
+    );
+    assert_eq!(chapters[0]["engagement"], "steady");
+    assert_eq!(
+        chapters[0]["decision"], "stop",
+        "checkpoint dropped the reader's decision"
+    );
+    assert_eq!(chapters[0]["decision_reason"], STOP_REASON);
+    assert_eq!(chapters[1]["engagement"], "steady");
+    assert!(
+        chapters[1].get("decision").is_none(),
+        "unknown decisions must stay absent"
+    );
+    assert_eq!(chapters[1]["decision_reason"], UNKNOWN_REASON);
+    assert_eq!(
+        cp["reader_sim_engagement"],
+        json!([
+            {"chapter": 1, "engagement": "steady", "decision": "stop", "reading_status": "read"},
+            {"chapter": 2, "engagement": "steady", "reading_status": "read"}
+        ]),
+    );
+    assert_eq!(
+        reader.requests().len(),
+        2,
+        "status and cached reads must not dispatch"
+    );
+
+    auto_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reader_sim_checkpoint_surfaces_cached_partial_read() {
+    use serde_json::json;
+    use spindle_adapters::ai::reader_test_support::ReaderHttpFixture;
+
+    const STOP_REASON: &str = "I stopped because the toll had no apparent cost.";
+    let reader = ReaderHttpFixture::start_with_response(|_| {
+        Some(json!({
+            "engagement": "steady",
+            "notes": "The ferryman asked for a toll.",
+            "concerns": [],
+            "reactions": {"decision": "stop", "reason": STOP_REASON, "observations": []}
+        }))
+    })
+    .await;
+    let fx = reader_sim_fixture_with_reader(
+        "auto_advisory",
+        1,
+        "MOCK_READER_STOP",
+        "",
+        false,
+        &["general"],
+        None,
+        &reader,
+    )
+    .await;
+
+    let mut step = auto_execute_next(&fx).await;
+    for _ in 0..20 {
+        if step["next_action"]
+            .as_str()
+            .unwrap()
+            .starts_with("run checkpoint")
+        {
+            break;
+        }
+        step = auto_execute_next(&fx).await;
+    }
+    assert!(
+        step["next_action"]
+            .as_str()
+            .unwrap()
+            .starts_with("run checkpoint"),
+        "{step:?}"
+    );
+
+    // Leave the saved prose available, but require more words for a complete read.
+    fx.svc
+        .update_entity(spindle_core::models::UpdateEntityInput {
+            allow_rename: None,
+            entity_type: "project".into(),
+            entity_id: fx.project_id.clone(),
+            changes: json!({"min_scene_word_count": 1000}),
+        })
+        .await
+        .unwrap();
+    let args = json!({"project_id": fx.project_id, "book_number": 1, "chapter_number": 1});
+    let reading = fx
+        .router
+        .call_tool("read_episode", args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(reading["outcome"]["status"], "partial");
+    assert_eq!(reading["outcome"]["engagement"], "steady");
+    assert_eq!(reading["outcome"]["reactions"]["decision"], "stop");
+    assert_eq!(reading["memory"]["cached"], false);
+
+    let result = auto_drive_to_block_or_complete(&fx).await;
+    assert_eq!(result["status"], "completed", "{result:?}");
+    let status = auto_status(&fx).await;
+    let checkpoint = &status["checkpoint_reports"][0];
+    assert_eq!(checkpoint["auto_outcome"], "approved");
+    let report_rel = checkpoint["report_artifact_path"].as_str().unwrap();
+    let report = reader_sim_report_section(&fx, report_rel).await;
+    assert_eq!(report["chapters"][0]["memory"]["cached"], true);
+    assert_eq!(report["chapters"][0]["decision_reason"], STOP_REASON);
+    assert_eq!(reader.requests().len(), 1);
+    assert_eq!(
+        checkpoint["reader_sim_engagement"],
+        json!([{"chapter": 1, "engagement": "steady", "decision": "stop", "reading_status": "partial"}])
+    );
 
     auto_shutdown(fx).await;
 }
@@ -7287,6 +7768,12 @@ async fn reader_sim_rating_uncovered_chapter_skips_without_dispatching_prose() {
         ch["engagement"].as_str(),
         Some("skipped"),
         "the uncovered chapter's reader-sim is skipped: {ch:?}"
+    );
+    assert!(ch.get("decision").is_none());
+    assert!(ch.get("decision_reason").is_none());
+    assert_eq!(
+        cp["reader_sim_engagement"],
+        serde_json::json!([{"chapter": 1, "engagement": "skipped", "reading_status": "skipped"}]),
     );
     let reason = ch["skipped_reason"].as_str().expect("skip reason");
     assert!(
@@ -7414,6 +7901,17 @@ async fn reader_sim_malformed_chapter_preserves_notes_and_next_chapter_runs() {
         Some("unparsed"),
         "the malformed chapter records unparsed: {section:?}"
     );
+    assert!(chs[0].get("decision").is_none());
+    assert!(chs[0].get("decision_reason").is_none());
+    assert_eq!(
+        cp["reader_sim_engagement"][0],
+        serde_json::json!({"chapter": 1, "engagement": "unparsed", "reading_status": "unparsed"}),
+    );
+    assert_eq!(
+        chs[1]["memory"]["unread_prior_chapters"],
+        serde_json::json!(["1:1"])
+    );
+    assert_eq!(cp["reader_sim_engagement"][1]["reading_status"], "read");
     // Chapter 2 still ran (the loop continued past the unparsed chapter).
     assert_eq!(chs[1]["chapter"].as_i64(), Some(2));
     assert!(
@@ -15721,6 +16219,478 @@ async fn host_run_target_budgeted_briefing_trims_plan_without_invalidating_curre
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_plan_preparation_preserves_closing_beat_and_canon() {
+    use spindle_core::models::{CreateWorldRuleInput, PrepareSceneOutput};
+
+    let fx = draft_parse_fixture(&"The watch continues until sunrise. ".repeat(1500)).await;
+    let repo = fx._svc.repository();
+    let plan = repo
+        .list_chapter_plans_by_project(&fx.project_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let closing_beat = "End when Mara offers the sentry her place by the fire.";
+    let rule = "The bronze bell only rings at dawn. ".repeat(8);
+    fx._svc
+        .create_world_rule(CreateWorldRuleInput {
+            project_id: fx.project_id.clone(),
+            rule_name: "Bell law".into(),
+            rule_type: "magic".into(),
+            description: rule.clone(),
+            scan_pattern: None,
+            relevance_tags: Vec::new(),
+            established_in: None,
+        })
+        .await
+        .unwrap();
+    let oversized_beat = "The sentry looks over the meadow. ".repeat(1700);
+    let plan_id = plan.id.clone();
+    repo.pool()
+        .write(move |conn| {
+            let beats = serde_json::json!([oversized_beat, closing_beat]).to_string();
+            conn.execute(
+                "UPDATE chapter_plan SET scenes = json_set(scenes, '$[0].beat_structure', json(?1)) WHERE id = ?2",
+                [&beats, &plan_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let router = fx.router.with_profile(Some("full".into()));
+    let mut request = serde_json::json!({
+        "project_id": fx.project_id, "branch_id": plan.branch_id, "book_number": 1,
+        "chapter_number": 1, "scene_order": 1, "intent": "draft", "budget_tokens": 1200,
+    });
+    let result = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let prepared: PrepareSceneOutput =
+        serde_json::from_value(result.structured_content.unwrap()).unwrap();
+    assert!(prepared.coverage.estimated_tokens <= 1200);
+    assert!(
+        prepared
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "planned_guidance")
+    );
+    assert_eq!(prepared.scene_purpose.expected_beats, [closing_beat]);
+    assert!(prepared.scene_purpose.chapter_synopsis.is_none());
+    assert_eq!(
+        prepared.scene_purpose.planned_purpose.as_deref(),
+        Some("establishing")
+    );
+    assert_eq!(
+        prepared.scene_purpose.scene_summary.as_deref(),
+        Some("Mara takes the watch")
+    );
+    assert!(prepared.scene_purpose.chapter_placement.unwrap().is_closer);
+    assert_eq!(
+        prepared.scene_purpose.content_rating,
+        ContentRating::Explicit
+    );
+    assert!(
+        prepared
+            .hard_constraints
+            .iter()
+            .any(|c| c.id == "Bell law" && c.statement == rule)
+    );
+
+    let mut too_small = request.clone();
+    too_small["budget_tokens"] = serde_json::json!(40);
+    let refusal = router
+        .call_tool("prepare_scene", too_small.as_object())
+        .await
+        .unwrap();
+    assert_eq!(refusal.is_error, Some(true), "{refusal:?}");
+    assert!(format!("{:?}", refusal.content).contains("too small to fit hard constraints"));
+
+    request["approved_context"] = serde_json::json!({
+        "expected_preparation_id": prepared.preparation_id,
+        "expected_context_revision_token": prepared.context_revision_token,
+        "max_content_rating": "explicit",
+    });
+    let result = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    assert_eq!(
+        result.structured_content.unwrap()["scene_purpose"]["expected_beats"],
+        serde_json::json!([closing_beat])
+    );
+
+    // The approved request still guards edits to plan text it could not disclose.
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE chapter_plan SET synopsis = synopsis || ' The sentry arrives early.' WHERE id = ?1",
+                [plan.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stale = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(stale.is_error, Some(true), "{stale:?}");
+    assert!(stale.structured_content.is_none());
+    fx.ct.cancel();
+    fx.server_handle.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_plan_reports_omitted_guidance_to_the_draft_agent() {
+    use spindle_adapters::ai::DispatchRecord;
+
+    let oversized_synopsis = "Until daylight, the sentry patrols the stone wall. ".repeat(3000);
+    let fx = draft_parse_fixture(&oversized_synopsis).await;
+    let args =
+        serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id, "mode": "agent"});
+    let result = fx
+        .router
+        .call_tool("authoring_execute_next", args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    {
+        let dispatches = fx.dispatch_log.lock().unwrap();
+        let prompts = dispatches
+            .iter()
+            .filter_map(|record| match record {
+                DispatchRecord::Dispatch { route, prompt, .. } if route == "draft" => Some(prompt),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("Mara takes the watch"));
+        assert!(!prompts[0].contains("Until daylight, the sentry patrols"));
+        assert!(prompts[0].contains("The preparation budget omitted some planned guidance."));
+    }
+    fx.ct.cancel();
+    fx.server_handle.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_plan_revision_preserves_full_saved_prose_and_rating() {
+    use spindle_core::models::{PrepareSceneOutput, SaveSceneDraftInput};
+
+    let fx = draft_parse_fixture(&"The late shift is about to change. ".repeat(1500)).await;
+    let repo = fx._svc.repository();
+    let plan = repo
+        .list_chapter_plans_by_project(&fx.project_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let plan_id = plan.id.clone();
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE chapter_plan SET scenes = json_set(scenes, '$[0].content_rating', 'general') WHERE id = ?1",
+                [plan_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let incumbent = "The sentry studied the names in the ledger by candlelight. ".repeat(52)
+        + "\n\nAt the bottom, in ink still wet, was Maëlys.";
+    let saved = fx
+        ._svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: fx.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            summary: "The watch ledger gains an entry.".into(),
+            full_text: incumbent.clone(),
+            content_rating: ContentRating::Mature,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let router = fx.router.with_profile(Some("full".into()));
+    let mut request = serde_json::json!({
+        "project_id": fx.project_id, "branch_id": plan.branch_id, "scene_id": saved.scene_id,
+        "intent": "revise", "budget_tokens": 900,
+    });
+    let result = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let prepared: PrepareSceneOutput =
+        serde_json::from_value(result.structured_content.unwrap()).unwrap();
+    assert!(prepared.coverage.estimated_tokens <= 900);
+    assert!(
+        prepared
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "planned_guidance")
+    );
+    assert_eq!(prepared.scene_id.as_deref(), Some(saved.scene_id.as_str()));
+    assert_eq!(prepared.existing_prose.as_deref(), Some(incumbent.as_str()));
+    assert_eq!(prepared.scene_purpose.content_rating, ContentRating::Mature);
+
+    request["approved_context"] = serde_json::json!({
+        "expected_preparation_id": prepared.preparation_id,
+        "expected_context_revision_token": prepared.context_revision_token,
+        "max_content_rating": "general",
+    });
+    let denied = router
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .unwrap();
+    assert_eq!(denied.is_error, Some(true), "{denied:?}");
+    assert!(denied.structured_content.is_none());
+    let durable = repo.get_scene(&saved.scene_id).await.unwrap();
+    assert_eq!(durable.full_text, incumbent);
+    assert_eq!(durable.content_rating, ContentRating::Mature.as_db_str());
+    fx.ct.cancel();
+    fx.server_handle.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incumbent_budget_threshold_preserves_revision_source() {
+    assert_incumbent_budget_threshold("revise").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incumbent_budget_threshold_preserves_continuation_source() {
+    assert_incumbent_budget_threshold("continue").await;
+}
+
+async fn assert_incumbent_budget_threshold(intent: &str) {
+    use spindle_core::models::{CreateWorldRuleInput, PrepareSceneOutput};
+
+    let synopsis = "The sentry circles the tower until daylight. ".repeat(112);
+    let fx = draft_parse_fixture(&synopsis).await;
+    let repo = fx._svc.repository();
+    let plan = repo
+        .list_chapter_plans_by_project(&fx.project_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let closing = "End when Mara gives Maëlys the watch bell.";
+    let plan_id = plan.id.clone();
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE chapter_plan SET scenes = json_set(scenes, '$[0].content_rating', 'general', '$[0].beat_structure', json(?1)) WHERE id = ?2",
+                [serde_json::json!([closing]).to_string(), plan_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let rule = "The bronze bell rings only at dawn, even if the gate is open.";
+    fx._svc
+        .create_world_rule(CreateWorldRuleInput {
+            project_id: fx.project_id.clone(),
+            rule_name: "Bell law".into(),
+            rule_type: "magic".into(),
+            description: rule.into(),
+            scan_pattern: None,
+            relevance_tags: Vec::new(),
+            established_in: None,
+        })
+        .await
+        .unwrap();
+    let incumbent = "Mara kept one hand on the rail and waited for the boards to dry. ".repeat(30)
+        + "\n\nWhen Maëlys climbed the last step, Mara held out the bell.";
+    let saved = fx
+        ._svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: fx.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            summary: "Mara gives Maëlys the bell.".into(),
+            full_text: incumbent.clone(),
+            content_rating: ContentRating::Mature,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let router = fx.router.with_profile(Some("full".into()));
+    let request = serde_json::json!({
+        "project_id": fx.project_id, "branch_id": plan.branch_id, "scene_id": saved.scene_id,
+        "intent": intent, "budget_tokens": 9000,
+    });
+    let input = serde_json::from_value(request.clone()).unwrap();
+    let roomy = fx._svc.prepare_scene(input).await.unwrap();
+    assert_eq!(
+        roomy.scene_purpose.chapter_synopsis.as_deref(),
+        Some(synopsis.as_str())
+    );
+    assert_eq!(roomy.existing_prose.as_deref(), Some(incumbent.as_str()));
+    assert!(!roomy.scene.characters.is_empty());
+
+    // At this budget the full plan, compulsory prefix, and saved text fit,
+    // while some supplementary material must make way.
+    let prose_chars = incumbent.chars().count();
+    let prose_tokens = prose_chars / 4;
+    let plan_threshold = roomy.coverage.hard_constraint_tokens + prose_tokens;
+    let mut omitted_plan = None;
+    for budget in plan_threshold - 2..=plan_threshold + 4 {
+        let mut args = request.clone();
+        args["budget_tokens"] = serde_json::json!(budget);
+        let result = router
+            .call_tool("prepare_scene", args.as_object())
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false), "budget {budget}: {result:?}");
+        let prepared: PrepareSceneOutput =
+            serde_json::from_value(result.structured_content.unwrap()).unwrap();
+        assert!(prepared.coverage.estimated_tokens <= budget);
+        assert_eq!(prepared.scene_purpose.expected_beats, [closing]);
+        assert_eq!(prepared.scene_purpose.content_rating, ContentRating::Mature);
+        assert!(
+            prepared
+                .hard_constraints
+                .iter()
+                .any(|c| c.id == "Bell law" && c.statement == rule)
+        );
+        assert!(
+            prepared.existing_prose.as_deref() == Some(incumbent.as_str()),
+            "{intent} retained {} of {prose_chars} characters at budget {budget}, compulsory prefix {}, omissions {:?}",
+            prepared
+                .existing_prose
+                .as_deref()
+                .map_or(0, |text| text.chars().count()),
+            prepared.coverage.hard_constraint_tokens,
+            prepared.coverage.truncated_sections,
+        );
+        assert!(
+            prepared.coverage.estimated_tokens
+                >= prepared.coverage.hard_constraint_tokens + prose_tokens
+        );
+        let truncated = &prepared.coverage.truncated_sections;
+        assert!(!truncated.iter().any(|section| section == "existing_prose"));
+        assert!(
+            !prepared
+                .coverage
+                .unavailable_passes
+                .iter()
+                .any(|pass| pass.pass == "existing_prose")
+        );
+        if budget < plan_threshold {
+            assert!(prepared.scene_purpose.chapter_synopsis.is_none());
+            assert!(
+                truncated
+                    .iter()
+                    .any(|section| section == "planned_guidance")
+            );
+            assert!(
+                prepared
+                    .coverage
+                    .unavailable_passes
+                    .iter()
+                    .any(|pass| pass.pass == "planned_guidance")
+            );
+            omitted_plan = Some((args, prepared));
+        } else {
+            assert_eq!(
+                prepared.scene_purpose.chapter_synopsis.as_deref(),
+                Some(synopsis.as_str())
+            );
+            assert!(truncated.iter().any(|section| section == "characters"));
+            assert!(prepared.scene.characters.is_empty());
+        }
+    }
+
+    let (mut replay_args, omitted_plan) = omitted_plan.unwrap();
+    replay_args["approved_context"] = serde_json::json!({
+        "expected_preparation_id": omitted_plan.preparation_id,
+        "expected_context_revision_token": omitted_plan.context_revision_token,
+        "max_content_rating": "mature",
+    });
+    let replay = router
+        .call_tool("prepare_scene", replay_args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(replay.is_error, Some(false), "{replay:?}");
+    assert_eq!(
+        replay.structured_content.unwrap(),
+        serde_json::to_value(&omitted_plan).unwrap()
+    );
+
+    let mut too_small = request.clone();
+    too_small["budget_tokens"] = serde_json::json!(prose_tokens - 12);
+    let partial = router
+        .call_tool("prepare_scene", too_small.as_object())
+        .await
+        .unwrap();
+    assert_eq!(partial.is_error, Some(false), "{partial:?}");
+    let partial: PrepareSceneOutput =
+        serde_json::from_value(partial.structured_content.unwrap()).unwrap();
+    assert!(partial.coverage.estimated_tokens <= partial.coverage.budget_tokens);
+    assert!(
+        partial
+            .coverage
+            .truncated_sections
+            .iter()
+            .any(|s| s == "existing_prose")
+    );
+    assert!(
+        partial
+            .hard_constraints
+            .iter()
+            .any(|c| c.id == "Bell law" && c.statement == rule)
+    );
+    assert_ne!(partial.existing_prose.as_deref(), Some(incumbent.as_str()));
+    if intent == "revise" {
+        assert!(
+            partial
+                .coverage
+                .unavailable_passes
+                .iter()
+                .any(|pass| pass.pass == "existing_prose")
+        );
+    }
+
+    too_small["budget_tokens"] = serde_json::json!(12);
+    let refused = router
+        .call_tool("prepare_scene", too_small.as_object())
+        .await
+        .unwrap();
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert!(format!("{:?}", refused.content).contains("too small to fit hard constraints"));
+    assert!(refused.structured_content.is_none());
+
+    repo.pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE chapter_plan SET synopsis = synopsis || ' The chapel door stays shut.' WHERE id = ?1",
+                [plan.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let stale = router
+        .call_tool("prepare_scene", replay_args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(stale.is_error, Some(true), "{stale:?}");
+    assert!(stale.structured_content.is_none());
+    assert_eq!(
+        repo.get_scene(&saved.scene_id).await.unwrap().full_text,
+        incumbent
+    );
+    fx.ct.cancel();
+    fx.server_handle.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_report_pointer_commit_preserves_the_previously_selected_report() {
     let fx = mining_run_fixture("", Some("disabled")).await;
     host_draft_and_save_scene_1(&fx, "The river kept the secret.").await;
@@ -15898,8 +16868,10 @@ async fn ownerless_legacy_scene_package_requires_deliberate_recovery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interleaved_book_and_branch_runs_reopen_with_their_own_review_artifacts() {
-    use spindle_adapters::ai::DispatchRecord;
+    use spindle_adapters::ai::{DispatchRecord, reader_test_support::ReaderHttpFixture};
 
+    let reader = ReaderHttpFixture::start().await;
+    let reader_route = reader.route_config("reader_sim", "fixture-reader", &["general"]);
     let extra = format!(
         r#"
 [[agents]]
@@ -15913,6 +16885,8 @@ ratings = ["general"]
 [[routing]]
 route = "review"
 agent = "a1-review"
+
+{reader_route}
 "#,
         universal_mock_agent_path().display()
     );
@@ -15927,8 +16901,8 @@ agent = "a1-review"
         .await
         .unwrap();
     let main_branch = repo.get_active_branch(&fx.project_id).await.unwrap().id;
-    let red = "MOCK_READER_DIP. Mara returns to the market with the red key.";
-    let green = "MOCK_READER_NOTES_ECHO. Soren tends the green lamp on the bridge.";
+    let red = "MOCK_READER_DIP. Mara returns to the market with the red key. She waits until the shopkeeper returns from the gate before telling him what the key opens.";
+    let green = "MOCK_READER_NOTES_ECHO. Soren tends the green lamp on the bridge. He lowers it toward the water so the crew can see where to tie up their boat.";
     host_draft_and_save_scene_1(&fx, red).await;
     assert!(
         execute_next(&fx).await["executed_action"]
@@ -17400,6 +18374,11 @@ async fn assert_amended_run_adopts_independent_prose(fx: DraftParseFixture) {
         .await
         .unwrap();
     assert_eq!(repaired.is_error, Some(false), "{repaired:?}");
+    assert_eq!(
+        repo.get_scene(&scene_id).await.unwrap().content_rating,
+        ContentRating::Explicit.as_db_str(),
+        "adoption must preserve the run's stricter approved rating"
+    );
     let path = selected_scene_artifact(&fx._svc, &fx.run_id, 1, 1).await;
     let artifact: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -22090,5 +23069,764 @@ async fn restoring_away_shared_continuity_invalidates_the_live_handoff() {
         .unwrap();
     assert_eq!(saved[0].phase, "draft_saved");
     assert!(reopened.get_canonical_fact(fact_id).await.is_err());
+    shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_adoption_preserves_the_author_review_and_row_identity() {
+    let fx = mining_run_fixture("", None).await;
+    host_draft_and_save_scene_1(&fx, "Mara stands the first watch at the gate.").await;
+    for expected in ["commit scene changes", "annotate beats"] {
+        let step = execute_next(&fx).await;
+        assert!(
+            step["executed_action"].as_str().unwrap().contains(expected),
+            "{step:?}"
+        );
+    }
+    let branch = fx
+        .svc
+        .repository()
+        .get_active_branch(&fx.project_id)
+        .await
+        .unwrap();
+    let arc_id = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let save_args = serde_json::json!({
+        "project_id": fx.project_id, "book_number": 1, "chapter_number": 1,
+        "summary": "The old summary.", "arc_advances":[arc_id,"earlier note"]
+    });
+    let saved = fx
+        .router
+        .call_tool("save_summary", save_args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(saved.is_error, Some(false), "{saved:?}");
+    let step = execute_next(&fx).await;
+    let row = fx
+        .svc
+        .repository()
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.arc_advances.iter().any(|v| v == arc_id),
+        "{step:?} {row:?}"
+    );
+    assert!(
+        step["executed_action"]
+            .as_str()
+            .unwrap()
+            .contains("run checkpoint"),
+        "{step:?}"
+    );
+    assert_eq!(row.summary, "The old summary.");
+    assert_eq!(row.arc_advances, [arc_id, "earlier note"]);
+    assert_eq!(
+        saved.structured_content.unwrap()["chapter_summary_id"],
+        row.id
+    );
+    shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_invalidation_reports_the_actual_displaced_row_and_spares_a_newer_review() {
+    let fx = mining_run_fixture("", None).await;
+    host_draft_and_save_scene_1(&fx, "First-pass prose at the gate.").await;
+    for _ in 0..6 {
+        if execute_next(&fx).await["executed_action"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("run checkpoint")
+        {
+            break;
+        }
+    }
+
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    let summary = |label: &str, id: &str| {
+        serde_json::from_value::<spindle_core::models::SaveSummaryInput>(serde_json::json!({
+            "project_id":fx.project_id,"book_number":1,"chapter_number":1,
+            "summary":label, "arc_advances":[id]
+        }))
+        .unwrap()
+    };
+    let old = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let current = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1K";
+    let later = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1M";
+    fx.svc
+        .save_summary(summary("First pass.", old))
+        .await
+        .unwrap();
+    let edited = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seams(
+            serde_json::from_value(serde_json::json!({
+                "project_id":fx.project_id, "run_id":fx.run_id, "book_number":1,
+                "chapter_number":1, "scene_order":1, "content_rating":"general",
+                "full_text":"A gust hit the gate. Mara let go.",
+                "summary":"Mara makes a choice.",
+                "continuity_notes":["Only the prose changed."]
+            }))
+            .unwrap(),
+            || async {
+                fx.svc
+                    .save_summary(summary("Before the prose write.", current))
+                    .await
+                    .unwrap();
+            },
+            || async {
+                fx.svc
+                    .save_summary(summary("After the prose write.", later))
+                    .await
+                    .unwrap();
+            },
+        )
+        .await
+        .unwrap();
+
+    let row = repo
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap();
+    let warnings = edited.save_output.pacing_warnings.join(" ");
+    assert!(
+        warnings.contains(current)
+            && !warnings.contains(old)
+            && !warnings.contains(later)
+            && row.as_ref().is_some_and(|row| row.arc_advances == [later]),
+        "warnings {warnings:?}, current row {row:?}"
+    );
+    shutdown(fx).await;
+}
+
+async fn host_review_recovery_summary(
+    fx: &MiningRunFixture,
+    label: &str,
+    advances: &[&str],
+) -> String {
+    fx.svc
+        .save_summary(
+            serde_json::from_value(serde_json::json!({
+                "project_id": fx.project_id, "book_number": 1, "chapter_number": 1,
+                "summary": label, "arc_advances": advances,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .chapter_summary_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_keep_existing_preserves_review_of_the_same_manuscript() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    let prose = "Mara matches the watch to the wind.";
+    host_draft_and_save_scene_1(&fx, prose).await;
+    let id = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let review = host_review_recovery_summary(&fx, "Review of the exact manuscript.", &[id]).await;
+
+    let mut input = host_run_target_save(&fx);
+    input.full_text = "_keep_existing_".into();
+    let response = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seam(input, || async {})
+        .await
+        .unwrap();
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    let scene = repo.get_scene(&response.scene_id).await.unwrap();
+    let after = repo
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap();
+    let warnings = response.save_output.pacing_warnings;
+    shutdown(fx).await;
+    assert_eq!(scene.full_text, prose);
+    assert_eq!(
+        after.as_ref().map(|summary| summary.id.as_str()),
+        Some(review.as_str()),
+        "{warnings:?}"
+    );
+    assert_eq!(after.unwrap().arc_advances, [id]);
+    assert!(!warnings.join(" ").contains(id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_newer_review_survives_publication_and_run_can_continue() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    host_draft_and_save_scene_1(&fx, "First watch.").await;
+    for expected in ["commit scene changes", "annotate beats", "save summary"] {
+        let outcome = execute_next(&fx).await;
+        assert!(
+            outcome["executed_action"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{outcome:?}"
+        );
+    }
+    let old = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let new = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1K";
+    host_review_recovery_summary(&fx, "Earlier review.", &[old]).await;
+    let response = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seams(
+            host_run_target_save(&fx),
+            || async {},
+            || async {
+                host_review_recovery_summary(&fx, "Newer review.", &[new]).await;
+            },
+        )
+        .await
+        .unwrap();
+    let branch = fx
+        .svc
+        .repository()
+        .get_active_branch(&fx.project_id)
+        .await
+        .unwrap();
+    let row = fx
+        .svc
+        .repository()
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.arc_advances, [new]);
+    assert!(response.save_output.pacing_warnings.join(" ").contains(old));
+    let args = serde_json::json!({"run_id": fx.run_id, "project_id": fx.project_id});
+    let status = fx
+        .router
+        .call_tool("authoring_status", args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(status.is_error, Some(false), "{status:?}");
+    for expected in ["commit scene changes", "annotate beats", "run checkpoint"] {
+        let advanced = fx
+            .router
+            .call_tool("authoring_execute_next", args.as_object())
+            .await
+            .unwrap();
+        assert_eq!(advanced.is_error, Some(false), "{advanced:?}");
+        let advanced = advanced.structured_content.unwrap();
+        assert!(
+            advanced["executed_action"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{advanced:?}"
+        );
+    }
+    let after = fx
+        .svc
+        .repository()
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    shutdown(fx).await;
+    assert_eq!(after.id, row.id);
+    assert_eq!(after.summary, "Newer review.");
+    assert_eq!(after.arc_advances, [new]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_does_not_adopt_a_review_after_prose_changes() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    host_draft_and_save_scene_1(&fx, "A reviewed passage.").await;
+    let review = host_review_recovery_summary(&fx, "Review of the first text.", &[]).await;
+    for expected in ["commit scene changes", "annotate beats"] {
+        let advanced = execute_next(&fx).await;
+        assert!(
+            advanced["executed_action"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{advanced:?}"
+        );
+    }
+    fx.svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: fx.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: "An independently edited passage.".into(),
+            summary: "Changed outside the run.".into(),
+            content_rating: ContentRating::General,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let outcome = execute_next(&fx).await;
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    let current = repo
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, chapters, _, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
+    assert!(!chapters[0].summary_saved);
+    assert_eq!(outcome["next_action"], "blocked", "{outcome}");
+    assert_eq!(current.id, review);
+    shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_interrupted_host_replacement_retains_displacement_notice() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    host_draft_and_save_scene_1(&fx, "Old version.").await;
+    let old = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let private_review = "Private directions for the next review.";
+    let private_note = "An unstructured observation for the author.";
+    host_review_recovery_summary(&fx, private_review, &[old, private_note]).await;
+    request_scene_redraft(&fx.router, &fx.project_id, &fx.run_id).await;
+    let handoff = execute_next(&fx).await;
+    let input = host_replacement_input(&fx, &handoff);
+    let (wrote, written) = tokio::sync::oneshot::channel();
+    let interrupted = fx.router.handle_authoring_save_scene_draft_with_seams(
+        input.clone(),
+        || async {},
+        || async {
+            wrote.send(()).unwrap();
+            std::future::pending::<()>().await;
+        },
+    );
+    tokio::select! {
+        result = interrupted => panic!("publication wasn't interrupted: {result:?}"),
+        signal = written => signal.unwrap(),
+    }
+    let reopened = reopen_host_run_target_fixture(&fx).await;
+    let branch = reopened.get_active_branch(&fx.project_id).await.unwrap();
+    assert!(
+        reopened
+            .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let router = crate::tools::ToolRouter::with_tool_profile_and_serialization(
+        SqliteSpindleService::new(reopened.clone()),
+        Some("workflow-authoring".to_owned()),
+        std::sync::Arc::new(crate::tools::ToolSerializationState::default()),
+    );
+    let args = serde_json::json!({"run_id": fx.run_id, "project_id": fx.project_id});
+    let recovered = router
+        .call_tool("authoring_execute_next", args.as_object())
+        .await
+        .unwrap();
+    assert_eq!(recovered.is_error, Some(false), "{recovered:?}");
+    let (_, _, scenes, _) = reopened
+        .get_authoring_run(&fx.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(scenes[0].phase, "draft_saved");
+    assert_eq!(
+        reopened
+            .get_scene(scenes[0].scene_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .full_text,
+        input.full_text
+    );
+    let received = recovered.structured_content.unwrap();
+    shutdown(fx).await;
+    let message = received["message"].as_str().unwrap();
+    assert!(message.contains(old), "{received}");
+    assert!(!message.contains(private_review));
+    assert!(!message.contains(private_note));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_review_recovery_interrupted_ordinary_host_publication_keeps_the_later_review() {
+    let fx = verify_run_fixture(true, Some(2)).await;
+    verify_execute_next(&fx).await;
+    verify_execute_next(&fx).await;
+    let args = serde_json::json!({"project_id": fx.project_id, "run_id": fx.run_id});
+    let offer = fx
+        .router
+        .call_tool("authoring_execute_next", args.as_object())
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert!(offer["handoff_id"].is_string());
+    let text = "The warden shared a lamp with the next watch.";
+    let mut input = serde_json::json!({
+        "project_id": fx.project_id, "run_id": fx.run_id, "handoff_id": offer["handoff_id"],
+        "book_number": 1, "chapter_number": 1, "scene_order": 1, "full_text": text,
+        "summary": "The warden shares.", "content_rating": "general",
+        "tone": "solemn", "continuity_notes": ["No durable changes."],
+    });
+    let review = |summary: &str, id: &str| {
+        fx.svc.save_summary(
+            serde_json::from_value(serde_json::json!({
+                "project_id": fx.project_id, "book_number": 1, "chapter_number": 1,
+                "summary": summary, "arc_advances": [id],
+            }))
+            .unwrap(),
+        )
+    };
+    let old = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1J";
+    let new = "character_arc:01J7R8JEE9805TRBS3ZM9P5E1K";
+    review("Earlier review.", old).await.unwrap();
+    let (wrote, written) = tokio::sync::oneshot::channel();
+    let interrupted = fx.router.handle_authoring_save_scene_draft_with_seams(
+        serde_json::from_value(input.clone()).unwrap(),
+        || async {},
+        || async {
+            wrote.send(()).unwrap();
+            std::future::pending::<()>().await;
+        },
+    );
+    tokio::select! {
+        result = interrupted => panic!("publication wasn't interrupted: {result:?}"),
+        signal = written => signal.unwrap(),
+    }
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    assert!(
+        repo.get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let accepted = repo
+        .list_authoring_scene_sources(&fx.project_id, &branch.id, 1)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|scene| scene.chapter_number == 1 && scene.scene_order == 1)
+        .unwrap();
+    let (_, accepted_revision) = repo.get_scene_draft_source(&accepted.id).await.unwrap();
+    let latest = review("Review of the committed manuscript.", new)
+        .await
+        .unwrap()
+        .chapter_summary_id;
+    input["handoff_id"] = serde_json::Value::Null;
+    input["full_text"] = "_keep_existing_".into();
+    let repo = Repository::new(
+        SqlitePool::open(&fx._tmp.path().join("test_verify.db"))
+            .await
+            .unwrap(),
+        fx.data_dir.clone(),
+    );
+    let router = crate::tools::ToolRouter::with_tool_profile_and_serialization(
+        SqliteSpindleService::new(repo.clone()),
+        Some("workflow-authoring".to_owned()),
+        std::sync::Arc::new(crate::tools::ToolSerializationState::default()),
+    );
+    let output = router
+        .call_tool("authoring_save_scene_draft", input.as_object())
+        .await
+        .unwrap();
+    assert_eq!(output.is_error, Some(false), "{output:?}");
+    let received = output.structured_content.unwrap();
+    let current = repo
+        .get_chapter_summary(&fx.project_id, &branch.id, 1, 1)
+        .await
+        .unwrap();
+    let manuscript = repo
+        .get_scene(received["scene_id"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(manuscript.full_text, text);
+    assert_eq!(manuscript.id, accepted.id);
+    let (_, published_revision) = repo.get_scene_draft_source(&accepted.id).await.unwrap();
+    assert_eq!(accepted_revision, published_revision);
+
+    assert_eq!(
+        current.as_ref().map(|row| row.id.as_str()),
+        Some(latest.as_str()),
+        "receipt: {}",
+        received["save_output"]["pacing_warnings"]
+    );
+    assert!(
+        received["save_output"]["pacing_warnings"]
+            .to_string()
+            .contains(old)
+    );
+    assert!(
+        !received["save_output"]["pacing_warnings"]
+            .to_string()
+            .contains(new)
+    );
+    verify_shutdown(fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_host_rewrite_masks_parent_after_a_deliberately_empty_local_review() {
+    use spindle_core::models::{CreateCharacterArcInput, SetArcPacingConstraintsInput};
+
+    let mut fx = mining_run_fixture("", Some("disabled")).await;
+    let character = fx.svc.create_character(serde_json::from_value(serde_json::json!({
+        "project_id": fx.project_id, "name":"Dena", "role":"supporting", "summary":"A sentry."
+    })).unwrap()).await.unwrap();
+    let arc = fx
+        .svc
+        .create_character_arc(CreateCharacterArcInput {
+            project_id: fx.project_id.clone(),
+            character_id: character.character_id,
+            arc_type: "growth".into(),
+            starting_state: "Afraid".into(),
+            ending_state: "Steady".into(),
+            milestones: Vec::new(),
+            thematic_purpose: "Change".into(),
+            connected_theme_ids: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let id = arc.character_arc_id.as_str();
+    let parent = fx
+        .svc
+        .repository()
+        .get_active_branch(&fx.project_id)
+        .await
+        .unwrap();
+    let (_, _, plan_scenes, _) = fx
+        .svc
+        .repository()
+        .get_authoring_run(&fx.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let character_id = fx
+        .svc
+        .repository()
+        .list_characters_by_project(&fx.project_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|character| character.name == "Dena")
+        .unwrap()
+        .id;
+    let parent_review = host_review_recovery_summary(&fx, "Dena accepted the watch.", &[id]).await;
+    let child = fx
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: fx.project_id.clone(),
+            name: "Other crossing".into(),
+            branch_type: "feature".into(),
+            description: None,
+            parent_branch_id: Some(parent.id.clone()),
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    fx.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: fx.project_id.clone(),
+            branch_id: child.clone(),
+        })
+        .await
+        .unwrap();
+    fx.svc
+        .plan_chapter(PlanChapterInput {
+            project_id: fx.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            pov_character_id: Some(character_id.clone()),
+            synopsis: "Dena stays home.".into(),
+            target_theme_ids: Vec::new(),
+            target_conflict_ids: Vec::new(),
+            target_plot_line_ids: Vec::new(),
+            scenes: vec![PlanChapterSceneInput {
+                scene_order: 1,
+                summary: "Dena stays home.".into(),
+                beat_structure: Vec::new(),
+                character_ids: vec![character_id],
+                location_id: Some(plan_scenes[0].location_id.clone()),
+                content_rating: Some(ContentRating::General),
+                purpose: "establishing".into(),
+                research_required: Some(false),
+                ..Default::default()
+            }],
+        })
+        .await
+        .unwrap();
+    let tracker_id = fx
+        .svc
+        .set_arc_pacing_constraints(SetArcPacingConstraintsInput {
+            project_id: fx.project_id.clone(),
+            character_arc_id: id.to_owned(),
+            per_book_budget: BTreeMap::from([("1".into(), 0.25)]),
+            max_progress_per_chapter: Some(0.125),
+            milestone_spacing: None,
+            sprint_allowance: None,
+            regression_budget: None,
+        })
+        .await
+        .unwrap()
+        .pacing_tracker_id;
+    let seed = serde_json::json!({"project_id": fx.project_id, "book_number": 1,
+        "start_chapter": 1, "end_chapter": 1, "checkpoint_interval": 1});
+    let started = fx
+        .router
+        .call_tool("authoring_start_run", seed.as_object())
+        .await
+        .unwrap();
+    assert_eq!(started.is_error, Some(false), "{started:?}");
+    fx.run_id = started.structured_content.unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let handoff = execute_next(&fx).await;
+    assert!(
+        handoff["message"]
+            .as_str()
+            .unwrap()
+            .contains("Host draft required"),
+        "{handoff}"
+    );
+    host_review_recovery_summary(&fx, "Dena stayed home.", &[]).await;
+    let repo = fx.svc.repository();
+    assert_eq!(
+        repo.get_pacing_tracker(&tracker_id)
+            .await
+            .unwrap()
+            .current_progress,
+        0.0
+    );
+    let mut input = host_run_target_save(&fx);
+    input.full_text = "Dena never approached the gate.".into();
+    let saved = fx
+        .router
+        .handle_authoring_save_scene_draft_with_seam(input, || async {})
+        .await
+        .unwrap();
+    let repo = fx.svc.repository();
+    let parent_after = repo
+        .get_chapter_summary(&fx.project_id, &parent.id, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let after = repo
+        .get_chapter_summary(&fx.project_id, &child, 1, 1)
+        .await
+        .unwrap();
+    let listed = repo
+        .list_chapter_summaries_by_project_and_branch(&fx.project_id, &child)
+        .await
+        .unwrap();
+    let digests = repo
+        .list_book_digests_by_project_and_branch(&fx.project_id, &child)
+        .await
+        .unwrap();
+    let scheduler_rows = repo
+        .authoring_summary_snapshot(&fx.project_id, &child, 1, 1, 1)
+        .await
+        .unwrap();
+    assert!(
+        scheduler_rows.is_empty(),
+        "scheduler counted an invalidated review {scheduler_rows:?}"
+    );
+    let all = repo
+        .list_all_chapter_summaries(&fx.project_id)
+        .await
+        .unwrap();
+    let progress = repo
+        .get_pacing_tracker(&tracker_id)
+        .await
+        .unwrap()
+        .current_progress;
+    for expected in ["commit scene changes", "annotate beats", "save summary"] {
+        let outcome = execute_next(&fx).await;
+        assert!(
+            outcome["executed_action"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{outcome:?}"
+        );
+    }
+    let generated = repo
+        .get_chapter_summary(&fx.project_id, &child, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(generated.branch_id, child);
+    let regenerated_progress = repo
+        .get_pacing_tracker(&tracker_id)
+        .await
+        .unwrap()
+        .current_progress;
+    let warnings = saved.save_output.pacing_warnings;
+    shutdown(fx).await;
+    // The fixture contributes an advisory note. Only an actual arc
+    // identifier would claim confirmed progress.
+    assert_eq!(generated.arc_advances, ["Scene 1: No new facts."]);
+    assert_eq!(regenerated_progress, 0.0);
+    assert!(
+        digests
+            .iter()
+            .all(|d| d.last_chapter_covered == 0 && d.synopsis.is_empty()),
+        "stale digest {digests:?}"
+    );
+    assert_eq!(parent_after.id, parent_review);
+    assert_eq!(
+        progress, 0.0,
+        "child saw {after:?}; generated {generated:?}; warnings {warnings:?}"
+    );
+    assert!(after.is_none(), "stale review {after:?}");
+    assert!(listed.is_empty(), "stale list {listed:?}");
+    assert_eq!(
+        all.iter().map(|s| &s.id).collect::<Vec<_>>(),
+        [&parent_review]
+    );
+    assert_ne!(generated.summary, "Dena accepted the watch.");
+    assert!(!warnings.iter().any(|s| s.contains(id)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summary_host_rewrite_keeps_other_chapters_in_the_book_digest() {
+    let fx = mining_run_fixture("", Some("disabled")).await;
+    let handoff = execute_next(&fx).await;
+    assert!(
+        handoff["message"]
+            .as_str()
+            .unwrap()
+            .contains("Host draft required"),
+        "{handoff}"
+    );
+    let second = fx
+        .svc
+        .save_summary(
+            serde_json::from_value(serde_json::json!({
+                "project_id": fx.project_id, "book_number": 1, "chapter_number": 2,
+                "summary": "The quay is deserted."
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .chapter_summary_id;
+    host_review_recovery_summary(&fx, "The original crossing.", &[]).await;
+    let mut input = host_run_target_save(&fx);
+    input.full_text = "Dena did not cross the river.".into();
+    fx.router
+        .handle_authoring_save_scene_draft_with_seam(input, || async {})
+        .await
+        .unwrap();
+    let repo = fx.svc.repository();
+    let branch = repo.get_active_branch(&fx.project_id).await.unwrap();
+    let digests = repo
+        .list_book_digests_by_project_and_branch(&fx.project_id, &branch.id)
+        .await
+        .unwrap();
+    assert_eq!(digests.len(), 1);
+    assert_eq!(digests[0].last_chapter_covered, 2);
+    assert_eq!(digests[0].synopsis, "Ch 2: The quay is deserted.");
+    let summaries = repo
+        .list_all_chapter_summaries(&fx.project_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        summaries.iter().map(|s| &s.id).collect::<Vec<_>>(),
+        [&second]
+    );
     shutdown(fx).await;
 }

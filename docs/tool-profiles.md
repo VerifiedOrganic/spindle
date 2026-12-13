@@ -21,18 +21,18 @@ require, without opening a project database. Unset, Spindle starts
 
 | Profile | Enabled work | Tools | Input bytes | Input tokens | Full bytes | Full tokens |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `workflow-write` | Scene-writer core + craft/packet/research refs + setup (incl. voice anchors) | 48 | 63,860 | 15,965 | 138,763 | 34,691 |
-| `workflow-authoring` | Scene-writer (all refs) + authoring-supervisor + setup | 80 | 98,025 | 24,507 | 215,643 | 53,911 |
+| `workflow-write` | Scene-writer core + craft/packet/research refs + setup (incl. voice anchors) | 48 | 65,990 | 16,498 | 140,893 | 35,224 |
+| `workflow-authoring` | Scene-writer (all refs) + authoring-supervisor + setup | 80 | 100,145 | 25,037 | 226,776 | 56,694 |
 | `workflow-import` | Manuscript importer and source sync | 21 | 14,817 | 3,705 | 33,748 | 8,437 |
-| `revision` | Branch/revision/history workflow | 35 | 24,832 | 6,208 | 78,120 | 19,530 |
-| `worldbuilding` | Worldbuilder + character creator | 52 | 51,880 | 12,970 | 96,687 | 24,172 |
-| `planning` | Plot architect | 40 | 34,668 | 8,667 | 76,723 | 19,181 |
+| `revision` | Branch/revision/history workflow | 35 | 25,164 | 6,291 | 80,265 | 20,067 |
+| `worldbuilding` | Worldbuilder + character creator | 52 | 53,862 | 13,466 | 99,884 | 24,971 |
+| `planning` | Plot architect | 40 | 34,691 | 8,673 | 78,739 | 19,685 |
 | `new-book` | New-book entry: planning sessions, human gates and handoff | 15 | 21,798 | 5,450 | 28,618 | 7,155 |
 | `research` | Researcher | 16 | 7,514 | 1,879 | 20,471 | 5,118 |
-| `style` | Editor core + style reference (incl. voice anchors) | 44 | 37,551 | 9,388 | 109,331 | 27,333 |
-| `release` | Editorial review, export, and bible lookup | 64 | 48,193 | 12,049 | 107,114 | 26,779 |
+| `style` | Editor core + style reference (incl. voice anchors) | 44 | 37,883 | 9,471 | 109,663 | 27,416 |
+| `release` | Whole-book and scene review, export, and bible lookup | 65 | 50,361 | 12,591 | 120,673 | 30,169 |
 | `setup` | New-book setup reference | 10 | 4,092 | 1,023 | 9,476 | 2,369 |
-| `full` | Every model-facing skill and reference unit | 179 | 182,498 | 45,625 | 392,803 | 98,201 |
+| `full` | Every model-facing skill and reference unit | 180 | 186,902 | 46,726 | 420,639 | 105,160 |
 
 Input bytes measure each tool's name, description, and input schema as
 compact JSON; full bytes measure the whole tool entry, output schema
@@ -45,6 +45,11 @@ Every profile includes the `spindle` entry core, seven tools: `get_reference`,
 `workflow-authoring`, `style`, and `full` also include `save_voice_anchor` and
 `list_voice_anchors`. Import doesn't depend on style; `style` is a separate
 profile. For serial releases, use `workflow-authoring` or `full`.
+
+For a [whole-book review](book-review.md), choose `release` or `full` and load
+`editor/book-review`. For an approved revision, switch to `workflow-authoring`
+or `full` to prepare and commit the scene. The `style` profile covers a
+different editor reference.
 
 ### Startup names
 
@@ -85,8 +90,8 @@ keep their profiles, and a restart returns to the startup profile.
 `full` composes every model-facing skill and reference unit: the union of all
 other profiles plus the `continuity-editor` and `canon-steward` units that no
 smaller profile enables. Use it when one session needs every workflow at once
-without switching. It has 179 tools and the highest context cost in the table
-above. Prefer the smallest profile that covers the work.
+without switching. It has the highest context cost in the table above.
+Prefer the smallest profile that covers the work.
 
 ### Skills outside the active profile
 

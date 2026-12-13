@@ -1,4 +1,6 @@
 mod packet;
+#[cfg(any(test, feature = "test-support"))]
+pub mod reader_test_support;
 mod tokenization;
 
 use std::collections::BTreeMap;
@@ -188,7 +190,7 @@ const MAX_CLI_ARGV_PROMPT: usize = 96 * 1024;
 /// `max_turns` in `spindle.toml` if you see truncation in practice.
 const DEFAULT_GROK_MAX_TURNS: u32 = 200;
 
-/// Appended to the system prompt for every grok-cli completion. Tells grok
+/// Default instructions for grok-cli calls outside the harness JSON workflows. Tells grok
 /// the spindle MCP server is available for additional canon lookups, and that
 /// it should not invoke write tools — spindle persists the returned text via
 /// its own draft-receipt machinery.
@@ -208,6 +210,32 @@ find_scenes_referencing, get_writer_state — to pull only the canon you need \
 beyond what the prompt already provides. Do not invoke any write tools; the \
 spindle service persists your final output through its own draft pipeline. \
 Return the prose only, with no preamble or commentary.";
+
+// The same provider can draft independently or serve a host. Select the
+// instructions from the caller's template identity, never from quoted prose.
+const GROK_GUARDED_SCENE_HINT: &str = "\
+Use set_active_project with the scene manifest's project_id and branch_id first. \
+Check that prepare_scene supports approved_context and use only the manifest's \
+exact prepare_scene_request, including its guard, for story context. If the guard \
+is missing, refused or mismatched, return the specified error. Never retry \
+unguarded or use another story lookup. After approval, use research_pack_for_scene \
+only for this exact scene when the manifest calls for research. \
+Use the named craft references only for \
+writing guidance. Leave all edits and saves to the host. Return only the \
+requested JSON. On continuation return only the remaining JSON.";
+
+fn grok_harness_json_hint(context: Option<&RequestContext>) -> Option<&'static str> {
+    match context?.prompt_template_id.as_deref()? {
+        HARNESS_MCP_PULL_SCENE_DRAFT_PROMPT_TEMPLATE_ID => Some(GROK_GUARDED_SCENE_HINT),
+        HARNESS_HOST_SCENE_DRAFT_PROMPT_TEMPLATE_ID
+        | HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID
+        | HARNESS_CHAPTER_SUMMARY_PROMPT_TEMPLATE_ID => Some(
+            "Use only the supplied material. Do not call tools. Return only the requested JSON. \
+             On continuation return only the remaining JSON.",
+        ),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchDocument {
@@ -538,6 +566,16 @@ pub fn infer_prompt_template(
 #[derive(Debug, thiserror::Error)]
 #[error("independent extraction requires a non-agentic HTTP route")]
 pub struct UnsupportedExtractionAdapter;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InlineReaderUnavailable {
+    #[error("a configured inference model is required")]
+    LocalStub,
+    #[error("the route does not support isolated text-only HTTP completion")]
+    UnsupportedAdapter,
+    #[error("the route has provider options outside the text-only reader contract")]
+    UnsupportedOptions,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("independent extraction timed out")]
@@ -1820,6 +1858,16 @@ impl ModelRouter {
             .await
     }
 
+    /// Read only the supplied text through a configured HTTP completion.
+    /// Resolve clearance and validate the adapter from the same runtime we dispatch.
+    pub(crate) async fn complete_inline_reader(
+        &self,
+        request: &ModelRequest,
+    ) -> anyhow::Result<ModelResponse> {
+        self.complete_with_limits(request, None, None, HttpCompletionPath::InlineReader, false)
+            .await
+    }
+
     /// Complete with the dispatcher's resolved run scope, including an absent run.
     pub(crate) async fn complete_for_generation(
         &self,
@@ -1961,16 +2009,7 @@ impl ModelRouter {
         // and rating-None requests pass straight through.
         let route = match resolve_cleared_route(&runtime, &request.route, request.rating.as_deref())
         {
-            Ok(route) => {
-                #[cfg(any(test, feature = "test-support"))]
-                self.record_dispatch(DispatchRecord::Dispatch {
-                    route: request.route.clone(),
-                    agent: dispatch_agent_label(&runtime, route),
-                    rating: request.rating.clone(),
-                    prompt: request.prompt.clone(),
-                })?;
-                route
-            }
+            Ok(route) => route,
             Err(err) => {
                 #[cfg(any(test, feature = "test-support"))]
                 self.record_dispatch(DispatchRecord::Rejection {
@@ -1981,6 +2020,17 @@ impl ModelRouter {
                 return Err(anyhow::Error::new(err));
             }
         };
+
+        if path == HttpCompletionPath::InlineReader {
+            validate_inline_reader_route(route)?;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        self.record_dispatch(DispatchRecord::Dispatch {
+            route: request.route.clone(),
+            agent: dispatch_agent_label(&runtime, route),
+            rating: request.rating.clone(),
+            prompt: request.prompt.clone(),
+        })?;
 
         let mut bounded_route = route.clone();
         if let Some(limit) = max_tokens_override {
@@ -2243,7 +2293,7 @@ impl ModelRouter {
                     .await
             }
             "grok" => {
-                let prompt = build_grok_continuation_prompt(original_prompt, prior_output);
+                let prompt = build_grok_continuation_prompt(original_prompt, prior_output, context);
                 self.run_grok(runtime, route, rating, context, &prompt)
                     .await
             }
@@ -3047,10 +3097,8 @@ fn system_prompt_for_request(route: &ModelRoute, rating: Option<&str>) -> String
 }
 
 /// Compose the system prompt grok receives via `--system-prompt-override`.
-/// Layers the route's base system prompt, the explicit-rating appendix when
-/// applicable, the MCP usage hint, and the structured Spindle Context block
-/// so grok can call `set_active_project` against the right project before any
-/// other spindle MCP tool runs.
+/// Preserve the route and rating instructions. A harness manifest supplies
+/// its own scope. Only the default path needs the standalone MCP bootstrap.
 fn grok_system_prompt(
     route: &ModelRoute,
     rating: Option<&str>,
@@ -3059,6 +3107,10 @@ fn grok_system_prompt(
     let mut prompt = system_prompt_for_request(route, rating);
     if !prompt.is_empty() {
         prompt.push_str("\n\n");
+    }
+    if let Some(hint) = grok_harness_json_hint(context) {
+        prompt.push_str(hint);
+        return prompt;
     }
     prompt.push_str(GROK_MCP_USAGE_HINT);
     if let Some(context) = context
@@ -3097,7 +3149,16 @@ fn format_spindle_context_block(context: &RequestContext) -> String {
 /// instruction. Grok's headless single-turn mode has no native concept of
 /// resuming a prior assistant message, so the resumption signal lives in the
 /// prompt body instead of the OpenAI `messages` array.
-fn build_grok_continuation_prompt(original_prompt: &str, prior_output: &str) -> String {
+fn build_grok_continuation_prompt(
+    original_prompt: &str,
+    prior_output: &str,
+    context: Option<&RequestContext>,
+) -> String {
+    let remaining = if grok_harness_json_hint(context).is_some() {
+        "the missing JSON suffix without restarting the object"
+    } else {
+        "the continuing prose"
+    };
     format!(
         "{original_prompt}\n\n\
          === Prior partial output (resume from here) ===\n\
@@ -3105,7 +3166,7 @@ fn build_grok_continuation_prompt(original_prompt: &str, prior_output: &str) -> 
          === End prior output ===\n\n\
          Continue exactly where the prior output stopped. Do not repeat any \
          prior text. Do not add commentary, headers, or section labels — emit \
-         only the continuing prose."
+         only {remaining}."
     )
 }
 
@@ -3271,9 +3332,55 @@ fn http_completion_body(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HttpCompletionPath {
     Initial,
+    InlineReader,
     Acknowledgment,
     Continuation,
     Planning,
+}
+
+fn validate_inline_reader_route(route: &ModelRoute) -> Result<(), InlineReaderUnavailable> {
+    match route.adapter_kind.as_str() {
+        "local" => return Err(InlineReaderUnavailable::LocalStub),
+        "http" => {}
+        _ => return Err(InlineReaderUnavailable::UnsupportedAdapter),
+    }
+    // Extra provider fields are otherwise arbitrary. Admit only fields that
+    // control sampling or format for the existing plain chat request.
+    let text_only_options = route
+        .extra_body
+        .iter()
+        .all(|(key, value)| match key.as_str() {
+            "frequency_penalty"
+            | "max_completion_tokens"
+            | "min_p"
+            | "n"
+            | "presence_penalty"
+            | "repetition_penalty"
+            | "seed"
+            | "temperature"
+            | "top_k"
+            | "top_logprobs"
+            | "top_p" => value.is_number(),
+            "logprobs" => value.is_boolean(),
+            "logit_bias" => value
+                .as_object()
+                .is_some_and(|bias| bias.values().all(serde_json::Value::is_number)),
+            "response_format" => matches!(
+                value.get("type").and_then(serde_json::Value::as_str),
+                Some("text" | "json_object" | "json_schema")
+            ),
+            "stop" => {
+                value.is_string()
+                    || value
+                        .as_array()
+                        .is_some_and(|all| all.iter().all(serde_json::Value::is_string))
+            }
+            _ => false,
+        });
+    if !text_only_options {
+        return Err(InlineReaderUnavailable::UnsupportedOptions);
+    }
+    Ok(())
 }
 
 #[derive(PartialEq, Eq)]
@@ -3384,7 +3491,9 @@ fn decode_http_completion(
     let missing_required_text = match path {
         HttpCompletionPath::Planning => output.is_none(),
         HttpCompletionPath::Acknowledgment => false,
-        HttpCompletionPath::Initial | HttpCompletionPath::Continuation => {
+        HttpCompletionPath::Initial
+        | HttpCompletionPath::InlineReader
+        | HttpCompletionPath::Continuation => {
             finish == ProseFinish::Complete && output.is_none_or(|text| text.trim().is_empty())
         }
     };
@@ -7360,6 +7469,147 @@ enabled = false
         assert_eq!(value["summary"], "Mara watch");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_guarded_scene_uses_the_manifest_for_initial_and_continuation_commands() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("capture");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --system-prompt-override) printf '%s' "$2" > "$0.system"; shift ;;
+        --prompt-file) cat "$2" > "$0.prompt"; shift ;;
+    esac
+    shift
+done
+printf '%s\n' '{"text":"fixture","stopReason":"EndTurn"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.path().join("spindle.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[health_check]
+enabled = false
+[[agents]]
+id = "pull"
+name = "Local fixture"
+provider = "grok-cli"
+endpoint = "{}"
+model = "fixture"
+ratings = ["general"]
+[[routing]]
+route = "draft"
+agent = "pull"
+"#,
+                script.display()
+            ),
+        )
+        .unwrap();
+        let router = ModelRouter::local_only();
+        router.configure(config.to_str()).unwrap();
+        let context = RequestContext {
+            project_id: Some("proj".into()),
+            prompt_template_id: Some(HARNESS_MCP_PULL_SCENE_DRAFT_PROMPT_TEMPLATE_ID.into()),
+            ..Default::default()
+        };
+        let original = "The approved scene manifest.";
+        router
+            .test_agent_with_context(
+                "pull",
+                Some(original),
+                Some("draft"),
+                Some("general"),
+                Some(context.clone()),
+            )
+            .await
+            .unwrap();
+        let captured =
+            |suffix: &str| std::fs::read_to_string(script.with_extension(suffix)).unwrap();
+        let initial = captured("system");
+        assert_eq!(captured("prompt"), original);
+        let partial = r#"{"full_text":"The tide"#;
+        router
+            .complete_continuation("draft", Some("general"), Some(&context), original, partial)
+            .await
+            .unwrap();
+        let resume = captured("prompt");
+        assert_eq!(captured("system"), initial);
+        for required in [
+            "set_active_project",
+            "branch_id",
+            "prepare_scene_request",
+            "approved_context",
+            "JSON",
+        ] {
+            assert!(
+                initial.contains(required),
+                "missing {required} in {initial}"
+            );
+        }
+        for forbidden in [
+            "get_scene_context",
+            "get_chapter_briefing",
+            "search_bible",
+            "Return the prose only",
+        ] {
+            assert!(!initial.contains(forbidden), "{initial}");
+        }
+        assert!(resume.contains(original) && resume.contains(partial));
+        assert!(
+            resume.contains("JSON") && !resume.contains("continuing prose"),
+            "{resume}"
+        );
+    }
+
+    #[test]
+    fn grok_host_supplied_harness_json_stays_with_the_provided_material() {
+        let route = grok_draft_route();
+        for id in [
+            HARNESS_HOST_SCENE_DRAFT_PROMPT_TEMPLATE_ID,
+            HARNESS_DECOUPLED_SCENE_EXTRACT_PROMPT_TEMPLATE_ID,
+            HARNESS_CHAPTER_SUMMARY_PROMPT_TEMPLATE_ID,
+        ] {
+            let context = RequestContext {
+                project_id: Some("proj".into()),
+                prompt_template_id: Some(id.into()),
+                ..Default::default()
+            };
+            let system = grok_system_prompt(&route, Some("general"), Some(&context));
+            assert!(
+                system.contains("JSON") && !system.contains("set_active_project"),
+                "{id}: {system}"
+            );
+            assert!(!system.contains("get_scene_context"));
+        }
+    }
+
+    #[test]
+    fn grok_guarded_and_ordinary_drafts_keep_their_own_context_instructions() {
+        let route = grok_draft_route();
+        let mut context = RequestContext {
+            project_id: Some("proj".into()),
+            prompt_template_id: Some(HARNESS_MCP_PULL_SCENE_DRAFT_PROMPT_TEMPLATE_ID.into()),
+            ..Default::default()
+        };
+        let guarded = grok_system_prompt(&route, Some("explicit"), Some(&context));
+        assert!(guarded.contains(&route.system_prompt));
+        assert!(guarded.contains(EXPLICIT_DRAFT_SYSTEM_APPENDIX));
+        assert!(guarded.contains("approved_context"));
+        assert!(guarded.contains("research_pack_for_scene") && guarded.contains("exact scene"));
+        context.prompt_template_id = None;
+        let regular = grok_system_prompt(&route, Some("general"), Some(&context));
+        assert!(regular.contains(GROK_MCP_USAGE_HINT) && regular.contains("project_id: proj"));
+    }
+
     #[test]
     fn grok_system_prompt_layers_route_explicit_appendix_and_hint() {
         let route = grok_draft_route();
@@ -7413,7 +7663,9 @@ enabled = false
         let prompt = build_grok_continuation_prompt(
             "Draft an explicit reunion scene.",
             "She crossed the room and reached for him,",
+            None,
         );
+        assert!(prompt.contains("only the continuing prose"));
         assert!(prompt.contains("Draft an explicit reunion scene."));
         assert!(prompt.contains("She crossed the room and reached for him,"));
         assert!(prompt.contains("Continue exactly where the prior output stopped"));

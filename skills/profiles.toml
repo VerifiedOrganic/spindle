@@ -47,8 +47,8 @@ units = ["editor/style"]
 
 [[profiles]]
 name = "release"
-description = "Editorial review, export, and bible lookup."
-units = ["editor", "bible-librarian"]
+description = "Whole-book and scene review, export, and bible lookup."
+units = ["editor", "editor/book-review", "bible-librarian"]
 
 [[profiles]]
 name = "setup"
@@ -65,6 +65,7 @@ units = [
   "character-creator",
   "continuity-editor",
   "editor",
+  "editor/book-review",
   "editor/style",
   "manuscript-importer",
   "new-book",

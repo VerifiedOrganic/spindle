@@ -1162,6 +1162,7 @@ async fn briefing_lists_immediately_preceding_chapter_summary() {
     .await
     .unwrap();
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: 11,
@@ -1787,6 +1788,7 @@ async fn scene_context_surfaces_story_so_far_digest() {
     .unwrap();
     svc.repository()
         .save_summary(&SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: 1,
@@ -2054,6 +2056,7 @@ async fn scene_context_renders_open_threads_line() {
     .unwrap();
     svc.repository()
         .save_summary(&SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: 1,
@@ -2176,6 +2179,7 @@ async fn scene_context_omits_open_threads_when_all_resolved() {
     let repo = svc.repository();
     let branch = repo.get_active_branch(&proj.project_id).await.unwrap();
     repo.save_summary(&SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -2298,6 +2302,7 @@ async fn scene_context_open_threads_respects_per_book_cap_with_multibyte() {
     .unwrap();
     svc.repository()
         .save_summary(&SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: 1,
@@ -2389,6 +2394,31 @@ async fn scene_context_feeds_forward_falling_intensity_trend() {
         trend.contains("falling"),
         "trend directive must name the falling direction: {trend}"
     );
+}
+
+#[tokio::test]
+async fn scene_context_intensity_drops_rewritten_source_from_pacing() {
+    let (_tmp, svc, project_id, character_id, location_id) = pacing_feed_forward_fixture().await;
+    for (chapter, intensity) in [(1, 0.6), (2, 0.45), (3, 0.3)] {
+        seed_annotated_chapter(&svc, &project_id, chapter, Some(intensity)).await;
+    }
+    svc.save_scene_draft(SaveSceneDraftInput {
+        project_id: project_id.clone(),
+        book_number: 1,
+        chapter_number: 2,
+        scene_order: 1,
+        full_text: "The rewritten scene slows down at the gate.".into(),
+        summary: "A new scene.".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let ctx = scene_context_for_chapter(&svc, &project_id, &character_id, &location_id, 4).await;
+    let trend = ctx.novel.realized_intensity_trend.unwrap();
+    assert!(trend.contains("0.60 → 0.30"), "{trend}");
+    assert!(!trend.contains("0.45"), "{trend}");
+    assert!(trend.contains("latest 2 measured chapters"), "{trend}");
 }
 
 /// T-109 test 2: no prior annotations → no trend directive at all.
@@ -4788,6 +4818,7 @@ mod secret_knowledge_gating {
                 intent: None,
                 budget_tokens: None,
                 research_query: None,
+                approved_context: None,
             })
             .await
             .unwrap();
@@ -5108,17 +5139,17 @@ mod secret_knowledge_gating {
         use spindle_core::models::{
             ContentRating, ContextFormat, CreateChapterInput, CreateLocationInput,
             GetSceneContextInput, PlanChapterInput, PlanChapterSceneInput, PrepareSceneInput,
-            ReaderSimChapterOutcome,
+            ReaderModelProvenance, ReaderSimChapterOutcome,
         };
         use spindle_core::serial::ReaderMemoryRecord;
 
         // Keep the staged answers below, but take each cumulative source
         // hash from a real local reading at the corresponding rating.
-        async fn reading_hash(
+        async fn reading_source(
             svc: &SqliteSpindleService,
             project_id: &str,
             content_rating: ContentRating,
-        ) -> String {
+        ) -> (String, Option<ReaderModelProvenance>) {
             svc.save_scene_draft(spindle_core::models::SaveSceneDraftInput {
                 project_id: project_id.into(),
                 book_number: 1,
@@ -5140,10 +5171,16 @@ mod secret_knowledge_gating {
                 .await
                 .unwrap();
             assert!(!episode.memory.source_hash.is_empty());
-            episode.memory.source_hash
+            (episode.memory.source_hash, episode.outcome.provenance)
         }
 
-        let (_tmp, svc) = fresh_service_local().await;
+        let (tmp, svc) = fresh_service_local().await;
+        crate::ai::reader_test_support::ReaderHttpFixture::install(
+            svc.repository().model_router(),
+            tmp.path(),
+            "reader_sim",
+        )
+        .await;
         let proj = svc
             .create_project(CreateProjectInput {
                 name: "ReaderThreadCarryover".into(),
@@ -5221,13 +5258,15 @@ mod secret_knowledge_gating {
         .unwrap();
 
         // Insert a general reader_memory row for chapter 1.
+        let (source_hash, provenance) =
+            reading_source(&svc, &proj.project_id, ContentRating::General).await;
         let general_record = ReaderMemoryRecord {
             id: "reader_memory:gen_ch1".to_string(),
             project_id: proj.project_id.clone(),
             branch_id: branch.id.clone(),
             book_number: 1,
             chapter_number: 1,
-            source_hash: reading_hash(&svc, &proj.project_id, ContentRating::General).await,
+            source_hash,
             chapters_read: vec!["1:1".to_string()],
             open_questions: vec!["Who sabotaged the relay lock?".to_string()],
             safe_open_questions: Vec::new(),
@@ -5239,6 +5278,8 @@ mod secret_knowledge_gating {
                 notes: "Hooked by the relay lock mystery.".to_string(),
                 concerns: vec![],
                 skip_reason: None,
+                reactions: None,
+                provenance,
             },
         };
         let pid = proj.project_id.clone();
@@ -5292,6 +5333,7 @@ mod secret_knowledge_gating {
                 intent: None,
                 budget_tokens: None,
                 research_query: None,
+                approved_context: None,
             })
             .await
             .unwrap();
@@ -5305,13 +5347,15 @@ mod secret_knowledge_gating {
         );
 
         // Replace with an explicit reader_memory row for chapter 1 -> withheld on General, visible on Explicit.
+        let (source_hash, provenance) =
+            reading_source(&svc, &proj.project_id, ContentRating::Explicit).await;
         let explicit_record = ReaderMemoryRecord {
             id: "reader_memory:exp_ch1".to_string(),
             project_id: proj.project_id.clone(),
             branch_id: branch.id.clone(),
             book_number: 1,
             chapter_number: 1,
-            source_hash: reading_hash(&svc, &proj.project_id, ContentRating::Explicit).await,
+            source_hash,
             chapters_read: vec!["1:1".to_string()],
             open_questions: vec![
                 "EXPLICIT_QUESTION_SECRET: Did Vesper keep the collar key?".into(),
@@ -5330,6 +5374,8 @@ mod secret_knowledge_gating {
                 notes: "Explicit chapter 1 notes.".to_string(),
                 concerns: vec![],
                 skip_reason: None,
+                reactions: None,
+                provenance,
             },
         };
         let pid2 = proj.project_id.clone();
@@ -5403,6 +5449,75 @@ mod secret_knowledge_gating {
         assert!(!crate::sqlite::service::is_non_explicit_question(
             "Was their explicit intimacy safe?"
         ));
+
+        // A replacement draft can have a lower planned rating than the
+        // existing scene at the same placement.
+        svc.save_scene_draft(spindle_core::models::SaveSceneDraftInput {
+            project_id: proj.project_id.clone(),
+            book_number: 1,
+            chapter_number: 2,
+            scene_order: 1,
+            full_text: "Kael waited by the rail until the shift changed.".into(),
+            summary: "Kael waited for the shift.".into(),
+            location_id: Some(loc.location_id.clone()),
+            content_rating: ContentRating::Explicit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let legacy = svc
+            .get_scene_context(GetSceneContextInput {
+                project_id: proj.project_id.clone(),
+                book_number: 1,
+                chapter_number: 2,
+                chapter_id: None,
+                scene_order: 1,
+                character_ids: vec![kael.clone()],
+                max_character_count: None,
+                location_id: loc.location_id.clone(),
+                format: Some(ContextFormat::Json),
+                budget_tokens: None,
+                token_budget: None,
+                sections: Some(vec![
+                    "active_threads".into(),
+                    "narrative_promises_due".into(),
+                ]),
+            })
+            .await
+            .unwrap();
+        assert!(
+            legacy
+                .novel
+                .active_threads
+                .iter()
+                .any(|thread| { thread.statement.contains("EXPLICIT_QUESTION_SECRET") })
+        );
+        let scoped = svc
+            .prepare_scene(PrepareSceneInput {
+                project_id: proj.project_id.clone(),
+                branch_id: Some(branch.id.clone()),
+                book_number: Some(1),
+                chapter_number: Some(2),
+                scene_order: Some(1),
+                character_ids: vec![kael.clone()],
+                location_id: Some(loc.location_id.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(scoped.scene_purpose.content_rating, ContentRating::General);
+        assert!(
+            scoped
+                .scene_purpose
+                .active_threads
+                .iter()
+                .any(|thread| { thread.statement == "Why did Kestrel buy the berths?" })
+        );
+        assert!(
+            !serde_json::to_string(&scoped)
+                .unwrap()
+                .contains("EXPLICIT_QUESTION_SECRET")
+        );
 
         let ctx_explicit_ok = svc
             .get_scene_context(GetSceneContextInput {
@@ -5546,6 +5661,7 @@ mod secret_knowledge_gating {
                 intent: None,
                 budget_tokens: None,
                 research_query: None,
+                approved_context: None,
             })
             .await
             .unwrap();
@@ -5766,6 +5882,7 @@ mod secret_knowledge_gating {
                 intent: None,
                 budget_tokens: None,
                 research_query: None,
+                approved_context: None,
             })
             .await
             .unwrap();
@@ -5895,3 +6012,6 @@ mod secret_knowledge_gating {
         );
     }
 }
+
+#[path = "tests/scene_craft.rs"]
+mod scene_craft;

@@ -756,3 +756,198 @@ async fn poisoned_generation_receipts_lock_returns_err_naming_the_lock() {
         "must name the poisoned lock, got: {err:?}"
     );
 }
+
+async fn revision_pacing_arc(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    arc_type: &str,
+) -> spindle_core::models::CreateCharacterArcOutput {
+    let character = svc
+        .create_character(CreateCharacterInput {
+            project_id: project_id.into(),
+            name: format!("Character with a {arc_type} arc"),
+            aliases: Vec::new(),
+            summary: "A gatekeeper".into(),
+            role: "protagonist".into(),
+            realm: None,
+            voice_profile: Default::default(),
+            emotional_profile: Default::default(),
+            initial_state: None,
+        })
+        .await
+        .unwrap();
+    svc.create_character_arc(CreateCharacterArcInput {
+        project_id: project_id.into(),
+        character_id: character.character_id,
+        arc_type: arc_type.into(),
+        starting_state: "Hesitant".into(),
+        ending_state: "Committed".into(),
+        milestones: Vec::new(),
+        thematic_purpose: "Responsibility".into(),
+        connected_theme_ids: Vec::new(),
+    })
+    .await
+    .unwrap()
+}
+
+async fn save_revision_pacing_summary(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    book_number: i32,
+    arc_advances: Vec<String>,
+) {
+    svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
+        project_id: project_id.into(),
+        book_number,
+        chapter_number: 2,
+        entity_type: None,
+        entity_id: None,
+        summary: "The gate remained closed.".into(),
+        key_events: Vec::new(),
+        character_changes: Vec::new(),
+        relationship_shifts: Vec::new(),
+        arc_advances,
+        promise_events: Vec::new(),
+    })
+    .await
+    .unwrap();
+}
+
+async fn open_pacing_revision_branch(svc: &SqliteSpindleService, project_id: &str) -> String {
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project_id.into(),
+            parent_branch_id: None,
+            name: "Gate revision".into(),
+            branch_type: "draft".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project_id.into(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    child.branch_id
+}
+
+async fn revise_scene_for_pacing(
+    svc: &SqliteSpindleService,
+    project_id: &str,
+    scene_id: &str,
+) -> spindle_core::models::ReviseSceneOutput {
+    svc.revise_scene(spindle_core::models::ReviseSceneInput {
+        project_id: project_id.into(),
+        scene_id: scene_id.into(),
+        full_text: "The gatekeeper watched the first wagon emerge from the fog.".into(),
+        summary: "A wagon arrives.".into(),
+        content_rating: spindle_core::models::ContentRating::General,
+        tone: None,
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn revise_scene_pacing_marks_live_child_evidence_with_an_inherited_tracker() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "Evidenced gate arc").await;
+    let arc = revision_pacing_arc(&svc, &project.project_id, "growth").await;
+    let child = open_pacing_revision_branch(&svc, &project.project_id).await;
+    save_revision_pacing_summary(
+        &svc,
+        &project.project_id,
+        1,
+        vec![arc.character_arc_id.clone()],
+    )
+    .await;
+    let inherited = svc
+        .repository()
+        .get_pacing_tracker(&arc.pacing_tracker_id)
+        .await
+        .unwrap();
+    assert_eq!(inherited.current_progress, 0.0);
+
+    let revised = revise_scene_for_pacing(&svc, &project.project_id, &scene_id).await;
+    assert_eq!(revised.pacing_impact.len(), 1);
+    assert_eq!(
+        revised.pacing_impact[0].character_arc_id,
+        arc.character_arc_id
+    );
+    assert_eq!(revised.pacing_impact[0].tracker_id, arc.pacing_tracker_id);
+    let markers = svc
+        .repository()
+        .list_revision_markers_for_scene(&child, &revised.scene_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        markers
+            .iter()
+            .filter(|marker| marker.marker_type == "pacing_review")
+            .count(),
+        1,
+    );
+}
+
+#[tokio::test]
+async fn revise_scene_pacing_excludes_other_books_and_overridden_parent_evidence() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, scene_id, _) = project_with_scene(&svc, "Unrelated gate progress").await;
+    let parent_arc = revision_pacing_arc(&svc, &project.project_id, "growth").await;
+    let other_book_arc = revision_pacing_arc(&svc, &project.project_id, "fall").await;
+    save_revision_pacing_summary(
+        &svc,
+        &project.project_id,
+        1,
+        vec![parent_arc.character_arc_id.clone()],
+    )
+    .await;
+    save_revision_pacing_summary(
+        &svc,
+        &project.project_id,
+        2,
+        vec![other_book_arc.character_arc_id.clone()],
+    )
+    .await;
+    let other_book_tracker = svc
+        .repository()
+        .get_pacing_tracker(&other_book_arc.pacing_tracker_id)
+        .await
+        .unwrap();
+    assert!(other_book_tracker.current_progress > 0.0);
+    svc.repository()
+        .update_pacing_tracker_progress(&parent_arc.pacing_tracker_id, 0.75, -0.25, "ahead")
+        .await
+        .unwrap();
+    let child = open_pacing_revision_branch(&svc, &project.project_id).await;
+    save_revision_pacing_summary(
+        &svc,
+        &project.project_id,
+        1,
+        vec![format!(
+            "{} is only discussed.",
+            parent_arc.character_arc_id
+        )],
+    )
+    .await;
+
+    let revised = revise_scene_for_pacing(&svc, &project.project_id, &scene_id).await;
+    assert!(
+        revised.pacing_impact.is_empty(),
+        "{:?}",
+        revised.pacing_impact
+    );
+    let markers = svc
+        .repository()
+        .list_revision_markers_for_scene(&child, &revised.scene_id)
+        .await
+        .unwrap();
+    assert!(
+        markers
+            .iter()
+            .all(|marker| marker.marker_type != "pacing_review")
+    );
+}

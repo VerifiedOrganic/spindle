@@ -575,6 +575,7 @@ async fn secret_only_in_chapter_and_book_summary_text_is_labeled() {
         .await
         .unwrap();
     svc.save_summary(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: project.project_id.clone(),
         book_number: 1,
         chapter_number: 1,

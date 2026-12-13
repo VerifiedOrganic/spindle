@@ -17,7 +17,7 @@ The design contract is in
 
 | If you used | Use now |
 |---|---|
-| Profiles `minimal`, `write`, `import`, `authoring`, `legacy-all` | A generated profile, see [Tool profiles](tool-profiles.md). Unset starts `workflow-write`, and `full` exposes all 179 model-facing tools |
+| Profiles `minimal`, `write`, `import`, `authoring`, `legacy-all` | Unset starts `workflow-write`. `full` exposes every model-facing tool. See [Tool profiles](tool-profiles.md) |
 | Operator tools such as `configure_agents` or `test_agent` | The `spindle-mcp` subcommands in [Operator commands](#operator-commands-are-cli-only) |
 | `save_scene_draft` then `commit_scene_changes` for ordinary drafting | `prepare_scene` then `commit_scene` |
 | `preview_refresh_style_profile`, `preview_apply_style_profile` | `refresh_style_profile` or `apply_style_profile` with `dry_run: true` |
@@ -156,9 +156,8 @@ Release R+1, in Spindle 0.4.0:
 
 ## Migration checklist
 
-1. Point MCP configuration at a generated profile. Unset means
-   `workflow-write`, `use_profile` switches live, and `full` exposes all 179
-   model-facing tools.
+1. Point MCP configuration at a generated profile. Unset starts
+   `workflow-write`. Use `use_profile` to switch a running session.
 2. Replace operator tool calls with the CLI commands above, and stop the server
    before commands that write to the database.
 3. For ordinary scene drafting, replace hand-built save, revise, and commit

@@ -1457,6 +1457,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             location_id: None,
+            prose_revision: String::new(),
         }
     }
 

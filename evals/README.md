@@ -13,6 +13,7 @@ Most run offline against fixtures; live runs call models you configure.
 | [Prose judge](#prose-judge) | `evals/prose_judge.py` | Pairwise prose quality with swapped-order, multi-family judges | `self-test` |
 | [Plan judge](#plan-judge) | `evals/plan_judge.py` | Planning intent: hard gates plus a blinded pairwise rubric | `self-test` |
 | [Serial-fiction comparison](#serial-fiction-comparison) | `evals/serial_fiction.py` | Compact context against Spindle's packet and full workflow, rated by blinded readers | |
+| [Complete-story comparison](#complete-story-comparison) | `evals/book_experiment.py`, `evals/book_judge.py` | Matched host drafts and evidence from complete blinded readings | Offline tests |
 
 CI also runs `tools/profile_snapshot_probe.py`, the `tools/test_*.py` tests,
 and `console_antislop_timeline.cjs` on every pull request; see
@@ -565,3 +566,98 @@ credit, rated counts, separate craft and effort means, and known and unknown
 usage. It reports missing judgments and never ranks an unjudged experiment as
 a win. Twelve cases are a screening set: before changing your production
 workflow, repeat on several real arcs and have the author judge the results.
+
+## Complete-story comparison
+
+Use this offline study to ask which version of a story a reader would
+voluntarily keep reading. Three original fixed outlines cover a family story,
+a comic mystery and speculative fiction. Each story has five chapters with one
+scene per chapter. Each chapter gets one host-written draft of 450–600 words
+and a `prepare_scene` budget of 6,500 tokens. The ordinary preparation can
+vary with the binary and the host's earlier prose. Each version gets the same
+audience, genre and complete outline, including scene purposes and chapter
+turns, even if its own preparation omits a turn. The study isolates that drafting path.
+It cannot measure automatic planning, whole-book editing or the effect of a
+particular fix in isolation.
+
+### Write nine short manuscripts
+
+Use Python 3.10 or later. Keep the coordinator's directory private. Choose
+three different local Spindle executables and record the release or source
+commit and checksum for each. Choose a single host model and reasoning
+setting for the study. The runner makes no model calls. It starts a local
+MCP process in each study directory with its own project, home and empty
+configuration. Use a new run directory and a unique, opaque writer ID for each
+combination. The example assumes `$STUDY` exists and the other shell variables
+are set to your binary path, host model, effort and writer ID.
+
+```sh
+python3 evals/book_experiment.py start "$STUDY/a-lane" \
+  --binary "$BINARY" --arm a --brief lane --model "$MODEL" --effort "$EFFORT" \
+  --writer-id "$WRITER" > "$STUDY/request.json"
+```
+
+Give the writer only the request. Use a fresh writer per book who cannot see
+another version. Keep the same writer for its five chapters. The writer
+returns a JSON object with `request_sha256`, `writer_id`, `model` and `effort`
+copied from that request, plus `text` (the unheaded manuscript) and `summary`
+(a short factual account of that scene). Submit the original reply unchanged.
+
+```sh
+python3 evals/book_experiment.py submit "$STUDY/a-lane" \
+  --reply "$STUDY/reply.json" > "$STUDY/next.json"
+```
+
+Repeat for each next request until `complete` is true. After a lost reply,
+run `python3 evals/book_experiment.py resume "$STUDY/a-lane"` to recover the
+open request, retry a pending save with its original operation key or recover
+a completion receipt. If setup stopped before the first request, resume
+seeds a fresh isolated workspace inside the run. An interrupted manifest
+export can be repeated to a new file. A changed binary or edited state fails verification.
+Use the original binary to resume. Retain incomplete runs and report any
+departures from the protocol. A run fails the completeness check if Spindle
+reports even one stub or missing scene, a changed word count or different
+text in the compiled chapter sequence.
+
+Repeat with the briefs `lane`, `signal` and `orchard` for each arm `a`, `b`
+and `c`. The run records the server identity, binary fingerprint, exact
+preparations, writer requests, replies and accepted scene receipts. The
+writer identity and effort are declarations. Keep independent evidence of
+writer assignments and the binary-to-release mapping. The study fixes word allowances and
+rounds. It cannot verify host token usage or a provider's hidden settings.
+
+### Assign blinded readings
+
+```sh
+python3 evals/book_experiment.py manifest "$STUDY/manifest.json" \
+  "$STUDY/a-lane" "$STUDY/a-signal" "$STUDY/a-orchard" \
+  "$STUDY/b-lane" "$STUDY/b-signal" "$STUDY/b-orchard" \
+  "$STUDY/c-lane" "$STUDY/c-signal" "$STUDY/c-orchard"
+python3 evals/book_judge.py pack "$STUDY/manifest.json" "$STUDY/readings" --seed 501
+```
+
+The packer creates all three pairings per brief, each in both presentation
+orders. The seed fixes assignment order. Packet and book labels are random.
+Preserve the original packets and key. Give each independent reader a copy
+of **one** directory under `readings/readers/` without access to siblings,
+run metadata or the private key. Assign a unique pseudonymous reader ID and
+use `pilot` for model readers and `human` for people. Have each reader
+complete `response-template.json` separately and place the responses in a
+new flat `responses` directory, one uniquely named JSON file per reading.
+
+```sh
+python3 evals/book_judge.py score "$STUDY/readings/private/key.json" "$STUDY/responses" \
+  --manifest "$STUDY/manifest.json"
+```
+
+Keep the original manifest byte for byte. With `--manifest`, the scorer
+checks the key and reading assignments against the original study. Without
+it, the scorer can check the packet set only against its own key. Both
+modes check packet identity, reported coverage and quotations against
+the cited chapter. Inspect the comments as well as the totals. An authentic
+quote can still support a poor interpretation. A brief earns a win for one
+version only when both complete readings choose it. Report ties, order
+disagreements, identical texts, missing responses and incomplete readings.
+Each pairing has just three independent briefs. Do not pool votes across
+orders or combine human and model readers. A small pilot on short stories
+cannot establish how novel readers will respond.

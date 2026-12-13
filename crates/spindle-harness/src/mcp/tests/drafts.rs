@@ -6,7 +6,10 @@ use crate::execution::{
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
-    model::{CallToolResult, InitializeResult, ReadResourceResult, ServerCapabilities},
+    model::{
+        CallToolResult, InitializeResult, ListToolsResult, PaginatedRequestParams,
+        ReadResourceResult, ServerCapabilities, Tool,
+    },
     service::RequestContext,
 };
 use serde_json::{Value, json};
@@ -22,7 +25,19 @@ pub(crate) struct DraftFixture {
     pub interrupt: bool,
     pub lose_save_response: bool,
     pub source_revision: &'static str,
+    pub source_text: Option<&'static str>,
+    pub source_rating: &'static str,
+    pub source_scene_order: i32,
     pub writer_skill: &'static str,
+    pub briefing_markdown: &'static str,
+    pub briefing_outline: Option<Value>,
+    pub briefing_plan: Option<Value>,
+    pub briefing_facts: Vec<Value>,
+    pub prepared_context: Option<Value>,
+    pub advertise_guarded_prepare: bool,
+    pub echo_prepare_request: bool,
+    pub current_guard_token: Option<&'static str>,
+    pub routed_reply: Option<&'static str>,
     pub finding: &'static str,
     pub persisted_plan: Option<&'static str>,
     pub configured_model: &'static str,
@@ -44,7 +59,19 @@ impl DraftFixture {
             interrupt: false,
             lose_save_response: false,
             source_revision: "before-save",
+            source_text: Some("Prior prose."),
+            source_rating: "Mature",
+            source_scene_order: 1,
             writer_skill: "Finish with a concrete action.",
+            briefing_markdown: "Close the shop.",
+            briefing_outline: None,
+            briefing_plan: None,
+            briefing_facts: Vec::new(),
+            prepared_context: None,
+            advertise_guarded_prepare: true,
+            echo_prepare_request: false,
+            current_guard_token: None,
+            routed_reply: None,
             finding: "Use a concrete ending.",
             persisted_plan: None,
             configured_model: "fixture-v1",
@@ -73,6 +100,16 @@ impl DraftFixture {
             .collect()
     }
 
+    fn guard_refuses(&self, prompt: &str) -> bool {
+        self.current_guard_token.is_some_and(|current_token| {
+            let manifest = prompt.split_once("Scene manifest:\n").unwrap().1;
+            let manifest: Value =
+                serde_json::from_str(manifest.split_once("\n\n").unwrap().0).unwrap();
+            manifest["prepare_scene_request"]["approved_context"]["expected_context_revision_token"]
+                != current_token
+        })
+    }
+
     pub async fn connect(&self) -> McpHarnessClient {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(self.clone().serve(server_io));
@@ -98,6 +135,26 @@ impl ServerHandler for DraftFixture {
                 .enable_resources()
                 .build(),
         )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, ErrorData> {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"project_id": {"type": "string"}},
+        });
+        if self.advertise_guarded_prepare {
+            schema["properties"]["approved_context"] = json!({"type": "object"});
+        }
+        let schema = Arc::new(schema.as_object().unwrap().clone());
+        Ok(ListToolsResult::with_all_items(vec![Tool::new(
+            "prepare_scene",
+            "Assemble a bounded preparation packet",
+            schema,
+        )]))
     }
 
     async fn read_resource(
@@ -142,16 +199,28 @@ impl ServerHandler for DraftFixture {
             "bible://config/agents" => {
                 json!({"health_checks_enabled":false,"agents":[agent("fixture")]})
             }
-            "bible://skills/scene-writer" => json!(self.writer_skill),
+            "bible://skills/scene-writer" => {
+                // This resource returns Markdown, unlike the JSON records below.
+                return Ok(ReadResourceResult::new(vec![
+                    ResourceContents::text(self.writer_skill, request.uri)
+                        .with_mime_type("text/markdown"),
+                ]));
+            }
             "bible://scene:shop" => {
                 let accepted = self.accepted.lock().unwrap();
                 let last = accepted.last();
-                json!({
+                let mut source = json!({
                     "id":"scene:shop", "project_id":"project:test", "branch_id":"branch:main",
-                    "book_number":1, "chapter_number":1, "scene_order":1,
-                    "full_text":last.map_or("Prior prose.", |(args, _)| args["full_text"].as_str().unwrap()),
+                    "book_number":1, "chapter_number":1, "scene_order":self.source_scene_order,
+                    "content_rating":last.map_or(self.source_rating, |(args, _)| args["content_rating"].as_str().unwrap()),
                     "draft_source_revision":if last.is_some() {"after-save"} else {self.source_revision},
-                })
+                });
+                if let Some(text) =
+                    last.map_or(self.source_text, |(args, _)| args["full_text"].as_str())
+                {
+                    source["full_text"] = json!(text);
+                }
+                source
             }
             uri if uri
                 .starts_with("bible://projects/project:test/draft-save-receipts/branch:main/") =>
@@ -202,13 +271,42 @@ impl ServerHandler for DraftFixture {
                     "report_sections":[],"semantic_scene_summaries":[]})
             }
             "get_chapter_briefing" => {
-                json!({"hard_constraints":[],"canonical_facts":[],"continuity_sheets":[],
-                "briefing_markdown":"Close the shop.","recent_chapter_summaries":[],"active_threads":[],
-                "chapter_plan":self.persisted_plan.map(|synopsis| json!({"synopsis":synopsis,"scenes":[]})),
+                json!({"hard_constraints":[],"canonical_facts":self.briefing_facts,"continuity_sheets":[],
+                "briefing_markdown":self.briefing_markdown,"recent_chapter_summaries":[],"active_threads":[],
+                "chapter_outline":self.briefing_outline,
+                "chapter_plan":self.briefing_plan.clone().or_else(|| self.persisted_plan.map(|synopsis| json!({"synopsis":synopsis,"scenes":[]}))),
                 "scene_seed":{"character_ids":[],"missing_fields":[],"scene_context_available":false}})
             }
             "research_pack_for_scene" => json!({"sources":[],"notes":[],"claims":[]}),
+            "list_chapter_scenes" => json!({
+                "project_id": args["project_id"],
+                "branch_id": "branch:main",
+                "book_id": "book:test",
+                "chapter_id": "chapter:test",
+                "book_number": args["book_number"],
+                "chapter_number": args["chapter_number"],
+                "scenes": [{
+                    "scene_id": "scene:shop",
+                    "scene_order": self.source_scene_order,
+                    "word_count": 23,
+                    "summary_first_line": "The shop closed.",
+                    "has_canonical_facts": false,
+                    "content_rating": self.source_rating
+                }]
+            }),
             "get_scene_context" => self.context.clone(),
+            "prepare_scene" => {
+                let mut response = self.prepared_context.clone().ok_or_else(|| {
+                    ErrorData::internal_error("fixture preparation unavailable", None)
+                })?;
+                if self.echo_prepare_request {
+                    response["intent"] = args["intent"].clone();
+                    for key in ["book_number", "chapter_number", "scene_order"] {
+                        response["placement"][key] = args[key].clone();
+                    }
+                }
+                response
+            }
             "test_agent" if self.refuse_extraction && args["prompt_template_id"] == EXTRACT => {
                 return Err(ErrorData::internal_error(
                     "fixture extraction unavailable",
@@ -216,14 +314,25 @@ impl ServerHandler for DraftFixture {
                 ));
             }
             "test_agent" => {
+                let prompt = args["test_prompt"].as_str().unwrap_or_default();
                 let (output, truncated) = match args["prompt_template_id"].as_str().unwrap() {
                     PROSE => ("He folded the apron ", true),
                     EXTRACT => (r#"{"summary":"He closed up."}"#, false),
+                    _ if self.guard_refuses(prompt) => (
+                        r#"{"error":"approved scene context is unavailable"}"#,
+                        false,
+                    ),
+                    _ if self.routed_reply.is_some() => (self.routed_reply.unwrap(), false),
+                    _ if self.current_guard_token.is_some() => (
+                        r#"{"full_text":"The new plan was carried through.","summary":"She stayed."}"#,
+                        false,
+                    ),
                     _ => (r#"{"full_text":"He folded the apron "#, true),
                 };
                 json!({"agent_id":"fixture","route_name":"draft",
                     "adapter_kind":if self.pull {"grok"} else {"http"},"model_name":"fixture",
-                    "health_checked":false,"truncated":truncated,"output":output})
+                    "health_checked":false,"truncated":truncated,"output":output,
+                    "generation_id":self.current_guard_token.map(|_| "model_generation:guard-test")})
             }
             "continue_generation" if self.interrupt => {
                 return Err(ErrorData::internal_error(
@@ -239,6 +348,7 @@ impl ServerHandler for DraftFixture {
                 };
                 json!({"output":rest,"truncated":false})
             }
+            "save_summary" => json!({"chapter_summary_id":"chapter_summary:recorded"}),
             "save_scene_draft" if self.refuse_save => {
                 return Err(ErrorData::internal_error(
                     "fixture refused the save before writing",

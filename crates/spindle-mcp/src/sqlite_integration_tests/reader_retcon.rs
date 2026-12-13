@@ -450,9 +450,21 @@ async fn child_reader(svc: &SqliteSpindleService, book: &Serial) -> (String, Str
 
 #[tokio::test]
 async fn reader_after_retcon_and_branch_remine() {
+    use spindle_adapters::ai::reader_test_support::ReaderHttpFixture;
+
     let (tmp, svc) = fresh_service().await;
     drop(svc);
-    let svc = reopen_service(&tmp).await;
+    let reader = ReaderHttpFixture::start().await;
+    let config = reader.write_config(tmp.path(), "reader_sim", "fixture-reader", &["general"]);
+    let reopen = || async {
+        let svc = reopen_service(&tmp).await;
+        svc.repository()
+            .model_router()
+            .configure(config.to_str())
+            .unwrap();
+        svc
+    };
+    let svc = reopen().await;
     let book = Box::pin(setup(&svc)).await;
     let parent = svc.mine_scene_canon(book.mine()).await.unwrap();
     assert_eq!(parent.staged.len(), 1);
@@ -463,7 +475,7 @@ async fn reader_after_retcon_and_branch_remine() {
     let (child, old_hash) = Box::pin(child_reader(&svc, &book)).await;
     drop(svc);
 
-    let svc = reopen_service(&tmp).await;
+    let svc = reopen().await;
     let retcon = svc.save_scene_draft(book.draft(1, REVISED)).await.unwrap();
     svc.commit_scene_changes(book.fact(
         &retcon.scene_id,
@@ -488,7 +500,7 @@ async fn reader_after_retcon_and_branch_remine() {
     assert_ne!(child_id, &first.staged[0].id);
     drop(svc);
 
-    let svc = reopen_service(&tmp).await;
+    let svc = reopen().await;
     book.check_queue(&svc, child_id).await;
     book.facts(&svc, 1, "3").await;
     book.facts(&svc, 2, "0").await;
@@ -502,7 +514,7 @@ async fn reader_after_retcon_and_branch_remine() {
     .unwrap();
     drop(svc);
 
-    let svc = reopen_service(&tmp).await;
+    let svc = reopen().await;
     book.check_queue(&svc, parent_id).await;
     book.facts(&svc, 1, "2").await;
     book.facts(&svc, 2, "1").await;

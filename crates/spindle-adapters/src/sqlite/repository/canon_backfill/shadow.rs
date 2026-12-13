@@ -468,6 +468,62 @@ pub fn project_narrative_promises_from_canon(
     Ok(rows)
 }
 
+fn project_accepted_promise_statuses(
+    view: &CanonStateViewV1,
+    events: &[CanonEventV1],
+) -> Result<Vec<NarrativePromise>> {
+    use super::super::canon_events::promise_mirror_journal_id;
+
+    let by_id: BTreeMap<_, _> = events
+        .iter()
+        .map(|event| (event.event_id.as_str(), event))
+        .collect();
+    let mut promises = project_narrative_promises_from_canon(view)?;
+    for promise in promises
+        .iter_mut()
+        .filter(|promise| promise.archived_at.is_none())
+    {
+        let Some(thread) = view.open_threads.get(&promise.id) else {
+            promise.status = promise.initial_status().to_owned();
+            continue;
+        };
+        let source = thread
+            .transitions
+            .last()
+            .and_then(|transition| by_id.get(transition.event_id.as_str()));
+        if let Some(source) = source {
+            let journal_id = promise_mirror_journal_id(source);
+            if let Some(entry) =
+                journal_id.and_then(|id| promise.status_history.iter().find(|entry| entry.id == id))
+            {
+                promise.status.clone_from(&entry.status);
+                continue;
+            }
+            let seed = format!("backfill:narrative_promise:{}", promise.id);
+            if source.provenance == CanonProvenanceKind::LegacyUnverified
+                && promise.status_history.is_empty()
+                && source
+                    .source_revision_id
+                    .rsplit_once("@inc")
+                    .map_or(source.source_revision_id.as_str(), |(base, _)| base)
+                    == seed
+            {
+                // A seed can preserve an authored legacy spelling without a journal.
+                continue;
+            }
+        }
+        promise.status = match thread.status {
+            PromiseThreadStatus::Planted => "planted",
+            PromiseThreadStatus::Reinforced => "reinforced",
+            PromiseThreadStatus::PaidOff => "paid_off",
+            PromiseThreadStatus::Abandoned => "abandoned",
+            PromiseThreadStatus::Unknown => "unknown",
+        }
+        .into();
+    }
+    Ok(promises)
+}
+
 /// Reconstructs active (non-archived and open in `view.open_threads`) `NarrativePromise`
 /// rows on a branch from `CanonStateViewV1`.
 pub fn project_active_narrative_promises_from_canon(
@@ -711,19 +767,39 @@ impl Repository {
             .list_voice_profiles_by_project_and_branch(project_id, branch_id)
             .await?;
 
-        let view = self
-            .canon_state_at(
-                project_id,
-                branch_id,
-                CanonCursorV1::unbounded(),
-                CanonTier::Ratified,
-                None,
-            )
-            .await?;
+        let (view, promises) = self
+            .inner
+            .pool
+            .read({
+                let project_id = project_id.to_owned();
+                let branch_id = branch_id.to_owned();
+                move |conn| {
+                    Ok((|| -> Result<_> {
+                        super::super::canon_events::check_branch_in_project(
+                            conn,
+                            &project_id,
+                            &branch_id,
+                        )?;
+                        let lineage =
+                            resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
+                        let events = load_events_for_branches_in_conn(conn, &project_id, &lineage)?;
+                        let view = state_at(
+                            &branch_id,
+                            &lineage,
+                            &events,
+                            &CanonCursorV1::unbounded(),
+                            CanonTier::Ratified,
+                            None,
+                        )?;
+                        let promises = project_accepted_promise_statuses(&view, &events)?;
+                        Ok((view, promises))
+                    })())
+                }
+            })
+            .await??;
 
         let world_rules = project_world_rules_from_canon(&view)?;
         let overlays = project_system_overlays_from_canon(&view)?;
-        let promises = project_narrative_promises_from_canon(&view)?;
         let relationships = project_relationships_from_canon(&view)?;
         let events = project_timeline_events_from_canon(&view)?;
         let canonical_facts = self

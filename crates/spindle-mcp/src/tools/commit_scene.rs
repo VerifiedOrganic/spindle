@@ -144,6 +144,17 @@ impl ToolRouter {
             current.replacement_for_revision.is_none(),
             "authoring scene has a pending replacement; call authoring_execute_next before committing"
         );
+        let revision_pending = current.verify_status.as_deref() == Some("findings")
+            || current
+                .draft_diagnostics
+                .as_ref()
+                .is_some_and(|diagnostics| {
+                    diagnostics.host_revision_handoff == Some(HostRevisionHandoff::Publishing)
+                });
+        anyhow::ensure!(
+            input.dry_run || !revision_pending,
+            "authoring scene has a pending revision. Call authoring_execute_next and use authoring_save_scene_draft if it issues a host revision handoff"
+        );
         if let Some(expected) = expected_phase {
             let actual = serde_json::to_value(current.phase)?
                 .as_str()

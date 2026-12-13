@@ -100,20 +100,22 @@ SPINDLE_TOOL_PROFILE = "workflow-write"
 # SPINDLE_CONFIG = "/absolute/path/to/existing/config.toml"
 ```
 
-`workflow-write` (48 tools, and the default when `SPINDLE_TOOL_PROFILE` is
-unset) covers the everyday writing loop: voice anchors (`save_voice_anchor`,
-`list_voice_anchors`), character snapshots, knowledge updates, scene clocks,
-and the writer's saved position. For supervised multi-chapter runs and serial
-releases use `workflow-authoring` (80 tools). `full` also supports serial releases.
+`workflow-write` is the default when `SPINDLE_TOOL_PROFILE` is unset. It covers
+voice anchors (`save_voice_anchor`, `list_voice_anchors`), character snapshots,
+knowledge updates, scene clocks, and the writer's saved position. For supervised
+multi-chapter runs and serial releases, use `workflow-authoring` or `full`. For a
+[whole-book review](book-review.md), use `prepare_book_review` on `release` or
+`full`.
 
-For imports, planning, or mixed sessions, call `use_profile` with
-`{"profile":"workflow-import"}`, or `{"profile":"full"}` for all 179
-model-facing tools. When Codex connects as a secondary, a profile switch
-requires all of its tools in the secondary's upstream catalog. If it returns
-`profile_not_available`, set `SPINDLE_TOOL_PROFILE` under
-`[mcp_servers.spindle.env]` for this Codex server and restart its connection
-so it requests that profile from the primary. Unsetting the variable starts
-`workflow-write`. See [Tool profiles](tool-profiles.md#profiles-across-processes).
+For imports, planning, or mixed sessions, use `use_profile` to switch profiles.
+The argument `{"profile":"workflow-import"}` enables the import tools, and
+`{"profile":"full"}` enables every model-facing tool. When Codex connects as a
+secondary, its upstream catalog must include every tool in the requested
+profile. If Codex returns `profile_not_available`, set `SPINDLE_TOOL_PROFILE`
+under `[mcp_servers.spindle.env]` for this Codex server and restart its
+connection so it requests that profile from the primary. Unsetting the
+variable starts `workflow-write`. See
+[Tool profiles](tool-profiles.md#profiles-across-processes).
 
 ### Register with `codex mcp add` instead
 

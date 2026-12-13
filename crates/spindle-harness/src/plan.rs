@@ -8,6 +8,13 @@ pub struct ProjectSnapshot {
     pub active_branch_name: String,
     pub chapters: BTreeMap<i32, ChapterSnapshot>,
     pub summarized_chapters: BTreeSet<i32>,
+    pub author_reviews: BTreeMap<i32, AuthorReview>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AuthorReview {
+    Current(String),
+    Stale,
 }
 
 #[derive(Debug, Clone)]
@@ -325,6 +332,7 @@ pub fn reconcile_state(mut state: HarnessState, snapshot: &ProjectSnapshot) -> R
             snapshot
                 .summarized_chapters
                 .contains(&chapter.chapter_number),
+            snapshot.author_reviews.get(&chapter.chapter_number),
             &mut findings,
         );
         chapter.recompute_status();
@@ -753,6 +761,7 @@ fn scene_has_run_evidence(scene: &crate::state::SceneState) -> bool {
 fn reconcile_summary_state(
     chapter: &mut crate::state::ChapterState,
     summary_exists: bool,
+    author_review: Option<&AuthorReview>,
     findings: &mut Vec<Finding>,
 ) {
     if chapter
@@ -774,6 +783,32 @@ fn reconcile_summary_state(
         .all(|scene| scene.phase == ScenePhase::BeatsAnnotated);
 
     if summary_exists {
+        let has_run_work = chapter.scenes.iter().any(scene_has_run_evidence);
+        if has_run_work && !chapter.summary_saved {
+            match author_review {
+                // Leave the review untouched until the normal pipeline
+                // reaches the point where this summary can be selected.
+                Some(AuthorReview::Current(_))
+                    if !all_beats_annotated
+                        && chapter.scenes.iter().all(|scene| {
+                            scene.scene_id.is_some() && scene.phase != ScenePhase::Pending
+                        }) =>
+                {
+                    return;
+                }
+                Some(AuthorReview::Stale) => {
+                    findings.push(Finding::error(
+                        "summary_phase_mismatch",
+                        format!(
+                            "chapter {} has an author review of different prose",
+                            chapter.chapter_number
+                        ),
+                    ));
+                    return;
+                }
+                _ => (),
+            }
+        }
         if all_beats_annotated {
             if !chapter.summary_saved {
                 chapter.summary_saved = true;
@@ -1234,6 +1269,7 @@ mod tests {
                 ),
             ]),
             summarized_chapters: BTreeSet::new(),
+            author_reviews: BTreeMap::new(),
         }
     }
 

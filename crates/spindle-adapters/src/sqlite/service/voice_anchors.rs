@@ -11,15 +11,6 @@ const MAX_NOTE_CHARS: usize = 500;
 const MAX_POSITIVE_ANCHORS_PER_SCENE: usize = 6;
 const MAX_ANTI_EXAMPLES_PER_SCENE: usize = 4;
 
-fn content_rating_rank(rating: &ContentRating) -> u8 {
-    match rating {
-        ContentRating::General => 0,
-        ContentRating::Teen => 1,
-        ContentRating::Mature => 2,
-        ContentRating::Explicit => 3,
-    }
-}
-
 fn anchor_sha256_hex(excerpt: &str) -> String {
     format!("{:x}", Sha256::digest(excerpt.as_bytes()))
 }
@@ -217,7 +208,6 @@ impl SqliteSpindleService {
                     scene_id.as_deref(),
                 )
                 .await?;
-            let content_rating = input.content_rating.unwrap_or(existing.content_rating);
             let excerpt = match input.excerpt.as_deref() {
                 Some(raw) => normalize_trimmed_bounded(raw, "excerpt", MAX_EXCERPT_CHARS)?,
                 None => existing.excerpt.clone(),
@@ -226,6 +216,7 @@ impl SqliteSpindleService {
                 Some(raw) => normalize_optional_note(Some(raw))?,
                 None => existing.note.clone(),
             };
+            let content_rating = input.content_rating.unwrap_or(existing.content_rating);
             let source_sha256 = anchor_sha256_hex(&excerpt);
             let pinned = input.pinned.unwrap_or(existing.pinned);
             let archived = input.archived.unwrap_or(existing.archived);
@@ -295,7 +286,7 @@ impl SqliteSpindleService {
             };
             let anchor = self
                 .repository
-                .insert_voice_anchor_with_origin(&cloned, Some(origin))
+                .insert_voice_anchor_with_origin(&cloned, Some(origin), Some(existing.id))
                 .await?;
             return Ok(SaveVoiceAnchorOutput {
                 anchor,
@@ -374,8 +365,8 @@ impl SqliteSpindleService {
             anchors.retain(|a| a.character_id.as_deref() == Some(character_id));
         }
         if let Some(max_rating) = input.max_rating.as_ref() {
-            let max_rank = content_rating_rank(max_rating);
-            anchors.retain(|a| content_rating_rank(&a.content_rating) <= max_rank);
+            let max_rank = Repository::voice_anchor_rating_rank(max_rating);
+            anchors.retain(|a| Repository::voice_anchor_rating_rank(&a.content_rating) <= max_rank);
         }
         Ok(ListVoiceAnchorsOutput { branch_id, anchors })
     }
@@ -392,6 +383,7 @@ impl SqliteSpindleService {
         present_character_ids: &[String],
         target_rating: Option<&ContentRating>,
         has_system_overlay: bool,
+        source_cleared: impl Fn(&VoiceAnchor) -> bool,
     ) -> Result<(Vec<VoiceAnchor>, Vec<VoiceAnchor>)> {
         let all = self
             .repository
@@ -403,18 +395,29 @@ impl SqliteSpindleService {
 
         let target_is_explicit = target_rating == Some(&ContentRating::Explicit);
         let max_allowed_rank = target_rating
-            .map(content_rating_rank)
-            .unwrap_or_else(|| content_rating_rank(&ContentRating::Mature));
+            .map(Repository::voice_anchor_rating_rank)
+            .unwrap_or_else(|| Repository::voice_anchor_rating_rank(&ContentRating::Mature));
         let present_set: HashSet<&str> = present_character_ids.iter().map(String::as_str).collect();
 
         let mut positive = Vec::new();
         let mut anti = Vec::new();
 
         for anchor in all {
+            if !source_cleared(&anchor) {
+                continue;
+            }
             if anchor.content_rating == ContentRating::Explicit && !target_is_explicit {
                 continue;
             }
-            if content_rating_rank(&anchor.content_rating) > max_allowed_rank {
+            if Repository::voice_anchor_rating_rank(&anchor.content_rating) > max_allowed_rank {
+                continue;
+            }
+            if anchor.kind == VoiceAnchorKind::CharacterDialogue
+                && anchor
+                    .character_id
+                    .as_deref()
+                    .is_some_and(|id| !present_set.contains(id))
+            {
                 continue;
             }
             if anchor.kind == VoiceAnchorKind::AntiExample {
@@ -571,6 +574,7 @@ mod tests {
                 std::slice::from_ref(&kael_id),
                 None,
                 false,
+                |_| true,
             )
             .await
             .unwrap();
@@ -586,6 +590,7 @@ mod tests {
                 std::slice::from_ref(&kael_id),
                 Some(&ContentRating::Mature),
                 false,
+                |_| true,
             )
             .await
             .unwrap();
@@ -603,6 +608,7 @@ mod tests {
                 std::slice::from_ref(&kael_id),
                 Some(&ContentRating::Explicit),
                 false,
+                |_| true,
             )
             .await
             .unwrap();
@@ -753,6 +759,7 @@ mod tests {
                     &[],
                     Some(&ContentRating::General),
                     false,
+                    |_| true,
                 )
                 .await
                 .unwrap();
@@ -945,6 +952,7 @@ mod tests {
                     &[],
                     Some(&ContentRating::General),
                     false,
+                    |_| true,
                 )
                 .await
                 .unwrap();
@@ -1033,7 +1041,7 @@ mod tests {
             .await
             .unwrap();
         let (path, mut payload) = checkpoint_json(&svc, &point.save_point_id).await;
-        assert_eq!(payload["dependency_manifest_version"], 2);
+        assert_eq!(payload["dependency_manifest_version"], 3);
         assert_eq!(
             payload["tables"]["voice_anchor"][0]["origin_anchor_id"],
             root.id
@@ -1592,7 +1600,7 @@ mod tests {
             payload
         );
         let (_, backup) = checkpoint_json(&svc, &restore.backup_save_point_id).await;
-        assert_eq!(backup["dependency_manifest_version"], 2);
+        assert_eq!(backup["dependency_manifest_version"], 3);
         assert_eq!(
             backup["tables"]["voice_anchor"][0].get("origin_anchor_id"),
             Some(&serde_json::Value::Null)
@@ -1778,7 +1786,7 @@ mod tests {
             .unwrap()
             .save_point_id;
         let (path, mut payload) = checkpoint_json(&svc, &point).await;
-        assert_eq!(payload["dependency_manifest_version"], 2);
+        assert_eq!(payload["dependency_manifest_version"], 3);
         payload["tables"]["voice_anchor"][0]["branch_id"] = serde_json::json!(sibling);
         replace_checkpoint_fixture(&svc, &point, &path, &payload).await;
         let retry = svc

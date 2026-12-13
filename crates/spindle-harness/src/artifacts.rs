@@ -117,6 +117,9 @@ pub struct SceneGenerationArtifact {
     pub generation_output_sha256: Option<String>,
     #[serde(default)]
     pub last_parse_error: Option<String>,
+    /// The routed writer refused this prompt's approved preparation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_refused: bool,
     #[serde(default)]
     pub package: Option<GeneratedScenePackage>,
     #[serde(default)]
@@ -197,6 +200,7 @@ impl SceneGenerationArtifact {
             generation_agent_id: None,
             generation_output_sha256: None,
             last_parse_error: None,
+            approval_refused: false,
             package: None,
             save_draft_output: None,
             commit_output: None,

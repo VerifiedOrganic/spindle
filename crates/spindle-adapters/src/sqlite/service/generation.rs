@@ -27,7 +27,7 @@ impl SqliteSpindleService {
     /// alongside the existing revision-marker fan-outs from
     /// `list_character_states_after_position`,
     /// `list_scenes_after_position`, and
-    /// `list_pacing_trackers_by_project_and_branch`.
+    /// the revised book’s effective pacing evidence.
     pub async fn revise_scene(
         &self,
         input: spindle_core::models::ReviseSceneInput,
@@ -136,10 +136,24 @@ impl SqliteSpindleService {
                 status: "open".to_string(),
                 created_at: now,
             });
-        let pacing_markers = self
+        // Revision can affect later chapters of this book. Use the full
+        // revised book on its branch, even when another book last updated the
+        // compatibility tracker.
+        let pacing = self
             .repository
-            .list_pacing_trackers_by_project_and_branch(&input.project_id, &active_branch.id)
-            .await?
+            .pool()
+            .read_snapshot(self.repository.project_pacing_overview(
+                &revised_scene.project_id,
+                &revised_scene.branch_id,
+                Some(StoryPlacement {
+                    book_number: revised_scene.book_number,
+                    chapter_number: i32::MAX,
+                    scene_order: None,
+                    note: None,
+                }),
+            ))
+            .await?;
+        let pacing_markers = pacing
             .into_iter()
             .filter(|tracker| tracker.current_progress > 0.0 || tracker.status != "on_track")
             .map(|tracker| RevisionMarkerRecord {

@@ -1,4 +1,92 @@
 use super::*;
+use std::collections::BTreeSet;
+
+fn voice_text(tone: Option<&str>, fields: [&[String]; 5]) -> BTreeSet<String> {
+    super::drafting_sources::normalized_voice_text(
+        tone.into_iter()
+            .chain(fields.into_iter().flatten().map(String::as_str)),
+    )
+}
+
+pub(super) fn write_character_voice_profile_in_conn(
+    conn: &rusqlite::Connection,
+    character_id: &str,
+    profile: &spindle_core::models::CharacterVoiceProfileData,
+) -> Result<()> {
+    let new_id = mint_id("character_voice_profile");
+    let scene_id = profile.established_in_scene_id.as_deref();
+    let previous = conn.query_row(
+        &format!("SELECT {CHARACTER_VOICE_PROFILE_COLUMNS} FROM character_voice_profile WHERE character_id = ?1"),
+        [character_id],
+        |row| CharacterVoiceProfile::try_from(row),
+    ).optional_inner()?;
+    let mut prior_source = None;
+    let mut bind_current = true;
+    if let Some(previous) = previous {
+        let old_text = voice_text(
+            previous.tone.as_deref(),
+            [
+                &previous.vocabulary,
+                &previous.sentence_structure,
+                &previous.tics,
+                &previous.forbidden_words,
+                &previous.example_lines,
+            ],
+        );
+        let new_text = voice_text(
+            profile.tone.as_deref(),
+            [
+                &profile.vocabulary,
+                &profile.sentence_structure,
+                &profile.tics,
+                &profile.forbidden_words,
+                &profile.example_lines,
+            ],
+        );
+        if super::drafting_sources::retains_voice_text(&old_text, &new_text) {
+            let previous_scene = previous.established_in_scene_id.as_deref();
+            prior_source =
+                DraftingCueSource::from_previous(previous_scene, previous.drafting_source);
+            bind_current = scene_id != previous_scene || !new_text.is_subset(&old_text);
+        }
+    }
+    let drafting_source = super::drafting_sources::voice_cue_source_json_in_conn(
+        conn,
+        scene_id,
+        prior_source,
+        bind_current,
+    )?;
+    conn.execute(
+        "INSERT INTO character_voice_profile (id, character_id, vocabulary,
+         sentence_structure, tics, forbidden_words, example_lines, tone,
+         established_in_scene_id, created_at, updated_at, drafting_source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)
+         ON CONFLICT (character_id) DO UPDATE SET
+            vocabulary = excluded.vocabulary,
+            sentence_structure = excluded.sentence_structure,
+            tics = excluded.tics,
+            forbidden_words = excluded.forbidden_words,
+            example_lines = excluded.example_lines,
+            tone = excluded.tone,
+            established_in_scene_id = excluded.established_in_scene_id,
+            updated_at = excluded.updated_at,
+            drafting_source = excluded.drafting_source",
+        rusqlite::params![
+            new_id,
+            character_id,
+            serde_json::to_string(&profile.vocabulary)?,
+            serde_json::to_string(&profile.sentence_structure)?,
+            serde_json::to_string(&profile.tics)?,
+            serde_json::to_string(&profile.forbidden_words)?,
+            serde_json::to_string(&profile.example_lines)?,
+            &profile.tone,
+            &profile.established_in_scene_id,
+            timestamp_to_micros(chrono::Utc::now()),
+            drafting_source,
+        ],
+    )?;
+    Ok(())
+}
 
 impl Repository {
     /// Character states persisted strictly after the supplied position on
@@ -198,9 +286,17 @@ impl Repository {
         &self,
         character_id: &str,
     ) -> Result<CharacterVoiceProfile> {
+        self.find_character_voice_profile(character_id)
+            .await?
+            .ok_or_else(|| anyhow!("voice profile not found"))
+    }
+
+    pub(crate) async fn find_character_voice_profile(
+        &self,
+        character_id: &str,
+    ) -> Result<Option<CharacterVoiceProfile>> {
         let character_id = character_id.to_string();
-        let profile = self
-            .inner
+        self.inner
             .pool
             .read(move |conn| {
                 let sql = format!(
@@ -211,18 +307,24 @@ impl Repository {
                 stmt.query_row([&character_id], |r| CharacterVoiceProfile::try_from(r))
                     .optional_inner()
             })
-            .await?
-            .ok_or_else(|| anyhow!("voice profile not found"))?;
-        Ok(profile)
+            .await
     }
 
     pub async fn get_character_emotional_profile(
         &self,
         character_id: &str,
     ) -> Result<CharacterEmotionalProfile> {
+        self.find_character_emotional_profile(character_id)
+            .await?
+            .ok_or_else(|| anyhow!("emotional profile not found"))
+    }
+
+    pub(crate) async fn find_character_emotional_profile(
+        &self,
+        character_id: &str,
+    ) -> Result<Option<CharacterEmotionalProfile>> {
         let character_id = character_id.to_string();
-        let profile = self
-            .inner
+        self.inner
             .pool
             .read(move |conn| {
                 let sql = format!(
@@ -233,9 +335,7 @@ impl Repository {
                 stmt.query_row([&character_id], |r| CharacterEmotionalProfile::try_from(r))
                     .optional_inner()
             })
-            .await?
-            .ok_or_else(|| anyhow!("emotional profile not found"))?;
-        Ok(profile)
+            .await
     }
 
     // =========================================================================
@@ -424,11 +524,16 @@ impl Repository {
                         &aliases_json,
                     ],
                 )?;
+                let drafting_source = super::drafting_sources::drafting_cue_source_json_in_conn(
+                    &tx,
+                    voice_established.as_deref(),
+                )
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 tx.execute(
                     "INSERT INTO character_voice_profile (id, character_id, vocabulary, \
                      sentence_structure, tics, forbidden_words, example_lines, tone, \
-                     established_in_scene_id, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                     established_in_scene_id, created_at, updated_at, drafting_source) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
                     rusqlite::params![
                         &voice_id,
                         &character_id,
@@ -440,6 +545,7 @@ impl Repository {
                         &voice_tone,
                         &voice_established,
                         now,
+                        drafting_source,
                     ],
                 )?;
                 tx.execute(
@@ -501,54 +607,20 @@ impl Repository {
         character_id: &str,
         profile: &spindle_core::models::CharacterVoiceProfileData,
     ) -> Result<CharacterVoiceProfile> {
-        let new_id = mint_id("character_voice_profile");
-        let character_id_owned = character_id.to_string();
-        let tone = profile.tone.clone();
-        let vocabulary = serde_json::to_string(&profile.vocabulary)?;
-        let sentence_structure = serde_json::to_string(&profile.sentence_structure)?;
-        let tics = serde_json::to_string(&profile.tics)?;
-        let forbidden_words = serde_json::to_string(&profile.forbidden_words)?;
-        let example_lines = serde_json::to_string(&profile.example_lines)?;
-        let established = profile.established_in_scene_id.clone();
-        let now = timestamp_to_micros(chrono::Utc::now());
-
+        let character_id = character_id.to_owned();
+        let stored_id = character_id.clone();
+        let profile = profile.clone();
         self.inner
             .pool
-            .write({
-                let character_id = character_id_owned.clone();
-                move |conn| {
-                    conn.execute(
-                        "INSERT INTO character_voice_profile (id, character_id, vocabulary, \
-                         sentence_structure, tics, forbidden_words, example_lines, tone, \
-                         established_in_scene_id, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
-                         ON CONFLICT (character_id) DO UPDATE SET \
-                            vocabulary = excluded.vocabulary, \
-                            sentence_structure = excluded.sentence_structure, \
-                            tics = excluded.tics, \
-                            forbidden_words = excluded.forbidden_words, \
-                            example_lines = excluded.example_lines, \
-                            tone = excluded.tone, \
-                            established_in_scene_id = excluded.established_in_scene_id, \
-                            updated_at = excluded.updated_at",
-                        rusqlite::params![
-                            &new_id,
-                            &character_id,
-                            &vocabulary,
-                            &sentence_structure,
-                            &tics,
-                            &forbidden_words,
-                            &example_lines,
-                            &tone,
-                            &established,
-                            now,
-                        ],
-                    )?;
-                    Ok(())
-                }
+            .write(move |conn| {
+                let tx = conn.savepoint()?;
+                write_character_voice_profile_in_conn(&tx, &stored_id, &profile)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                tx.commit()?;
+                Ok(())
             })
             .await?;
-        self.get_character_voice_profile(&character_id_owned).await
+        self.get_character_voice_profile(&character_id).await
     }
 
     pub async fn get_character_voice_profile_by_id(
@@ -724,11 +796,17 @@ impl Repository {
         self.inner
             .pool
             .write(move |conn| {
-                conn.execute(
+                let tx = conn.savepoint()?;
+                let drafting_source = super::drafting_sources::drafting_cue_source_json_in_conn(
+                    &tx,
+                    scene_id.as_deref(),
+                )
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                tx.execute(
                     "INSERT INTO character_state (id, project_id, branch_id, character_id, \
                      scene_id, book_number, chapter_number, scene_order, emotional_state, \
-                     goals, status, notes, source_summary, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     goals, status, notes, source_summary, created_at, drafting_source) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     rusqlite::params![
                         &id,
                         &project_id,
@@ -744,8 +822,10 @@ impl Repository {
                         &notes_json,
                         &source_summary,
                         now,
+                        drafting_source,
                     ],
                 )?;
+                tx.commit()?;
                 Ok(())
             })
             .await?;
@@ -812,6 +892,27 @@ impl Repository {
         project_id: &str,
         branch_id: &str,
     ) -> Result<Vec<CharacterState>> {
+        self.character_states_on_branch(project_id, branch_id, true)
+            .await
+    }
+
+    /// Include superseded observations so drafting can recognize values copied
+    /// into another snapshot before a source was revised.
+    pub(crate) async fn list_character_state_history_for_branch(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+    ) -> Result<Vec<CharacterState>> {
+        self.character_states_on_branch(project_id, branch_id, false)
+            .await
+    }
+
+    async fn character_states_on_branch(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        effective_only: bool,
+    ) -> Result<Vec<CharacterState>> {
         let project_id = project_id.to_string();
         let branch_id = branch_id.to_string();
         self.inner
@@ -839,7 +940,7 @@ impl Repository {
                             row.chapter_number,
                             row.scene_order,
                         );
-                        if seen.insert(key) {
+                        if !effective_only || seen.insert(key) {
                             out.push(row);
                         }
                     }

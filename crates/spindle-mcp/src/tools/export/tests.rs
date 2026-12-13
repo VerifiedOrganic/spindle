@@ -127,6 +127,7 @@ async fn export_recap_tool_folds_summary_end_to_end() {
     .expect("project output");
 
     let save_summary_args = serde_json::to_value(SaveSummaryInput {
+        generated_for_branch: None,
         project_id: project.project_id.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -258,4 +259,324 @@ async fn export_series_bible_tool_lists_character_end_to_end() {
     assert_eq!(out.chapter_count, 1);
     assert!(out.markdown.contains("Bellwether"));
     assert!(out.word_count > 0);
+}
+
+#[tokio::test]
+async fn book_review_is_limited_to_the_editor_profiles() {
+    let mut router = router().await;
+    for profile in spindle_adapters::guidance::list_profiles() {
+        let allowed = matches!(profile.name, "release" | "full");
+        router.tool_profile = Some(profile.name.to_owned());
+        assert_eq!(
+            router
+                .list_tools()
+                .iter()
+                .any(|tool| tool.name == "prepare_book_review"),
+            allowed,
+            "{}",
+            profile.name,
+        );
+        assert_eq!(router.has_tool("prepare_book_review"), allowed);
+        if !allowed {
+            assert_eq!(
+                router
+                    .call_tool("prepare_book_review", None)
+                    .await
+                    .unwrap()
+                    .is_error,
+                Some(true),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn book_review_pages_bind_real_dispatch_to_one_revision() {
+    use serde_json::json;
+    let mut router = router().await;
+    let project = structured_json(
+        router
+            .call_tool(
+                "create_project",
+                json!({
+                    "name": "The Crossing", "project_type": "novel", "genre": "mystery",
+                    "reader_contract": {"promise": "An earned discovery."},
+                })
+                .as_object(),
+            )
+            .await
+            .unwrap(),
+    );
+    let project_id = project["project_id"].as_str().unwrap();
+    let scene = |order| {
+        json!({
+            "project_id": project_id, "book_number": 1, "chapter_number": 1,
+            "scene_order": order, "content_rating": "general", "authorship": "assistant",
+            "summary": "The ferry returned.",
+            "full_text": "Once the ferry came back across the lake, they all stood up at once to get a clearer view of who was on board.",
+        })
+    };
+    structured_json(
+        router
+            .call_tool("save_scene_draft", scene(1).as_object())
+            .await
+            .unwrap(),
+    );
+    let mut input = json!({"project_id":project_id, "book_number":1, "page_size":1});
+    router.tool_profile = Some("release".into());
+    let review = structured_json(
+        router
+            .call_tool("prepare_book_review", input.as_object())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(review["schema_version"], "spindle.book_review.v1");
+    assert_eq!(review["project_id"], project_id);
+    assert_eq!(review["book_number"], 1);
+    assert_eq!(review["coverage"]["readable_scenes"], 1);
+    assert_eq!(review["coverage"]["model_read_chapters"], 0);
+    assert_eq!(review["entries"].as_array().unwrap().len(), 1);
+    assert!(review["next_continuation"].is_object());
+    input["branch_id"] = review["branch_id"].clone();
+    input["continuation"] = review["next_continuation"].clone();
+    router.tool_profile = Some("full".into());
+    let page = structured_json(
+        router
+            .call_tool("prepare_book_review", input.as_object())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(page["source_snapshot_hash"], review["source_snapshot_hash"]);
+    assert_ne!(page["entries"], review["entries"]);
+    structured_json(
+        router
+            .call_tool("save_scene_draft", scene(2).as_object())
+            .await
+            .unwrap(),
+    );
+    let stale = router
+        .call_tool("prepare_book_review", input.as_object())
+        .await
+        .unwrap();
+    assert_eq!(stale.is_error, Some(true));
+    assert!(
+        serde_json::to_string(&stale)
+            .unwrap()
+            .contains("continuation is stale")
+    );
+}
+
+#[tokio::test]
+async fn book_review_editor_guidance_matches_discovery_and_can_be_loaded() {
+    use serde_json::json;
+    let mut router = router().await;
+    for profile in ["release", "full", "style"] {
+        router.tool_profile = Some(profile.into());
+        let skill = structured_json(
+            router
+                .call_tool("get_skill", json!({"name": "editor"}).as_object())
+                .await
+                .unwrap(),
+        );
+        assert!(
+            skill["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("editor/book-review")
+        );
+        let reference = structured_json(
+            router
+                .call_tool(
+                    "get_reference",
+                    json!({"name": "editor/book-review"}).as_object(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(reference["covered"], profile != "style", "{profile}");
+        assert_eq!(router.has_tool("prepare_book_review"), profile != "style");
+        if profile != "style" {
+            let guidance = reference["markdown"].as_str().unwrap();
+            for field in [
+                "prepare_book_review",
+                "next_continuation",
+                "source_snapshot_hash",
+                "workflow-authoring",
+                "item.revision",
+                "expected_revision",
+                "current_source_hash",
+                "reviewed_source_hash",
+            ] {
+                assert!(guidance.contains(field), "{profile} lacks {field}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn book_review_reader_actions_belong_to_the_authoring_profile() {
+    use serde_json::json;
+    let mut router = router().await;
+    for profile in ["workflow-authoring", "full", "release", "style"] {
+        router.tool_profile = Some(profile.into());
+        let guide = structured_json(
+            router
+                .call_tool(
+                    "get_skill",
+                    json!({"name": "authoring-supervisor"}).as_object(),
+                )
+                .await
+                .unwrap(),
+        );
+        let can_decide = matches!(profile, "workflow-authoring" | "full");
+        assert_eq!(guide["covered"], can_decide, "{profile}");
+        for tool in [
+            "read_episode",
+            "get_editorial_queue",
+            "decide_editorial_item",
+        ] {
+            assert_eq!(router.has_tool(tool), can_decide, "{profile} {tool}");
+        }
+        if can_decide {
+            let text = guide["markdown"].as_str().unwrap();
+            for field in [
+                "preview_item_id",
+                "reader_observation_current",
+                "item.revision",
+                "expected_revision",
+                "current_source_hash",
+                "reviewed_source_hash",
+            ] {
+                assert!(text.contains(field), "{profile} lacks {field}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn book_review_defaults_to_the_selected_session_branch_even_across_profiles() {
+    use serde_json::json;
+    let mut router = router().await;
+    let project = structured_json(
+        router
+            .call_tool(
+                "create_project",
+                json!({
+                    "name":"Crossing", "project_type":"novel", "genre":"mystery",
+                    "reader_contract":{"promise":"An earned discovery."}
+                })
+                .as_object(),
+            )
+            .await
+            .unwrap(),
+    );
+    let id = &project["project_id"];
+    let main = &project["branch_id"];
+    let child = structured_json(
+        router
+            .call_tool(
+                "create_branch",
+                json!({
+                    "project_id":id,"name":"Other crossing","branch_type":"alternative"
+                })
+                .as_object(),
+            )
+            .await
+            .unwrap(),
+    );
+    let alternate = &child["branch_id"];
+    assert_ne!(alternate, main);
+    structured_json(router.call_tool("save_scene_draft",json!({
+        "project_id":id,"book_number":1,"chapter_number":1,"scene_order":1,
+        "content_rating":"general","authorship":"assistant",
+        "summary":"Only the main draft has this scene.",
+        "full_text":"Once the ferry came back across the lake, they all stood up at once to get a clearer view of who was on board."
+    }).as_object()).await.unwrap());
+    let active = structured_json(
+        router
+            .call_tool(
+                "set_active_project",
+                json!({
+                    "project_id":id, "branch_id":alternate
+                })
+                .as_object(),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(&active["branch_id"], alternate);
+    for profile in ["release", "full"] {
+        router.tool_profile = Some(profile.into());
+        let explicit = structured_json(
+            router
+                .call_tool(
+                    "prepare_book_review",
+                    json!({
+                        "project_id":id,"book_number":1,"branch_id":main
+                    })
+                    .as_object(),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(&explicit["branch_id"], main);
+        assert_eq!(explicit["coverage"]["readable_scenes"], 1);
+        for args in [
+            json!({"book_number":1}),
+            json!({"project_id":id,"book_number":1}),
+        ] {
+            let review = structured_json(
+                router
+                    .call_tool("prepare_book_review", args.as_object())
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(&review["branch_id"], alternate, "{profile} {args}");
+            assert_eq!(review["coverage"]["readable_scenes"], 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn book_review_reading_and_editorial_queue_use_the_same_branch_defaults() {
+    use serde_json::json;
+    let router = router().await;
+    router
+        .set_session_context("project:x".into(), Some("branch:child".into()))
+        .await;
+    for name in ["read_episode", "get_editorial_queue", "prepare_book_review"] {
+        let explicit = router
+            .resolve_arguments(name, json!({"branch_id":"branch:other"}).as_object())
+            .await
+            .unwrap();
+        assert_eq!(explicit["branch_id"], "branch:other");
+        let foreign = router
+            .resolve_arguments(name, json!({"project_id":"project:y"}).as_object())
+            .await
+            .unwrap();
+        assert!(!foreign.contains_key("branch_id"));
+        let nullable = router
+            .resolve_arguments(name, json!({"branch_id":null}).as_object())
+            .await
+            .unwrap();
+        assert_eq!(nullable["branch_id"], "branch:child", "{name}");
+        let selected = router.resolve_arguments(name, None).await.unwrap();
+        assert_eq!(selected["project_id"], "project:x");
+        assert_eq!(
+            selected.get("branch_id"),
+            Some(&json!("branch:child")),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn book_review_scans_share_the_snapshot_read_path_without_serializing_model_calls() {
+    use crate::tools::serialization::tool_requires_session_serialization;
+    assert!(tool_requires_session_serialization("decide_editorial_item"));
+    assert!(tool_requires_session_serialization("read_episode"));
+    assert!(!tool_requires_session_serialization(
+        "preflight_book_export"
+    ));
+    assert!(!tool_requires_session_serialization("prepare_book_review"));
 }

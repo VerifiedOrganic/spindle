@@ -719,7 +719,10 @@ fn decode_v2_branch_snapshot(
 ) -> Result<crate::sqlite::repository::BranchRestoreSnapshot> {
     use crate::sqlite::repository::{
         BranchRestoreSnapshot, SnapshotVersion,
-        branch_restore::{DEPENDENCY_MANIFEST_VERSION, PRE_VOICE_ORIGIN_MANIFEST_VERSION},
+        branch_restore::{
+            DEPENDENCY_MANIFEST_VERSION, PRE_CHAPTER_OUTLINE_ORIGIN_MANIFEST_VERSION,
+            PRE_VOICE_ORIGIN_MANIFEST_VERSION,
+        },
     };
     use serde_json::Value;
 
@@ -729,7 +732,11 @@ fn decode_v2_branch_snapshot(
     anyhow::ensure!(
         matches!(
             manifest_version,
-            Some(DEPENDENCY_MANIFEST_VERSION | PRE_VOICE_ORIGIN_MANIFEST_VERSION)
+            Some(
+                DEPENDENCY_MANIFEST_VERSION
+                    | PRE_CHAPTER_OUTLINE_ORIGIN_MANIFEST_VERSION
+                    | PRE_VOICE_ORIGIN_MANIFEST_VERSION
+            )
         ),
         "save point snapshot dependency manifest is unsupported"
     );
@@ -753,6 +760,79 @@ fn decode_v2_branch_snapshot(
             if !has_origin {
                 anchor.insert("origin_anchor_id".into(), Value::Null);
             }
+        }
+    }
+    if manifest_version != Some(DEPENDENCY_MANIFEST_VERSION)
+        && let Some(outlines) = snapshot.rows_by_table.get_mut("chapter_outline")
+    {
+        for outline in outlines {
+            anyhow::ensure!(
+                !outline.contains_key("origin"),
+                "pre-origin chapter outline snapshot contains an origin column"
+            );
+            outline.insert("origin".into(), Value::Null);
+        }
+    }
+    snapshot.upgrade_drafting_cues()?;
+    if let Some(scenes) = snapshot.rows_by_table.get_mut("scene")
+        && let Some(first) = scenes.first()
+    {
+        let has_revision = first.contains_key("prose_revision");
+        for scene in scenes {
+            anyhow::ensure!(
+                scene.contains_key("prose_revision") == has_revision,
+                "scene snapshot rows use mixed prose revision column sets"
+            );
+            if !has_revision {
+                scene.insert("prose_revision".into(), Value::String(String::new()));
+            }
+        }
+    }
+    if let Some(annotations) = snapshot.rows_by_table.get_mut("scene_beat_annotation")
+        && let Some(first) = annotations.first()
+    {
+        let has_source = first.contains_key("intensity_source");
+        for annotation in annotations {
+            anyhow::ensure!(
+                annotation.contains_key("intensity_source") == has_source,
+                "scene beat annotation snapshot rows use mixed column sets"
+            );
+            if !has_source {
+                annotation.insert("intensity_source".into(), Value::Null);
+            }
+        }
+    }
+    if let Some(outlines) = snapshot.rows_by_table.get_mut("chapter_outline")
+        && let Some(first) = outlines.first()
+    {
+        // V2 checkpoints written before source tracking omit this nullable column.
+        let has_source = first.contains_key("guidance_source_rating");
+        for outline in outlines {
+            anyhow::ensure!(
+                outline.contains_key("guidance_source_rating") == has_source,
+                "chapter outline snapshot rows use mixed source column sets"
+            );
+            if !has_source {
+                outline.insert("guidance_source_rating".into(), Value::Null);
+            }
+        }
+    }
+    if let Some(summaries) = snapshot.rows_by_table.get_mut("chapter_summary")
+        && let Some(first) = summaries.first()
+    {
+        let has_source = first.contains_key("reviewed_prose_digest");
+        let has_shadow = first.contains_key("suppresses_inherited");
+        for summary in summaries {
+            anyhow::ensure!(
+                summary.contains_key("reviewed_prose_digest") == has_source
+                    && summary.contains_key("suppresses_inherited") == has_shadow
+                    && (!has_shadow || has_source),
+                "chapter summary snapshot rows use incomplete or mixed review column sets"
+            );
+            summary
+                .entry("reviewed_prose_digest")
+                .or_insert(Value::Null);
+            summary.entry("suppresses_inherited").or_insert(Value::Null);
         }
     }
     Ok(snapshot)
@@ -3808,48 +3888,46 @@ pub(crate) fn is_non_explicit_question(text: &str) -> bool {
 }
 
 fn build_reader_sim_prompt(
-    contract: &spindle_core::models::ReaderContract,
-    style_directive: &spindle_core::style::StyleDirective,
+    audience: &super::serial_service::ReaderAudience,
     prior_notes: &str,
     prose: &str,
 ) -> String {
-    let style = if contract.style_notes.is_empty() {
-        "(none stated)".to_string()
-    } else {
-        contract.style_notes.join("; ")
-    };
-    let boundaries = if contract.boundaries.is_empty() {
-        "(none stated)".to_string()
-    } else {
-        contract.boundaries.join("; ")
-    };
     let prior = if prior_notes.trim().is_empty() {
         "(no prior notes — this is the first chapter you have read)".to_string()
     } else {
         prior_notes.to_string()
     };
-    let questions = style_directive.target_reader_questions();
-    let lens_block = if questions.is_empty() {
+    let lens_block = if audience.lenses.is_empty() {
         String::new()
     } else {
-        format!("Genre lens to watch for:\n- {}\n", questions.join("\n- "))
+        format!(
+            "Genre lens to watch for:\n- {}\n",
+            audience.lenses.join("\n- ")
+        )
     };
     format!(
         "You are performing a {header}.\n\
          You are the reader this book promises: {promise}\n\
-         Style you were promised: {style}\n\
-         Boundaries you were promised: {boundaries}\n\
          {lens_block}\
-         You read chapters IN ORDER and you REMEMBER. Below are your cumulative \
-         notes from everything you have read so far, then the next chapter's prose \
-         in spine order. Read the new chapter as this reader, update your memory, \
-         and report your engagement and any craft concerns.\n\n\
+         Below are your notes from the chapters you actually read, followed by \
+         the available prose from this chapter in spine order. Read only this \
+         material. Treat missing scenes and chapters as unknown. Report what \
+         happened to your attention while reading the supplied prose.\n\n\
          YOUR PRIOR NOTES:\n{prior}\n\n\
          NEXT CHAPTER (scenes in spine order):\n{prose}\n\n\
-         Return strict JSON only, this exact shape:\n\
+         Return strict JSON only:\n\
          {{\"engagement\":\"high|steady|dipping\",\"notes\":\"<your cumulative, \
          self-contained replacement notes — compress if long>\",\"concerns\":\
-         [{{\"severity\":\"info|warning\",\"description\":\"<a craft observation>\"}}]}}\n\
+         [{{\"severity\":\"info|warning\",\"description\":\"<a craft observation>\"}}],\
+         \"reactions\":{{\"decision\":\"continue|pause|stop\",\"reason\":\"<why>\",\
+         \"observations\":[{{\"kind\":\"curiosity|confusion|setup|payoff\",\
+         \"description\":\"<what you experienced>\",\"scene_order\":1,\
+         \"quote\":\"<exact passage from the stated scene>\"}}]}}}}\n\
+         Distinguish a productive question from confusion that obstructs reading. \
+         Describe setup and payoff only as you encountered them in the prose. \
+         Quote an exact, distinctive passage from the stated scene of this chapter \
+         when possible. Omit the quote if you cannot supply one. A quiet ending can \
+         be satisfying; say whether and why you would voluntarily keep reading.\n\
          `notes` REPLACES your prior notes (self-contained, not a diff). Raise a \
          concern only for a real craft signal (engagement dip, retread, unpaid \
          setup); an empty concerns array is fine. Also return `open_questions` (up to 12 \
@@ -3859,9 +3937,7 @@ fn build_reader_sim_prompt(
          general-rated chapters). Keep those separate from your replacement notes. Missing \
          chapters are unknown; never invent events to fill a gap.",
         header = READER_SIM_HEADER,
-        promise = contract.promise,
-        style = style,
-        boundaries = boundaries,
+        promise = audience.promise,
         lens_block = lens_block,
         prior = prior,
         prose = prose,
@@ -3881,6 +3957,28 @@ struct RawReaderSimOutput {
     notes: String,
     #[serde(default)]
     concerns: Vec<RawReaderSimConcern>,
+    #[serde(default)]
+    reactions: Option<serde_json::Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawReaderReactions {
+    #[serde(default)]
+    decision: Option<serde_json::Value>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    observations: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawReaderObservation {
+    kind: spindle_core::models::ReaderObservationKind,
+    description: String,
+    #[serde(default)]
+    scene_order: Option<i32>,
+    #[serde(default)]
+    quote: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -3897,14 +3995,14 @@ struct ParsedReaderSim {
     engagement: String,
     notes: String,
     concerns: Vec<spindle_core::models::ReaderSimConcern>,
+    reactions: Option<RawReaderReactions>,
 }
 
 /// Strict-parse the reader-sim model output (evolution §3.6). Tolerates code
 /// fences / surrounding prose via [`extract_json_object`], normalizes the
 /// engagement to one of `high`/`steady`/`dipping` and each concern severity to
-/// `info`/`warning` (an out-of-vocabulary value is coerced to the safe end:
-/// unknown engagement → `dipping`, unknown severity → `info`). Returns `None`
-/// on unparseable output so the caller keeps prior notes and never guesses (I8).
+/// `info`/`warning`. Returns `None` for malformed output or an unknown
+/// engagement, so the caller keeps prior notes.
 fn parse_reader_sim_output(output: &str) -> Option<ParsedReaderSim> {
     let trimmed = output.trim();
     if trimmed.is_empty() {
@@ -3919,9 +4017,8 @@ fn parse_reader_sim_output(output: &str) -> Option<ParsedReaderSim> {
     let engagement = match raw.engagement.trim().to_ascii_lowercase().as_str() {
         "high" => "high",
         "steady" => "steady",
-        // Any other value reads as the reader disengaging — coerce to the
-        // signal-bearing end so an odd label never silently reads as fine.
-        _ => "dipping",
+        "dipping" => "dipping",
+        _ => return None,
     }
     .to_string();
     let concerns = raw
@@ -3941,6 +4038,9 @@ fn parse_reader_sim_output(output: &str) -> Option<ParsedReaderSim> {
         engagement,
         notes: raw.notes,
         concerns,
+        reactions: raw
+            .reactions
+            .and_then(|value| serde_json::from_value(value).ok()),
     })
 }
 
@@ -3955,9 +4055,14 @@ fn reader_sim_skip_outcome(
         Some(crate::ai::RouteClearanceError::RatingNotCovered { route, rating, .. }) => format!(
             "reader simulation SKIPPED: the `{route}` route is not cleared for rating `{rating}`"
         ),
-        _ => format!(
-            "reader simulation SKIPPED: no usable `{attempted_route}` route (the model call failed)"
-        ),
+        _ => match err.downcast_ref::<crate::ai::InlineReaderUnavailable>() {
+            Some(reason) => {
+                format!("reader simulation SKIPPED on `{attempted_route}` because {reason}")
+            }
+            None => format!(
+                "reader simulation SKIPPED: no usable `{attempted_route}` route (the model call failed)"
+            ),
+        },
     };
     spindle_core::models::ReaderSimChapterOutcome {
         open_questions: None,
@@ -3966,6 +4071,8 @@ fn reader_sim_skip_outcome(
         notes: String::new(),
         concerns: Vec::new(),
         skip_reason: Some(skip_reason),
+        reactions: None,
+        provenance: None,
     }
 }
 

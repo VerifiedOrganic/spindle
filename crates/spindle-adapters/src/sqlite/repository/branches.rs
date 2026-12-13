@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn merge_write_error(message: impl Into<String>) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(
@@ -16,7 +17,244 @@ pub(super) fn require_merge_write(succeeded: bool, table: &str) -> rusqlite::Res
     Ok(())
 }
 
+fn mirror_promoted_promise(
+    tx: &rusqlite::Connection,
+    journal: &NarrativePromise,
+    promise: &NarrativePromise,
+    target_lineage: &[String],
+    source_branch: &str,
+    source_journal_id: &str,
+    event: &spindle_core::models::PromiseStatusEvent,
+) -> Result<()> {
+    use super::canon_backfill::{
+        load_source_map_entry_in_tx, mirrored_promise_status_event, promise_ancestor_copy_mask,
+        promise_promotion_mask_revision,
+    };
+    use super::canon_policy::PromiseMirrorCorrection;
+    use super::narrative::mirror_promise_status_in_tx;
+    use spindle_core::canon::*;
+
+    let project_id = &promise.project_id;
+    let source_lineage = resolve_branch_lineage_in_conn(tx, Some(project_id), source_branch)?;
+    let mut predecessor = None;
+    if let Some(prior) = &event.replaces_event_id {
+        for branch in target_lineage {
+            predecessor =
+                mirrored_promise_status_event(tx, project_id, branch, &promise.id, prior)?;
+            if predecessor.is_some() {
+                break;
+            }
+        }
+        if predecessor.is_none() {
+            predecessor = load_source_map_entry_in_tx(
+                tx,
+                project_id,
+                "narrative_promise",
+                &format!("{}:journal-event:{prior}", promise.id),
+                CANON_BACKFILL_MIGRATION_VERSION_V1,
+            )?
+            .filter(|entry| target_lineage.contains(&entry.branch_id))
+            .and_then(|entry| entry.event_ids.into_iter().next());
+        }
+    }
+
+    let scene_id =
+        if let (Some(id), Some(_)) = (&event.source_scene_id, &event.source_scene_revision) {
+            let (scene, revision) = super::scenes::read_draft_source_in_conn(tx, id)?;
+            (target_lineage.contains(&scene.branch_id)
+                && super::scenes::promise_scene_receipt_matches(&scene, &revision, event)?)
+            .then_some(id.as_str())
+        } else {
+            None
+        };
+    let published = mirror_promise_status_in_tx(
+        tx,
+        journal,
+        promise,
+        event,
+        scene_id,
+        PromiseMirrorCorrection::Journal(predecessor),
+    )?;
+    let target_branch = &target_lineage[0];
+    if let Some(published) = published
+        && source_lineage.contains(target_branch)
+        && (mirrored_promise_status_event(
+            tx,
+            project_id,
+            source_branch,
+            &promise.id,
+            source_journal_id,
+        )?
+        .is_some()
+            || load_source_map_entry_in_tx(
+                tx,
+                project_id,
+                "narrative_promise",
+                &format!("{}:journal-event:{source_journal_id}", promise.id),
+                CANON_BACKFILL_MIGRATION_VERSION_V1,
+            )?
+            .is_some())
+        && let Some(ancestor) = published
+            .decisions
+            .iter()
+            .flat_map(|decision| &decision.events)
+            .find(|event| event.predicate == "promise")
+    {
+        super::canon_events::append_canon_decision_in_tx(
+            tx,
+            AppendCanonDecisionInputV1 {
+                project_id: project_id.clone(),
+                branch_id: source_branch.to_owned(),
+                resolve_active_descendant_branch: false,
+                tier: CanonTier::Ratified,
+                action: CanonPolicyAction::Ratify,
+                actor: "system:branch_merge".into(),
+                policy_version: CANON_POLICY_VERSION_V1.into(),
+                source_revision_id: promise_promotion_mask_revision(&event.id),
+                target_scene_id: None,
+                replace_prior_scene_revisions: false,
+                previous_decision_id: None,
+                confidence_inputs: Vec::new(),
+                reason: "keep the branch's own promise decision and manuscript evidence".into(),
+                events: vec![promise_ancestor_copy_mask(&promise.id, &ancestor.event_id)],
+            },
+            timestamp_to_micros(chrono::Utc::now()),
+        )?;
+    }
+    Ok(())
+}
+
 impl Repository {
+    /// Promote only the source branch's accepted decisions on effective promises.
+    pub(crate) async fn promote_promise_events(
+        &self,
+        project_id: &str,
+        source_branch: &str,
+        target_branch: &str,
+        promise_ids: &[String],
+        accepted_scenes: &[Scene],
+    ) -> Result<()> {
+        if source_branch == target_branch || promise_ids.is_empty() {
+            return Ok(());
+        }
+        let project_id = project_id.to_owned();
+        let source_branch = source_branch.to_owned();
+        let target_branch = target_branch.to_owned();
+        let promise_ids = promise_ids.to_vec();
+        let accepted_scenes = accepted_scenes.to_vec();
+        self.with_transaction(move |unit| {
+            let tx = unit.raw_tx();
+            let lineage = resolve_branch_lineage_in_conn(tx, Some(&project_id), &target_branch)?;
+            let mirror = super::canon_cutover::canon_cutover_mode_in_conn(tx, &project_id)?.mirrors_writes();
+            let mut select = tx.prepare_cached(&format!(
+                "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise WHERE id = ?1 AND project_id = ?2"
+            ))?;
+            let mut target_scene = tx.prepare_cached(
+                "SELECT id FROM scene WHERE project_id = ?1 AND branch_id = ?2
+                 AND book_number = ?3 AND chapter_number = ?4 AND scene_order = ?5",
+            )?;
+            for id in promise_ids {
+                let mut promise = select.query_row([&id, &project_id], |row| NarrativePromise::try_from(row))?;
+                if !lineage.contains(&promise.branch_id) {
+                    continue;
+                }
+                let mut target_events = std::collections::HashMap::new();
+                let mut source_events = Vec::new();
+                for event in &promise.status_history {
+                    let origin = super::narrative::promise_event_origin(&event.id).to_owned();
+                    let branch = super::narrative::promise_event_branch(tx, &promise, event)?;
+                    if branch.as_deref() == Some(&source_branch) {
+                        source_events.push(event.clone());
+                    }
+                    if let Some(depth) = branch.and_then(|branch| lineage.iter().position(|id| *id == branch)) {
+                        let current = target_events.entry(origin).or_insert_with(|| (depth, event.id.clone()));
+                        if depth < current.0 {
+                            *current = (depth, event.id.clone());
+                        }
+                    }
+                }
+
+                let original_len = promise.status_history.len();
+                for mut event in source_events {
+                    let origin = super::narrative::promise_event_origin(&event.id).to_owned();
+                    if target_events.contains_key(&origin) {
+                        continue;
+                    }
+                    if let Some(prior) = event.replaces_event_id.as_mut() {
+                        let Some((_, target_id)) = target_events.get(super::narrative::promise_event_origin(prior)) else {
+                            // The decision it corrects was outside the accepted history.
+                            continue;
+                        };
+                        prior.clone_from(target_id);
+                    }
+                    if let Some(scene_id) = &event.source_scene_id {
+                        let exists: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM scene WHERE id = ?1 AND project_id = ?2)", [scene_id, &project_id], |row| row.get(0))?;
+                        if !exists {
+                            continue;
+                        }
+                        let (source, revision) = super::scenes::read_draft_source_in_conn(tx, scene_id)?;
+                        let mut visible_id = None;
+                        for branch in &lineage {
+                            visible_id = target_scene.query_row(
+                                rusqlite::params![&project_id, branch, source.book_number, source.chapter_number, source.scene_order],
+                                |row| row.get::<_, String>(0),
+                            ).optional_inner()?;
+                            if visible_id.is_some() {
+                                break;
+                            }
+                        }
+                        let Some(visible_id) = visible_id else { continue; };
+                        if source.branch_id == source_branch {
+                            if !accepted_scenes.iter().any(|scene| scene.id == source.id) {
+                                continue;
+                            }
+                            let (target, target_revision) = super::scenes::read_draft_source_in_conn(tx, &visible_id)?;
+                            require_merge_write(target.branch_id == target_branch
+                                && Repository::scene_revision_fingerprint(&target) == Repository::scene_revision_fingerprint(&source), "promise evidence scene")?;
+                            if let Some(recorded) = event.source_scene_revision.as_deref()
+                                && super::scenes::promise_scene_receipt_matches(&source, &revision, &event)?
+                            {
+                                let target_receipt = super::scenes::rebind_promise_scene_receipt(
+                                    tx, &target, target_revision, recorded,
+                                )?;
+                                event.source_scene_id = Some(visible_id);
+                                event.source_scene_revision = Some(target_receipt);
+                            }
+                        } else if visible_id != *scene_id {
+                            continue;
+                        }
+                    }
+
+                    let source_journal_id = std::mem::replace(&mut event.id, format!("{origin}@promoted:{target_branch}"));
+                    event.source_branch_id = Some(target_branch.clone());
+                    target_events.insert(origin, (0, event.id.clone()));
+                    promise.status_history.push(event.clone());
+                    if mirror {
+                        let scoped = super::narrative::scope_promise_history(tx, &lineage, promise.clone())?.promise;
+                        mirror_promoted_promise(tx, &promise, &scoped, &lineage, &source_branch, &source_journal_id, &event)?;
+                    }
+                }
+                if promise.status_history.len() == original_len {
+                    continue;
+                }
+                let scoped = super::narrative::scope_promise_history(tx, &lineage, promise.clone())?.promise;
+                let history = serde_json::to_string(&promise.status_history)?;
+                let status = if promise.branch_id == target_branch { scoped.status } else { promise.status };
+                let changed = tx.execute(
+                    "UPDATE narrative_promise SET status_history = ?1, status = ?2 WHERE id = ?3 AND project_id = ?4",
+                    rusqlite::params![&history, &status, &id, &project_id],
+                )?;
+                let saved = tx.query_row(
+                    "SELECT status_history = ?1 AND status = ?2 FROM narrative_promise WHERE id = ?3 AND project_id = ?4",
+                    rusqlite::params![&history, &status, &id, &project_id],
+                    |row| row.get(0),
+                )?;
+                require_merge_write(changed == 1 && saved, "narrative_promise journal")?;
+            }
+            Ok(())
+        }).await
+    }
+
     // =========================================================================
     // Bible branch
     // =========================================================================
@@ -369,26 +607,20 @@ impl Repository {
         let scenes_owned = source_scenes.to_vec();
 
         struct StateRow {
-            character_id: String,
-            scene_id: Option<String>,
-            book_number: i32,
-            chapter_number: i32,
-            scene_order: i32,
             emotional_json: String,
             goals_json: String,
             status_json: String,
             notes_json: String,
-            source_summary: Option<String>,
+            authored_fields: Option<String>,
         }
-        let states_owned: Vec<StateRow> = source_states
+        // Preserve source precedence when accepted rows share one timestamp.
+        // Restore can allocate new rowids after loading rows at distinct times.
+        let mut states_owned = source_states.to_vec();
+        states_owned.sort_by_key(|state| (state.created_at, state.rowid));
+        let state_rows = states_owned
             .iter()
             .map(|s| {
                 Ok(StateRow {
-                    character_id: s.character_id.clone(),
-                    scene_id: s.scene_id.clone(),
-                    book_number: s.book_number,
-                    chapter_number: s.chapter_number,
-                    scene_order: s.scene_order,
                     emotional_json: serde_json::to_string(&s.emotional_state)
                         .context("serializing character_state.emotional_state")?,
                     goals_json: serde_json::to_string(&s.goals)
@@ -397,7 +629,11 @@ impl Repository {
                         .context("serializing character_state.status")?,
                     notes_json: serde_json::to_string(&s.notes)
                         .context("serializing character_state.notes")?,
-                    source_summary: s.source_summary.clone(),
+                    authored_fields: s
+                        .authored_fields
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -471,6 +707,52 @@ impl Repository {
             .with_transaction(move |unit| {
                 let tx = unit.raw_tx();
                 let mut accepted_revisions = Vec::new();
+                let mut accepted_scene_ids = BTreeMap::new();
+
+                // A legacy link may only know its scene's old ratings. Capture
+                // the target's observations before replacing that scene.
+                let mut replaced_state_history = BTreeMap::new();
+                let mut replaced_state_slots = BTreeSet::new();
+                let mut previous_states = tx.prepare_cached(&format!(
+                    "SELECT {CHARACTER_STATE_COLUMNS} FROM character_state
+                     WHERE project_id = ?1 AND branch_id = ?2 AND character_id = ?3
+                       AND book_number = ?4 AND chapter_number = ?5 AND scene_order = ?6
+                     ORDER BY rowid"
+                ))?;
+                for state in &states_owned {
+                    let position = (state.book_number, state.chapter_number, state.scene_order);
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        replaced_state_history.entry((&state.character_id, position))
+                    {
+                        let mut previous = previous_states.query_map(
+                            rusqlite::params![
+                                &project_id,
+                                &target_branch_id,
+                                &state.character_id,
+                                position.0,
+                                position.1,
+                                position.2,
+                            ],
+                            |row| CharacterState::try_from(row),
+                        )?.peekable();
+                        if previous.peek().is_some() {
+                            replaced_state_slots.insert((&state.character_id, position));
+                        }
+                        entry.insert(super::drafting_sources::collect_replaced_state_history(tx, previous)?);
+                    }
+                }
+
+                let mut inherited_fields = if replaced_state_slots.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    super::drafting_sources::collect_inherited_state_fields(tx, &states_owned, |donor| {
+                        donor.branch_id == target_branch_id
+                            && replaced_state_slots.contains(&(
+                                &donor.character_id,
+                                (donor.book_number, donor.chapter_number, donor.scene_order),
+                            ))
+                    })?
+                };
 
                 // Existing target slots keep their identity, location and origin.
                 // New slots have their own identity and retain the source location.
@@ -494,6 +776,7 @@ impl Repository {
                         };
                         let (scene, revised) = unit.replace_existing_scene_in_tx(&prior, &next)?;
                         if !revised {
+                            accepted_scene_ids.insert(source.id, scene.id);
                             continue;
                         }
                         (scene, "scene_edit")
@@ -534,63 +817,107 @@ impl Repository {
                     super::memory::invalidate_layered_memory_for_scene_in_conn(
                         tx, &project_id, &target_branch_id, &accepted.id, reason,
                     )?;
+                    accepted_scene_ids.insert(source.id, accepted.id.clone());
                     accepted_revisions.push(accepted);
                 }
 
-                // character_state: DELETE-then-INSERT keyed by
-                // (branch_id, character_id, book#, chapter#, scene_order).
-                for state in &states_owned {
-                    tx.execute(
-                        "DELETE FROM character_state \
-                         WHERE branch_id = ?1 AND character_id = ?2 \
-                           AND book_number = ?3 AND chapter_number = ?4 \
-                           AND scene_order = ?5",
-                        rusqlite::params![
-                            &target_branch_id,
-                            &state.character_id,
-                            state.book_number,
-                            state.chapter_number,
-                            state.scene_order,
-                        ],
-                    )?;
+                // SQLite can reuse rowids when deleting the latest snapshots.
+                // Keep chronology monotonic across the replacement writes.
+                let mut state_rowid: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM character_state",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let mut state_counts = BTreeMap::new();
+                for (state, raw) in states_owned.iter().zip(&state_rows) {
+                    let position = (state.book_number, state.chapter_number, state.scene_order);
+                    let count = state_counts.entry((&state.character_id, position)).or_insert(0i64);
+                    // The incoming snapshots replace the live slot. Keep its
+                    // earlier observations in the incoming state's provenance.
+                    let target_history = if *count == 0 {
+                        tx.execute(
+                            "DELETE FROM character_state
+                             WHERE project_id = ?1 AND branch_id = ?2 AND character_id = ?3
+                               AND book_number = ?4 AND chapter_number = ?5 AND scene_order = ?6",
+                            rusqlite::params![
+                                &project_id,
+                                &target_branch_id,
+                                &state.character_id,
+                                state.book_number,
+                                state.chapter_number,
+                                state.scene_order,
+                            ],
+                        )?;
+                        replaced_state_history.remove(&(&state.character_id, position))
+                    } else {
+                        None
+                    };
+                    *count += 1;
+                    let mut scene_id = state.scene_id.as_deref();
+                    let mut source = state.drafting_source.clone();
+                    if let Some(original) = scene_id
+                        && let Some(accepted) = accepted_scene_ids.get(original)
+                        && original != accepted
+                        && let Some(rehomed) = super::drafting_sources::rehome_character_state_source_in_conn(
+                            tx, original, accepted, position, source.as_ref(),
+                        )?
+                    {
+                        scene_id = Some(accepted);
+                        source = Some(rehomed);
+                    }
+                    source = DraftingCueSource::with_merged_state_fields(
+                        source, state, inherited_fields.remove(state.id.as_str()).unwrap_or_default(),
+                    );
+                    if let Some(history) = target_history {
+                        source = DraftingCueSource::with_replaced_state_history(source, scene_id, history);
+                    }
+                    let drafting_source = source.as_ref().map(serde_json::to_string).transpose()?;
                     let new_id = mint_id_local("character_state");
+                    state_rowid = state_rowid
+                        .checked_add(1)
+                        .context("character_state rowid exhausted")?;
                     let inserted = tx.execute(
                         "INSERT INTO character_state (id, project_id, branch_id, \
                          character_id, scene_id, book_number, chapter_number, \
                          scene_order, emotional_state, goals, status, notes, \
-                         source_summary, created_at) \
+                         source_summary, created_at, drafting_source, authored_fields, rowid) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
-                                 ?13, ?14)",
+                                 ?13, ?14, ?15, ?16, ?17)",
                         rusqlite::params![
                             &new_id,
                             &project_id,
                             &target_branch_id,
                             &state.character_id,
-                            &state.scene_id,
+                            scene_id,
                             state.book_number,
                             state.chapter_number,
                             state.scene_order,
-                            &state.emotional_json,
-                            &state.goals_json,
-                            &state.status_json,
-                            &state.notes_json,
+                            &raw.emotional_json,
+                            &raw.goals_json,
+                            &raw.status_json,
+                            &raw.notes_json,
                             &state.source_summary,
                             now,
+                            drafting_source,
+                            raw.authored_fields,
+                            state_rowid,
                         ],
                     )?;
                     let copied: bool = tx.query_row(
-                        "SELECT COUNT(*) = 1 AND COALESCE(SUM(
+                        "SELECT COUNT(*) = ?17 AND COALESCE(SUM(
                             id = ?6 AND project_id = ?7 AND scene_id IS ?8
                             AND emotional_state = ?9 AND goals = ?10 AND status = ?11
                             AND notes = ?12 AND source_summary IS ?13 AND created_at = ?14
+                            AND drafting_source IS ?15 AND authored_fields IS ?16 AND rowid = ?18
                          ), 0) = 1 FROM character_state
                          WHERE branch_id = ?1 AND character_id = ?2
                            AND book_number = ?3 AND chapter_number = ?4 AND scene_order = ?5",
                         rusqlite::params![
                             &target_branch_id, &state.character_id, state.book_number,
                             state.chapter_number, state.scene_order, &new_id, &project_id,
-                            &state.scene_id, &state.emotional_json, &state.goals_json,
-                            &state.status_json, &state.notes_json, &state.source_summary, now,
+                            scene_id, &raw.emotional_json, &raw.goals_json,
+                            &raw.status_json, &raw.notes_json, &state.source_summary, now,
+                            drafting_source, raw.authored_fields, *count, state_rowid,
                         ],
                         |row| row.get(0),
                     )?;

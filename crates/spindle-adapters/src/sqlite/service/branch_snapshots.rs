@@ -19,6 +19,7 @@ struct MergePlan {
     pacing: Vec<PacingTracker>,
     world_rule_ids: Vec<String>,
     canon_ids: [(&'static str, Vec<String>); 5],
+    source_promise_ids: Vec<String>,
     quantity_schemes: Vec<StoredQuantityScheme>,
     quantity_state_ids: Vec<String>,
 }
@@ -469,7 +470,7 @@ impl SqliteSpindleService {
         });
         let mut source_states: Vec<_> = self
             .repository
-            .list_character_states_by_project_and_branch(&project.id, &input.source_branch_id)
+            .list_character_state_history_for_branch(&project.id, &input.source_branch_id)
             .await?
             .into_iter()
             .filter(|s| s.branch_id == input.source_branch_id)
@@ -521,13 +522,14 @@ impl SqliteSpindleService {
             .map(|f| f.id)
             .collect();
 
-        let promise_ids: Vec<String> = self
+        let source_promises = self
             .repository
             .list_narrative_promises_by_project_and_branch(&project.id, &input.source_branch_id)
-            .await?
-            .into_iter()
-            .filter(|p| p.branch_id == input.source_branch_id)
-            .map(|p| p.id)
+            .await?;
+        let promise_ids = source_promises
+            .iter()
+            .filter(|promise| promise.branch_id == input.source_branch_id)
+            .map(|promise| promise.id.clone())
             .collect();
 
         let timeline_ids: Vec<String> = self
@@ -580,7 +582,18 @@ impl SqliteSpindleService {
                 target_branch_id,
                 merge_type: input.merge_type,
                 applied_scenes: source_scenes.len(),
-                applied_character_states: source_states.len(),
+                applied_character_states: source_states
+                    .iter()
+                    .map(|s| {
+                        (
+                            &s.character_id,
+                            s.book_number,
+                            s.chapter_number,
+                            s.scene_order,
+                        )
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .len(),
                 applied_relationships: source_relationships.len(),
                 applied_pacing_trackers: source_pacing.len(),
                 has_conflicts: !conflicts.is_empty(),
@@ -598,6 +611,10 @@ impl SqliteSpindleService {
                 ("knowledge_fact", knowledge_ids),
                 ("character_arc", arc_ids),
             ],
+            source_promise_ids: source_promises
+                .into_iter()
+                .map(|promise| promise.id)
+                .collect(),
             quantity_schemes,
             quantity_state_ids,
         })
@@ -624,6 +641,15 @@ impl SqliteSpindleService {
                 .rehome_rows_to_branch(table, target, ids)
                 .await?;
         }
+        self.repository
+            .promote_promise_events(
+                project_id,
+                &plan.output.source_branch_id,
+                target,
+                &plan.source_promise_ids,
+                &plan.scenes,
+            )
+            .await?;
         for stored in &plan.quantity_schemes {
             self.repository
                 .upsert_project_quantity_scheme(project_id, target, &stored.scheme)

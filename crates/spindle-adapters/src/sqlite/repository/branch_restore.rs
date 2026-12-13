@@ -5,15 +5,18 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Map;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod implicit_refs;
+mod promise_history;
 mod search;
 use search::RewindSearchDocument;
 
 type SnapshotRow = Map<String, Value>;
 type RowsByTable = BTreeMap<String, Vec<SnapshotRow>>;
 type RowKey = Vec<String>;
+const STATE_RESTORE_ORDER: &str = "$state_restore_order";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SnapshotVersion {
@@ -148,7 +151,8 @@ pub(crate) const BRANCH_RESTORE_MANIFEST: &[RestoreTable] = &[
 ];
 
 pub(crate) const PRE_VOICE_ORIGIN_MANIFEST_VERSION: u64 = 1;
-pub(crate) const DEPENDENCY_MANIFEST_VERSION: u64 = 2;
+pub(crate) const PRE_CHAPTER_OUTLINE_ORIGIN_MANIFEST_VERSION: u64 = 2;
+pub(crate) const DEPENDENCY_MANIFEST_VERSION: u64 = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BranchPreImage {
@@ -231,7 +235,8 @@ impl Repository {
                             continue;
                         }
                         let columns = load_columns(conn, table.name)?;
-                        let indexed = index_rows(&columns, rows)?;
+                        let mut indexed = index_rows(&columns, rows)?;
+                        take_state_restore_order(table.name, snapshot.version, &mut indexed)?;
                         for row in indexed.values() {
                             validate_snapshot_ownership(
                                 conn, &project_id, &branch_id, *table, row,
@@ -327,10 +332,21 @@ impl Repository {
                         pre_image: &pre_image,
                     }
                     .preflight_restore_in_tx(&pre_image.branch_id, &snapshot)?;
+                    let journal_before = super::canon_events::promise_journal_ids_by_author(
+                        tx,
+                        &pre_image.project_id,
+                        &pre_image.branch_id,
+                    )?;
                     plan.apply(tx)?.invalidate_handoffs(
                         tx,
                         &pre_image.project_id,
                         &pre_image.branch_id,
+                    )?;
+                    super::canon_events::restore_promise_journal_mirrors_in_tx(
+                        tx,
+                        &pre_image.project_id,
+                        &pre_image.branch_id,
+                        &journal_before,
                     )?;
                     plan.invalidate_search_index(tx, &pre_image.project_id, &pre_image.branch_id)
                 }))
@@ -432,18 +448,21 @@ impl BranchPreImage {
         hash.update(serde_json::to_vec(&(
             "checkpoint-input-v2",
             SnapshotVersion::Current.format(),
-            DEPENDENCY_MANIFEST_VERSION,
+            PRE_CHAPTER_OUTLINE_ORIGIN_MANIFEST_VERSION,
             &self.project_id,
             &self.branch_id,
             &self.branch_name,
             sampled_scene_ids,
-            &self.snapshot.rows_by_table,
+            checkpoint_digest_rows(&self.snapshot.rows_by_table),
         ))?);
         let lineage =
             resolve_branch_lineage_in_conn(conn, Some(&self.project_id), &self.branch_id)?;
         for ancestor in lineage.iter().skip(1) {
             let rows = capture_branch_rows(conn, &self.project_id, ancestor)?;
-            hash.update(serde_json::to_vec(&(ancestor, rows))?);
+            hash.update(serde_json::to_vec(&(
+                ancestor,
+                checkpoint_digest_rows(&rows),
+            ))?);
         }
         let referenced_events =
             checkpoint_external_timeline_events(conn, &self.project_id, &lineage)?;
@@ -499,6 +518,151 @@ impl BranchPreImage {
     }
 }
 
+/// Reproduce only the link that V0077 could establish at migration time.
+/// SQL stores these JSON objects as text. Never derive an old cue's rating,
+/// revision or field mask from the current manuscript.
+fn migrated_cue_source(table: &str, row: &SnapshotRow) -> Value {
+    let link = if table == "character_voice_profile" {
+        "established_in_scene_id"
+    } else {
+        "scene_id"
+    };
+    match row.get(link).and_then(Value::as_str) {
+        Some(id) => Value::String(serde_json::json!({"scene_id":id}).to_string()),
+        None => Value::Null,
+    }
+}
+
+const CUE_TABLES: [&str; 3] = ["character_state", "character_voice_profile", "voice_anchor"];
+
+fn populate_legacy_cue(table: &str, row: &mut SnapshotRow) {
+    if !row.contains_key("drafting_source") {
+        row.insert("drafting_source".into(), migrated_cue_source(table, row));
+    }
+    if table == "character_state" {
+        row.entry("authored_fields").or_insert(Value::Null);
+    }
+}
+
+impl BranchRestoreSnapshot {
+    /// V2 snapshots capture whole tables with uniform columns. Both state
+    /// columns arrived together. Reject partial or mixed rows before upgrade.
+    pub(crate) fn upgrade_drafting_cues(&mut self) -> Result<()> {
+        for table in CUE_TABLES {
+            let Some(rows) = self.rows_by_table.get_mut(table) else {
+                continue;
+            };
+            let Some(first) = rows.first() else {
+                continue;
+            };
+            let has_source = first.contains_key("drafting_source");
+            for row in rows {
+                anyhow::ensure!(
+                    row.contains_key("drafting_source") == has_source
+                        && (table != "character_state"
+                            || row.contains_key("authored_fields") == has_source),
+                    "{table} snapshot rows use incomplete or mixed drafting cue columns"
+                );
+                if !has_source {
+                    populate_legacy_cue(table, row);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Link-only values and SQL null defaults added by V0077 leave checkpoint
+/// identity unchanged. A retained source or a real authored mask still
+/// contributes to the digest, including an explicitly empty mask.
+fn cue_digest_rows<'a>(table: &str, rows: &'a [SnapshotRow]) -> Cow<'a, [SnapshotRow]> {
+    let mut normalized = Cow::Borrowed(rows);
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(source) = row.get("drafting_source")
+            && *source == migrated_cue_source(table, row)
+        {
+            normalized.to_mut()[index].remove("drafting_source");
+        }
+        if table == "character_state" && row.get("authored_fields") == Some(&Value::Null) {
+            normalized.to_mut()[index].remove("authored_fields");
+        }
+    }
+    normalized
+}
+
+// Keep the digest of older checkpoints when newly tracked provenance is
+// unknown. Recorded provenance participates in the digest.
+fn checkpoint_digest_rows(rows_by_table: &RowsByTable) -> BTreeMap<&str, Cow<'_, [SnapshotRow]>> {
+    const OUTLINE_PROVENANCE: [&str; 2] = ["origin", "guidance_source_rating"];
+    rows_by_table
+        .iter()
+        .map(|(table, rows)| {
+            if CUE_TABLES.contains(&table.as_str()) {
+                return (table.as_str(), cue_digest_rows(table, rows));
+            }
+            if table == "scene"
+                && rows
+                    .iter()
+                    .any(|row| row.get("prose_revision").and_then(Value::as_str) == Some(""))
+            {
+                let mut scenes = rows.clone();
+                for scene in &mut scenes {
+                    if scene.get("prose_revision").and_then(Value::as_str) == Some("") {
+                        scene.remove("prose_revision");
+                    }
+                }
+                return (table.as_str(), Cow::Owned(scenes));
+            }
+            if table == "scene_beat_annotation"
+                && rows
+                    .iter()
+                    .any(|row| row.get("intensity_source") == Some(&Value::Null))
+            {
+                // A missing receipt and an unknown receipt from a migrated
+                // row describe the same historical checkpoint.
+                let mut annotations = rows.clone();
+                for annotation in &mut annotations {
+                    if annotation.get("intensity_source") == Some(&Value::Null) {
+                        annotation.remove("intensity_source");
+                    }
+                }
+                return (table.as_str(), Cow::Owned(annotations));
+            }
+            if table == "chapter_summary" {
+                const REVIEW: [&str; 2] = ["reviewed_prose_digest", "suppresses_inherited"];
+                let mut normalized = Cow::Borrowed(rows.as_slice());
+                for (index, row) in rows.iter().enumerate() {
+                    for column in REVIEW {
+                        if row.get(column) == Some(&Value::Null) {
+                            normalized.to_mut()[index].remove(column);
+                        }
+                    }
+                }
+                return (table.as_str(), normalized);
+            }
+            let digest_rows = if table == "chapter_outline"
+                && rows.iter().any(|row| {
+                    OUTLINE_PROVENANCE
+                        .iter()
+                        .any(|column| row.get(*column) == Some(&Value::Null))
+                }) {
+                let mut outlines = rows.clone();
+                for outline in &mut outlines {
+                    for column in OUTLINE_PROVENANCE {
+                        if outline.get(column) == Some(&Value::Null) {
+                            outline.remove(column);
+                        }
+                    }
+                }
+                Cow::Owned(outlines)
+            } else {
+                Cow::Borrowed(rows.as_slice())
+            };
+            (table.as_str(), digest_rows)
+        })
+        .collect()
+}
+
 /// The shallow audit dereferences both endpoint IDs of each effective
 /// intervention, even when an event is owned by a different branch. Follow
 /// exactly those explicit links without adding their rows to the restore file.
@@ -550,13 +714,16 @@ fn capture_branch_rows(
                 "{column} IN (SELECT id FROM {table} WHERE project_id = ?1 AND branch_id = ?2)"
             ),
         };
-        let rows = read_rows(
+        let mut rows = read_rows(
             conn,
             table.name,
             &columns,
             &filter,
             params![project_id, branch_id],
         )?;
+        if table.name == "character_state" {
+            capture_state_restore_order(conn, project_id, branch_id, &mut rows)?;
+        }
         let mut keyed = Vec::with_capacity(rows.len());
         for row in rows {
             validate_recorded_scope(conn, table, project_id, branch_id, &row)?;
@@ -569,6 +736,43 @@ fn capture_branch_rows(
         );
     }
     Ok(rows_by_table)
+}
+
+fn capture_state_restore_order(
+    conn: &Connection,
+    project_id: &str,
+    branch_id: &str,
+    rows: &mut [SnapshotRow],
+) -> Result<()> {
+    // Rowid breaks equal-time ties between states of one character, including
+    // when a later snapshot inherits a field from a different story position.
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, accepted_order FROM (
+             SELECT id, ROW_NUMBER() OVER (state_time ORDER BY rowid) AS accepted_order,
+                    COUNT(*) OVER state_time AS observations
+             FROM character_state WHERE project_id = ?1 AND branch_id = ?2
+             WINDOW state_time AS (PARTITION BY character_id, created_at)
+         ) WHERE observations > 1",
+    )?;
+    let mut order = stmt
+        .query_map(params![project_id, branch_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    for row in rows {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .context("character state lacks its identity")?;
+        if let Some(rank) = order.remove(id) {
+            row.insert(STATE_RESTORE_ORDER.into(), Value::from(rank));
+        }
+    }
+    anyhow::ensure!(
+        order.is_empty(),
+        "character state order left its capture scope"
+    );
+    Ok(())
 }
 
 /// Clock stamps predate using the parent as the ownership boundary. Older
@@ -867,6 +1071,66 @@ fn index_rows(
     Ok(indexed)
 }
 
+fn take_state_restore_order(
+    table: &str,
+    version: SnapshotVersion,
+    rows: &mut BTreeMap<RowKey, SnapshotRow>,
+) -> Result<Vec<Vec<String>>> {
+    if table != "character_state"
+        || version != SnapshotVersion::Current
+        || !rows
+            .values()
+            .any(|row| row.contains_key(STATE_RESTORE_ORDER))
+    {
+        return Ok(Vec::new());
+    }
+    // Once a checkpoint records precedence, every tied group must record
+    // each observation exactly once. Pre-order checkpoints have no markers.
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for row in rows.values_mut() {
+        let rank = row
+            .remove(STATE_RESTORE_ORDER)
+            .map(|value| {
+                value
+                    .as_i64()
+                    .context("invalid saved character state order")
+            })
+            .transpose()?;
+        let character_id = row
+            .get("character_id")
+            .and_then(Value::as_str)
+            .context("ordered character state lacks its character")?;
+        let created_at = row
+            .get("created_at")
+            .and_then(Value::as_i64)
+            .context("ordered character state lacks its timestamp")?;
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .context("ordered character state lacks its identity")?;
+        groups
+            .entry((character_id, created_at))
+            .or_default()
+            .push((rank, id));
+    }
+    let mut order = Vec::new();
+    for mut group in groups.into_values() {
+        if let [(rank, _)] = group.as_slice() {
+            anyhow::ensure!(rank.is_none(), "untied character state has a saved order");
+            continue;
+        }
+        group.sort_unstable();
+        for (index, (rank, _)) in group.iter().enumerate() {
+            anyhow::ensure!(
+                *rank == Some(i64::try_from(index + 1)?),
+                "incomplete or duplicate saved character state order"
+            );
+        }
+        order.push(group.into_iter().map(|(_, id)| id.to_owned()).collect());
+    }
+    Ok(order)
+}
+
 struct BranchRestoreTransaction<'a> {
     conn: &'a Connection,
     pre_image: &'a BranchPreImage,
@@ -880,6 +1144,7 @@ struct TablePlan {
     inserted: BTreeMap<RowKey, SnapshotRow>,
     deleted: BTreeSet<RowKey>,
     parked: BTreeSet<RowKey>,
+    state_order: Vec<Vec<String>>,
 }
 
 struct RestorePlan {
@@ -996,7 +1261,12 @@ impl BranchRestoreTransaction<'_> {
         table: RestoreTable,
     ) -> Result<TablePlan> {
         let columns = load_columns(self.conn, table.name)?;
-        let live = index_rows(&columns, &self.pre_image.snapshot.rows_by_table[table.name])?;
+        let mut live = index_rows(&columns, &self.pre_image.snapshot.rows_by_table[table.name])?;
+        if table.name == "character_state" {
+            for row in live.values_mut() {
+                row.remove(STATE_RESTORE_ORDER);
+            }
+        }
         let mut desired = if let Some(rows) = snapshot.rows_by_table.get(table.name) {
             index_rows(&columns, rows)?
         } else {
@@ -1009,6 +1279,7 @@ impl BranchRestoreTransaction<'_> {
             // rows, apart from attachments whose owned parent is removed.
             live.clone()
         };
+        let state_order = take_state_restore_order(table.name, snapshot.version, &mut desired)?;
 
         if let Owner::Parent {
             table: owner_table,
@@ -1033,7 +1304,45 @@ impl BranchRestoreTransaction<'_> {
             .collect();
         let mut retained = BTreeMap::new();
         let mut inserted = BTreeMap::new();
-        for (key, row) in desired {
+        for (key, mut row) in desired {
+            if snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+                && CUE_TABLES.contains(&table.name)
+            {
+                // Columns absent from a retained legacy row would otherwise
+                // keep the live row's newer source or explicit patch mask.
+                populate_legacy_cue(table.name, &mut row);
+            }
+            if table.name == "chapter_outline"
+                && snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+            {
+                // Provenance from a later live outline cannot describe a
+                // historical row from the legacy snapshot.
+                row.entry("origin").or_insert(Value::Null);
+                row.entry("guidance_source_rating").or_insert(Value::Null);
+            }
+            if table.name == "scene"
+                && snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+            {
+                // The legacy format never captured the physical prose
+                // revision, so replay the scene with an unknown revision.
+                row.insert("prose_revision".into(), Value::String(String::new()));
+            }
+            if table.name == "scene_beat_annotation"
+                && snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+            {
+                row.entry("intensity_source").or_insert(Value::Null);
+            }
+            if table.name == "chapter_summary"
+                && snapshot.version == SnapshotVersion::Legacy
+                && snapshot.rows_by_table.contains_key(table.name)
+            {
+                row.entry("reviewed_prose_digest").or_insert(Value::Null);
+                row.entry("suppresses_inherited").or_insert(Value::Null);
+            }
             validate_snapshot_ownership(
                 self.conn,
                 &self.pre_image.project_id,
@@ -1047,6 +1356,15 @@ impl BranchRestoreTransaction<'_> {
             )?;
             validate_snapshot_values(snapshot.version, &columns, &row)?;
             if let Some(previous) = live.get(&key) {
+                if table.name == "narrative_promise" {
+                    promise_history::restore_retained(
+                        self.conn,
+                        &self.pre_image.project_id,
+                        branch_id,
+                        previous,
+                        &mut row,
+                    )?;
+                }
                 if let Owner::Parent { column, .. } = table.owner {
                     anyhow::ensure!(
                         previous.get(column) == row.get(column),
@@ -1068,6 +1386,9 @@ impl BranchRestoreTransaction<'_> {
                         column.name
                     );
                 }
+                if table.name == "narrative_promise" {
+                    promise_history::reattach(self.conn, &mut row)?;
+                }
                 inserted.insert(key, row);
             }
         }
@@ -1079,6 +1400,7 @@ impl BranchRestoreTransaction<'_> {
             inserted,
             deleted,
             parked: BTreeSet::new(),
+            state_order,
         };
         result.plan_slots(self.conn, snapshot.version)?;
         Ok(result)
@@ -1347,7 +1669,7 @@ impl TablePlan {
             "retained identity {} changed during restore",
             key.join(", ")
         );
-        Ok(())
+        self.restore_unknown_scene_revision(conn, row)
     }
 
     fn park_row(&self, conn: &Connection, key: &RowKey, parking_id: i64) -> Result<()> {
@@ -1422,6 +1744,24 @@ impl TablePlan {
             "snapshot insert skipped in {}",
             self.table.name
         );
+        self.restore_unknown_scene_revision(conn, row)
+    }
+
+    fn restore_unknown_scene_revision(&self, conn: &Connection, row: &SnapshotRow) -> Result<()> {
+        if self.table.name == "scene"
+            && row.get("prose_revision").and_then(Value::as_str) == Some("")
+        {
+            // V0082 mints a revision on insert or a rewrite that keeps the old
+            // revision. Replay the saved unknown after those triggers run.
+            // A revision-only update leaves the other scene triggers intact.
+            let (filter, values) = self.identity_params(row)?;
+            conn.execute(
+                &format!(
+                    "UPDATE scene SET prose_revision = '' WHERE {filter} AND prose_revision <> ''"
+                ),
+                rusqlite::params_from_iter(values),
+            )?;
+        }
         Ok(())
     }
 }
@@ -1693,6 +2033,10 @@ impl RestorePlan {
                 table.park_row(tx, key, i64::try_from(index)?)?;
             }
         }
+        if let Some(promises) = self.table("narrative_promise") {
+            promise_history::reserve_journal_orders(tx, promises)?;
+            promise_history::move_detached_entries(tx, promises)?;
+        }
         // Rewire surviving rows before removing their previous parents.
         for table in &self.tables {
             for (key, row) in &table.retained {
@@ -1720,6 +2064,12 @@ impl RestorePlan {
         }
         let mut effects = RewoundCompositeEffects::default();
         for table in &self.tables {
+            let mut reordered_states = BTreeSet::new();
+            for group in &table.state_order {
+                if restore_state_row_order(tx, group)? {
+                    reordered_states.extend(group.iter().map(String::as_str));
+                }
+            }
             for (id, row) in table.retained.iter().chain(&table.inserted) {
                 let actual = lookup_row(tx, table.table.name, &table.columns, row, self.version)?
                     .with_context(|| {
@@ -1756,7 +2106,12 @@ impl RestorePlan {
                     }
                 }
                 let previous = table.live.get(id);
-                if previous != Some(&actual) {
+                if previous != Some(&actual)
+                    || actual
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| reordered_states.contains(id))
+                {
                     if let Some(previous) = previous {
                         effects.observe_row(table.table.name, previous);
                     }
@@ -1794,6 +2149,52 @@ impl RestorePlan {
         }
         Ok(effects)
     }
+}
+
+fn restore_state_row_order(conn: &Connection, ordered_ids: &[String]) -> Result<bool> {
+    let mut lookup = conn.prepare_cached("SELECT rowid FROM character_state WHERE id = ?1")?;
+    let actual = ordered_ids
+        .iter()
+        .map(|id| lookup.query_row([id], |row| row.get::<_, i64>(0)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if actual.is_sorted() {
+        return Ok(false);
+    }
+    // Reuse this group's existing SQLite slots. A retained row may need to
+    // move ahead of an inserted row, including when all the saved cells match.
+    let mut desired = actual.clone();
+    desired.sort_unstable();
+    let mut scratch: i64 = conn.query_row("SELECT MAX(rowid) FROM character_state", [], |row| {
+        row.get(0)
+    })?;
+    let mut moves = Vec::new();
+    let mut move_row =
+        conn.prepare_cached("UPDATE character_state SET rowid = ?1 WHERE id = ?2 AND rowid = ?3")?;
+    for ((id, from), &to) in ordered_ids.iter().zip(actual).zip(&desired) {
+        if from != to {
+            scratch = scratch
+                .checked_add(1)
+                .context("character state order exhausted rowid")?;
+            anyhow::ensure!(
+                move_row.execute(params![scratch, id, from])? == 1,
+                "character state {id} changed while restoring its order"
+            );
+            moves.push((id, scratch, to));
+        }
+    }
+    for (id, from, to) in moves {
+        anyhow::ensure!(
+            move_row.execute(params![to, id, from])? == 1,
+            "character state {id} did not keep its restored order"
+        );
+    }
+    for (id, to) in ordered_ids.iter().zip(desired) {
+        anyhow::ensure!(
+            lookup.query_row([id], |row| row.get::<_, i64>(0))? == to,
+            "character state {id} changed after restoring its order"
+        );
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

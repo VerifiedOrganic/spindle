@@ -66,24 +66,12 @@ use spindle_core::subject_snapshot::{
 
 use super::error::InvalidContinuityItem;
 use super::records::{
-    BIBLE_BRANCH_COLUMNS, BOOK_COLUMNS, BibleBranch, Book, CHAPTER_COLUMNS, CHARACTER_ARC_COLUMNS,
-    CHARACTER_COLUMNS, CHARACTER_EMOTIONAL_PROFILE_COLUMNS, CHARACTER_VOICE_PROFILE_COLUMNS,
-    CONFLICT_COLUMNS, Chapter, Character, CharacterArc, CharacterEmotionalProfile,
-    CharacterVoiceProfile, Conflict, ECONOMY_COLUMNS, Economy, FACTION_COLUMNS, Faction,
-    LOCATION_COLUMNS, Location, MOTIF_COLUMNS, Motif, NARRATIVE_PROMISE_COLUMNS, NarrativePromise,
-    PLOT_LINE_COLUMNS, PROJECT_COLUMNS, PlotLine, Project, RELIGION_COLUMNS, Religion,
-    SCENE_COLUMNS, SYSTEM_OVERLAY_COLUMNS, Scene, StoredCharacterArcMilestone, StoredEstablishedIn,
-    StoredFlexRange, StoredIntensityPoint, StoredStatedConsequence, StoredStoryPlacement,
-    StoredTryFailCycleStep, SystemOverlay, TEMPORAL_INTERVENTION_COLUMNS, TERM_COLUMNS,
-    THEME_COLUMNS, TIMELINE_EVENT_COLUMNS, TemporalIntervention, Term, Theme, TimelineEvent,
-    WORLD_RULE_COLUMNS, WORLD_STATE_COLUMNS, WorldRule, WorldState,
-};
-use super::records::{
-    BOOK_OUTLINE_COLUMNS, BookOutline, CANONICAL_FACT_COLUMNS, CHAPTER_OUTLINE_COLUMNS,
-    CHAPTER_PLAN_COLUMNS, CHAPTER_SUMMARY_COLUMNS, CHARACTER_STATE_COLUMNS, CanonicalFact,
-    ChapterOutline, ChapterPlan, ChapterSummary, CharacterState, DUAL_PERSONA_REVIEW_COLUMNS,
-    DualPersonaReview, FUTURE_KNOWLEDGE_COLUMNS, FutureKnowledge, IMPORT_CHARACTER_DOSSIER_COLUMNS,
-    IMPORT_ENTITY_CLUSTER_COLUMNS, IMPORT_ENTITY_MENTION_COLUMNS, IMPORT_NARRATIVE_DOSSIER_COLUMNS,
+    AuthoredCharacterStateFields, BOOK_OUTLINE_COLUMNS, BookOutline, CANONICAL_FACT_COLUMNS,
+    CHAPTER_OUTLINE_COLUMNS, CHAPTER_PLAN_COLUMNS, CHAPTER_SUMMARY_COLUMNS,
+    CHARACTER_STATE_COLUMNS, CanonicalFact, ChapterOutline, ChapterPlan, ChapterSummary,
+    CharacterState, DUAL_PERSONA_REVIEW_COLUMNS, DualPersonaReview, FUTURE_KNOWLEDGE_COLUMNS,
+    FutureKnowledge, IMPORT_CHARACTER_DOSSIER_COLUMNS, IMPORT_ENTITY_CLUSTER_COLUMNS,
+    IMPORT_ENTITY_MENTION_COLUMNS, IMPORT_NARRATIVE_DOSSIER_COLUMNS,
     IMPORT_RESUME_SNAPSHOT_COLUMNS, IMPORT_REVIEW_ITEM_COLUMNS, IMPORT_SEGMENT_COLUMNS,
     IMPORT_SESSION_COLUMNS, IMPORT_SOURCE_DOCUMENT_COLUMNS, IMPORT_WORLD_DOSSIER_COLUMNS,
     ImportCharacterDossier, ImportEntityCluster, ImportEntityMention, ImportNarrativeDossier,
@@ -99,6 +87,19 @@ use super::records::{
     SceneSourceLink, SceneVersion, SearchEmbedding, SessionActivity, StoredAnnotatedBeat,
     StoredChapterOutlineBeat, StoredDualPersonaReviewRound, VALIDATOR_FINDING_COLUMNS,
     ValidatorFinding, WRITER_POSITION_COLUMNS, WriterPosition,
+};
+use super::records::{
+    BIBLE_BRANCH_COLUMNS, BOOK_COLUMNS, BibleBranch, Book, CHAPTER_COLUMNS, CHARACTER_ARC_COLUMNS,
+    CHARACTER_COLUMNS, CHARACTER_EMOTIONAL_PROFILE_COLUMNS, CHARACTER_VOICE_PROFILE_COLUMNS,
+    CONFLICT_COLUMNS, Chapter, Character, CharacterArc, CharacterEmotionalProfile,
+    CharacterVoiceProfile, Conflict, ECONOMY_COLUMNS, Economy, FACTION_COLUMNS, Faction,
+    LOCATION_COLUMNS, Location, MOTIF_COLUMNS, Motif, NARRATIVE_PROMISE_COLUMNS, NarrativePromise,
+    PLOT_LINE_COLUMNS, PROJECT_COLUMNS, PlotLine, Project, RELIGION_COLUMNS, Religion,
+    SCENE_COLUMNS, SYSTEM_OVERLAY_COLUMNS, Scene, StoredCharacterArcMilestone, StoredEstablishedIn,
+    StoredFlexRange, StoredIntensityPoint, StoredStatedConsequence, StoredStoryPlacement,
+    StoredTryFailCycleStep, SystemOverlay, TEMPORAL_INTERVENTION_COLUMNS, TERM_COLUMNS,
+    THEME_COLUMNS, TIMELINE_EVENT_COLUMNS, TemporalIntervention, Term, Theme, TimelineEvent,
+    WORLD_RULE_COLUMNS, WORLD_STATE_COLUMNS, WorldRule, WorldState,
 };
 use super::row::pack_embedding;
 use super::row::timestamp_to_micros;
@@ -682,7 +683,8 @@ mod authoring_recovery;
 pub(crate) use authoring::check_active_run_scene_handoff_plan_revision_in_conn;
 pub use authoring_recovery::{
     AcceptedAuthoringRevision, AuthoringArtifactGuard, AuthoringDraftWrite,
-    AuthoringManuscriptToKeep, AuthoringWriteTarget, HostDraftSnapshot, LegacyDraftSelection,
+    AuthoringManuscriptToKeep, AuthoringSummarySnapshot, AuthoringWriteTarget, HostDraftSnapshot,
+    LegacyDraftSelection,
 };
 pub(crate) mod branch_restore;
 mod branches;
@@ -698,10 +700,13 @@ mod canon_policy;
 mod memory;
 pub(crate) use canon_policy::{legacy_claim, legacy_snapshot_claim};
 mod characters;
+mod drafting_sources;
+pub(crate) use drafting_sources::{DraftingCueRevision, DraftingCueSource, ObservedStateField};
 mod embedding_generations;
 mod entities;
 mod export;
 pub(crate) use export::ManuscriptSnapshot;
+pub(super) use export::load_manuscript;
 mod generation;
 pub(crate) use generation::{GenerationParent, GenerationScope};
 mod imports;
@@ -714,6 +719,7 @@ pub(crate) use imports::{
     visible_receipt,
 };
 mod narrative;
+pub(crate) use narrative::ScopedNarrativePromise;
 mod planning;
 pub(crate) use planning::apply::resolve_operation as resolve_planning_operation;
 pub(crate) use planning::output_refs as planning_output_refs;
@@ -722,6 +728,7 @@ pub(crate) use planning::{
     PlanningSessionMetadataUpdate, PlanningStagedCommitCandidate,
 };
 mod plans;
+pub(crate) use plans::ChapterOutlineOrigin;
 mod projects;
 mod quantity;
 mod relationships;
@@ -1665,11 +1672,17 @@ impl CanonTransaction<'_> {
         )?)
     }
 
-    pub fn append_character_state(
+    pub(crate) fn append_character_state(
         &self,
         params: AppendCharacterStateParams,
+        authored_fields: AuthoredCharacterStateFields,
     ) -> Result<CharacterState> {
         let id = mint_id("character_state");
+        let drafting_source = drafting_sources::drafting_cue_source_json_in_conn(
+            &self.tx,
+            params.scene_id.as_deref(),
+        )?;
+        let authored_fields = serde_json::to_string(&authored_fields)?;
         let emotional_json = serde_json::to_string(&params.patch.emotional_state)
             .context("serializing emotional_state")?;
         let goals_json = serde_json::to_string(&params.patch.goals.unwrap_or_default())
@@ -1682,8 +1695,8 @@ impl CanonTransaction<'_> {
         self.tx.execute(
             "INSERT INTO character_state (id, project_id, branch_id, character_id, \
              scene_id, book_number, chapter_number, scene_order, emotional_state, \
-             goals, status, notes, source_summary, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             goals, status, notes, source_summary, created_at, drafting_source, authored_fields) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             rusqlite::params![
                 &id,
                 &params.project_id,
@@ -1699,6 +1712,8 @@ impl CanonTransaction<'_> {
                 &notes_json,
                 &params.patch.source_summary,
                 now,
+                drafting_source,
+                authored_fields,
             ],
         )?;
         let sql = format!("SELECT {CHARACTER_STATE_COLUMNS} FROM character_state WHERE id = ?1");
@@ -2816,33 +2831,57 @@ where
     let project_id = project_id.to_string();
     let branch_id = branch_id.to_string();
     pool.read(move |conn| {
-        let chain = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
         let sql = format!(
             "SELECT {columns} FROM {table} \
              WHERE project_id = ?1 AND branch_id = ?2 ORDER BY {order_by}"
         );
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let mut overridden = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for candidate_branch_id in &chain {
-            let rows = stmt
-                .query_map(rusqlite::params![&project_id, candidate_branch_id], |r| {
-                    map(r)
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut branch_keys = Vec::new();
-            for row in rows {
-                let key = key_fn(&row);
-                if !overridden.contains(&key) {
-                    branch_keys.push(key);
+        visit_branch_scoped_in_conn(
+            conn,
+            &sql,
+            &project_id,
+            &branch_id,
+            map,
+            key_fn,
+            |row, effective| {
+                if effective {
                     out.push(row);
                 }
-            }
-            overridden.extend(branch_keys);
-        }
+            },
+        )?;
         Ok(out)
     })
     .await
+}
+
+/// Resolve natural-key shadowing once, retaining access to explicitly named
+/// ancestor rows for callers that also validate stored record IDs.
+fn visit_branch_scoped_in_conn<T, K: Eq + std::hash::Hash>(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    project_id: &str,
+    branch_id: &str,
+    map: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    key_fn: impl Fn(&T) -> K,
+    mut visit: impl FnMut(T, bool),
+) -> rusqlite::Result<()> {
+    let chain = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut overridden = std::collections::HashSet::new();
+    for candidate_branch_id in &chain {
+        let mut branch_keys = Vec::new();
+        for row in stmt.query_map(rusqlite::params![project_id, candidate_branch_id], &map)? {
+            let row = row?;
+            let key = key_fn(&row);
+            let effective = !overridden.contains(&key);
+            if effective {
+                branch_keys.push(key);
+            }
+            visit(row, effective);
+        }
+        overridden.extend(branch_keys);
+    }
+    Ok(())
 }
 
 /// Local extension to map `Err(QueryReturnedNoRows)` into `Ok(None)` cleanly

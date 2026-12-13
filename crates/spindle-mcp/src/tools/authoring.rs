@@ -289,15 +289,34 @@ impl ToolRouter {
             .list_chapter_plans_by_project(&state.project_id)
             .await?;
         let summaries = repo
-            .list_chapter_summaries_by_project(&state.project_id)
+            .authoring_summary_snapshot(
+                &state.project_id,
+                &active_branch.id,
+                state.book_number,
+                state.range.start_chapter,
+                state.range.end_chapter,
+            )
             .await?;
         let summarized_chapters = summaries
-            .into_iter()
-            .filter(|summary| {
-                summary.branch_id == active_branch.id && summary.book_number == state.book_number
-            })
+            .iter()
             .map(|summary| summary.chapter_number)
-            .collect::<BTreeSet<_>>();
+            .collect();
+        let author_reviews = summaries
+            .into_iter()
+            .filter_map(|summary| {
+                use spindle_harness::plan::AuthorReview;
+                summary.author_review.map(|(id, current)| {
+                    (
+                        summary.chapter_number,
+                        if current {
+                            AuthorReview::Current(id)
+                        } else {
+                            AuthorReview::Stale
+                        },
+                    )
+                })
+            })
+            .collect();
 
         let mut chapters = BTreeMap::new();
         for chapter in &state.chapters {
@@ -437,6 +456,7 @@ impl ToolRouter {
             active_branch_name: active_branch.name,
             chapters,
             summarized_chapters,
+            author_reviews,
         })
     }
 

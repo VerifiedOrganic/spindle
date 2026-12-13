@@ -878,19 +878,22 @@ impl SqliteSpindleService {
             }
         }
 
-        let arcs = self
-            .repository
-            .list_character_arcs_by_project(&project_id)
-            .await?;
-        let trackers = self
-            .repository
-            .list_pacing_trackers_by_project(&project_id)
-            .await?;
-
         if should_run_check(&requested_checks_set, "pacing_budget_audit") {
+            let arcs = self
+                .repository
+                .list_character_arcs_by_project_and_branch(&project_id, &active_branch.id)
+                .await?;
+            let trackers = self
+                .repository
+                .list_pacing_trackers_by_project_and_branch(&project_id, &active_branch.id)
+                .await?;
+            let advances = self
+                .repository
+                .chapter_arc_advances(&project_id, &active_branch.id, None, None)
+                .await?;
             let tracker_by_arc = trackers
                 .iter()
-                .map(|tracker| (tracker.character_arc_id.clone(), tracker))
+                .map(|tracker| (tracker.character_arc_id.as_str(), tracker))
                 .collect::<BTreeMap<_, _>>();
             let pacing_configs = self
                 .repository
@@ -914,9 +917,9 @@ impl SqliteSpindleService {
                 });
             }
 
-            for arc in &arcs {
+            for arc in arcs.iter().filter(|arc| arc.archived_at.is_none()) {
                 let arc_id = arc.id.clone();
-                let Some(tracker) = tracker_by_arc.get(&arc_id) else {
+                let Some(tracker) = tracker_by_arc.get(arc_id.as_str()) else {
                     issues.push(ConsistencyIssue {
                         severity: "error".to_string(),
                         check_type: "pacing_budget_audit".to_string(),
@@ -930,69 +933,77 @@ impl SqliteSpindleService {
                     continue;
                 };
 
-                if tracker.budget_remaining < 0.0 {
-                    issues.push(ConsistencyIssue {
-                        severity: "warning".to_string(),
-                        check_type: "pacing_budget_audit".to_string(),
-                        message: format!(
-                            "arc '{}' is over budget by {:.2}",
-                            tracker.character_arc_id,
-                            tracker.budget_remaining.abs()
-                        ),
-                        entity_ids: vec![tracker.id.clone(), tracker.character_arc_id.clone()],
-                        suggested_action: Some(
-                            "slow the arc or rebalance pacing constraints".to_string(),
-                        ),
-                        evidence: None,
-                    });
+                let chapters = crate::format::evidenced_arc_chapters(
+                    arc,
+                    &advances,
+                    |book, chapter| scope_contains_chapter(&scope, book, chapter),
+                    |placement| {
+                        scope_contains_position(
+                            &scope,
+                            placement.book_number,
+                            placement.chapter_number,
+                            placement.scene_order.unwrap_or(i32::MAX),
+                        )
+                    },
+                );
+                let mut chapters_by_book = BTreeMap::<i32, usize>::new();
+                for (book, _) in chapters {
+                    *chapters_by_book.entry(book).or_default() += 1;
                 }
+                for (book_number, chapter_count) in chapters_by_book {
+                    let tracker = crate::format::evidenced_pacing_tracker(
+                        tracker,
+                        book_number,
+                        chapter_count,
+                    );
+                    if tracker.budget_remaining < 0.0 {
+                        issues.push(ConsistencyIssue {
+                            severity: "warning".to_string(),
+                            check_type: "pacing_budget_audit".to_string(),
+                            message: format!(
+                                "arc '{}' is over budget by {:.2} in book {book_number}",
+                                tracker.character_arc_id,
+                                tracker.budget_remaining.abs()
+                            ),
+                            entity_ids: vec![tracker.id.clone(), tracker.character_arc_id.clone()],
+                            suggested_action: Some(
+                                "slow the arc or rebalance pacing constraints".to_string(),
+                            ),
+                            evidence: None,
+                        });
+                    }
 
-                if tracker.current_progress > 1.0 {
-                    issues.push(ConsistencyIssue {
-                        severity: "warning".to_string(),
-                        check_type: "pacing_budget_audit".to_string(),
-                        message: format!(
-                            "arc '{}' exceeds 100% progress",
-                            tracker.character_arc_id
-                        ),
-                        entity_ids: vec![tracker.id.clone()],
-                        suggested_action: Some(
-                            "recalculate progress or mark the arc complete".to_string(),
-                        ),
-                        evidence: None,
-                    });
-                }
+                    if tracker.current_progress > 1.0 {
+                        issues.push(ConsistencyIssue {
+                            severity: "warning".to_string(),
+                            check_type: "pacing_budget_audit".to_string(),
+                            message: format!(
+                                "arc '{}' exceeds 100% progress in book {book_number}",
+                                tracker.character_arc_id
+                            ),
+                            entity_ids: vec![tracker.id.clone()],
+                            suggested_action: Some(
+                                "recalculate progress or mark the arc complete".to_string(),
+                            ),
+                            evidence: None,
+                        });
+                    }
 
-                if tracker.status == "behind" || tracker.status == "stalled" {
-                    issues.push(ConsistencyIssue {
-                        severity: "warning".to_string(),
-                        check_type: "pacing_budget_audit".to_string(),
-                        message: format!(
-                            "arc '{}' tracker status is '{}'",
-                            tracker.character_arc_id, tracker.status
-                        ),
-                        entity_ids: vec![tracker.id.clone()],
-                        suggested_action: Some(
-                            "accelerate the arc or update pacing constraints".to_string(),
-                        ),
-                        evidence: None,
-                    });
-                }
-
-                if tracker.status == "ahead" {
-                    issues.push(ConsistencyIssue {
-                        severity: "info".to_string(),
-                        check_type: "pacing_budget_audit".to_string(),
-                        message: format!(
-                            "arc '{}' is ahead of its planned pacing",
-                            tracker.character_arc_id
-                        ),
-                        entity_ids: vec![tracker.id.clone()],
-                        suggested_action: Some(
-                            "consider cooling the arc before the next milestone".to_string(),
-                        ),
-                        evidence: None,
-                    });
+                    if tracker.status == "ahead" {
+                        issues.push(ConsistencyIssue {
+                            severity: "info".to_string(),
+                            check_type: "pacing_budget_audit".to_string(),
+                            message: format!(
+                                "arc '{}' is ahead of its planned pacing in book {book_number}",
+                                tracker.character_arc_id
+                            ),
+                            entity_ids: vec![tracker.id.clone()],
+                            suggested_action: Some(
+                                "consider cooling the arc before the next milestone".to_string(),
+                            ),
+                            evidence: None,
+                        });
+                    }
                 }
             }
 
@@ -1936,13 +1947,29 @@ impl SqliteSpindleService {
                 .map(|curve| curve.book_number)
                 .collect();
             if !books_with_curves.is_empty() {
+                let effective_scenes = self
+                    .repository
+                    .list_scenes_resolved_for_branch(&project_id, &active_branch.id)
+                    .await?;
+                let pacing_scenes = self
+                    .narrow_scenes_by_subjects(
+                        &project_id,
+                        &active_branch.id,
+                        scoped_scenes(effective_scenes, &scope),
+                        &input.subjects,
+                    )
+                    .await?;
                 let annotations = self
                     .repository
-                    .list_scene_beat_annotations_by_project(&project_id)
+                    .list_scene_beat_annotations_by_project_and_branch(
+                        &project_id,
+                        &active_branch.id,
+                    )
                     .await?;
                 // Shared per-chapter mean-intensity computation, also driving the
                 // realized-intensity feed-forward in `get_scene_context`.
-                let chapter_means = crate::format::chapter_mean_intensities(&scenes, &annotations);
+                let chapter_means =
+                    crate::format::chapter_mean_intensities(&pacing_scenes, &annotations);
                 let mut per_book: BTreeMap<i32, Vec<(i32, f64)>> = BTreeMap::new();
                 for ((book, chapter), mean) in &chapter_means {
                     if !books_with_curves.contains(book) {
@@ -1958,7 +1985,10 @@ impl SqliteSpindleService {
                     let mut run = 1usize;
                     let mut max_run = 1usize;
                     for window in chapters.windows(2) {
-                        if window[1].1 < window[0].1 - 0.01 {
+                        let (previous_chapter, previous_intensity) = window[0];
+                        let (chapter, intensity) = window[1];
+                        if chapter == previous_chapter + 1 && intensity < previous_intensity - 0.01
+                        {
                             run += 1;
                             max_run = max_run.max(run);
                         } else {
@@ -3879,11 +3909,14 @@ fn audit_native_unit_spend(
         let sentence = &text[start..end];
         let suffix = &text[amount_end..end];
         let (object, supplement) = suffix.split_once(',').unwrap_or((suffix, ""));
-        let supplement = supplement.trim().to_ascii_lowercase();
+        let supplement = supplement.trim();
+        let lower_supplement = supplement.to_ascii_lowercase();
+        let fee = native_payment_fee_apposition(&lower_supplement);
         if text[end..paragraph_end]
             .trim_start_matches(['.', '!'])
             .starts_with('?')
             || sentence_has_dialogue(sentence)
+            || fee == Some(NativePaymentFee::Imagined)
             || contains_any_marker(object, &["if", "unless"])
             || [
                 "if ",
@@ -3894,7 +3927,7 @@ fn audit_native_unit_spend(
                 "but only unless ",
             ]
             .iter()
-            .any(|marker| supplement.starts_with(marker))
+            .any(|marker| lower_supplement.starts_with(marker))
         {
             continue;
         }
@@ -3938,7 +3971,8 @@ fn audit_native_unit_spend(
         if !native_payment_amount_stays_in_clause(
             &sentence[verb_end..mention_offset],
             object,
-            tender.is_some() || native_payment_fee_apposition(&supplement),
+            supplement,
+            tender.is_some() || fee == Some(NativePaymentFee::Actual),
         ) {
             continue;
         }
@@ -4046,8 +4080,12 @@ fn native_payment_narrative_start(
             mark if expected_close == Some(mark) => {
                 closing_quotes.pop();
                 // A closing delimiter directly after sentence punctuation belongs
-                // to the preceding dialogue. Narration can start after it.
-                if offset >= start && prefix[start..offset].trim().is_empty() {
+                // to the preceding dialogue. Unicode ellipses count here when
+                // the quote closes, without breaking prose inside open dialogue.
+                if offset >= start
+                    && (prefix[start..offset].trim().is_empty()
+                        || closing_quotes.is_empty() && prefix[..offset].trim_end().ends_with('…'))
+                {
                     start = offset + mark.len();
                 }
             }
@@ -4082,46 +4120,62 @@ fn native_payment_tender(after_amount: &str) -> Option<std::ops::Range<usize>> {
     TENDER.find(after_amount).map(|matched| matched.range())
 }
 
-fn native_payment_fee_apposition(supplement: &str) -> bool {
-    // A detached financial source can follow the fee label. Keep the
-    // label's grammar separate from that second supplement.
-    let label = if let Some((label, source)) = supplement.split_once(',') {
-        if source.contains(',') {
-            return false;
-        }
-        let source: Vec<_> = source.split_whitespace().collect();
-        let ["from", funds @ ..] = source.as_slice() else {
-            return false;
-        };
-        if !native_payment_monetary_source(funds) || native_payment_has_physical_route(funds) {
-            return false;
-        }
-        label
-    } else {
-        supplement
-    };
+#[derive(PartialEq, Eq)]
+enum NativePaymentFee {
+    Actual,
+    Imagined,
+}
+
+fn native_payment_fee_apposition(supplement: &str) -> Option<NativePaymentFee> {
+    let (label, source) = supplement
+        .split_once(',')
+        .map_or((supplement, None), |(label, source)| (label, Some(source)));
     let words: Vec<_> = label.split_whitespace().collect();
-    if matches!(words.as_slice(), ["as", "payment"]) {
-        return true;
-    }
     let ["as", nominal @ ..] = words.as_slice() else {
-        return false;
+        return None;
     };
     let mut phrases = nominal.splitn(2, |word| *word == "for");
     let charge = phrases.next().unwrap_or_default();
-    matches!(
+    if !matches!(
         charge.last(),
         Some(&("charge" | "fee" | "payment" | "price"))
-    ) && native_payment_coordinated_nominal(charge, false)
-        && !native_payment_nonactual_apposition(charge)
-        && phrases
-            .next()
-            .is_none_or(|service| native_payment_coordinated_nominal(service, true))
+    ) || words != ["as", "payment"] && !native_payment_coordinated_nominal(charge, false)
+    {
+        return None;
+    }
+    // An explicitly imagined charge can exclude a payment. An uncertain
+    // label can still accompany a real disbursement, as can a fee for a
+    // simulated service.
+    if native_payment_nonactual_apposition(charge) {
+        return charge
+            .iter()
+            .any(|word| native_payment_imagined_modifier(word))
+            .then_some(NativePaymentFee::Imagined);
+    }
+    // A detached financial source can follow the fee label. Keep the
+    // label's grammar separate from that second supplement.
+    if let Some(source) = source {
+        if source.contains(',') {
+            return None;
+        }
+        let source: Vec<_> = source.split_whitespace().collect();
+        let ["from", funds @ ..] = source.as_slice() else {
+            return None;
+        };
+        if !native_payment_monetary_source(funds) || native_payment_has_physical_route(funds) {
+            return None;
+        }
+    }
+    phrases
+        .next()
+        .is_none_or(|service| native_payment_coordinated_nominal(service, true))
+        .then_some(NativePaymentFee::Actual)
 }
 
 fn native_payment_amount_stays_in_clause(
     before_amount: &str,
     after_amount: &str,
+    supplement: &str,
     has_explicit_fee: bool,
 ) -> bool {
     // A nominal apposition can describe a recipient. A separate assertion
@@ -4167,7 +4221,7 @@ fn native_payment_amount_stays_in_clause(
     let lower = outside.to_ascii_lowercase();
     let mut words: Vec<_> = lower.split_whitespace().collect();
     let has_price_link = words.last() == Some(&"for");
-    if native_payment_purpose_owns_amount(&words, after_amount, has_explicit_fee) {
+    if native_payment_purpose_owns_amount(&words, after_amount, supplement, has_explicit_fee) {
         return false;
     }
     let original_next = outside.split_whitespace().skip(1).map(Some);
@@ -4180,11 +4234,9 @@ fn native_payment_amount_stays_in_clause(
         }
         // A marked recipient or a bare locative can attach to the transaction.
         if word == "to"
-            && !next.is_some_and(|word| {
-                payment_determiner(word)
-                    || matches!(word, "home" | "town" | "downtown" | "uptown")
-                    || original_next.is_some_and(|word| word.starts_with(char::is_uppercase))
-            })
+            && !next
+                .zip(original_next)
+                .is_some_and(|(word, original)| native_payment_nominal_after_to(word, original))
         {
             return false;
         }
@@ -4207,6 +4259,7 @@ fn native_payment_amount_stays_in_clause(
 fn native_payment_purpose_owns_amount(
     words: &[&str],
     after_amount: &str,
+    supplement: &str,
     has_explicit_fee: bool,
 ) -> bool {
     // Skip manner adverbs before identifying the competing action.
@@ -4241,6 +4294,7 @@ fn native_payment_purpose_owns_amount(
     if let [service_object @ .., "for"] = object {
         // Exchange actions take their own consideration, and search actions
         // take a target even when the place searched is already specified.
+        // Prior reservation can also describe a target of an inspection.
         let exchanges = matches!(
             action,
             "bartering" | "exchanging" | "selling" | "swapping" | "trading"
@@ -4248,7 +4302,10 @@ fn native_payment_purpose_owns_amount(
         let seeks_target = matches!(
             action,
             "checking" | "hunting" | "looking" | "searching" | "watching"
-        );
+        ) || matches!(action, "examining" | "inspecting" | "scouring")
+            && matches!(after.as_slice(), ["that" | "which", description @ ..]
+                if matches!(native_payment_funds_clause_head(description),
+                    Some((_, NativePaymentFunds::Reserved))));
         // A location attached to the amount can identify the target the
         // service acts on. Financial provenance and an explicit fee can
         // independently identify the money used as payment.
@@ -4283,12 +4340,47 @@ fn native_payment_purpose_owns_amount(
         && !native_payment_has_physical_route(&after);
     let physical_object = matches!(first, Some("to" | "into" | "onto"))
         || first == Some("from") && !has_monetary_source
-        || first == Some("in") && !has_explicit_fee;
+        || first == Some("in") && !has_explicit_fee
+        || native_payment_route_after_temporal_supplement(supplement);
     link != 0
         || predicate != 0
         || !fee_activity
         || physical_object
         || !(marked_price || has_explicit_fee || has_monetary_source)
+}
+
+fn native_payment_route_after_temporal_supplement(supplement: &str) -> bool {
+    // A comma that closes an intervening time adjunct puts a following
+    // destination back in the shipping clause. A destination inside the
+    // adjunct can still belong to that clause's own mover.
+    let Some((adjunct, route)) = supplement.split_once(',') else {
+        return false;
+    };
+    let mut time = adjunct.split_whitespace();
+    if !time
+        .next()
+        .is_some_and(|word| native_payment_time_link(&word.to_ascii_lowercase()))
+        || time.next().is_none()
+    {
+        return false;
+    }
+    let mut route = route.split_whitespace();
+    match (
+        route.next().map(str::to_ascii_lowercase).as_deref(),
+        route.next(),
+    ) {
+        (Some("into" | "onto"), Some(_)) => true,
+        (Some("to"), Some(next)) => {
+            native_payment_nominal_after_to(&next.to_ascii_lowercase(), next)
+        }
+        _ => false,
+    }
+}
+
+fn native_payment_nominal_after_to(word: &str, original: &str) -> bool {
+    payment_determiner(word)
+        || matches!(word, "home" | "town" | "downtown" | "uptown")
+        || original.starts_with(char::is_uppercase)
 }
 
 fn native_payment_time_link(word: &str) -> bool {
@@ -4330,9 +4422,9 @@ fn native_payment_located_amount(words: &[&str]) -> bool {
     {
         return false;
     }
-    if relative && native_payment_source_clause_head(description).is_some() {
-        // With a subject actively drawing the amount from a source, a
-        // following location can describe the source rather than the coins.
+    if relative && native_payment_funds_clause_head(description).is_some() {
+        // A location can describe where the subject drew or reserved
+        // the fee instead of identifying what the service acts on.
         return false;
     }
     !description
@@ -4346,13 +4438,34 @@ fn native_payment_located_amount(words: &[&str]) -> bool {
         })
 }
 
-fn native_payment_source_clause_head(description: &[&str]) -> Option<usize> {
+enum NativePaymentFunds {
+    Acquired,
+    Reserved,
+}
+
+fn native_payment_funds_clause_head(description: &[&str]) -> Option<(usize, NativePaymentFunds)> {
     let predicate = native_payment_explicit_clause_head(description)?;
     let (action, tail) = native_payment_lexical_action(&description[predicate..])?;
-    ((matches!(action, "took" | "taken" | "withdrew" | "drew")
+    if (matches!(action, "took" | "taken" | "withdrew" | "drew")
         || native_payment_stem_in(action, &["draw", "take", "transfer", "withdraw"]))
-        && matches!(tail, ["from", _, ..] | ["out", "of", _, ..]))
-    .then_some(predicate)
+        && matches!(tail, ["from", _, ..] | ["out", "of", _, ..])
+    {
+        return Some((predicate, NativePaymentFunds::Acquired));
+    }
+    let reservation = match (action, tail) {
+        ("set", ["aside", rest @ ..]) => rest,
+        (action, tail) if native_payment_stem_in(action, &["reserve"]) => tail,
+        _ => return None,
+    };
+    let reserved = match reservation {
+        [] | ["for" | "from", ..] => true,
+        ["to", infinitive, _, ..] => {
+            super::validators::ACTION_STEMS.contains(infinitive)
+                || matches!(*infinitive, "cover" | "fund" | "settle")
+        }
+        [word, ..] => native_payment_location_link(word),
+    };
+    reserved.then_some((predicate, NativePaymentFunds::Reserved))
 }
 
 fn native_payment_source_auxiliary(object: &str) -> Option<std::ops::Range<usize>> {
@@ -4368,11 +4481,11 @@ fn native_payment_source_auxiliary(object: &str) -> Option<std::ops::Range<usize
     }
     let lower = object.to_ascii_lowercase();
     let description: Vec<_> = lower.split_whitespace().skip(1).collect();
-    let predicate = native_payment_source_clause_head(&description)?;
+    let (predicate, _) = native_payment_funds_clause_head(&description)?;
     if !matches!(description[predicate], "had" | "has") {
         return None;
     }
-    // Only this auxiliary is proven to participate in an acquisition.
+    // Only this auxiliary is proven to participate in acquiring or reserving the fee.
     WORD.find_iter(object)
         .nth(predicate + 1)
         .map(|word| word.range())
@@ -4905,9 +5018,17 @@ fn native_payment_actual_setting(phrase: &[&str]) -> bool {
 }
 
 fn native_payment_documentary_setting(head: &str) -> bool {
+    native_payment_narrative_document(head)
+        || matches!(
+            head.strip_suffix('s').unwrap_or(head),
+            "account" | "report" | "rumor" | "rumour" | "statement" | "theory" | "version"
+        )
+}
+
+fn native_payment_narrative_document(head: &str) -> bool {
     matches!(
-        head.strip_suffix('s').unwrap_or(head),
-        "account" | "report" | "rumor" | "rumour" | "statement" | "story" | "theory" | "version"
+        head,
+        "manuscript" | "manuscripts" | "novel" | "novels" | "story" | "stories"
     )
 }
 
@@ -4933,6 +5054,7 @@ fn payment_setting_preposition(word: &str) -> bool {
 
 fn native_payment_temporal_clause(opener: &str, setting: &str) -> bool {
     let setting = setting.trim_start();
+    let original_words: Vec<_> = setting.split_whitespace().collect();
     let lower = setting.to_ascii_lowercase();
     let words: Vec<_> = lower.split_whitespace().collect();
     let has_explicit_subject_form = setting.starts_with(char::is_uppercase)
@@ -4969,15 +5091,25 @@ fn native_payment_temporal_clause(opener: &str, setting: &str) -> bool {
                     matches!(next, "am" | "are" | "is" | "was" | "were")
                         || super::validators::is_finite_action_verb(next)
                 });
+            let stationary = word == "lay"
+                || matches!(word, "had" | "has" | "have")
+                    && complement
+                        .iter()
+                        .find(|word| !native_payment_clause_adverb(word) && **word != "long")
+                        .is_some_and(|word| *word == "lain");
             if copular
+                || stationary
                 || (is_action || reporting) && !word.ends_with("ing") && !nominal_before_predicate
             {
-                if !native_payment_temporal_setting_is_actual(&words[..index], None)
-                    || !native_payment_temporal_setting_is_actual(
-                        complement,
-                        (!copular).then_some(word),
-                    )
-                {
+                if !native_payment_temporal_setting_is_actual(
+                    &words[..index],
+                    &original_words[..index],
+                    None,
+                ) || !native_payment_temporal_setting_is_actual(
+                    complement,
+                    &original_words[index + 1..],
+                    (!copular).then_some(word),
+                ) {
                     return false;
                 }
                 if copular {
@@ -4997,7 +5129,11 @@ fn native_payment_temporal_clause(opener: &str, setting: &str) -> bool {
     false
 }
 
-fn native_payment_temporal_setting_is_actual(words: &[&str], predicate: Option<&str>) -> bool {
+fn native_payment_temporal_setting_is_actual(
+    words: &[&str],
+    original_words: &[&str],
+    predicate: Option<&str>,
+) -> bool {
     words.iter().enumerate().all(|(index, &word)| {
         if !matches!(word, "in" | "inside") {
             return true;
@@ -5006,16 +5142,19 @@ fn native_payment_temporal_setting_is_actual(words: &[&str], predicate: Option<&
             .split(|word| payment_setting_preposition(word))
             .next()
             .unwrap_or_default();
+        let original_phrase = &original_words[index + 1..index + 1 + phrase.len()];
+        let nominal = native_payment_document_nominal(phrase, original_phrase);
         if let Some(predicate) = predicate
-            && let Some((head, modifiers)) = native_payment_setting_nominal(phrase).split_last()
+            && let Some((head, modifiers)) = nominal.split_last()
         {
             // Editing or reading a document can give its object a
             // document locative. A physical or speech action inside the
             // same document can instead describe its represented events.
             if native_payment_documentary_setting(head)
-                && !modifiers
-                    .iter()
-                    .any(|word| native_payment_imagined_modifier(word))
+                && !modifiers.iter().any(|word| {
+                    native_payment_imagined_modifier(word)
+                        && !(*word == "fictional" && native_payment_narrative_document(head))
+                })
                 && native_payment_document_work(predicate, head, &words[..index])
             {
                 return true;
@@ -5032,8 +5171,34 @@ fn native_payment_temporal_setting_is_actual(words: &[&str], predicate: Option<&
                 return true;
             }
         }
-        native_payment_actual_setting(phrase)
+        native_payment_actual_setting(nominal)
     })
+}
+
+fn native_payment_document_nominal<'a>(phrase: &'a [&'a str], original: &[&str]) -> &'a [&'a str] {
+    let nominal = native_payment_setting_nominal(phrase);
+    // A relative with its own subject and predicate modifies the document.
+    // It does not replace the nominal head that the edit acts on.
+    nominal
+        .iter()
+        .enumerate()
+        .find_map(|(index, word)| {
+            if !native_payment_documentary_setting(word) {
+                return None;
+            }
+            let relative = match &nominal[index + 1..] {
+                ["that" | "which", rest @ ..] => rest,
+                [subject, ..]
+                    if native_payment_fronted_subject_start(subject)
+                        || original[index + 1].starts_with(char::is_uppercase) =>
+                {
+                    &nominal[index + 1..]
+                }
+                _ => return None,
+            };
+            native_payment_explicit_clause_head(relative).map(|_| &nominal[..index + 1])
+        })
+        .unwrap_or(nominal)
 }
 
 fn native_payment_document_work(predicate: &str, document: &str, object: &[&str]) -> bool {
@@ -5072,10 +5237,8 @@ fn native_payment_document_work(predicate: &str, document: &str, object: &[&str]
     // Articles and possessives both introduce edited content. For a
     // generic action, the operand itself must identify written or graphic
     // content before the document can be read as the site of the edit.
-    let narrative = matches!(
-        document.strip_suffix('s').unwrap_or(document),
-        "account" | "story" | "stories"
-    );
+    let narrative =
+        native_payment_narrative_document(document) || matches!(document, "account" | "accounts");
     let textual_operand = matches!(
         head.strip_suffix('s').unwrap_or(head),
         "bibliography"

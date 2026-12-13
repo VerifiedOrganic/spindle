@@ -175,13 +175,13 @@ pub(crate) fn render_scene_card_markdown(card: &SceneCardV1) -> String {
         "- Placement: Book {}, Chapter {}, Scene {}",
         ch.book_number, ch.number, ch.scene_index
     );
-    if let Some(total) = ch.planned_scene_count {
-        let _ = write!(out, " of {total}");
-    }
     if ch.is_closer {
         out.push_str(" (chapter closer)");
     }
     out.push('\n');
+    if let Some(total) = ch.planned_scene_count {
+        let _ = writeln!(out, "- Planned scenes in chapter: {total}");
+    }
 
     let _ = writeln!(
         out,
@@ -258,14 +258,14 @@ pub(crate) fn render_scene_card_markdown(card: &SceneCardV1) -> String {
             card.value_shift.after.trim()
         );
     }
-    if !card.emotion.entry.trim().is_empty() || !card.emotion.exit.trim().is_empty() {
-        let _ = writeln!(
-            out,
-            "- Emotion shift: {} -> {}",
-            card.emotion.entry.trim(),
-            card.emotion.exit.trim()
-        );
-    }
+    let entry = card.emotion.entry.trim();
+    let exit = card.emotion.exit.trim();
+    let _ = match (entry.is_empty(), exit.is_empty()) {
+        (false, false) => writeln!(out, "- Emotion shift: {entry} -> {exit}"),
+        (false, true) => writeln!(out, "- Entry emotion: {entry}"),
+        (true, false) => writeln!(out, "- Exit emotion: {exit}"),
+        (true, true) => Ok(()),
+    };
     for (heading, list) in [
         ("Required beats", &card.required_beats),
         ("Promises due", &card.promises_due),

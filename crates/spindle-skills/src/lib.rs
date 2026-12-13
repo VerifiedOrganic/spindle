@@ -117,6 +117,23 @@ mod profile_contract_tests {
     use super::*;
 
     #[test]
+    fn book_review_tool_and_reference_ship_only_in_full_and_release() {
+        let profiles = list_profiles();
+        let tool_profiles: Vec<_> = profiles
+            .iter()
+            .filter(|profile| profile.tools.contains(&"prepare_book_review"))
+            .map(|profile| profile.name)
+            .collect();
+        let guide_profiles: Vec<_> = profiles
+            .iter()
+            .filter(|profile| profile.units.contains(&"editor/book-review"))
+            .map(|profile| profile.name)
+            .collect();
+        assert_eq!(tool_profiles, ["full", "release"]);
+        assert_eq!(guide_profiles, ["full", "release"]);
+    }
+
+    #[test]
     fn generated_profiles_are_sorted_and_resolve_dependency_closure() {
         let profiles = list_profiles();
         assert_eq!(profiles.len(), 12);
@@ -138,7 +155,7 @@ mod profile_contract_tests {
             }
         }
         let full = profiles.iter().find(|p| p.name == "full").unwrap();
-        assert_eq!(full.tools.len(), 179);
+        assert_eq!(full.tools.len(), 180);
         for profile in profiles {
             for tool in profile.tools {
                 assert!(

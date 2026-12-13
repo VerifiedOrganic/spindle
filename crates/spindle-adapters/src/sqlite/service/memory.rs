@@ -1,6 +1,8 @@
 //! Layered derived-memory build, invalidation, and retrieval services (P2 PR G).
 
 use super::*;
+use crate::sqlite::records::promise_status_is_closed;
+use crate::sqlite::repository::ScopedNarrativePromise;
 use crate::sqlite::row::timestamp_to_micros;
 use sha2::{Digest, Sha256};
 use spindle_core::memory::*;
@@ -67,19 +69,20 @@ fn open_thread_ids_at(
     project_id: &str,
     branch_id: &str,
     index: i64,
-    promises: &[crate::sqlite::records::NarrativePromise],
+    promises: &[ScopedNarrativePromise],
     conflicts: &[crate::sqlite::records::Conflict],
     plots: &[crate::sqlite::records::PlotLine],
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for promise in promises {
-        if promise.project_id != project_id || promise.branch_id != branch_id {
+    for scoped in promises {
+        let promise = &scoped.promise;
+        if promise.project_id != project_id || promise.archived_at.is_some() {
             continue;
         }
-        let Some(status) = promise.status_at(index) else {
+        let Some(status) = scoped.status_at(index) else {
             continue;
         };
-        if status != "paid_off" && status != "abandoned" {
+        if !promise_status_is_closed(status) {
             out.push(promise.id.clone());
         }
     }
@@ -139,7 +142,7 @@ impl SqliteSpindleService {
             .await?;
         let promises = self
             .repository
-            .list_narrative_promises_by_project_and_branch(&project_id, &branch_id)
+            .list_narrative_promise_history_by_branch(&project_id, &branch_id)
             .await?;
         let conflicts = self
             .repository
@@ -674,7 +677,7 @@ impl SqliteSpindleService {
         );
         let promises = self
             .repository
-            .list_narrative_promises_by_project_and_branch(project_id, branch_id)
+            .list_narrative_promise_history_by_branch(project_id, branch_id)
             .await?;
         let conflicts = self
             .repository
@@ -685,10 +688,17 @@ impl SqliteSpindleService {
             .list_plot_lines_by_project_and_branch(project_id, branch_id)
             .await?;
         let mut threads = Vec::new();
-        for promise in promises {
-            let Some(status) = promise.status_at(cursor_index) else {
+        for scoped in promises
+            .into_iter()
+            .filter(|scoped| scoped.promise.archived_at.is_none())
+        {
+            let Some((status, event)) = scoped.status_evidence_at(cursor_index) else {
                 continue;
             };
+            let status = status.to_owned();
+            let source_event_ids = event.into_iter().map(str::to_owned).collect();
+            let mut promise = scoped.promise;
+            promise.status = status;
             let verdict = crate::format::promise_timing_verdict(&promise, cursor_index);
             let urgency = match verdict.urgency {
                 crate::format::PromiseUrgency::Overdue => ThreadUrgencyV1::Overdue,
@@ -709,21 +719,13 @@ impl SqliteSpindleService {
                 thread_id: promise.id.clone(),
                 kind: ThreadKindV1::Promise,
                 label: truncate_chars(&promise.description, 140),
-                urgency: if status == "paid_off" || status == "abandoned" {
-                    ThreadUrgencyV1::Resolved
-                } else {
-                    urgency
-                },
+                urgency,
                 due_position,
                 planned: promise.planned_payoff.is_some(),
                 blocked: false,
                 scene_relevant: scene_relevant_thread_ids.contains(&promise.id),
                 age_scene_count: verdict.chapters_since_plant.max(0) as u32,
-                source_event_ids: promise
-                    .status_history
-                    .iter()
-                    .map(|event| event.id.clone())
-                    .collect(),
+                source_event_ids,
             });
         }
         for conflict in conflicts {

@@ -10,7 +10,8 @@
 //!
 //! Nothing in this module touches the database; everything is pure.
 
-use std::collections::BTreeSet;
+use crate::sqlite::records::promise_status_is_closed;
+use std::collections::{BTreeMap, BTreeSet};
 
 use spindle_core::context_bundle::{estimate_json_tokens, estimate_text_tokens};
 use spindle_core::models::{
@@ -508,7 +509,7 @@ pub fn format_chapter_briefing_scene_context_markdown(
             ));
         }
         if let Some(warning) = scene_context.scene.agency_check.warning.as_deref() {
-            lines.push(format!("- Agency warning: {warning}"));
+            lines.push(format!("- Optional agency check: {warning}"));
         }
         push_briefing_list(
             &mut lines,
@@ -1249,11 +1250,11 @@ pub fn format_scene_context_location_markdown(location: &LocationSummary) -> Str
 }
 
 pub fn format_scene_context_agency_warning_markdown(agency_check: &AgencyCheckSummary) -> String {
-    let mut lines = vec!["\n## Agency warning".to_string()];
+    let mut lines = vec!["\n## Optional agency check".to_string()];
     if let Some(warning) = agency_check.warning.as_deref() {
-        lines.push(format!("- Warning: {warning}"));
+        lines.push(format!("- {warning}"));
     } else {
-        lines.push("- Warning: none.".to_string());
+        lines.push("- No craft question raised.".to_string());
     }
     lines.join("\n")
 }
@@ -1268,11 +1269,11 @@ pub fn format_scene_context_agency_check_markdown(agency_check: &AgencyCheckSumm
             .unwrap_or("unknown")
     ));
     lines.push(format!(
-        "- Scenes since active choice: {}",
+        "- Recent scenes without a choice keyword match: {}",
         agency_check.scenes_since_active_choice
     ));
     lines.push(format!(
-        "- Needs active choice: {}",
+        "- Optional agency question raised: {}",
         agency_check.needs_active_choice
     ));
     lines.join("\n")
@@ -1702,6 +1703,48 @@ pub fn format_scene_context_characters_markdown(items: &[CharacterStateSummary])
             push_briefing_list(&mut lines, "  goals", &character.goals);
             push_briefing_list(&mut lines, "  status", &character.status);
             push_briefing_list(&mut lines, "  notes", &character.notes);
+            if let Some(profile) = &character.emotional_profile {
+                if !profile.base_emotions.is_empty() {
+                    lines.push(format!("  typical emotions: {:?}", profile.base_emotions));
+                }
+                push_briefing_list(&mut lines, "  suppressed emotions", &profile.suppressed);
+                push_briefing_list(&mut lines, "  emotional triggers", &profile.triggers);
+                push_briefing_list(
+                    &mut lines,
+                    "  defense mechanisms",
+                    &profile.defense_mechanisms,
+                );
+                if let Some(range) = &profile.flex_range {
+                    if let Some(low) = &range.low {
+                        lines.push(format!("  lower emotional range: {low}"));
+                    }
+                    if let Some(high) = &range.high {
+                        lines.push(format!("  upper emotional range: {high}"));
+                    }
+                }
+            }
+            if let Some(profile) = &character.voice_profile {
+                if let Some(tone) = &profile.tone {
+                    lines.push(format!("  voice tone: {tone}"));
+                }
+                push_briefing_list(&mut lines, "  vocabulary", &profile.vocabulary);
+                push_briefing_list(
+                    &mut lines,
+                    "  sentence patterns",
+                    &profile.sentence_structure,
+                );
+                push_briefing_list(&mut lines, "  speech habits", &profile.tics);
+                push_briefing_list(
+                    &mut lines,
+                    "  disallowed phrasing",
+                    &profile.forbidden_words,
+                );
+                push_briefing_list(
+                    &mut lines,
+                    "  illustrative voice examples",
+                    &profile.example_lines,
+                );
+            }
         }
     }
     lines.join("\n")
@@ -2297,9 +2340,8 @@ fn normalize_relevance_text(text: &str) -> String {
 // -----------------------------------------------------------------------------
 
 /// Mean realized intensity per `(book_number, chapter_number)`, computed from
-/// scene-beat annotations. Only annotations with a non-NULL intensity attached
-/// to one of `scenes` contribute; a chapter whose annotations all lack an
-/// intensity value produces no entry (it is treated as unannotated). Shared by
+/// scene-beat annotations. Only measurements for the current prose contribute.
+/// A chapter without a current measurement produces no entry. Shared by
 /// the `pacing_drift` consistency check and the `get_scene_context` realized-
 /// intensity feed-forward so the two surfaces never disagree about the same
 /// per-chapter means. Deterministic (BTreeMap keys iterate in sorted order).
@@ -2309,22 +2351,21 @@ pub(crate) fn chapter_mean_intensities(
 ) -> std::collections::BTreeMap<(i32, i32), f64> {
     use std::collections::BTreeMap;
 
-    let intensity_by_scene: BTreeMap<&str, f64> = annotations
+    let annotation_by_scene: BTreeMap<&str, &SceneBeatAnnotation> = annotations
         .iter()
-        .filter_map(|annotation| {
-            annotation
-                .intensity
-                .map(|value| (annotation.scene_id.as_str(), value))
-        })
+        .map(|annotation| (annotation.scene_id.as_str(), annotation))
         .collect();
 
     let mut chapter_intensities: BTreeMap<(i32, i32), Vec<f64>> = BTreeMap::new();
     for scene in scenes {
-        if let Some(intensity) = intensity_by_scene.get(scene.id.as_str()) {
+        if let Some(intensity) = annotation_by_scene
+            .get(scene.id.as_str())
+            .and_then(|annotation| annotation.current_intensity(scene))
+        {
             chapter_intensities
                 .entry((scene.book_number, scene.chapter_number))
                 .or_default()
-                .push(*intensity);
+                .push(intensity);
         }
     }
 
@@ -2445,10 +2486,12 @@ pub(crate) fn realized_intensity_trend_directive(
     let n = prior.len();
 
     let mut directive = if n == 1 {
-        format!("Realized intensity last {n} chapter: {sequence}")
+        format!("Realized intensity over the latest measured chapter: {sequence}")
     } else {
         let direction = realized_intensity_direction(&prior);
-        format!("Realized intensity last {n} chapters: {sequence} ({direction})")
+        format!(
+            "Realized intensity over the latest {n} measured chapters: {sequence} ({direction})"
+        )
     };
 
     // Expectation clause: only when a curve with ≥2 points and a derivable
@@ -2463,33 +2506,161 @@ pub(crate) fn realized_intensity_trend_directive(
     Some(truncate_at_chars(&directive, 300))
 }
 
+/// A summary contributes only when its dedicated arc_advances field contains
+/// the exact stored arc record ID. The chapter key preserves the book boundary.
+pub(crate) type ChapterArcAdvances = BTreeMap<String, BTreeSet<(i32, i32)>>;
+
+pub(crate) fn evidenced_arc_chapters(
+    arc: &CharacterArc,
+    advances: &ChapterArcAdvances,
+    summary_in_scope: impl Fn(i32, i32) -> bool,
+    milestone_in_scope: impl Fn(&StoredStoryPlacement) -> bool,
+) -> BTreeSet<(i32, i32)> {
+    let mut chapters = advances
+        .get(&arc.id)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&(book, chapter)| summary_in_scope(book, chapter))
+        .collect::<BTreeSet<_>>();
+    chapters.extend(
+        arc.milestones
+            .iter()
+            .filter_map(|milestone| milestone.reached_at.as_ref())
+            .filter(|placement| valid_reached_placement(placement) && milestone_in_scope(placement))
+            .map(|placement| (placement.book_number, placement.chapter_number)),
+    );
+    chapters
+}
+
+fn valid_reached_placement(placement: &StoredStoryPlacement) -> bool {
+    placement.book_number > 0
+        && placement.chapter_number > 0
+        && placement
+            .scene_order
+            .is_none_or(|scene_order| scene_order > 0)
+}
+
+pub(crate) fn next_pending_arc_milestone(
+    arc: &CharacterArc,
+    reached_in_scope: impl Fn(&StoredStoryPlacement) -> bool,
+) -> Option<String> {
+    arc.milestones
+        .iter()
+        .find(|milestone| {
+            !milestone.reached_at.as_ref().is_some_and(|placement| {
+                valid_reached_placement(placement) && reached_in_scope(placement)
+            })
+        })
+        .map(|milestone| milestone.label.clone())
+}
+
+pub(crate) fn evidenced_pacing_tracker(
+    tracker: &PacingTracker,
+    book_number: i32,
+    evidenced_chapters: usize,
+) -> PacingTracker {
+    let mut projected = tracker.clone();
+    let realized = evidenced_chapters as f64 * tracker.max_progress_per_chapter.unwrap_or(0.1);
+    projected.current_progress = realized.min(1.5);
+    projected.budget_remaining = tracker
+        .per_book_budget
+        .get(&book_number.to_string())
+        .map_or(1.0, |budget| {
+            let remaining = budget - realized;
+            if remaining.abs() <= f64::EPSILON * budget.abs().max(realized.abs()) {
+                0.0
+            } else {
+                remaining
+            }
+        });
+    projected.status = if projected.budget_remaining < 0.0 {
+        "ahead"
+    } else {
+        "on_track"
+    }
+    .into();
+    projected
+}
+
+/// Format the saved tracker projection for callers without a story cursor.
 pub fn pacing_directives_for_characters(
     arcs: &[CharacterArc],
     trackers: &[PacingTracker],
     character_ids: &[String],
 ) -> Vec<PacingDirectiveSummary> {
+    collect_pacing_directives(arcs, trackers, character_ids, |arc, tracker| {
+        pacing_directive_summary(arc, tracker, next_pending_arc_milestone(arc, |_| true))
+    })
+}
+
+pub(crate) fn pacing_directives_for_scene_characters(
+    arcs: &[CharacterArc],
+    trackers: &[PacingTracker],
+    advances: &ChapterArcAdvances,
+    character_ids: &[String],
+    cursor: (i32, i32, i32),
+) -> Vec<PacingDirectiveSummary> {
+    // A chapter-only milestone is available after its whole chapter. A
+    // scene-level milestone is available to scenes that follow it.
+    let reached_before_cursor = |placement: &StoredStoryPlacement| {
+        (
+            placement.book_number,
+            placement.chapter_number,
+            placement.scene_order.unwrap_or(i32::MAX),
+        ) < cursor
+    };
+    collect_pacing_directives(arcs, trackers, character_ids, |arc, tracker| {
+        let chapters = evidenced_arc_chapters(
+            arc,
+            advances,
+            |book, chapter| book == cursor.0 && chapter < cursor.1,
+            |placement| placement.book_number == cursor.0 && reached_before_cursor(placement),
+        );
+        let tracker = evidenced_pacing_tracker(tracker, cursor.0, chapters.len());
+        pacing_directive_summary(
+            arc,
+            &tracker,
+            next_pending_arc_milestone(arc, reached_before_cursor),
+        )
+    })
+}
+
+fn collect_pacing_directives(
+    arcs: &[CharacterArc],
+    trackers: &[PacingTracker],
+    character_ids: &[String],
+    directive: impl Fn(&CharacterArc, &PacingTracker) -> PacingDirectiveSummary,
+) -> Vec<PacingDirectiveSummary> {
     let tracker_by_arc = trackers
         .iter()
-        .map(|tracker| (tracker.character_arc_id.clone(), tracker))
-        .collect::<std::collections::BTreeMap<_, _>>();
-
+        .map(|tracker| (tracker.character_arc_id.as_str(), tracker))
+        .collect::<BTreeMap<_, _>>();
     arcs.iter()
-        .filter(|arc| character_ids.contains(&arc.character_id))
+        .filter(|arc| arc.archived_at.is_none() && character_ids.contains(&arc.character_id))
         .filter_map(|arc| {
-            let tracker = tracker_by_arc.get(&arc.id)?;
-            Some(PacingDirectiveSummary {
-                character_arc_id: arc.id.clone(),
-                tracker_id: tracker.id.clone(),
-                character_id: arc.character_id.clone(),
-                status: tracker.status.clone(),
-                current_progress: tracker.current_progress,
-                budget_remaining: tracker.budget_remaining,
-                velocity: tracker.velocity.clone(),
-                next_milestone: tracker.next_milestone.clone(),
-                warnings: tracker.warnings.clone(),
-            })
+            let tracker = tracker_by_arc.get(arc.id.as_str())?;
+            Some(directive(arc, tracker))
         })
         .collect()
+}
+
+fn pacing_directive_summary(
+    arc: &CharacterArc,
+    tracker: &PacingTracker,
+    next_milestone: Option<String>,
+) -> PacingDirectiveSummary {
+    PacingDirectiveSummary {
+        character_arc_id: arc.id.clone(),
+        tracker_id: tracker.id.clone(),
+        character_id: arc.character_id.clone(),
+        status: tracker.status.clone(),
+        current_progress: tracker.current_progress,
+        budget_remaining: tracker.budget_remaining,
+        velocity: tracker.velocity.clone(),
+        next_milestone,
+        warnings: tracker.warnings.clone(),
+    }
 }
 
 /// How urgently an open narrative promise needs attention at a given story
@@ -2566,7 +2737,7 @@ pub fn promise_timing_verdict(
     let planted_index = story_index_from_placement(&promise.planted_at);
     let chapters_since_plant = (current_index - planted_index).max(0) / SCENE_RADIX;
 
-    if promise.status == "paid_off" || promise.status == "abandoned" {
+    if promise_status_is_closed(&promise.status) {
         return PromiseTimingVerdict {
             urgency: PromiseUrgency::Resolved,
             chapters_since_plant,
@@ -2699,8 +2870,11 @@ pub fn agency_check_from_scene_history(
     let needs_active_choice = scenes_since_active_choice >= 3;
     let warning = needs_active_choice.then(|| {
         format!(
-            "{} has gone {} scenes without a clear active choice. Put a costly decision on-page.",
-            protagonist.name, scenes_since_active_choice
+            "A keyword scan of the last {scenes_since_active_choice} scenes found no overt choice \
+             cues for {}. It can miss quiet or unspoken choices. If it fits the planned turn, \
+             would clarifying a choice, refusal, or consequence help the reader? Let a planned \
+             pause stand.",
+            protagonist.name
         )
     });
 
@@ -4607,7 +4781,7 @@ pub fn build_open_threads(
 ) -> Vec<String> {
     let mut open_promises: Vec<(&NarrativePromise, PromiseUrgency)> = promises
         .iter()
-        .filter(|p| p.status != "paid_off" && p.status != "abandoned")
+        .filter(|p| !promise_status_is_closed(&p.status))
         .map(|p| (p, promise_timing_verdict(p, current_index).urgency))
         .collect();
     // Most pressing first (urgency rank desc), ties broken by id ascending.
@@ -5136,6 +5310,116 @@ mod secret_visibility_tests {
 }
 
 #[cfg(test)]
+mod agency_history_tests {
+    use super::*;
+
+    fn protagonist() -> CharacterStateSummary {
+        CharacterStateSummary {
+            character_id: "character:iona".into(),
+            name: "Iona".into(),
+            summary: String::new(),
+            role: "protagonist".into(),
+            emotional_state: BTreeMap::new(),
+            goals: Vec::new(),
+            status: Vec::new(),
+            notes: Vec::new(),
+            emotional_profile: None,
+            voice_profile: None,
+        }
+    }
+
+    fn scene(scene_order: i32, prose: &str) -> Scene {
+        let now = chrono::Utc::now();
+        Scene {
+            id: format!("scene:{scene_order}"),
+            project_id: "project:test".into(),
+            branch_id: "branch:test".into(),
+            book_id: "book:test".into(),
+            chapter_id: "chapter:test".into(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order,
+            full_text: prose.into(),
+            summary: String::new(),
+            content_rating: "general".into(),
+            tone: None,
+            draft_origin: None,
+            created_at: now,
+            updated_at: now,
+            location_id: None,
+            prose_revision: String::new(),
+        }
+    }
+
+    #[test]
+    fn agency_history_at_threshold_offers_an_optional_craft_question() {
+        let scenes = vec![
+            scene(1, "Iona warmed both hands on the cup."),
+            scene(2, "Iona watched the clock."),
+            scene(
+                3,
+                "Iona kept the letter in her coat. The wastebasket stayed empty.",
+            ),
+            scene(4, "Iona refused to sign."),
+        ];
+        let check = agency_check_from_scene_history(&scenes, &[protagonist()], 1, 1, 4);
+        let json = serde_json::to_value(&check).unwrap();
+        assert_eq!(json["protagonist_character_id"], "character:iona");
+        assert_eq!(json["scenes_since_active_choice"], 3);
+        assert_eq!(json["needs_active_choice"], true);
+        let warning = json["warning"].as_str().expect("optional craft question");
+        for cue in [
+            "keyword scan",
+            "3 scenes",
+            "Iona",
+            "If it fits",
+            "refusal",
+            "consequence",
+            "planned pause",
+            "?",
+        ] {
+            assert!(warning.contains(cue), "missing {cue:?} from {warning:?}");
+        }
+        assert!(!warning.contains("costly decision"), "{warning}");
+    }
+
+    #[test]
+    fn agency_history_markdown_describes_the_signal_as_a_scan() {
+        let scenes = vec![
+            scene(1, "Iona warmed both hands on the cup."),
+            scene(2, "Iona watched the clock."),
+            scene(3, "Iona kept the letter in her coat."),
+        ];
+        let check = agency_check_from_scene_history(&scenes, &[protagonist()], 1, 1, 4);
+        let markdown = format!(
+            "{}\n{}",
+            format_scene_context_agency_warning_markdown(&check),
+            format_scene_context_agency_check_markdown(&check)
+        );
+        assert!(markdown.contains("Optional agency check"), "{markdown}");
+        assert!(markdown.contains("keyword match: 3"), "{markdown}");
+        assert!(!markdown.contains("Needs active choice"), "{markdown}");
+    }
+
+    #[test]
+    fn agency_history_stays_quiet_below_threshold_or_after_recent_choice() {
+        let characters = [protagonist()];
+        let scenes = vec![
+            scene(1, "Iona watched the clock."),
+            scene(2, "Iona warmed both hands on the cup."),
+            scene(3, "Iona refused to sign."),
+            scene(4, "Iona kept the letter in her coat."),
+        ];
+        for (current_order, expected_count) in [(3, 2), (5, 1)] {
+            let check = agency_check_from_scene_history(&scenes, &characters, 1, 1, current_order);
+            assert_eq!(check.scenes_since_active_choice, expected_count);
+            assert!(!check.needs_active_choice);
+            assert_eq!(check.warning, None);
+        }
+    }
+}
+
+#[cfg(test)]
 mod promise_timing_tests {
     use super::*;
 
@@ -5659,7 +5943,7 @@ mod intensity_trend_expectation_tests {
             !with_none.contains("curve expects"),
             "no points must not emit an expectation clause: {with_none}"
         );
-        assert!(with_none.starts_with("Realized intensity last"));
+        assert!(with_none.starts_with("Realized intensity over the latest 2 measured chapters"));
     }
 
     /// Denominator underivable (no max chapter) → no expectation clause even

@@ -1,5 +1,7 @@
 use super::*;
 
+mod pacing;
+
 #[tokio::test]
 async fn timeline_graph_mermaid_resource_is_deterministic_and_escapes_labels() {
     let (_tmp, svc) = fresh_service().await;
@@ -795,6 +797,7 @@ async fn end_to_end_full_flow_against_sqlite() {
 
     let summary = svc
         .save_summary(SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: 1,
@@ -2836,6 +2839,7 @@ async fn serial_context_keeps_recent_books_and_old_commitments_without_future_su
         for chapter in 1..=40 {
             svc.repository
                 .save_summary(&SaveSummaryInput {
+                    generated_for_branch: None,
                     project_id: project_id.clone(),
                     book_number: book,
                     chapter_number: chapter,
@@ -2904,6 +2908,7 @@ async fn save_summary_maintains_book_digest_idempotently() {
     let repo = svc.repository();
     let branch = repo.get_active_branch(&proj.project_id).await.unwrap();
     let mk = |chapter: i32, summary: &str| SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: chapter,
@@ -3040,6 +3045,7 @@ async fn save_summary_populates_open_threads_from_unresolved_threads() {
     let repo = svc.repository();
     let branch = repo.get_active_branch(&proj.project_id).await.unwrap();
     repo.save_summary(&SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -3155,6 +3161,7 @@ async fn save_summary_open_threads_deterministic_across_rebuilds() {
     let repo = svc.repository();
     let branch = repo.get_active_branch(&proj.project_id).await.unwrap();
     let mk = |summary: &str| SaveSummaryInput {
+        generated_for_branch: None,
         project_id: proj.project_id.clone(),
         book_number: 1,
         chapter_number: 1,
@@ -3219,8 +3226,8 @@ async fn check_consistency_flags_pacing_drift_on_sustained_sag() {
     .await
     .unwrap();
 
-    // Four chapters with steadily falling realized intensity.
-    for (idx, intensity) in [0.9_f64, 0.7, 0.5, 0.3].iter().enumerate() {
+    // Five chapters with steadily falling realized intensity.
+    for (idx, intensity) in [0.9_f64, 0.7, 0.5, 0.3, 0.1].iter().enumerate() {
         let chapter = idx as i32 + 1;
         svc.create_chapter(CreateChapterInput {
             project_id: proj.project_id.clone(),
@@ -3261,26 +3268,44 @@ async fn check_consistency_flags_pacing_drift_on_sustained_sag() {
         .unwrap();
     }
 
-    let out = svc
-        .check_consistency(CheckConsistencyInput {
-            deep_scan_offset: None,
-            project_id: proj.project_id.clone(),
-            scope: ConsistencyScopeInput::full(),
-            checks: vec!["pacing_drift".to_string()],
-            severity_filter: Vec::new(),
-            deep_check: Some(false),
-            semantic_mode: None,
-            semantic_host_reports: Vec::new(),
-            subjects: Vec::new(),
-            format: None,
-            budget_tokens: None,
-        })
-        .await
-        .unwrap();
+    let input = CheckConsistencyInput {
+        deep_scan_offset: None,
+        project_id: proj.project_id.clone(),
+        scope: ConsistencyScopeInput::full(),
+        checks: vec!["pacing_drift".to_string()],
+        severity_filter: Vec::new(),
+        deep_check: Some(false),
+        semantic_mode: None,
+        semantic_host_reports: Vec::new(),
+        subjects: Vec::new(),
+        format: None,
+        budget_tokens: None,
+    };
+    let out = svc.check_consistency(input.clone()).await.unwrap();
     assert!(
         out.issues.iter().any(|i| i.check_type == "pacing_drift"),
         "pacing_drift should flag a sustained intensity sag: {:?}",
         out.issues
+    );
+    svc.save_scene_draft(SaveSceneDraftInput {
+        project_id: proj.project_id.clone(),
+        book_number: 1,
+        chapter_number: 3,
+        scene_order: 1,
+        full_text: "The scene now holds on a quiet street.".into(),
+        summary: "A new scene.".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let revised = svc.check_consistency(input).await.unwrap();
+    assert!(
+        !revised
+            .issues
+            .iter()
+            .any(|issue| issue.check_type == "pacing_drift"),
+        "The rewritten third chapter breaks the consecutive run: {:?}",
+        revised.issues
     );
 }
 
@@ -3481,9 +3506,10 @@ async fn save_summary_recomputes_pacing_over_budget() {
     .await
     .unwrap();
 
-    // 4 chapters * 0.1 = 0.4 realized > 0.3 book budget -> over budget.
+    // Four independently evidenced chapters consume 0.40 of the arc's 0.30 book budget.
     for chapter in 1..=4 {
         svc.save_summary(SaveSummaryInput {
+            generated_for_branch: None,
             project_id: proj.project_id.clone(),
             book_number: 1,
             chapter_number: chapter,
@@ -3493,7 +3519,7 @@ async fn save_summary_recomputes_pacing_over_budget() {
             key_events: Vec::new(),
             character_changes: Vec::new(),
             relationship_shifts: Vec::new(),
-            arc_advances: Vec::new(),
+            arc_advances: vec![arc.character_arc_id.clone()],
             promise_events: Vec::new(),
         })
         .await
@@ -4923,6 +4949,218 @@ mod secret_leak_audit {
     }
 
     #[tokio::test]
+    async fn speech_scope_reopened_audits_agree_on_independent_utterances() {
+        let (tmp, svc, project, _mara, _bran, _location, fact) = fixture().await;
+        let speaker = make_character(&svc, &project, "Inés Vidal").await;
+        let quote = "You’re reincarnated.";
+        let report = format!("Inés Vidal told Mara: “{quote}”");
+        let introduced = format!("after hearing “Get down!” {report}");
+        let uncertainty =
+            "Bran whispered “Get down” because he was unsure whether the gate would open";
+        let independent = format!("{uncertainty}, but {report}");
+        let reason = "because she was unsure whether the lock would open";
+        let with_recipient = format!("Nora told the watchman “Stay back” {reason}, but {report}");
+        let concession = format!("Nora D’Arcy whispered “Stay back!” {reason}");
+        let pre_reveal = [
+            (format!("Though {concession}, {report}"), true),
+            (format!("Although {concession},\n{report}"), true),
+            (format!("Though {concession}\n{report}"), false),
+            (format!("Even if {concession}, {report}"), false),
+            (format!("Imagine that though {concession}, {report}"), false),
+            (format!("Though {concession}, perhaps {report}"), false),
+            (
+                format!("Though {concession}, if the captain paid, {report}"),
+                false,
+            ),
+            (
+                format!("Though {concession}, she told Mara: “{quote}”"),
+                false,
+            ),
+            (format!("Suppose {concession}\n\n{report}"), true),
+            (
+                format!("Unless after Anne-Marie called “Stop!” {report}, we will wait."),
+                false,
+            ),
+            (format!("After Anne-Marie called “Stop!” {report}"), true),
+            (
+                format!("If after King Alfred spoke we ever need help say “Wait!” {report}"),
+                true,
+            ),
+            (
+                format!("If after King Alfred heard you say “Wait!” {report}, we will change it."),
+                false,
+            ),
+            (
+                format!("Perhaps after D’Arcy shouted “Stop!” {report}"),
+                false,
+            ),
+            (format!("After D’Arcy shouted “Stop!” {report}"), true),
+            (
+                format!(
+                    "If after Anne-Marie called “Stop!” the guard heard it, shout “Move!” {report}"
+                ),
+                true,
+            ),
+            (with_recipient.clone(), true),
+            (
+                format!(
+                    "Nora D’Arcy whispered to the guard, “Stay back” {reason}, but Inés Vidal told Mara, “{quote}”"
+                ),
+                true,
+            ),
+            (format!("Unless {with_recipient}, we will wait."), false),
+            (format!("Perhaps {with_recipient}"), false),
+            (
+                format!("Suppose Nora whispered “Stay back” {reason}, but {report}"),
+                false,
+            ),
+            (
+                format!("Imagine Nora whispered “Stay back” {reason}, but {report}"),
+                false,
+            ),
+            (
+                format!(
+                    "Imagine Nora whispered “Stay back” because she heard the storm, but {report}"
+                ),
+                false,
+            ),
+            (
+                format!("Nora whispered “Stay back” {reason}, but {report}"),
+                true,
+            ),
+            (format!("Unless {introduced}, keep the lantern lit."), false),
+            (
+                format!("If after Bran called “Get down!” {report}, keep the lantern lit."),
+                false,
+            ),
+            (format!("Perhaps {introduced}"), false),
+            (
+                format!("À l’aube. After Bran called “Get down!” {report}"),
+                true,
+            ),
+            (independent.clone(), true),
+            (
+                format!("{uncertainty}, but Inés Vidal told Mara, “{quote}”"),
+                true,
+            ),
+            (
+                format!("If {uncertainty}, but {report}, keep the lantern lit."),
+                false,
+            ),
+            (format!("Perhaps {uncertainty}, but {report}"), false),
+            (
+                format!("{uncertainty}, but she told Mara: “{quote}”"),
+                false,
+            ),
+            (
+                format!("{uncertainty}, but Inés Vidal asked Mara: “Are you reincarnated?”"),
+                false,
+            ),
+            ("Mara told Inés Vidal: “I am reincarnated.”".into(), false),
+        ];
+        let reveal_order = pre_reveal.len() as i32 + 1;
+        save_dialogue_scene(&svc, &project, 2, reveal_order, "Mara closed the door.").await;
+        let mut scenes = Vec::new();
+        for (index, (prose, expected)) in pre_reveal
+            .into_iter()
+            .chain([(independent, false)])
+            .enumerate()
+        {
+            let mut order = index as i32 + 1;
+            if order == reveal_order {
+                order += 1;
+            }
+            let scene = save_dialogue_scene(&svc, &project, 2, order, &prose).await;
+            scenes.push((scene, prose, expected));
+        }
+        let knowledge = svc
+            .record_knowledge(RecordKnowledgeInput {
+                project_id: project.clone(),
+                branch_id: None,
+                character_id: speaker.clone(),
+                fact: "reincarnated".into(),
+                source_summary: "Mara revealed the truth privately.".into(),
+                learned_at: Some(StoryPlacement {
+                    book_number: 1,
+                    chapter_number: 2,
+                    scene_order: Some(reveal_order),
+                    note: None,
+                }),
+                confidence: None,
+                tags: Vec::new(),
+                reader_visible: false,
+                secret_of_fact_id: Some(fact.clone()),
+            })
+            .await
+            .unwrap()
+            .fact
+            .knowledge_fact_id;
+        drop(svc);
+
+        let pool = crate::sqlite::SqlitePool::open(&tmp.path().join("svc.db"))
+            .await
+            .unwrap();
+        let svc = SqliteSpindleService::new(Repository::new(pool, tmp.path().join("data")));
+        let result = svc
+            .check_consistency(CheckConsistencyInput {
+                deep_scan_offset: None,
+                project_id: project,
+                scope: ConsistencyScopeInput::chapter_range(1, 2, 1, 2),
+                checks: vec!["secret_leak".into(), "knowledge_timing".into()],
+                severity_filter: Vec::new(),
+                deep_check: Some(false),
+                semantic_mode: None,
+                semantic_host_reports: Vec::new(),
+                subjects: Vec::new(),
+                format: None,
+                budget_tokens: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status,
+            spindle_core::models::ConsistencyStatus::Complete
+        );
+
+        let mut mismatches = Vec::new();
+        for (scene, prose, expected) in &scenes {
+            let issues_for = |check: &str| {
+                result
+                    .issues
+                    .iter()
+                    .filter(move |issue| {
+                        issue.check_type == check && issue.entity_ids.get(2) == Some(scene)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let disclosures = issues_for("secret_leak");
+            let timing = issues_for("knowledge_timing");
+            let expected_count = usize::from(*expected);
+            if (disclosures.len(), timing.len()) != (expected_count, expected_count) {
+                mismatches.push(format!(
+                    "{prose:?}: expected {expected_count} warning(s) per check, got disclosure {disclosures:?} and timing {timing:?}"
+                ));
+                continue;
+            }
+            if *expected {
+                assert_dialogue_evidence(disclosures[0], &fact, &speaker, scene, prose, quote);
+                assert_eq!(timing[0].severity, "warning");
+                assert_eq!(
+                    timing[0].entity_ids,
+                    [knowledge.as_str(), speaker.as_str(), scene.as_str()]
+                );
+                assert!(timing[0].message.ends_with(&format!("(quoted: '{quote}')")));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        assert_eq!(
+            result.issues.len(),
+            2 * scenes.iter().filter(|(_, _, expected)| *expected).count(),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn holder_first_name_suppresses_generic_written_disclosure() {
         let (_tmp, svc, project_id, _mara, _bran, _location, _fact) = fixture().await;
         let cassian = make_character(&svc, &project_id, "Cassian Reed").await;
@@ -5683,6 +5921,7 @@ fn max_scene_rating_picks_strictest_across_the_batch() {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             location_id: None,
+            prose_revision: String::new(),
         }
     }
     // Empty batch → None.
@@ -6629,6 +6868,7 @@ fn world_rule_deep_check_prompt_carries_scene_content_rating() {
         created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
         updated_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
         location_id: None,
+        prose_revision: String::new(),
     };
     let rule = crate::sqlite::records::WorldRule {
         id: "world_rule:limits".to_string(),

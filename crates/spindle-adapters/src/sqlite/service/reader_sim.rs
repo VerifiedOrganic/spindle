@@ -1,4 +1,6 @@
+use super::super::serial_service::ReaderAudience;
 use super::*;
+use spindle_core::models::{ReaderModelProvenance, ReaderObservation, ReaderReactions};
 
 impl SqliteSpindleService {
     /// Run the cumulative reader-simulation pass for a single chapter (evolution
@@ -15,27 +17,8 @@ impl SqliteSpindleService {
         &self,
         input: spindle_core::models::ReaderSimChapterInput,
     ) -> Result<spindle_core::models::ReaderSimChapterOutcome> {
-        let (outcome, _) = self.reader_sim_chapter_with_safe_questions(input).await?;
-        Ok(outcome)
-    }
-
-    pub(crate) async fn reader_sim_chapter_with_safe_questions(
-        &self,
-        input: spindle_core::models::ReaderSimChapterInput,
-    ) -> Result<(
-        spindle_core::models::ReaderSimChapterOutcome,
-        Option<Vec<String>>,
-    )> {
-        use crate::ai::{ModelRequest, RouteClearanceError};
-        use spindle_core::models::ReaderSimChapterOutcome;
-
         let project = self.repository.get_project(&input.project_id).await?;
-
-        // Gather the chapter's scenes IN SPINE ORDER. The caller supplies the
-        // ordered scene ids; we fetch each and drop empty prose. No scenes / all
-        // empty ⇒ honest skip before any model call (I8).
         let mut resolved_scenes = Vec::new();
-        let mut prose_blocks: Vec<String> = Vec::new();
         for scene_id in &input.scene_ids {
             let scene = self.repository.get_scene(scene_id).await?;
             if scene.project_id != input.project_id {
@@ -60,22 +43,55 @@ impl SqliteSpindleService {
         }
         let rating = max_scene_rating(&resolved_scenes)
             .into_iter()
-            .chain(input.rating.clone())
+            .chain(input.rating)
             .max_by_key(|rating| match rating.to_ascii_lowercase().as_str() {
                 "explicit" => 3,
                 "mature" => 2,
                 "teen" => 1,
                 _ => 0,
             });
-        for scene in &resolved_scenes {
-            if !scene.full_text.trim().is_empty() {
-                prose_blocks.push(format!(
-                    "[chapter {} scene {}]\n{}",
-                    scene.chapter_number, scene.scene_order, scene.full_text
-                ));
-            }
-        }
-        if prose_blocks.is_empty() {
+        let audience = ReaderAudience::new(
+            project.genre,
+            project.project_type,
+            project.reader_contract.promise,
+        );
+        let usable = resolved_scenes
+            .iter()
+            .all(|scene| scene_stub_reason(&scene.full_text, 1).is_none());
+        let (outcome, _) = self
+            .read_available_chapter(
+                &input.project_id,
+                &resolved_scenes,
+                &audience,
+                rating,
+                &input.prior_notes,
+                usable,
+            )
+            .await?;
+        Ok(outcome)
+    }
+
+    /// Use the already-resolved prose and reader settings from the receipt snapshot.
+    pub(in crate::sqlite) async fn read_available_chapter(
+        &self,
+        project_id: &str,
+        scenes: &[crate::sqlite::records::Scene],
+        audience: &ReaderAudience,
+        rating: Option<String>,
+        prior_notes: &str,
+        complete: bool,
+    ) -> Result<(
+        spindle_core::models::ReaderSimChapterOutcome,
+        Option<Vec<String>>,
+    )> {
+        use crate::ai::{ModelRequest, RouteClearanceError};
+        use spindle_core::models::ReaderSimChapterOutcome;
+
+        let available = scenes
+            .iter()
+            .filter(|scene| scene_stub_reason(&scene.full_text, 1).is_none())
+            .collect::<Vec<_>>();
+        if available.is_empty() {
             return Ok((
                 ReaderSimChapterOutcome {
                     open_questions: None,
@@ -84,77 +100,67 @@ impl SqliteSpindleService {
                     notes: String::new(),
                     concerns: Vec::new(),
                     skip_reason: Some("no prose".to_string()),
+                    reactions: None,
+                    provenance: None,
                 },
                 None,
             ));
         }
 
-        let contract = project.reader_contract.clone().into_core();
-        let style_directive = match resolved_scenes.first() {
-            Some(first) => self
-                .style_directive_for(&input.project_id, &first.branch_id)
-                .await
-                .unwrap_or_default(),
-            None => spindle_core::style::StyleDirective::default(),
+        let prose = available
+            .iter()
+            .map(|scene| {
+                format!(
+                    "[chapter {} scene {}]\n{}",
+                    scene.chapter_number, scene.scene_order, scene.full_text
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let prose = if complete {
+            prose
+        } else {
+            format!("[Only part of this chapter is available.]\n{prose}")
         };
-        let prompt = build_reader_sim_prompt(
-            &contract,
-            &style_directive,
-            &input.prior_notes,
-            &prose_blocks.join("\n\n"),
-        );
+        let prompt = build_reader_sim_prompt(audience, prior_notes, &prose);
 
         // Fallback ladder (§2.3): reader_sim → review (on NoRoute) → skip. The
         // chokepoint inside complete() gates the rating for the uncleared case,
         // so no prose leaves for an uncleared agent.
-        let response = match self
-            .repository
-            .model_router()
-            .complete(&ModelRequest {
-                route: "reader_sim".to_string(),
-                prompt: prompt.clone(),
-                rating: rating.clone(),
-                context: Some(crate::ai::RequestContext {
-                    project_id: Some(input.project_id.clone()),
-                    scene_id: resolved_scenes.first().map(|s| s.id.clone()),
-                    ..Default::default()
-                }),
-            })
-            .await
+        let router = self.repository.model_router();
+        let mut request = ModelRequest {
+            route: "reader_sim".into(),
+            prompt,
+            rating,
+            context: Some(crate::ai::RequestContext {
+                project_id: Some(project_id.to_owned()),
+                scene_id: available.first().map(|s| s.id.clone()),
+                ..Default::default()
+            }),
+        };
+        let mut result = router.complete_inline_reader(&request).await;
+        if let Err(err) = &result
+            && matches!(
+                err.downcast_ref::<RouteClearanceError>(),
+                Some(RouteClearanceError::NoRoute { .. })
+            )
         {
+            request.route = "review".into();
+            result = router.complete_inline_reader(&request).await;
+        }
+        let response = match result {
             Ok(response) => response,
             Err(err) => {
-                let is_no_route = matches!(
-                    err.downcast_ref::<RouteClearanceError>(),
-                    Some(RouteClearanceError::NoRoute { .. })
-                );
-                if is_no_route {
-                    // Retry via the review route (same rating).
-                    match self
-                        .repository
-                        .model_router()
-                        .complete(&ModelRequest {
-                            route: "review".to_string(),
-                            prompt: prompt.clone(),
-                            rating: rating.clone(),
-                            context: Some(crate::ai::RequestContext {
-                                project_id: Some(input.project_id.clone()),
-                                scene_id: resolved_scenes.first().map(|s| s.id.clone()),
-                                ..Default::default()
-                            }),
-                        })
-                        .await
-                    {
-                        Ok(response) => response,
-                        Err(review_err) => {
-                            return Ok((reader_sim_skip_outcome(&review_err, "review"), None));
-                        }
-                    }
-                } else {
-                    return Ok((reader_sim_skip_outcome(&err, "reader_sim"), None));
-                }
+                return Ok((reader_sim_skip_outcome(&err, &request.route), None));
             }
         };
+        let provenance = Some(ReaderModelProvenance {
+            route: request.route,
+            model: response
+                .provider_model
+                .unwrap_or_else(|| response.model_name.clone()),
+            agent_id: response.model_name,
+        });
 
         // Strict parse; malformed → keep prior notes, engagement "unparsed",
         // never guess (I8). The reader loses no memory.
@@ -165,11 +171,13 @@ impl SqliteSpindleService {
             Some(parsed) => Ok((
                 ReaderSimChapterOutcome {
                     open_questions: parsed.open_questions,
-                    status: "read".to_string(),
+                    status: if complete { "read" } else { "partial" }.to_string(),
                     engagement: parsed.engagement,
                     notes: parsed.notes,
                     concerns: parsed.concerns,
                     skip_reason: None,
+                    reactions: parsed.reactions.map(|raw| bind_reactions(raw, &available)),
+                    provenance,
                 },
                 parsed.safe_plot_questions,
             )),
@@ -178,12 +186,81 @@ impl SqliteSpindleService {
                     open_questions: None,
                     status: "unparsed".to_string(),
                     engagement: "unparsed".to_string(),
-                    notes: input.prior_notes.clone(),
+                    notes: prior_notes.to_owned(),
                     concerns: Vec::new(),
                     skip_reason: None,
+                    reactions: None,
+                    provenance,
                 },
                 None,
             )),
         }
     }
+}
+
+fn bind_reactions(
+    raw: RawReaderReactions,
+    available: &[&crate::sqlite::records::Scene],
+) -> ReaderReactions {
+    let decision = raw
+        .decision
+        .and_then(|value| serde_json::from_value(value).ok());
+    let reason = raw
+        .reason
+        .filter(|reason| !reason.trim().is_empty())
+        .map(|reason| crate::format::truncate_to_bytes(reason.trim(), 1000).to_owned());
+    let observations = raw
+        .observations
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<RawReaderObservation>(value).ok())
+        .filter(|observation| !observation.description.trim().is_empty())
+        .take(12)
+        .map(|observation| ReaderObservation {
+            kind: observation.kind,
+            description: crate::format::truncate_to_bytes(observation.description.trim(), 1000)
+                .to_owned(),
+            scene_order: observation.scene_order,
+            evidence: observation
+                .scene_order
+                .zip(observation.quote)
+                .and_then(|(order, quote)| locate_reader_quote(available, order, quote)),
+        })
+        .collect();
+    ReaderReactions {
+        decision,
+        reason,
+        observations,
+    }
+}
+
+fn locate_reader_quote(
+    available: &[&crate::sqlite::records::Scene],
+    scene_order: i32,
+    quote: String,
+) -> Option<spindle_core::drafting::ChapterConcernAnchorV1> {
+    use sha2::{Digest, Sha256};
+
+    if quote.trim().is_empty() || quote.len() > 1000 {
+        return None;
+    }
+    let mut matches = available
+        .iter()
+        .filter(|scene| scene.scene_order == scene_order);
+    let scene = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let start_byte = scene.full_text.find(&quote)?;
+    // Start at the next character boundary to detect overlapping occurrences.
+    let next_byte = start_byte + quote.chars().next()?.len_utf8();
+    if scene.full_text[next_byte..].contains(&quote) {
+        return None;
+    }
+    Some(spindle_core::drafting::ChapterConcernAnchorV1 {
+        scene_id: scene.id.clone(),
+        text_sha256: format!("{:x}", Sha256::digest(scene.full_text.as_bytes())),
+        start_byte,
+        end_byte: start_byte + quote.len(),
+        exact_quote: quote,
+    })
 }

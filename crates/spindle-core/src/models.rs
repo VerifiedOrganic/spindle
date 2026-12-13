@@ -132,40 +132,55 @@ pub struct EstablishedIn {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FlexRange {
+    /// Lower end of the emotional range.
     pub low: Option<String>,
+    /// Upper end of the emotional range.
     pub high: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CharacterVoiceProfileData {
+    /// Usual manner of speaking.
     #[serde(default)]
     pub tone: Option<String>,
+    /// Characteristic word choices.
     #[serde(default)]
     pub vocabulary: Vec<String>,
+    /// Characteristic syntax and rhythm.
     #[serde(default)]
     pub sentence_structure: Vec<String>,
+    /// Recurring verbal habits.
     #[serde(default)]
     pub tics: Vec<String>,
+    /// Words this speaker avoids.
     #[serde(default)]
     pub forbidden_words: Vec<String>,
+    /// Illustrative speech samples, separate from story events.
     #[serde(default)]
     pub example_lines: Vec<String>,
+    /// Scene where this voice was established.
     #[serde(default)]
     pub established_in_scene_id: Option<String>,
+    /// Time of the last voice profile update.
     #[serde(default)]
     pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CharacterEmotionalProfileData {
+    /// Baseline emotional tendencies.
     #[serde(default)]
     pub base_emotions: BTreeMap<String, serde_json::Value>,
+    /// Feelings the character tends to conceal.
     #[serde(default)]
     pub suppressed: Vec<String>,
+    /// Circumstances that provoke a response.
     #[serde(default)]
     pub triggers: Vec<String>,
+    /// Habitual responses to pressure.
     #[serde(default)]
     pub defense_mechanisms: Vec<String>,
+    /// Typical range of emotional expression.
     pub flex_range: Option<FlexRange>,
 }
 
@@ -2112,8 +2127,8 @@ pub struct SceneContextNovelLayer {
     pub previous_scene_tail: Option<PreviousSceneTail>,
     /// Ordered prose momentum window from earlier scenes in the active chapter
     /// (or the closing scene of the immediately preceding chapter at scene 1).
-    /// Cross-rating elision replaces explicit neighbour prose with a non-explicit
-    /// summary whenever the target scene is not provably explicit.
+    /// Higher-rated scenes contribute only their stored recap, when present.
+    /// An unknown target accepts General prose only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_chapter_prose: Vec<ChapterProseExcerpt>,
 }
@@ -2129,9 +2144,9 @@ pub struct ChapterProseExcerpt {
     pub chapter_number: i32,
     /// Order index of the preceding scene within its chapter.
     pub scene_order: i32,
-    /// Actual prose excerpt, or a non-explicit scene summary when cross-rating elision applies.
+    /// Prose excerpt or the author’s stored summary when the prose exceeds the target rating.
     pub prose: String,
-    /// Reason prose was replaced with a summary when cross-rating safety rules prohibit forwarding explicit text.
+    /// Reason the stored summary stands in for higher-rated prose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elided_reason: Option<String>,
     /// True when the excerpt was trimmed from the start of the scene to stay inside the chapter prose window.
@@ -2145,22 +2160,17 @@ pub struct ChapterProseExcerpt {
 ///
 /// # Cross-rating elision
 ///
-/// A mixed-rating chapter can place an Explicit scene next to a General one.
-/// Because this context is assembled into a draft prompt that is then dispatched
-/// to the route serving the *target* scene's rating, handing over an explicit
-/// neighbour's prose verbatim would transmit explicit material to an agent that
-/// is not cleared for it — the exact leak the rating-gated dispatch chokepoint
-/// exists to prevent. So when the neighbour is explicit and the target scene is
-/// not (or its rating cannot be established), `excerpt` carries the neighbour's
-/// stored summary instead of its prose and [`Self::elided_reason`] explains the
-/// substitution. See `docs/spindle-agent-config.md` ("Mixed-rating chapters").
+/// A scene above the target rating can supply its stored summary as a
+/// recap. Keep summaries suitable for all readers because they pass through
+/// as written. No excerpt is returned for unknown source ratings or missing
+/// recaps. An unknown target accepts only General prose. See the mixed-rating
+/// examples in `docs/spindle-agent-config.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PreviousSceneTail {
     pub scene_id: String,
     pub chapter_number: i32,
     pub scene_order: i32,
-    /// The neighbour's closing prose — or, when `elided_reason` is set, its
-    /// non-explicit summary standing in for that prose.
+    /// Closing prose or, when `elided_reason` is set, the preceding scene’s stored recap.
     pub excerpt: String,
     /// Set when `excerpt` is a rating-elided substitute rather than the
     /// neighbour's actual closing prose. `None` on an ordinary hand-off, so a
@@ -2286,6 +2296,12 @@ pub struct CharacterStateSummary {
     pub goals: Vec<String>,
     pub status: Vec<String>,
     pub notes: Vec<String>,
+    /// Stored emotional tendencies and range, separate from state at this placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emotional_profile: Option<CharacterEmotionalProfileData>,
+    /// Bounded guidance for this speaker. Example lines illustrate voice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_profile: Option<CharacterVoiceProfileData>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2464,6 +2480,19 @@ impl<'de> Deserialize<'de> for PrepareSceneIntent {
     }
 }
 
+/// Approval carried from a scene preparation to a guarded reread.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScenePreparationApproval {
+    /// Approved preparation ID for this scene, intent, cast, location, budget and research.
+    pub expected_preparation_id: String,
+    /// Context revision token returned by the same approved preparation.
+    pub expected_context_revision_token: String,
+    /// Refuse context above this approved rating.
+    #[schemars(with = "ContentRatingInput")]
+    pub max_content_rating: ContentRating,
+}
+
 /// Input parameters for `prepare_scene`, assembling a bounded scene preparation packet.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct PrepareSceneInput {
@@ -2502,6 +2531,9 @@ pub struct PrepareSceneInput {
     /// Optional research query to attach relevant project research claims and artifacts.
     #[serde(default)]
     pub research_query: Option<String>,
+    /// Refuse the request without returning context if any approved bound has changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_context: Option<ScenePreparationApproval>,
 }
 
 /// Dependency hashes captured when a scene preparation packet is assembled.
@@ -2516,6 +2548,9 @@ pub struct ScenePreparationDependencies {
     pub style_revision_hash: String,
     /// Content hash of the chapter plan and outline covering this placement.
     pub plan_revision_hash: String,
+    /// Digest of current author-approved editorial guidance eligible at this placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editorial_revision_hash: Option<String>,
 }
 
 /// Freshness evaluation comparing a prepared scene packet against current project state.
@@ -2527,7 +2562,7 @@ pub struct ScenePreparationFreshness {
     pub current_context_revision_token: String,
     /// Current dependency hashes for scene text, canon, style, and plan.
     pub current_dependencies: ScenePreparationDependencies,
-    /// Names of dependency components that changed (`scene_text`, `canon`, `style`, `plan`).
+    /// Names of dependency components that changed (`scene_text`, `canon`, `style`, `plan`, `editorial`).
     #[serde(default)]
     pub stale_components: Vec<String>,
 }
@@ -2552,10 +2587,34 @@ pub struct PrepareSceneCursor {
     pub notes: Option<String>,
 }
 
+/// Bounded free-form guidance from the effective authored chapter outline.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PrepareSceneChapterGuidance {
+    /// Chapter this guidance describes.
+    pub chapter_id: String,
+    /// Branch that owns the effective outline, which may be inherited.
+    pub branch_id: String,
+    /// Outline format as saved by the author.
+    pub format: String,
+    /// Last update to the selected outline.
+    pub updated_at: String,
+    /// Chapter-wide intent available at this scene’s rating.
+    pub content: String,
+}
+
+/// Position in the effective chapter plan, independent of the optional drafting packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrepareSceneChapterPlacement {
+    /// Number of planned scenes, including sparse scene orders.
+    pub planned_scene_count: u32,
+    /// Whether this scene occupies the last planned slot.
+    pub is_closer: bool,
+}
+
 /// Resolved scene purpose, cast, setting, beats, and active narrative threads.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PrepareScenePurpose {
-    /// Synopsis of the enclosing chapter from the chapter record or chapter plan.
+    /// Chapter synopsis cleared for this scene, or the chapter title when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapter_synopsis: Option<String>,
     /// Title of the target scene when persisted or planned.
@@ -2564,6 +2623,15 @@ pub struct PrepareScenePurpose {
     /// Summary of the target scene when persisted or planned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_summary: Option<String>,
+    /// The purpose recorded in the branch's scene plan, including any intended reader effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_purpose: Option<String>,
+    /// Scope this guidance to the chapter. Individual scene beats remain separate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_guidance: Option<PrepareSceneChapterGuidance>,
+    /// Current placement, including a count of zero for a plan cleared by the author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_placement: Option<PrepareSceneChapterPlacement>,
     /// Point-of-view character identifier for the scene, if assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pov_character_id: Option<String>,
@@ -3132,7 +3200,7 @@ pub struct CommitSceneChapterSummary {
     /// Relationship shifts across the chapter.
     #[serde(default)]
     pub relationship_shifts: Vec<String>,
-    /// Character-arc advances across the chapter.
+    /// List exact character_arc_id values for recorded advances. Other text is advisory.
     #[serde(default)]
     pub arc_advances: Vec<String>,
     /// Narrative promise events across the chapter.
@@ -5022,6 +5090,12 @@ pub struct CheckpointReaderSimChapter {
     pub chapter: i32,
     /// `high` | `steady` | `dipping` | `unparsed` | `skipped`.
     pub engagement: String,
+    /// The simulated reader's stated decision, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ReaderDecision>,
+    /// The simulated reader's stated reason, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<String>,
     #[serde(default)]
     /// Concerns raised by the reader simulation.
     pub concerns: Vec<ReaderSimConcernEntry>,
@@ -6130,6 +6204,12 @@ pub struct PromiseStatusEvent {
     pub status: String,
     pub at: Option<StoryPlacement>,
     pub source_scene_id: Option<String>,
+    /// Branch on which the source was recorded, even if its scene is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_branch_id: Option<String>,
+    /// Revision of the evidence scene at the time of this event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scene_revision: Option<String>,
     pub note: Option<String>,
     pub replaces_event_id: Option<String>,
     pub recorded_at: String,
@@ -6315,9 +6395,10 @@ pub struct AnnotateSceneBeatsInput {
     pub theme_ids: Vec<String>,
     #[serde(default)]
     pub conflict_ids: Vec<String>,
-    /// Realized 0.0-1.0 scene intensity, for pacing-drift detection. When None
-    /// on a re-annotation, the previously recorded value is preserved.
+    /// Realized scene intensity from 0 to 1 inclusive. Omission retains a
+    /// current measurement only for the same unchanged prose revision.
     #[serde(default)]
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub intensity: Option<f64>,
 }
 
@@ -6344,8 +6425,14 @@ pub struct SaveSummaryInput {
     pub character_changes: Vec<String>,
     #[serde(default)]
     pub relationship_shifts: Vec<String>,
+    /// Exact character_arc_id values record progress. Other entries are advisory.
+    /// A manual save replaces the previous list.
     #[serde(default)]
     pub arc_advances: Vec<String>,
+    /// For automatic summaries only. Require this active branch and retain the
+    /// chapter's recorded advances without counting generated suggestions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_for_branch: Option<String>,
     #[serde(default)]
     pub promise_events: Vec<String>,
 }
@@ -9498,15 +9585,36 @@ pub struct AuthoringStatusCheckpoint {
     pub sampled_review_count: Option<usize>,
 }
 
-/// Compact per-chapter reader-simulation engagement summary (`high`, `steady`, `dipping`, `unparsed`, or `skipped`).
-// Surfaced on `authoring_status` (evolution §3.6, R3). Enums/ids only — the
-// reader's notes and concern text stay in the report artifact.
+/// Compact per-chapter reader-simulation result for `authoring_status`.
+// Enums/ids only (evolution §3.6, R3). The reader's notes, reasons and concerns
+// stay in the report artifact.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ReaderSimEngagementSummary {
     /// Chapter number (1-based).
     pub chapter: i32,
     /// Engagement level (`high`, `steady`, `dipping`, `unparsed`, or `skipped`).
     pub engagement: String,
+    /// The simulated reader's stated decision, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ReaderDecision>,
+    /// Reading status for this chapter at the checkpoint. Omitted when a parsed
+    /// result has no recorded chapter coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_status: Option<ReaderSimReadingStatus>,
+}
+
+/// Coverage and response outcome for one checkpoint chapter.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderSimReadingStatus {
+    /// Parsed response covering all known scene slots in this chapter.
+    Read,
+    /// Parsed response to available passages in a chapter with gaps.
+    Partial,
+    /// The reader response could not be parsed.
+    Unparsed,
+    /// The reader pass was skipped.
+    Skipped,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -9528,7 +9636,7 @@ pub struct AuthoringExecuteNextOutput {
     pub executed_action: String,
     pub message: String,
     pub status: String,
-    /// Echo this ID when saving a host replacement or a draft after a handoff was retired.
+    /// Echo this ID with host revisions, replacements or any draft for which it is issued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_id: Option<String>,
 }
@@ -9548,6 +9656,14 @@ pub enum HostRevisionHandoff {
     Retired,
     Issued(String),
     Publishing,
+}
+
+/// Publication evidence recorded in the manuscript transaction for a host handoff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostDraftWriteReceipt {
+    pub revision: String,
+    pub created: bool,
+    pub displaced_arc_ids: Vec<String>,
 }
 
 /// Receipt locator for a selected draft generation that is awaiting acknowledgment.
@@ -9574,7 +9690,7 @@ pub struct AuthoringSaveSceneDraftInput {
     /// Optional authoring run ID (defaults to the project's latest run).
     #[serde(default)]
     pub run_id: Option<String>,
-    /// Required for a host replacement. Echo the current ID whenever authoring_execute_next issues one.
+    /// Required for host revisions and replacements. Echo the ID from authoring_execute_next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_id: Option<String>,
     /// Book number (1-based).
@@ -10593,6 +10709,73 @@ pub struct ReaderSimConcern {
     pub description: String,
 }
 
+/// Whether the simulated reader would continue from the prose it received.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderDecision {
+    /// The reader would turn the page now.
+    Continue,
+    /// The reader would put the book down for now.
+    Pause,
+    /// The reader would stop reading the book.
+    Stop,
+}
+
+/// The reading experience a reported observation describes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderObservationKind {
+    /// A productive question the reader wants answered.
+    Curiosity,
+    /// A question that impedes the reader's understanding.
+    Confusion,
+    /// An expectation the prose established for the reader.
+    Setup,
+    /// An expectation the reader thinks the prose fulfilled.
+    Payoff,
+}
+
+/// A simulated impression that may have an exact supporting passage.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReaderObservation {
+    /// Kind of reaction the reader reported.
+    pub kind: ReaderObservationKind,
+    /// The simulated reader's own description.
+    pub description: String,
+    /// The scene order the reader cited, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_order: Option<i32>,
+    /// Present when the quotation occurs once in the stated scene as read.
+    /// The span verifies the text and its location, while the interpretation remains advisory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::drafting::ChapterConcernAnchorV1>,
+}
+
+/// Optional structured feedback from the simulated reader.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReaderReactions {
+    /// The reader's stated decision, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ReaderDecision>,
+    /// The simulated reader's reason for the decision, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Reported reactions, which may be ungrounded when evidence is absent.
+    #[serde(default)]
+    pub observations: Vec<ReaderObservation>,
+}
+
+/// Attribution for a configured model's isolated reading of supplied text.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ReaderModelProvenance {
+    /// The `reader_sim` route or its configured `review` fallback.
+    pub route: String,
+    /// ID of the configured agent that handled the request.
+    pub agent_id: String,
+    /// The provider-reported model, or the configured model when omitted.
+    pub model: String,
+}
+
 // Input to the per-chapter cumulative reader-simulation pass (evolution §3.6).
 // The service resolves the ordered scenes by id, concatenates their prose in
 // spine order, builds the persona + prior-notes prompt, dispatches through the
@@ -10619,13 +10802,6 @@ pub struct ReaderSimChapterInput {
     pub prior_notes: String,
 }
 
-// Outcome of one chapter's reader-simulation pass (evolution §3.6). `status` is
-// one of `read` (the model returned parseable JSON — `engagement`/`notes`/
-// `concerns` are populated), `unparsed` (the model output was malformed;
-// `engagement` is `"unparsed"`, `notes` echoes the caller's prior notes so the
-// reader loses no memory, and `concerns` is empty), or `skipped` (no cleared
-// route / transport error / no prose — `skip_reason` names why, never prose).
-// A skip or an unparsed read never reads as a clean pass (evolution I8).
 /// Outcome of one chapter's reader-simulation pass.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ReaderSimChapterOutcome {
@@ -10633,24 +10809,33 @@ pub struct ReaderSimChapterOutcome {
     /// array means all previous questions were answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_questions: Option<Vec<String>>,
-    /// `read` | `unparsed` | `skipped`.
+    /// `read` for a complete chapter response, `partial` for a response to available
+    /// passages with chapter gaps, `unparsed` for malformed output, or `skipped`.
     pub status: String,
     /// The reader's engagement verdict: `high` | `steady` | `dipping` on a
-    /// parsed read; `"unparsed"` when the output was malformed; `"skipped"` when
-    /// the pass was skipped.
+    /// parsed full or partial read, `"unparsed"` when the output was malformed,
+    /// or `"skipped"` when the pass was skipped.
     pub engagement: String,
-    /// The cumulative, self-contained replacement notes the reader emitted (on
-    /// `read`), or the preserved prior notes (on `unparsed`), or empty (on
-    /// `skipped`). This is the reader's own craft memory, not committed prose.
+    /// The model's replacement notes on a full or partial read, preserved prior
+    /// notes on `unparsed`, or empty on `skipped`. Partial notes stay advisory
+    /// and do not become cumulative reader memory.
     #[serde(default)]
     pub notes: String,
-    /// Concerns the reader raised this chapter (empty unless `status == "read"`).
+    /// Concerns the reader raised on a full or partial read.
     #[serde(default)]
     pub concerns: Vec<ReaderSimConcern>,
     /// Present only when `status == "skipped"`; names the route+rating that was
     /// uncleared, the transport failure, or "no prose". Never carries prose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<String>,
+    /// Optional advisory reactions. Older responses may contain only engagement,
+    /// concerns and notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<ReaderReactions>,
+    /// Attribution when a configured text-only model returned a response.
+    /// Legacy feedback and skipped attempts may omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ReaderModelProvenance>,
 }
 
 /// An inclusive chapter span within a single book, used to scope a

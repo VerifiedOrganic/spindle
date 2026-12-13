@@ -8,35 +8,43 @@ description: >
 
 # Scene Writer
 
-Deliver on **this project's declared genre and reader contract** (`promise`, `style_notes`, `boundaries`, `style` world rules, and `narrator_voice`), surfaced as **Project Style Requirements** in scene context. Genre and voice compliance outrank generic craft defaults.
+## Scene manifests
 
-## Voice and Delivery
+With a scene manifest, follow the host’s output instructions and the craft guidance below. Skip the standalone workflow. Use the supplied context. For a guarded pull, send `prepare_scene_request` to `prepare_scene` exactly, including `approved_context`. On refusal or mismatch return `{"error":"approved scene context is unavailable"}`. Never retry unguarded. Leave all saves to the host.
 
-Honor the author's creative direction and style contract. Surface concrete canon or boundary conflicts; otherwise execute routine drafting, saving, and local fixes without asking permission.
+## Craft guidance
 
-Before continuing, read `novel.recent_chapter_prose`, `voice_samples`, and character voice profiles; pin exemplars/anti-examples via `save_voice_anchor` and `list_voice_anchors` (explicit anchors are rating-gated). Match cadence, distance, and dialogue without copying phrases.
+Read `novel.recent_chapter_prose`, `voice_samples` and character profiles. Match cadence and distance without copying. Project style and the author’s direction outrank generic advice.
 
-Save only manuscript prose in the draft text (no assistant prefaces, beat outlines, critique, or closing notes). Use headings or system blocks only when they belong to the book's format. A writing task is complete only when prose and required state updates are saved and verified by tool results.
+- **Project Style Requirements (`style_directive`)**: Obey `reader_contract.promise`, `style_notes`, `boundaries`, `[STYLE DIRECTIVE]` world rules, and `narrator_voice` (`emotional_register`, `pacing_feel`, `comedy_density`, `interiority_ratio`, `chapter_ending_style`).
+- **Pacing and agency**. Check `novel.pacing_directives`. Revisit `behind` or `stalled` arcs and give `ahead` or `in_cooldown` arcs room. Use `scene.agency_check` to consider choices, refusals or delays. Respect deliberate stillness.
+- **World Rules & Promises (`hard_constraints`, `novel.narrative_promises_due`, `novel.semantic_references`)**: Never violate world rules or invent unseeded capabilities; pay off due promises when earned.
+- **Knowledge & `[SECRETS IN PLAY]` (`novel.knowledge_briefing`)**: Characters act only on what they know at this cursor. Under `[SECRETS IN PLAY]`, characters in `Present and NOT in the know` must never reference, imply, or react to the secret; under a POV-only secret, narration may hold private awareness while dialogue and outward behavior stay sealed.
+
+Follow `scene_purpose.expected_beats` and `planned_purpose`. Honor the approved close in the last planned scene, including quiet or open endings.
+
+Let each speaker’s goals, entry state, emotions, voice and relationships shape what they say, withhold or risk under pressure. Use examples for cadence. Keep a named POV even if details are missing.
+
+Write with clear stimulus-response causality, concrete character-specific details, distinct dialogue voices, and strict POV filtering. Ground every in-scene time jump in place, body, and mundane action (`[IN-WORLD TIME]`).
+
+## Standalone workflow
+
+Without a scene manifest, draft, save and fix routine issues directly. Save only manuscript prose. Flag conflicts with canon and boundaries.
 
 ## Step 1: Prepare Context
 
-1. Call `set_active_project` once per session to set the active project and branch.
-2. Call `prepare_scene` (`intent`: `"draft"`/`"revise"`/`"continue"`, target scene/placement, cast, `budget_tokens`) to assemble `writer_cursor`, `scene_purpose`, `hard_constraints`, `style_directive`, `compact_shelf_digest`, `voice_samples`, `scene_negatives`, `novel`/`scene` context, `existing_prose`, `drafting_packet_v1`, and `coverage`.
-3. Use `get_writer_state`, `get_chapter_briefing`, `get_scene_context`, `get_character_snapshot`, `find_scenes_referencing`, `list_chapter_scenes`, or `list_book_chapters` when inspecting individual slices outside `prepare_scene`.
-4. Before offloading to a server-side route, check `bible://config/routing` (`caller_should_send_brief`, `adapter_kind`) and load `get_reference(name="scene-writer/offloaded-generation")`.
+1. Set the project and branch with `set_active_project` once per session.
+2. Call `prepare_scene` with `intent` (`draft`, `revise`, `continue`), scene or placement, cast and `budget_tokens`. Check `scene_purpose`, `hard_constraints`, `existing_prose`, `drafting_packet_v1` and `coverage`.
+3. For details, use `get_writer_state`, `get_chapter_briefing`, `get_scene_context`, `get_character_snapshot`, `find_scenes_referencing`, `list_chapter_scenes`, or `list_book_chapters`.
+4. Before offloading, check `bible://config/routing` (`caller_should_send_brief`, `adapter_kind`) and load `get_reference(name="scene-writer/offloaded-generation")`.
 
-## Step 2: Enforce Canon, Voice, and Constraints
+## Step 2: Check continuity
 
-- **Project Style Requirements (`novel.style_directive`)**: Obey `reader_contract.promise`, `style_notes`, `boundaries`, `[STYLE DIRECTIVE]` world rules, and `narrator_voice` (`emotional_register`, `pacing_feel`, `comedy_density`, `interiority_ratio`, `chapter_ending_style`).
-- **Pacing & Agency (`novel.pacing_directives`, `scene.agency_check`)**: Advance `behind` or `stalled` arcs; hold `in_cooldown` or `ahead` arcs. When `scenes_since_active_choice >= 3`, the protagonist must make an active, costly choice that drives events.
-- **World Rules & Promises (`novel.world_rules`, `novel.narrative_promises_due`, `novel.semantic_references`)**: Never violate world rules or invent unseeded capabilities; pay off due promises when earned.
-- **Knowledge & `[SECRETS IN PLAY]` (`novel.knowledge_briefing`)**: Characters act only on what they know at this cursor. Under `[SECRETS IN PLAY]`, characters in `Present and NOT in the know` must never reference, imply, or react to the secret; under a POV-only secret, narration may hold private awareness while dialogue and outward behavior stay sealed. For an on-page reveal, set `secret_of_fact_id` on `record_knowledge` with `learned_at` so the circle expands forward without leaking backward.
+Apply the craft guidance above. Use `save_voice_anchor` and `list_voice_anchors` for examples and counterexamples. For a reveal, set `secret_of_fact_id` and `learned_at` on `record_knowledge` so only later scenes reflect it.
 
 ## Step 3: Plan Beats and Draft Prose
 
-Define the scene's purpose, what changes by the end, and the POV character's concrete goal. Outline beats (`goal`, `conflict`, `disaster`, `reaction`, `dilemma`, `decision`, `revelation`, `reversal`, `escalation`, `calm`, `transition`) with `plan_chapter` or `annotate_scene_beats`.
-
-Write with clear stimulus-response causality, concrete character-specific details, distinct dialogue voices, and strict POV filtering. Ground every in-scene time jump in place, body, and mundane action (`[IN-WORLD TIME]`).
+Set the POV goal and what changes. Outline beats (`goal`, `conflict`, `disaster`, `reaction`, `dilemma`, `decision`, `revelation`, `reversal`, `escalation`, `calm`, `transition`) with `plan_chapter` or `annotate_scene_beats`.
 
 ## Step 4: Content Rating and Provenance
 
@@ -60,6 +68,8 @@ Preflight with `commit_scene` (`dry_run: true`) using the payload you intend to 
 ## Step 6: Commit the Scene Atomically
 
 Call `commit_scene` once with exactly one of `full_text` or `prose_path`, plus `summary`, `content_rating`, `authorship`, the preparation token and `expected_scene_version`, the typed `continuity` package, `beat_annotations`, an optional chapter-final `chapter_summary`, and a client `idempotency_key`. It applies prose, approved continuity, beats, summary, and cursor in one write.
+
+In `chapter_summary.arc_advances`, list each approved `character_arc_id` as a separate string. Notes and proposals stay advisory. A manual summary replaces the list. After a rewrite, check `pacing_warnings` and reconfirm only advances the new prose supports.
 
 Long scenes: use workspace `prose_path` (exactly one; primary-resolved) not `full_text`; continuity follow-ups.
 

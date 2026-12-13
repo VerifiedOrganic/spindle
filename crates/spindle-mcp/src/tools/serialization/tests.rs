@@ -254,6 +254,171 @@ async fn transports_share_one_serialization_state_per_workspace() {
     drop(guard);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn secondary_session_activates_and_reads_approved_scene_while_writer_is_locked() {
+    let writer = router().await;
+    let project_id = prepare_run_project(&writer, "Draft in flight").await;
+    let main_branch_id = writer
+        .default_branch_id_for_project(&project_id)
+        .await
+        .unwrap();
+    let other_project_id = prepare_run_project(&writer, "Separate project").await;
+    let other_branch_id = writer
+        .default_branch_id_for_project(&other_project_id)
+        .await
+        .unwrap();
+
+    let location = serde_json::json!({
+        "project_id": project_id, "name": "Ferry landing", "kind": "exterior",
+        "summary": "A tide clock hangs above the ferry landing."
+    });
+    let location = structured_json(
+        writer
+            .call_tool("create_location", location.as_object())
+            .await
+            .unwrap(),
+    );
+
+    let incumbent = "Ana hid a brass key inside the tide clock.";
+    let save = serde_json::json!({
+        "project_id": project_id, "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": incumbent, "summary": "Ana hides a key.", "content_rating": "general",
+        "location_id": location["location_id"]
+    });
+    let incumbent_save = structured_json(
+        writer
+            .call_tool("save_scene_draft", save.as_object())
+            .await
+            .expect("seed the incumbent draft"),
+    );
+    let branch_id = writer
+        .service()
+        .repository()
+        .create_branch(&project_id, &main_branch_id, "Alternate", "revision", None)
+        .await
+        .expect("create a branch distinct from the project's default")
+        .id;
+
+    let mut request = serde_json::json!({
+        "project_id": project_id, "branch_id": branch_id, "book_number": 1,
+        "chapter_number": 1, "scene_order": 1, "intent": "revise"
+    });
+    let preflight = writer
+        .call_tool("prepare_scene", request.as_object())
+        .await
+        .expect("prepare the incumbent draft");
+    assert_eq!(preflight.is_error, Some(false), "{preflight:?}");
+    let preflight = structured_json(preflight);
+    assert_eq!(preflight["existing_prose"], incumbent);
+    request["approved_context"] = serde_json::json!({
+        "expected_preparation_id": preflight["preparation_id"],
+        "expected_context_revision_token": preflight["context_revision_token"],
+        "max_content_rating": "general"
+    });
+
+    let listener = crate::internal_listener::spawn_internal_listener(writer.service().clone())
+        .await
+        .expect("spawn the writer's workspace listener");
+    let secondary = McpHarnessClient::connect(&TransportConfig::Http {
+        url: format!("http://{}/mcp?profile=workflow-write", listener.addr()),
+    })
+    .await
+    .expect("connect a separate MCP session without an internal token");
+
+    let guard = writer
+        .lock_tool_scope(ToolSerializationScope::Project(project_id.clone()))
+        .await;
+    let selection = serde_json::json!({"project_id": project_id, "branch_id": branch_id});
+    let active: SetActiveProjectOutput = timeout(
+        Duration::from_secs(2),
+        secondary.call_tool("set_active_project", &selection),
+    )
+    .await
+    .expect("session activation must finish while the writer holds the project lock")
+    .expect("activate the requested project and branch");
+    assert_eq!(active.project_id, project_id);
+    assert_eq!(active.branch_id, branch_id);
+
+    let wrong_branch = serde_json::json!({"project_id": project_id, "branch_id": other_branch_id});
+    let denied = timeout(
+        Duration::from_secs(2),
+        secondary.call_tool::<_, Value>("set_active_project", &wrong_branch),
+    )
+    .await
+    .expect("branch ownership validation must finish while the writer holds the lock")
+    .expect_err("another project's branch must be rejected");
+    assert!(denied.to_string().contains("branch does not belong"));
+
+    let exact: Value = timeout(
+        Duration::from_secs(2),
+        secondary.call_tool("prepare_scene", &request),
+    )
+    .await
+    .expect("guarded scene preparation must finish while the writer holds the project lock")
+    .expect("read the exact approved scene after activation");
+    assert_eq!(exact["preparation_id"], preflight["preparation_id"]);
+    assert_eq!(
+        exact["context_revision_token"],
+        preflight["context_revision_token"]
+    );
+    assert_eq!(exact["existing_prose"], incumbent);
+
+    // The rejected activation must leave the secondary's defaults intact.
+    request.as_object_mut().unwrap().remove("project_id");
+    request.as_object_mut().unwrap().remove("branch_id");
+    let defaulted: Value = timeout(
+        Duration::from_secs(2),
+        secondary.call_tool("prepare_scene", &request),
+    )
+    .await
+    .expect("guarded read with session defaults must finish while the writer holds the lock")
+    .expect("use the activated project and branch as defaults");
+    assert_eq!(defaulted["project_id"], project_id);
+    assert_eq!(defaulted["branch_id"], branch_id);
+    assert_eq!(defaulted["preparation_id"], preflight["preparation_id"]);
+    assert_eq!(
+        writer
+            .session_context
+            .read()
+            .await
+            .active_project_id
+            .as_deref(),
+        Some(other_project_id.as_str()),
+        "the secondary must leave the writer's session selection unchanged"
+    );
+
+    // A tool that writes manuscript data still contends, even when it gets its
+    // project from the newly activated session.
+    let mutation = serde_json::json!({
+        "book_number": 1, "chapter_number": 1, "scene_order": 1,
+        "full_text": "Ana kept the brass key.", "summary": "Ana keeps the key.",
+        "content_rating": "general"
+    });
+    let write = secondary.call_tool::<_, Value>("save_scene_draft", &mutation);
+    tokio::pin!(write);
+    assert!(
+        timeout(Duration::from_millis(150), &mut write)
+            .await
+            .is_err(),
+        "the secondary's write must wait for the writer to release the project lock"
+    );
+    drop(guard);
+    let saved = timeout(Duration::from_secs(2), write)
+        .await
+        .expect("write must proceed after the writer releases the project lock")
+        .expect("save the draft in the activated project");
+    assert_eq!(saved["scene_id"], incumbent_save["scene_id"]);
+    assert_eq!(
+        writer
+            .default_branch_id_for_project(&project_id)
+            .await
+            .unwrap(),
+        main_branch_id,
+        "session activation must leave the project's persisted active branch unchanged"
+    );
+    listener.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn internal_call_token_allows_reentrant_dispatch_while_blocking_external_callers() {
     let dir = tempdir().expect("tempdir");

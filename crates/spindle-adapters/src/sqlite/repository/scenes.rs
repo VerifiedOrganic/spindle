@@ -1,5 +1,5 @@
 use super::*;
-use spindle_core::models::ContentRating;
+use spindle_core::models::{ContentRating, PromiseStatusEvent};
 
 // These columns are independent foreign keys. A version belongs to a scene
 // only when all three refer to the same owner.
@@ -49,6 +49,79 @@ pub(super) fn read_draft_source_in_conn(
     Ok((scene, digest))
 }
 
+const PAYOFF_PROSE_RECEIPT_PREFIX: &str = "prose-v1:";
+
+fn payoff_prose_receipt(scene: &Scene, prose_revision: String) -> Result<String> {
+    // The persisted scene supplies the owner, slot, and review material. Its
+    // physical prose revision survives an exact rewind of the saved row.
+    let digest = digest_draft_source(scene, Some(prose_revision))?;
+    Ok(format!("{PAYOFF_PROSE_RECEIPT_PREFIX}{digest}"))
+}
+
+pub(super) fn record_payoff_prose_receipt(
+    conn: &rusqlite::Connection,
+    scene: &Scene,
+) -> Result<String> {
+    let prose_revision = if scene.prose_revision.is_empty() {
+        // A new, explicit decision can witness current migrated prose. This
+        // column-only write leaves the authoring and approval fences intact.
+        conn.query_row(
+            "UPDATE scene SET prose_revision = lower(hex(randomblob(16)))
+             WHERE id = ?1 AND prose_revision = '' RETURNING prose_revision",
+            [&scene.id],
+            |row| row.get(0),
+        )?
+    } else {
+        scene.prose_revision.clone()
+    };
+    payoff_prose_receipt(scene, prose_revision)
+}
+
+pub(super) fn promise_scene_receipt_matches(
+    scene: &Scene,
+    draft_revision: &str,
+    event: &PromiseStatusEvent,
+) -> Result<bool> {
+    let Some(recorded) = event.source_scene_revision.as_deref() else {
+        return Ok(false);
+    };
+    if !recorded.starts_with(PAYOFF_PROSE_RECEIPT_PREFIX) {
+        return Ok(recorded == draft_revision);
+    }
+    physical_payoff_receipt_matches(scene, event)
+}
+
+pub(super) fn physical_payoff_receipt_matches(
+    scene: &Scene,
+    event: &PromiseStatusEvent,
+) -> Result<bool> {
+    let Some(recorded) = event.source_scene_revision.as_deref() else {
+        return Ok(false);
+    };
+    Ok(!scene.prose_revision.is_empty()
+        && recorded.starts_with(PAYOFF_PROSE_RECEIPT_PREFIX)
+        && event.source_scene_id.as_deref() == Some(scene.id.as_str())
+        && event.at.as_ref().is_some_and(|at| {
+            at.book_number == scene.book_number
+                && at.chapter_number == scene.chapter_number
+                && at.scene_order == Some(scene.scene_order)
+        })
+        && recorded == payoff_prose_receipt(scene, scene.prose_revision.clone())?)
+}
+
+pub(super) fn rebind_promise_scene_receipt(
+    conn: &rusqlite::Connection,
+    scene: &Scene,
+    draft_revision: String,
+    recorded: &str,
+) -> Result<String> {
+    if recorded.starts_with(PAYOFF_PROSE_RECEIPT_PREFIX) {
+        record_payoff_prose_receipt(conn, scene)
+    } else {
+        Ok(draft_revision)
+    }
+}
+
 impl CanonTransaction<'_> {
     pub(crate) fn draft_source_revision(&self, scene: &Scene) -> Result<String> {
         let revision = self
@@ -68,7 +141,8 @@ impl Repository {
     // Scene
     // =========================================================================
 
-    pub(crate) async fn get_scene_draft_source(&self, id: &str) -> Result<(Scene, String)> {
+    /// Read the manuscript and its revision digest from the same SQLite snapshot.
+    pub async fn get_scene_draft_source(&self, id: &str) -> Result<(Scene, String)> {
         let id = id.to_owned();
         self.inner
             .pool
@@ -629,7 +703,12 @@ impl Repository {
                     }
                     if let Some(authoring_write) = &authoring_write {
                         authoring_write
-                            .bind_in_tx(&tx, &existing_id)
+                            .bind_in_tx(
+                                &tx,
+                                &existing_id,
+                                existing_full_text != new_full_text,
+                                false,
+                            )
                             .map_err(|error| {
                                 rusqlite::Error::ToSqlConversionFailure(error.into())
                             })?;
@@ -692,7 +771,7 @@ impl Repository {
                         ],
                     )?;
                     if let Some(authoring_write) = &authoring_write {
-                        authoring_write.bind_in_tx(&tx, &scene_id)
+                        authoring_write.bind_in_tx(&tx, &scene_id, true, true)
                             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                     }
                     tx.commit()?;

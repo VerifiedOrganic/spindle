@@ -499,10 +499,7 @@ impl SqliteSpindleService {
     ) -> Result<crate::sqlite::repository::branch_restore::SavePointPublication> {
         use crate::sqlite::repository::{
             SnapshotVersion,
-            branch_restore::{
-                DEPENDENCY_MANIFEST_VERSION, PRE_VOICE_ORIGIN_MANIFEST_VERSION,
-                SavePointPublication,
-            },
+            branch_restore::{DEPENDENCY_MANIFEST_VERSION, SavePointPublication},
         };
         use serde_json::{Value, json};
         use std::io::Write;
@@ -566,15 +563,15 @@ impl SqliteSpindleService {
             .and_then(Value::as_str)
             .context("published snapshot lacks its capture time")?;
         let created_at = chrono::DateTime::parse_from_rfc3339(actual_timestamp)?.timestamp_micros();
-        if actual["dependency_manifest_version"].as_u64() == Some(PRE_VOICE_ORIGIN_MANIFEST_VERSION)
-        {
-            // Compare an interrupted old publication in the current schema.
-            // Registration still retains the hash of the original file bytes.
+        actual["snapshot_created_at"] = expected["snapshot_created_at"].clone();
+        // A newly written file already has the live column set. Only an
+        // interrupted publication across upgrades can need normalization.
+        // Registration retains the hash of the original bytes either way.
+        if actual != expected {
             let snapshot = decode_v2_branch_snapshot(&actual)?;
             actual["tables"] = serde_json::to_value(snapshot.rows_by_table)?;
             actual["dependency_manifest_version"] = json!(DEPENDENCY_MANIFEST_VERSION);
         }
-        actual["snapshot_created_at"] = expected["snapshot_created_at"].clone();
         anyhow::ensure!(
             actual == expected,
             "published save point {save_point_id} has a different pre-image; retry with a new checkpoint identity"

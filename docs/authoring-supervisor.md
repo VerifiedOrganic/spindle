@@ -155,12 +155,13 @@ agent config, and every route is checked against each scene's rating:
 | Deep consistency check and sampled reviews | `review` | None |
 | Reader simulation | `reader_sim` | `review` |
 
-With no agent config at all, Spindle's built-in local `draft` and `review`
-routes stand in. They are deterministic local adapters, not models. They pass
-every preflight, and the review, mining, replanning, and reader passes run on
-the local `review` adapter, but a routed draft still fails with `missing
-routing rule for route 'draft'`. Configure real agents before relying on
-routed steps.
+With no agent config, Spindle's built-in local `draft` and `review` adapters
+can pass preflight. Review, mining and replanning can return deterministic
+placeholder results. A routed draft still fails with
+`missing routing rule for route 'draft'`. Reader simulation skips the
+placeholder. Configure a [text-only HTTP reader](spindle-agent-config.md#reader-simulation)
+for current model feedback. Check the reported reading coverage before
+using a reaction to choose an edit.
 
 See [Agent configuration](spindle-agent-config.md) for route syntax and
 [Per-rating routing](spindle-agent-config.md#per-rating-routing-explicit-content-offload)
@@ -312,15 +313,26 @@ The save follows these rules:
 | Canonical facts | `scope` is `invariant`, `evolving`, or `conditional`. An evolving fact with no `supersedes_fact_id`, `valid_from`, or `valid_until` replaces the active evolving value with the same subject and key when the scene commits |
 | Research links | `research_source_ids`, `research_note_ids`, `research_claim_ids`, and the research context fields tie the scene to the research it used |
 | Run state | The save is refused while the run is `completed` or `paused` |
-| Handoff ID | Host replacements require the current `handoff_id` from `authoring_execute_next`. An ordinary first host draft can omit the ID when the tool supplies none. |
-| Stale handoff | If the chapter plan changed after the draft step was handed out, the save fails and asks you to call `authoring_execute_next` again |
+| Handoff ID | Fresh host revisions and replacements require the current `handoff_id` from `authoring_execute_next`. An ordinary first host draft can omit the ID when the tool supplies none. |
+| Stale handoff | If the plan or the revision source changes, discard the reply and call `authoring_execute_next` again |
 
-Re-saving a scene removes the chapter summary from the database and detaches
-its file from the run. The old file stays available for recovery. The run rebuilds
-the summary after the scene commits again. The save reports the fiction anti-slop
-scan in `save_output.anti_slop`. Both soft and hard hits allow the save to finish.
+A host re-save removes the old local chapter summary with the manuscript write
+and detaches its file from the run. The old file stays available for recovery.
+The run rebuilds the summary after the scene commits again. Check
+`save_output.pacing_warnings` for displaced character advances. Confirm each
+one against the revised text before recording it again. The fiction anti-slop
+scan appears in `save_output.anti_slop`. Both soft and hard hits allow the save
+to finish.
 
-Host-written chapters can also go through `commit_scene` with the `run_id`
+To record progress, include each author-approved `character_arc_id` as a
+separate string in the chapter summary's `arc_advances`. Descriptions and
+generated proposals stay advisory. A manual summary replaces this list.
+Include every advance you want to retain. Generated summaries identify
+the run's branch with `generated_for_branch` and preserve recorded IDs from
+the current effective summary. If the active branch changed, switch back to
+the run's branch before retrying.
+
+An ordinary first draft can also go through `commit_scene` with the `run_id`
 set, using `full_text` or a workspace-relative `prose_path`. A live success
 advances the same run state.
 
@@ -645,6 +657,8 @@ Scene `phase` is `pending`, `draft_saved`, `changes_committed`, or
 | `auto_outcome` | `approved`, `blocked`, `manual` |
 | `sampled_review_status` | `pending_dual_persona_review`, `complete`, `pending_manual_review`, `incomplete` |
 | `reader_sim_engagement[].engagement` | `high`, `steady`, `dipping`, `unparsed`, `skipped` |
+| `reader_sim_engagement[].reading_status` | `read`, `partial`, `unparsed` or `skipped` for this chapter at the checkpoint. Older readings can lack coverage evidence and omit this field. |
+| `reader_sim_engagement[].decision` | `continue`, `pause` or `stop` when the reader stated a preference |
 
 ## Verify and revise
 
@@ -661,9 +675,32 @@ scene to a bounded `revise scene (attempt N)` step:
 
 | Scene rating | Mode on this call | Who revises |
 |---|---|---|
-| General, Teen or Mature | `hybrid` or omitted | Spindle returns `Host revision required for scene C.S (revision attempt N)` with up to 12 findings. Revise and save again with `authoring_save_scene_draft`. This counts the attempt and resets verification. |
+| General, Teen or Mature | `hybrid` or omitted | Spindle returns `Host revision required for scene C.S (revision attempt N)` with up to 12 findings. Read the current manuscript as described below. Re-save the revision with `authoring_save_scene_draft` and the current `handoff_id`. This counts the attempt and resets verification. |
 | Explicit | Any | Spindle sends the revision to the `draft` route cleared for Explicit scenes. If coverage is missing, configure the route and retry `authoring_execute_next`. |
 | General, Teen or Mature | `agent` | Spindle sends the revision to the `draft` route for that rating. |
+
+For a host revision, always ask `authoring_execute_next` for the current offer
+after findings. An offer issued before the upgrade may need to be reissued.
+
+1. Call `prepare_scene` with `intent=revise` and the project, branch, scene
+   and placement in the offer.
+2. Read `bible://{scene_id}` using the complete scene ID, such as
+   `bible://scene:example`. Match `draft_source_revision` to the offer. If
+   it differs, discard the reply and get a fresh offer. The preparation can
+   omit or shorten `existing_prose`.
+3. Edit the resource's `full_text` and keep unaffected passages intact.
+   Save the complete revision at the same placement and approved rating
+   with the current `handoff_id`. An ID belongs to its offer. Never attach
+   an old reply to a newer ID.
+
+A continuity-only `_keep_existing_` repair keeps the manuscript. The approved
+rating can be stricter than the saved rating. Spindle rejects a downgrade.
+After interrupted publication, first call `authoring_execute_next`. If it
+requests recovery, resubmit the original metadata and continuity package
+with `_keep_existing_`. Spindle checks that the manuscript and package still
+match the accepted save. If the manuscript changed or an older pending save
+has no matching evidence, review the saved text and deliberately restart
+the revision or request a redraft.
 
 A routed revision uses up to 12 lines of findings. Anti-slop findings add a
 rewrite-from-beats instruction. The same revision limit applies to both modes.
@@ -742,11 +779,12 @@ blocks with `auto_outcome: "manual"` and lists the scenes in
 ## Reader simulation
 
 Under an auto policy, the checkpoint also runs a cumulative reader simulation.
-A reader persona built from the project's reader contract (promise, style
-notes, and boundaries) reads each chapter in the range in order with
-`read_episode`, carrying notes forward. It reports an engagement level (`high`,
-`steady`, or `dipping`) and any craft concerns, so drift like "chapter 13
-retreads chapter 12" becomes visible.
+The reader sees the public `reader_contract.promise`. Keep that pitch
+spoiler-free. Spindle uses the pitch, genre and project type to select
+reading questions. Writer style notes and boundaries stay out of this
+request. The reader follows the chapters in order with `read_episode`,
+carrying notes forward. It can flag, for example, when two chapters ask
+the protagonist to make the same choice with the same consequences.
 
 | Detail | Behavior |
 |---|---|
@@ -757,13 +795,29 @@ retreads chapter 12" becomes visible.
 | Caching | A chapter whose source hasn't changed reuses its earlier read |
 | Rating boundary | Open questions surface as active threads in later scene context. From an explicit chapter into a lower-rated one, only `safe_open_questions`, filtered to non-explicit questions, cross over |
 | Run notes | The generation selected by `notes_artifact_path` holds `updated_through_chapter`, the current `notes`, and a `history` entry per chapter (`range`, `engagement`, `concerns_count`) |
-| Report | The checkpoint report's `reader_sim` section lists each chapter's `engagement`, `concerns` (severity `info` or `warning`), `skipped_reason`, and memory trace, plus `notes_artifact_path` |
+| Report | `reader_sim.chapters` includes engagement, concerns, any skip reason and the memory trace. When available, `decision` and `decision_reason` capture the reader's choice and explanation. Find the run notes at `reader_sim.notes_artifact_path`. |
 
-Reader simulation informs; it never gates. A chapter the route can't serve, or
+Reader simulation is advisory. A chapter the route can't serve, or
 a transport failure, is skipped with a reason naming the route and rating, and
 the pass continues. A skip never marks scenes pending-manual. A dipping
 engagement or a warning concern is a craft signal for the assistant to weigh
 at triage.
+
+A simulated reaction is evidence from a particular model reading. It does
+not establish human preference. A current `read_episode` response may include
+`outcome.reactions` with a decision (`continue`, `pause` or `stop`), a reason
+and observations about curiosity, confusion, setup or payoff. When present,
+`evidence` links an observation to the exact passage in a scene. Check the
+quote and the surrounding text before choosing an edit. An older response can
+lack these fields. An unknown engagement value never counts as `dipping`.
+
+Check `memory.chapter_coverage.gaps` and `memory.unread_prior_chapters`.
+`partial` means the model saw available prose with gaps. Short passages can
+contribute to a local reaction while remaining below the project's minimum
+for a complete scene. Partial notes stay out of the cumulative memory. A
+complete response to one chapter can still have gaps earlier in the book.
+The [whole-book review](book-review.md) shows this distinction. Reread
+affected chapters after a change before relying on the reactions.
 
 ## Canon mining
 

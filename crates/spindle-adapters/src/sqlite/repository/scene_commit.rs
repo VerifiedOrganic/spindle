@@ -1,6 +1,13 @@
 use super::*;
 use spindle_core::models::CommitSceneOutput;
 
+pub(in crate::sqlite) struct PersistedDraft {
+    pub scene: Scene,
+    pub created: bool,
+    pub prior: Option<Scene>,
+    pub displaced_arc_ids: Vec<String>,
+}
+
 /// In-transaction write helpers backing the atomic `commit_scene` boundary.
 ///
 /// Every method here runs inside the single SQLite writer transaction opened by
@@ -167,13 +174,13 @@ impl CanonTransaction<'_> {
 
     /// Save a draft and capture its actual prior row for the post-commit style
     /// signal. The draft caller invalidates derived memory after committing.
-    pub(crate) fn persist_draft_in_tx(
+    pub(in crate::sqlite) fn persist_draft_in_tx(
         &self,
         branch_id: &str,
         input: &SaveSceneDraftInput,
         receipt_claim: Option<(&str, &str)>,
         draft_origin: Option<&str>,
-    ) -> Result<(Scene, bool, Option<Scene>)> {
+    ) -> Result<PersistedDraft> {
         let project_id = &input.project_id;
         super::canon_events::check_branch_in_project(self.raw_tx(), project_id, branch_id)?;
         let prior = self.find_scene_by_natural_key_in_tx(
@@ -188,6 +195,7 @@ impl CanonTransaction<'_> {
                 self.raw_tx(),
                 prior.as_ref(),
                 &input.full_text,
+                &input.content_rating,
             )?;
             authoring_draft.prepare_in_tx(self.raw_tx())?;
         }
@@ -208,10 +216,23 @@ impl CanonTransaction<'_> {
             origin,
             true,
         )?;
-        if let Some(authoring_draft) = &self.authoring_draft {
-            authoring_draft.bind_in_tx(self.raw_tx(), &scene.id)?;
-        }
-        Ok((scene, created, prior))
+        let displaced_arc_ids = match &self.authoring_draft {
+            Some(write) => write.bind_in_tx(
+                self.raw_tx(),
+                &scene.id,
+                prior
+                    .as_ref()
+                    .is_none_or(|prior| prior.full_text != scene.full_text),
+                created,
+            )?,
+            None => Vec::new(),
+        };
+        Ok(PersistedDraft {
+            scene,
+            created,
+            prior,
+            displaced_arc_ids,
+        })
     }
 
     /// Update a target the caller loaded and validated in this transaction.
@@ -507,49 +528,22 @@ impl CanonTransaction<'_> {
         beats: &[AnnotatedBeat],
         intensity: Option<f64>,
     ) -> Result<String> {
-        let effective_intensity = match intensity {
-            Some(value) => Some(value),
-            None => self
-                .raw_tx()
-                .query_row(
-                    "SELECT intensity FROM scene_beat_annotation \
-                     WHERE branch_id = ?1 AND scene_id = ?2 LIMIT 1",
-                    rusqlite::params![branch_id, scene_id],
-                    |r| r.get::<_, Option<f64>>(0),
-                )
-                .optional_inner()?
-                .flatten(),
-        };
-        let stored_beats: Vec<StoredAnnotatedBeat> =
-            beats.iter().cloned().map(Into::into).collect();
-        let beats_json = serde_json::to_string(&stored_beats)?;
-        let motif_json = serde_json::to_string(motif_ids)?;
-        let theme_json = serde_json::to_string(theme_ids)?;
-        let conflict_json = serde_json::to_string(conflict_ids)?;
-        let id = mint_id("scene_beat_annotation");
-        let now = timestamp_to_micros(chrono::Utc::now());
-        self.raw_tx().execute(
-            "DELETE FROM scene_beat_annotation WHERE branch_id = ?1 AND scene_id = ?2",
-            rusqlite::params![branch_id, scene_id],
-        )?;
-        self.raw_tx().execute(
-            "INSERT INTO scene_beat_annotation (id, project_id, branch_id, scene_id, \
-             beats, motif_ids, theme_ids, conflict_ids, created_at, updated_at, intensity) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
-            rusqlite::params![
-                &id,
-                project_id,
-                branch_id,
-                scene_id,
-                &beats_json,
-                &motif_json,
-                &theme_json,
-                &conflict_json,
-                now,
-                effective_intensity,
-            ],
-        )?;
-        Ok(id)
+        let scene = self.get_scene_in_tx(scene_id)?;
+        anyhow::ensure!(
+            scene.project_id == project_id,
+            "scene does not belong to the requested project"
+        );
+        Ok(super::plans::write_scene_beat_annotation_in_conn(
+            self.raw_tx(),
+            branch_id,
+            &scene,
+            motif_ids,
+            theme_ids,
+            conflict_ids,
+            beats,
+            intensity,
+        )?
+        .id)
     }
 
     /// Upsert a chapter summary and re-derive its book digest inside the
@@ -568,15 +562,20 @@ impl CanonTransaction<'_> {
         arc_advances: &[String],
         promise_events: &[String],
     ) -> Result<String> {
-        use crate::format::{build_book_synopsis, build_open_threads, story_index};
         let key_events_json = serde_json::to_string(key_events)?;
         let character_changes_json = serde_json::to_string(character_changes)?;
         let relationship_shifts_json = serde_json::to_string(relationship_shifts)?;
         let arc_advances_json = serde_json::to_string(arc_advances)?;
         let promise_events_json = serde_json::to_string(promise_events)?;
         let id = mint_id("chapter_summary");
-        let digest_id = mint_id("book_digest");
         let now = timestamp_to_micros(chrono::Utc::now());
+        let review_source = super::authoring_recovery::chapter_review_source(
+            self.raw_tx(),
+            project_id,
+            branch_id,
+            book_number,
+            chapter_number,
+        )?;
         self.raw_tx().execute(
             "DELETE FROM chapter_summary \
              WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
@@ -585,8 +584,8 @@ impl CanonTransaction<'_> {
         self.raw_tx().execute(
             "INSERT INTO chapter_summary (id, project_id, branch_id, book_number, \
              chapter_number, summary, key_events, character_changes, relationship_shifts, \
-             arc_advances, promise_events, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+             arc_advances, promise_events, created_at, updated_at, reviewed_prose_digest) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
             rusqlite::params![
                 &id,
                 project_id,
@@ -600,79 +599,22 @@ impl CanonTransaction<'_> {
                 &arc_advances_json,
                 &promise_events_json,
                 now,
+                review_source,
             ],
         )?;
 
-        const BOOK_DIGEST_CHAR_CAP: usize = 6000;
-        let mut parts: Vec<(i32, String)> = Vec::new();
-        {
-            let mut stmt = self.raw_tx().prepare(
-                "SELECT chapter_number, summary FROM chapter_summary \
-                 WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 \
-                 ORDER BY chapter_number",
-            )?;
-            let mut rows = stmt.query(rusqlite::params![project_id, branch_id, book_number])?;
-            while let Some(row) = rows.next()? {
-                parts.push((row.get::<_, i64>(0)? as i32, row.get(1)?));
-            }
-        }
-        let last_chapter_covered = parts.iter().map(|(chapter, _)| *chapter).max().unwrap_or(0);
-        let (synopsis, truncated) = build_book_synopsis(&parts, BOOK_DIGEST_CHAR_CAP);
-        let token_estimate = (synopsis.len() / 4) as i64;
-        let promises = {
-            let mut stmt = self.raw_tx().prepare(&format!(
-                "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise \
-                 WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-            ))?;
-            stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
-                NarrativePromise::try_from(r)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let conflicts = {
-            let mut stmt = self.raw_tx().prepare(&format!(
-                "SELECT {CONFLICT_COLUMNS} FROM conflict \
-                 WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-            ))?;
-            stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
-                Conflict::try_from(r)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let plot_lines = {
-            let mut stmt = self.raw_tx().prepare(&format!(
-                "SELECT {PLOT_LINE_COLUMNS} FROM plot_line \
-                 WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-            ))?;
-            stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
-                PlotLine::try_from(r)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let current_index = story_index(book_number, last_chapter_covered, 0);
-        let open_threads = build_open_threads(&promises, &conflicts, &plot_lines, current_index);
-        let open_threads_json = serde_json::to_string(&open_threads)?;
-        self.raw_tx().execute(
-            "INSERT INTO book_digest (id, project_id, branch_id, book_number, synopsis, \
-             open_threads, last_chapter_covered, token_estimate, truncated, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
-             ON CONFLICT(project_id, branch_id, book_number) DO UPDATE SET \
-               synopsis = excluded.synopsis, open_threads = excluded.open_threads, \
-               last_chapter_covered = excluded.last_chapter_covered, \
-               token_estimate = excluded.token_estimate, truncated = excluded.truncated, \
-               updated_at = excluded.updated_at",
-            rusqlite::params![
-                &digest_id,
-                project_id,
-                branch_id,
-                book_number,
-                &synopsis,
-                &open_threads_json,
-                last_chapter_covered,
-                token_estimate,
-                truncated as i32,
-                now,
-            ],
+        super::plans::refresh_book_digest_in_conn(
+            self.raw_tx(),
+            project_id,
+            branch_id,
+            book_number,
+            now,
+        )?;
+        super::plans::recompute_pacing_for_book_in_conn(
+            self.raw_tx(),
+            project_id,
+            branch_id,
+            book_number,
         )?;
         Ok(id)
     }
@@ -968,6 +910,8 @@ impl Repository {
                      scene_id = ?4
                  WHERE slot.authoring_run_id = ?1 AND slot.chapter_number = ?2 AND slot.scene_order = ?3
                    AND slot.replacement_for_revision IS NULL
+                   AND slot.verify_status IS NOT 'findings'
+                   AND json_extract(slot.draft_diagnostics, '$.host_revision_handoff') IS NOT 'publishing'
                    AND (slot.scene_id IS NULL OR slot.scene_id = ?4)
                    AND (slot.phase != 'beats_annotated' OR slot.scene_id IS NULL)
                    AND EXISTS (

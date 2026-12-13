@@ -1,4 +1,245 @@
 use super::*;
+use crate::format::{
+    ChapterArcAdvances, evidenced_arc_chapters, evidenced_pacing_tracker,
+    next_pending_arc_milestone,
+};
+use crate::sqlite::records::SceneIntensitySource;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn read_scene_beat_annotation_in_conn(
+    conn: &rusqlite::Connection,
+    branch_id: &str,
+    scene_id: &str,
+) -> rusqlite::Result<Option<SceneBeatAnnotation>> {
+    let sql = format!(
+        "SELECT {SCENE_BEAT_ANNOTATION_COLUMNS} FROM scene_beat_annotation \
+         WHERE branch_id = ?1 AND scene_id = ?2"
+    );
+    conn.prepare_cached(&sql)?
+        .query_row([branch_id, scene_id], |row| {
+            SceneBeatAnnotation::try_from(row)
+        })
+        .optional_inner()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_scene_beat_annotation_in_conn(
+    conn: &rusqlite::Connection,
+    branch_id: &str,
+    scene: &Scene,
+    motif_ids: &[String],
+    theme_ids: &[String],
+    conflict_ids: &[String],
+    beats: &[AnnotatedBeat],
+    intensity: Option<f64>,
+) -> Result<SceneBeatAnnotation> {
+    // Carry an omitted value forward with its receipt only if it still
+    // describes the physical scene after any write in the composite commit.
+    let (intensity, intensity_source) = if let Some(value) = intensity {
+        anyhow::ensure!(
+            SceneBeatAnnotation::is_valid_intensity(value),
+            "scene beat intensity must be between 0 and 1 inclusive"
+        );
+        let prose_revision = if scene.prose_revision.is_empty() {
+            // The first explicit measurement can certify the current prose
+            // of a migrated scene whose historical revision was unknown.
+            conn.query_row(
+                "UPDATE scene SET prose_revision = lower(hex(randomblob(16)))
+                 WHERE id = ?1 AND prose_revision = '' RETURNING prose_revision",
+                [&scene.id],
+                |row| row.get(0),
+            )?
+        } else {
+            scene.prose_revision.clone()
+        };
+        (
+            Some(value),
+            Some(SceneIntensitySource::for_scene(scene, prose_revision)),
+        )
+    } else if let Some(previous) = read_scene_beat_annotation_in_conn(conn, branch_id, &scene.id)?
+        && let Some(value) = previous.current_intensity(scene)
+    {
+        (Some(value), previous.intensity_source)
+    } else {
+        (None, None)
+    };
+    let intensity_source_json = intensity_source
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let stored_beats: Vec<StoredAnnotatedBeat> = beats.iter().cloned().map(Into::into).collect();
+    let beats_json = serde_json::to_string(&stored_beats)?;
+    let motif_json = serde_json::to_string(motif_ids)?;
+    let theme_json = serde_json::to_string(theme_ids)?;
+    let conflict_json = serde_json::to_string(conflict_ids)?;
+    let id = mint_id("scene_beat_annotation");
+    let now = timestamp_to_micros(chrono::Utc::now());
+    conn.execute(
+        "DELETE FROM scene_beat_annotation WHERE branch_id = ?1 AND scene_id = ?2",
+        rusqlite::params![branch_id, &scene.id],
+    )?;
+    conn.execute(
+        "INSERT INTO scene_beat_annotation (id, project_id, branch_id, scene_id, \
+         beats, motif_ids, theme_ids, conflict_ids, created_at, updated_at, intensity, intensity_source) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)",
+        rusqlite::params![
+            &id,
+            &scene.project_id,
+            branch_id,
+            &scene.id,
+            &beats_json,
+            &motif_json,
+            &theme_json,
+            &conflict_json,
+            now,
+            intensity,
+            intensity_source_json,
+        ],
+    )?;
+    read_scene_beat_annotation_in_conn(conn, branch_id, &scene.id)?
+        .context("scene_beat_annotation vanished after upsert")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChapterOutlineOrigin {
+    Authored,
+    Derived,
+    Legacy,
+}
+
+fn scene_manifest_outline(scenes: &[PlannedScene]) -> serde_json::Result<String> {
+    let beats: Vec<_> = scenes
+        .iter()
+        .map(|scene| ChapterOutlineBeat {
+            order: scene.scene_order,
+            summary: scene.summary.clone(),
+            scene_id: None,
+            status: "planned".to_string(),
+        })
+        .collect();
+    serde_json::to_string(&beats)
+}
+
+// Older mirrors stored the same JSON in content and beats at exactly the
+// same time as the local plan. Only their exact scene sequence is a match.
+const OUTLINE_WITH_ORIGIN: &str =
+    "SELECT o.id, o.chapter_id, o.branch_id, o.format, o.content, o.beats, o.updated_at, o.guidance_source_rating, o.origin, CASE
+         WHEN o.origin IS NULL AND o.format = 'json' AND o.content = o.beats
+              AND o.updated_at = p.updated_at THEN p.scenes
+         END AS legacy_mirror_scenes
+     FROM chapter_outline o JOIN chapter c ON c.id = o.chapter_id
+     JOIN bible_branch b ON b.id = o.branch_id AND b.project_id = c.project_id
+     LEFT JOIN chapter_plan p ON p.project_id = c.project_id AND p.branch_id = o.branch_id
+         AND p.book_number = c.book_number AND p.chapter_number = c.chapter_number
+     WHERE o.chapter_id = ?1 AND o.branch_id = ?2";
+
+fn chapter_outline_origin(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChapterOutlineOrigin> {
+    let origin = match row.get::<_, Option<String>>("origin")?.as_deref() {
+        Some("authored") => ChapterOutlineOrigin::Authored,
+        Some("derived") => ChapterOutlineOrigin::Derived,
+        _ => {
+            let existing_content: String = row.get("content")?;
+            let exact_mirror = row
+                .get::<_, Option<String>>("legacy_mirror_scenes")?
+                .and_then(|raw| serde_json::from_str::<Vec<PlannedScene>>(&raw).ok())
+                .and_then(|scenes| scene_manifest_outline(&scenes).ok())
+                .is_some_and(|mirror| mirror == existing_content);
+            if exact_mirror {
+                ChapterOutlineOrigin::Derived
+            } else {
+                ChapterOutlineOrigin::Legacy
+            }
+        }
+    };
+    Ok(origin)
+}
+
+fn chapter_outline_in_conn(
+    conn: &rusqlite::Connection,
+    chapter_id: &str,
+    branch_id: &str,
+) -> rusqlite::Result<Option<ChapterOutline>> {
+    let sql = format!(
+        "SELECT {CHAPTER_OUTLINE_COLUMNS} FROM chapter_outline
+         WHERE chapter_id = ?1 AND branch_id = ?2"
+    );
+    conn.prepare_cached(&sql)?
+        .query_row([chapter_id, branch_id], |row| ChapterOutline::try_from(row))
+        .optional_inner()
+}
+
+fn effective_chapter_outline_in_conn(
+    conn: &rusqlite::Connection,
+    chapter_id: &str,
+    lineage: &[String],
+) -> rusqlite::Result<Option<(ChapterOutline, ChapterOutlineOrigin)>> {
+    let mut stmt = conn.prepare_cached(OUTLINE_WITH_ORIGIN)?;
+    let mut nearest_mirror = None;
+    for branch in lineage {
+        if let Some(candidate) = stmt
+            .query_row([chapter_id, branch], |row| {
+                Ok((ChapterOutline::try_from(row)?, chapter_outline_origin(row)?))
+            })
+            .optional_inner()?
+        {
+            if candidate.1 != ChapterOutlineOrigin::Derived {
+                return Ok(Some(candidate));
+            }
+            nearest_mirror.get_or_insert(candidate);
+        }
+    }
+    Ok(nearest_mirror)
+}
+
+fn chapter_guidance_source_rating_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    lineage: &[String],
+    book_number: i32,
+    chapter_number: i32,
+) -> rusqlite::Result<Option<&'static str>> {
+    let mut scenes = conn.prepare_cached(
+        "SELECT scene_order, content_rating FROM scene WHERE project_id = ?1
+         AND branch_id = ?2 AND book_number = ?3 AND chapter_number = ?4",
+    )?;
+    let mut plans = conn.prepare_cached(
+        "SELECT scenes FROM chapter_plan WHERE project_id = ?1 AND branch_id = ?2
+         AND book_number = ?3 AND chapter_number = ?4",
+    )?;
+    let mut saved = BTreeMap::<i32, String>::new();
+    let mut planned: Option<Vec<PlannedScene>> = None;
+    for branch in lineage {
+        let scope = rusqlite::params![project_id, branch, book_number, chapter_number];
+        for scene in scenes.query_map(scope, |row| Ok((row.get(0)?, row.get(1)?)))? {
+            let (order, rating) = scene?;
+            saved.entry(order).or_insert(rating);
+        }
+        if planned.is_none() {
+            planned = plans
+                .query_row(scope, |row| row::json(row, 0))
+                .optional_inner()?;
+        }
+    }
+
+    // An unrated planned slot may use its visible saved rating. A missing
+    // rating is unknown. With no sources, newly authored guidance is General.
+    const RATINGS: [&str; 4] = ["General", "Teen", "Mature", "Explicit"];
+    let mut source_ratings = saved.values().map(|rating| Some(rating.as_str())).chain(
+        planned.as_deref().unwrap_or_default().iter().map(|scene| {
+            scene
+                .content_rating
+                .as_ref()
+                .map(|rating| rating.as_db_str())
+                .or_else(|| saved.get(&scene.scene_order).map(String::as_str))
+        }),
+    );
+    let floor = source_ratings.try_fold(0, |floor, rating| {
+        let rating = rating?;
+        let rank = RATINGS.iter().position(|candidate| *candidate == rating)?;
+        Some(floor.max(rank))
+    });
+    Ok(floor.map(|rank| RATINGS[rank]))
+}
 
 impl Repository {
     // ── Plan amendments (ADR 0003 — living-outline replanning) ────────────────
@@ -285,63 +526,32 @@ impl Repository {
         beats: Vec<AnnotatedBeat>,
         intensity: Option<f64>,
     ) -> Result<SceneBeatAnnotation> {
-        // Preserve a previously recorded intensity when this re-annotation omits
-        // it (annotate is DELETE-then-INSERT, so a bare None would erase it).
-        let effective_intensity = match intensity {
-            Some(value) => Some(value),
-            None => self
-                .get_scene_beat_annotation(branch_id, scene_id)
-                .await?
-                .and_then(|annotation| annotation.intensity),
-        };
-        let stored_beats: Vec<StoredAnnotatedBeat> = beats.into_iter().map(Into::into).collect();
-        let beats_json = serde_json::to_string(&stored_beats)?;
-        let motif_json = serde_json::to_string(&motif_ids)?;
-        let theme_json = serde_json::to_string(&theme_ids)?;
-        let conflict_json = serde_json::to_string(&conflict_ids)?;
-        let id = mint_id("scene_beat_annotation");
-        let now = timestamp_to_micros(chrono::Utc::now());
-        let project_id_owned = project_id.to_string();
-        let branch_id_owned = branch_id.to_string();
-        let scene_id_owned = scene_id.to_string();
-
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        let scene_id = scene_id.to_owned();
         self.inner
             .pool
-            .write({
-                let branch_id = branch_id_owned.clone();
-                let scene_id = scene_id_owned.clone();
-                move |conn| {
-                    let tx = conn.savepoint()?;
-                    tx.execute(
-                        "DELETE FROM scene_beat_annotation \
-                         WHERE branch_id = ?1 AND scene_id = ?2",
-                        rusqlite::params![&branch_id, &scene_id],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO scene_beat_annotation (id, project_id, branch_id, scene_id, \
-                         beats, motif_ids, theme_ids, conflict_ids, created_at, updated_at, intensity) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
-                        rusqlite::params![
-                            &id,
-                            &project_id_owned,
-                            &branch_id,
-                            &scene_id,
-                            &beats_json,
-                            &motif_json,
-                            &theme_json,
-                            &conflict_json,
-                            now,
-                            effective_intensity,
-                        ],
-                    )?;
-                    tx.commit()?;
-                    Ok(())
-                }
+            .write(move |conn| {
+                let tx = conn.savepoint()?;
+                let sql =
+                    format!("SELECT {SCENE_COLUMNS} FROM scene WHERE id = ?1 AND project_id = ?2");
+                let scene =
+                    tx.query_row(&sql, [&scene_id, &project_id], |row| Scene::try_from(row))?;
+                let annotation = write_scene_beat_annotation_in_conn(
+                    &tx,
+                    &branch_id,
+                    &scene,
+                    &motif_ids,
+                    &theme_ids,
+                    &conflict_ids,
+                    &beats,
+                    intensity,
+                )
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
+                tx.commit()?;
+                Ok(annotation)
             })
-            .await?;
-        self.get_scene_beat_annotation(branch_id, scene_id)
-            .await?
-            .ok_or_else(|| anyhow!("scene_beat_annotation vanished after upsert"))
+            .await
     }
 
     pub async fn get_scene_beat_annotation(
@@ -349,21 +559,11 @@ impl Repository {
         branch_id: &str,
         scene_id: &str,
     ) -> Result<Option<SceneBeatAnnotation>> {
-        let branch_id = branch_id.to_string();
-        let scene_id = scene_id.to_string();
+        let branch_id = branch_id.to_owned();
+        let scene_id = scene_id.to_owned();
         self.inner
             .pool
-            .read(move |conn| {
-                let sql = format!(
-                    "SELECT {SCENE_BEAT_ANNOTATION_COLUMNS} FROM scene_beat_annotation \
-                     WHERE branch_id = ?1 AND scene_id = ?2 LIMIT 1"
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                stmt.query_row(rusqlite::params![&branch_id, &scene_id], |r| {
-                    SceneBeatAnnotation::try_from(r)
-                })
-                .optional_inner()
-            })
+            .read(move |conn| read_scene_beat_annotation_in_conn(conn, &branch_id, &scene_id))
             .await
     }
 
@@ -703,63 +903,171 @@ impl Repository {
             .await
     }
 
-    /// Recompute realized pacing for every arc tracker on the branch from the
-    /// number of chapter summaries in `book_number`. Each chapter advances the
-    /// arc by `max_progress_per_chapter`; when realized progress exceeds the
-    /// book's `per_book_budget` the tracker goes over budget (surfaced by
-    /// `pacing_budget_audit`). Deterministic and idempotent; trackers without a
-    /// budget for this book are left untouched.
+    /// Refresh the compatibility tracker rows from the evidence in this book.
+    /// Book-aware reads derive their own projection from the same sources.
     pub async fn recompute_pacing_for_book(
         &self,
         project_id: &str,
         branch_id: &str,
         book_number: i32,
     ) -> Result<()> {
-        let chapter_count = {
-            let project_id = project_id.to_string();
-            let branch_id = branch_id.to_string();
-            self.inner
-                .pool
-                .read(move |conn| {
-                    let count: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM chapter_summary \
-                         WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3",
-                        rusqlite::params![&project_id, &branch_id, book_number],
-                        |r| r.get(0),
-                    )?;
-                    Ok(count)
-                })
-                .await?
-        };
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        self.inner
+            .pool
+            .write(move |conn| {
+                let tx = conn.savepoint()?;
+                recompute_pacing_for_book_in_conn(&tx, &project_id, &branch_id, book_number)?;
+                tx.commit()
+            })
+            .await
+    }
+
+    pub(crate) async fn recompute_pacing_for_arc(
+        &self,
+        arc: CharacterArc,
+        branch_id: &str,
+        previous_reached_book: Option<i32>,
+    ) -> Result<()> {
+        let branch_id = branch_id.to_owned();
+        self.inner
+            .pool
+            .write(move |conn| {
+                let Some(tracker) = conn
+                    .query_row(
+                        &format!(
+                            "SELECT {PACING_TRACKER_COLUMNS} FROM pacing_tracker
+                             WHERE character_arc_id = ?1 AND project_id = ?2 AND branch_id = ?3"
+                        ),
+                        rusqlite::params![&arc.id, &arc.project_id, &branch_id],
+                        |row| PacingTracker::try_from(row),
+                    )
+                    .optional_inner()?
+                else {
+                    return Ok(());
+                };
+                let lineage =
+                    resolve_branch_lineage_in_conn(conn, Some(&arc.project_id), &branch_id)?;
+                let advances =
+                    chapter_arc_advances_in_conn(conn, &arc.project_id, &lineage, None, None)?;
+                let chapters = evidenced_arc_chapters(&arc, &advances, |_, _| true, |_| true);
+                let book_number = chapters
+                    .last()
+                    .map(|&(book_number, _)| book_number)
+                    .or(previous_reached_book)
+                    .or_else(|| {
+                        tracker
+                            .per_book_budget
+                            .keys()
+                            .filter_map(|book| book.parse().ok())
+                            .min()
+                    })
+                    .unwrap_or(1);
+                let chapter_count = chapters
+                    .iter()
+                    .filter(|&&(book, _)| book == book_number)
+                    .count();
+                write_pacing_projection(conn, &arc, &tracker, book_number, chapter_count)
+            })
+            .await
+    }
+
+    pub(crate) async fn chapter_arc_advances(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        book_number: Option<i32>,
+        before_chapter: Option<i32>,
+    ) -> Result<ChapterArcAdvances> {
+        let project_id = project_id.to_owned();
+        let branch_id = branch_id.to_owned();
+        self.inner
+            .pool
+            .read(move |conn| {
+                let lineage = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
+                chapter_arc_advances_in_conn(
+                    conn,
+                    &project_id,
+                    &lineage,
+                    book_number,
+                    before_chapter,
+                )
+            })
+            .await
+    }
+
+    /// Rebuild the public overview from the branch's effective inputs. An
+    /// explicit position limits the timeline. Without one, all rows describe
+    /// the latest book with arc evidence, defaulting to book one.
+    pub(crate) async fn project_pacing_overview(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        through: Option<StoryPlacement>,
+    ) -> Result<Vec<PacingTracker>> {
+        let arcs = self
+            .list_character_arcs_by_project_and_branch(project_id, branch_id)
+            .await?
+            .into_iter()
+            .filter(|arc| arc.archived_at.is_none())
+            .map(|arc| (arc.id.clone(), arc))
+            .collect::<BTreeMap<_, _>>();
         let trackers = self
             .list_pacing_trackers_by_project_and_branch(project_id, branch_id)
             .await?;
-        let book_key = book_number.to_string();
-        for tracker in trackers
-            .iter()
-            .filter(|tracker| tracker.branch_id == branch_id)
-        {
-            let Some(book_budget) = tracker.per_book_budget.get(&book_key).copied() else {
-                continue;
-            };
-            let rate = tracker.max_progress_per_chapter.unwrap_or(0.1);
-            let realized = chapter_count as f64 * rate;
-            let budget_remaining = book_budget - realized;
-            let current_progress = realized.min(1.5);
-            let status = if budget_remaining < 0.0 {
-                "ahead"
-            } else {
-                "on_track"
-            };
-            self.update_pacing_tracker_progress(
-                &tracker.id,
-                current_progress,
-                budget_remaining,
-                status,
+        let advances = self
+            .chapter_arc_advances(
+                project_id,
+                branch_id,
+                through.as_ref().map(|scope| scope.book_number),
+                through.as_ref().and_then(|scope| {
+                    if scope.scene_order.is_some() {
+                        Some(scope.chapter_number)
+                    } else {
+                        scope.chapter_number.checked_add(1)
+                    }
+                }),
             )
             .await?;
-        }
-        Ok(())
+        let book_number = through.as_ref().map_or_else(
+            || {
+                arcs.values()
+                    .filter_map(|arc| {
+                        evidenced_arc_chapters(arc, &advances, |_, _| true, |_| true)
+                            .last()
+                            .map(|&(book, _)| book)
+                    })
+                    .max()
+                    .unwrap_or(1)
+            },
+            |scope| scope.book_number,
+        );
+        let reached_in_scope = |placement: &StoredStoryPlacement| {
+            if placement.book_number != book_number {
+                return placement.book_number < book_number;
+            }
+            through.as_ref().is_none_or(|scope| {
+                (
+                    placement.chapter_number,
+                    placement.scene_order.unwrap_or(i32::MAX),
+                ) <= (scope.chapter_number, scope.scene_order.unwrap_or(i32::MAX))
+            })
+        };
+        Ok(trackers
+            .iter()
+            .filter_map(|tracker| {
+                let arc = arcs.get(&tracker.character_arc_id)?;
+                let chapters = evidenced_arc_chapters(
+                    arc,
+                    &advances,
+                    |book, _| book == book_number,
+                    |placement| placement.book_number == book_number && reached_in_scope(placement),
+                );
+                let mut projected = evidenced_pacing_tracker(tracker, book_number, chapters.len());
+                projected.next_milestone = next_pending_arc_milestone(arc, reached_in_scope);
+                Some(projected)
+            })
+            .collect())
     }
 
     pub async fn list_pacing_trackers_by_project_and_branch(
@@ -848,10 +1156,10 @@ impl Repository {
         let key_events_json = serde_json::to_string(&input.key_events)?;
         let character_changes_json = serde_json::to_string(&input.character_changes)?;
         let relationship_shifts_json = serde_json::to_string(&input.relationship_shifts)?;
-        let arc_advances_json = serde_json::to_string(&input.arc_advances)?;
+        let mut arc_advances = input.arc_advances.clone();
+        let generated_for_branch = input.generated_for_branch.clone();
         let promise_events_json = serde_json::to_string(&input.promise_events)?;
         let id = mint_id("chapter_summary");
-        let digest_id = mint_id("book_digest");
         let now = timestamp_to_micros(chrono::Utc::now());
 
         self.inner
@@ -861,6 +1169,41 @@ impl Repository {
                 let branch_id = branch_id.clone();
                 move |conn| {
                     let tx = conn.savepoint()?;
+                    if let Some(expected) = generated_for_branch.as_ref() {
+                        // Read the current list and write its replacement in the same
+                        // transaction. A child can override an inherited list with an
+                        // explicitly empty one, which also has to survive regeneration.
+                        let active: String = tx.query_row(
+                            "SELECT COALESCE(active_branch_id, (SELECT id FROM bible_branch
+                               WHERE project_id = ?1 AND name = 'main')) FROM project WHERE id = ?1",
+                            [&project_id],
+                            |row| row.get(0),
+                        )?;
+                        if active != *expected || branch_id != *expected {
+                            return Err(rusqlite::Error::ToSqlConversionFailure(
+                                "active branch changed before saving the generated summary".into(),
+                            ));
+                        }
+                        for entry in &mut arc_advances {
+                            if entry.starts_with("character_arc:") {
+                                *entry = format!("Proposed advance: {entry}");
+                            }
+                        }
+                        if let Some(previous) = chapter_summary_in_conn(
+                            &tx, &project_id, &branch_id, book_number, chapter_number,
+                        )? {
+                            arc_advances.extend(previous.recorded_arc_ids());
+                        }
+                    }
+                    let review_source = if generated_for_branch.is_none() {
+                        super::authoring_recovery::chapter_review_source(
+                            &tx, &project_id, &branch_id, book_number, chapter_number,
+                        )?
+                    } else {
+                        None
+                    };
+                    let arc_advances_json = serde_json::to_string(&arc_advances)
+                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                     tx.execute(
                         "DELETE FROM chapter_summary \
                          WHERE project_id = ?1 AND branch_id = ?2 \
@@ -870,111 +1213,29 @@ impl Repository {
                     tx.execute(
                         "INSERT INTO chapter_summary (id, project_id, branch_id, book_number, \
                          chapter_number, summary, key_events, character_changes, relationship_shifts, \
-                         arc_advances, promise_events, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                         arc_advances, promise_events, created_at, updated_at, reviewed_prose_digest) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
                         rusqlite::params![
                             &id, &project_id, &branch_id, book_number, chapter_number, &summary,
                             &key_events_json, &character_changes_json, &relationship_shifts_json,
-                            &arc_advances_json, &promise_events_json, now,
+                            &arc_advances_json, &promise_events_json, now, review_source,
                         ],
                     )?;
 
-                    // Atomically re-derive this book's "story so far" digest from
-                    // all of its chapter summaries (idempotent; deterministic —
-                    // a model compaction pass can replace the cap later).
-                    const BOOK_DIGEST_CHAR_CAP: usize = 6000;
-                    let mut parts: Vec<(i32, String)> = Vec::new();
-                    {
-                        let mut stmt = tx.prepare(
-                            "SELECT chapter_number, summary FROM chapter_summary \
-                             WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 \
-                             ORDER BY chapter_number",
-                        )?;
-                        let mut rows = stmt
-                            .query(rusqlite::params![&project_id, &branch_id, book_number])?;
-                        while let Some(row) = rows.next()? {
-                            let chapter: i64 = row.get(0)?;
-                            let chapter_summary: String = row.get(1)?;
-                            parts.push((chapter as i32, chapter_summary));
-                        }
-                    }
-                    let last_chapter_covered =
-                        parts.iter().map(|(chapter, _)| *chapter).max().unwrap_or(0);
-                    let (synopsis, truncated) =
-                        crate::format::build_book_synopsis(&parts, BOOK_DIGEST_CHAR_CAP);
-                    let token_estimate = (synopsis.len() / 4) as i64;
-
-                    // Derive the still-open narrative threads (promises, conflicts,
-                    // plot lines) so distant thread state survives into later-book
-                    // drafting via [STORY SO FAR]. Deterministic ordering lives in
-                    // `build_open_threads`.
-                    let promises = {
-                        let mut stmt = tx.prepare(&format!(
-                            "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise \
-                             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-                        ))?;
-                        stmt.query_map(rusqlite::params![&project_id, &branch_id], |r| {
-                            NarrativePromise::try_from(r)
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    let conflicts = {
-                        let mut stmt = tx.prepare(&format!(
-                            "SELECT {CONFLICT_COLUMNS} FROM conflict \
-                             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-                        ))?;
-                        stmt.query_map(rusqlite::params![&project_id, &branch_id], |r| {
-                            Conflict::try_from(r)
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    let plot_lines = {
-                        let mut stmt = tx.prepare(&format!(
-                            "SELECT {PLOT_LINE_COLUMNS} FROM plot_line \
-                             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
-                        ))?;
-                        stmt.query_map(rusqlite::params![&project_id, &branch_id], |r| {
-                            PlotLine::try_from(r)
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    let current_index =
-                        crate::format::story_index(book_number, last_chapter_covered, 0);
-                    let open_threads = crate::format::build_open_threads(
-                        &promises,
-                        &conflicts,
-                        &plot_lines,
-                        current_index,
-                    );
-                    let open_threads_json = serde_json::to_string(&open_threads)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-
-                    tx.execute(
-                        "INSERT INTO book_digest (id, project_id, branch_id, book_number, synopsis, \
-                         open_threads, last_chapter_covered, token_estimate, truncated, created_at, updated_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
-                         ON CONFLICT(project_id, branch_id, book_number) DO UPDATE SET \
-                           synopsis = excluded.synopsis, \
-                           open_threads = excluded.open_threads, \
-                           last_chapter_covered = excluded.last_chapter_covered, \
-                           token_estimate = excluded.token_estimate, \
-                           truncated = excluded.truncated, \
-                           updated_at = excluded.updated_at",
-                        rusqlite::params![
-                            &digest_id, &project_id, &branch_id, book_number, &synopsis,
-                            &open_threads_json, last_chapter_covered, token_estimate,
-                            truncated as i32, now,
-                        ],
+                    refresh_book_digest_in_conn(&tx, &project_id, &branch_id, book_number, now)?;
+                    recompute_pacing_for_book_in_conn(&tx, &project_id, &branch_id, book_number)?;
+                    // Return the receipt for this write even if another summary
+                    // immediately supersedes it on a different connection.
+                    let saved = tx.query_row(
+                        &format!("SELECT {CHAPTER_SUMMARY_COLUMNS} FROM chapter_summary WHERE id = ?1"),
+                        [&id],
+                        |row| ChapterSummary::try_from(row),
                     )?;
-
                     tx.commit()?;
-                    Ok(())
+                    Ok(saved)
                 }
             })
-            .await?;
-        self.get_chapter_summary(&project_id, &branch_id, book_number, chapter_number)
-            .await?
-            .ok_or_else(|| anyhow!("chapter_summary vanished after save"))
+            .await
     }
 
     /// All per-book "story so far" digests on the branch, ordered by book.
@@ -1028,30 +1289,7 @@ impl Repository {
         self.inner
             .pool
             .read(move |conn| {
-                let chain = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
-                let sql = format!(
-                    "SELECT {CHAPTER_SUMMARY_COLUMNS} FROM chapter_summary \
-                     WHERE project_id = ?1 AND branch_id = ?2 \
-                       AND book_number = ?3 AND chapter_number = ?4 LIMIT 1"
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                for candidate_branch_id in &chain {
-                    if let Some(summary) = stmt
-                        .query_row(
-                            rusqlite::params![
-                                &project_id,
-                                candidate_branch_id,
-                                book_number,
-                                chapter_number
-                            ],
-                            |r| ChapterSummary::try_from(r),
-                        )
-                        .optional_inner()?
-                    {
-                        return Ok(Some(summary));
-                    }
-                }
-                Ok(None)
+                chapter_summary_in_conn(conn, &project_id, &branch_id, book_number, chapter_number)
             })
             .await
     }
@@ -1064,11 +1302,9 @@ impl Repository {
     // Chapter planning
     // =========================================================================
 
-    /// Plan a chapter: ensure book + chapter exist by number, then upsert
-    /// the chapter_plan row and the chapter_outline that mirrors it. The
-    /// SurrealDB version did all of this in one multi-statement BEGIN/COMMIT;
-    /// the SQLite version uses a single writer transaction for the same
-    /// atomicity. Returns the persisted ChapterPlan.
+    /// Ensure the book and chapter exist, replace the chapter plan, and
+    /// refresh its derived outline when there is no saved authored intent.
+    /// The plan and outline changes share a writer transaction.
     pub async fn plan_chapter(&self, input: &PlanChapterInput) -> Result<ChapterPlan> {
         self.plan_chapter_with_revision_floor(input, None).await
     }
@@ -1110,19 +1346,7 @@ impl Repository {
             .collect();
         let scenes_json = serde_json::to_string(&planned_scenes)?;
 
-        // chapter_outline mirrors the plan as ChapterOutlineBeat[] for the
-        // outline view. Same shape every time so we synthesize from scenes.
-        let outline_beats: Vec<ChapterOutlineBeat> = input
-            .scenes
-            .iter()
-            .map(|s| ChapterOutlineBeat {
-                order: s.scene_order,
-                summary: s.summary.clone(),
-                scene_id: None,
-                status: "planned".to_string(),
-            })
-            .collect();
-        let outline_content = serde_json::to_string(&outline_beats)?;
+        let outline_content = scene_manifest_outline(&planned_scenes)?;
 
         let plan_id = mint_id("chapter_plan");
         let outline_id = mint_id("chapter_outline");
@@ -1150,6 +1374,11 @@ impl Repository {
                         })
                         .transpose()?
                         .max(revision_floor);
+                    let refresh_outline = tx.query_row(
+                        OUTLINE_WITH_ORIGIN,
+                        [&chapter_id, &branch_id],
+                        chapter_outline_origin,
+                    ).optional_inner()? == Some(ChapterOutlineOrigin::Derived);
                     // Replace the chapter_plan row keyed by (project, branch,
                     // book#, chapter#) — the schema's UNIQUE index.
                     tx.execute(
@@ -1170,17 +1399,18 @@ impl Repository {
                             now, next_revision,
                         ],
                     )?;
-                    // Upsert the chapter_outline for the same (chapter, branch).
                     tx.execute(
-                        "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at) \
-                         VALUES (?1, ?2, ?3, 'json', ?4, ?4, ?5) \
-                         ON CONFLICT (chapter_id, branch_id) DO UPDATE SET \
-                            format = excluded.format, \
-                            content = excluded.content, \
-                            beats = excluded.beats, \
-                            updated_at = excluded.updated_at",
+                        "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at, origin)
+                         VALUES (?1, ?2, ?3, 'json', ?4, ?4, ?5, 'derived')
+                         ON CONFLICT (chapter_id, branch_id) DO UPDATE SET
+                            format = excluded.format,
+                            content = excluded.content,
+                            beats = excluded.beats,
+                            updated_at = excluded.updated_at,
+                            origin = excluded.origin
+                         WHERE ?6",
                         rusqlite::params![
-                            &outline_id, &chapter_id, &branch_id, &outline_content, now,
+                            &outline_id, &chapter_id, &branch_id, &outline_content, now, refresh_outline,
                         ],
                     )?;
                     let sql = format!("SELECT {CHAPTER_PLAN_COLUMNS} FROM chapter_plan WHERE id = ?1");
@@ -1297,17 +1527,31 @@ impl Repository {
         project_id: &str,
         branch_id: &str,
     ) -> Result<Vec<ChapterSummary>> {
-        let mut summaries = list_branch_scoped(
+        // Filter after resolving the nearest slot. A shadow is deliberately
+        // absent from the result but still blocks every older chapter.
+        let rows = list_branch_scoped(
             &self.inner.pool,
             CHAPTER_SUMMARY_COLUMNS,
             "chapter_summary",
             "book_number, chapter_number",
             project_id,
             branch_id,
-            |r| ChapterSummary::try_from(r),
-            |s| (s.book_number, s.chapter_number),
+            |r| {
+                Ok((
+                    (
+                        r.get::<_, i32>("book_number")?,
+                        r.get::<_, i32>("chapter_number")?,
+                    ),
+                    visible_summary(r)?,
+                ))
+            },
+            |(slot, _)| *slot,
         )
         .await?;
+        let mut summaries: Vec<_> = rows
+            .into_iter()
+            .filter_map(|(_, summary)| summary)
+            .collect();
         summaries.sort_by_key(|s| (s.book_number, s.chapter_number));
         Ok(summaries)
     }
@@ -1444,16 +1688,37 @@ impl Repository {
         let branch_id = branch_id.to_string();
         self.inner
             .pool
+            .read(move |conn| chapter_outline_in_conn(conn, &chapter_id, &branch_id))
+            .await
+    }
+
+    /// Resolve chapter intent on the given branch lineage. A local mirror
+    /// does not supersede an inherited authored outline. Untagged legacy
+    /// records that cannot be proven to be mirrors retain their precedence.
+    pub(crate) async fn get_effective_chapter_outline(
+        &self,
+        chapter_id: &str,
+        branch_id: &str,
+    ) -> Result<Option<(ChapterOutline, super::ChapterOutlineOrigin)>> {
+        let chapter_id = chapter_id.to_string();
+        let branch_id = branch_id.to_string();
+        self.inner
+            .pool
             .read(move |conn| {
-                let sql = format!(
-                    "SELECT {CHAPTER_OUTLINE_COLUMNS} FROM chapter_outline \
-                     WHERE chapter_id = ?1 AND branch_id = ?2 LIMIT 1"
-                );
-                let mut stmt = conn.prepare_cached(&sql)?;
-                stmt.query_row(rusqlite::params![&chapter_id, &branch_id], |r| {
-                    ChapterOutline::try_from(r)
-                })
-                .optional_inner()
+                let project_id = conn
+                    .query_row(
+                        "SELECT c.project_id FROM chapter c
+                 JOIN bible_branch b ON b.project_id = c.project_id
+                 WHERE c.id = ?1 AND b.id = ?2",
+                        [&chapter_id, &branch_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional_inner()?;
+                let Some(project_id) = project_id else {
+                    return Ok(None);
+                };
+                let lineage = resolve_branch_lineage_in_conn(conn, Some(&project_id), &branch_id)?;
+                effective_chapter_outline_in_conn(conn, &chapter_id, &lineage)
             })
             .await
     }
@@ -1478,14 +1743,45 @@ impl Repository {
         self.inner
             .pool
             .write(move |conn| {
-                conn.execute(
-                    "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                let tx = conn.savepoint()?;
+                let (project_id, book_number, chapter_number): (String, i32, i32) = tx.query_row(
+                    "SELECT c.project_id, c.book_number, c.chapter_number FROM chapter c
+                     JOIN bible_branch b ON b.project_id = c.project_id
+                     WHERE c.id = ?1 AND b.id = ?2",
+                    [&chapter_id_owned, &branch_id_owned],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                let lineage = resolve_branch_lineage_in_conn(
+                    &tx, Some(&project_id), &branch_id_owned,
+                )?;
+                let source_rating = if content.trim().is_empty() {
+                    None
+                } else {
+                    // A same-body write can replay inherited or historical
+                    // guidance. Preserve even an unknown authoring-time rating.
+                    match effective_chapter_outline_in_conn(&tx, &chapter_id_owned, &lineage)? {
+                        Some((outline, origin))
+                            if origin != ChapterOutlineOrigin::Derived
+                                && outline.content.trim() == content.trim() =>
+                        {
+                            outline.guidance_source_rating
+                        }
+                        _ => chapter_guidance_source_rating_in_conn(
+                            &tx, &project_id, &lineage, book_number, chapter_number,
+                        )?
+                        .map(str::to_owned),
+                    }
+                };
+                tx.execute(
+                    "INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at, origin, guidance_source_rating) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'authored', ?8) \
                      ON CONFLICT (chapter_id, branch_id) DO UPDATE SET \
                         format = excluded.format, \
                         content = excluded.content, \
                         beats = excluded.beats, \
-                        updated_at = excluded.updated_at",
+                        updated_at = excluded.updated_at, \
+                        origin = excluded.origin, \
+                        guidance_source_rating = excluded.guidance_source_rating",
                     rusqlite::params![
                         &new_id,
                         &chapter_id_owned,
@@ -1494,14 +1790,15 @@ impl Repository {
                         &content,
                         &beats_json,
                         now,
+                        source_rating,
                     ],
                 )?;
-                Ok(())
+                let outline = chapter_outline_in_conn(&tx, &chapter_id_owned, &branch_id_owned)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                tx.commit()?;
+                Ok(outline)
             })
-            .await?;
-        self.get_chapter_outline(chapter_id, branch_id)
-            .await?
-            .ok_or_else(|| anyhow!("chapter_outline vanished after upsert"))
+            .await
     }
 
     /// List every pacing_tracker row on the project's active branch. Mirrors
@@ -1655,7 +1952,7 @@ impl Repository {
             .read(move |conn| {
                 let sql = format!(
                     "SELECT {CHAPTER_SUMMARY_COLUMNS} FROM chapter_summary \
-                     WHERE project_id = ?1 \
+                     WHERE project_id = ?1 AND suppresses_inherited IS NULL \
                      ORDER BY branch_id, book_number, chapter_number"
                 );
                 let mut stmt = conn.prepare_cached(&sql)?;
@@ -1666,6 +1963,266 @@ impl Repository {
             })
             .await
     }
+}
+
+pub(super) fn refresh_book_digest_in_conn(
+    tx: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    book_number: i32,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let digest_id = mint_id("book_digest");
+    // Atomically re-derive this book's "story so far" digest from
+    // all of its chapter summaries (idempotent; deterministic —
+    // a model compaction pass can replace the cap later).
+    const BOOK_DIGEST_CHAR_CAP: usize = 6000;
+    let mut parts: Vec<(i32, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT chapter_number, summary FROM chapter_summary \
+             WHERE project_id = ?1 AND branch_id = ?2 AND book_number = ?3 AND suppresses_inherited IS NULL \
+             ORDER BY chapter_number",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![project_id, branch_id, book_number])?;
+        while let Some(row) = rows.next()? {
+            let chapter: i64 = row.get(0)?;
+            let chapter_summary: String = row.get(1)?;
+            parts.push((chapter as i32, chapter_summary));
+        }
+    }
+    let last_chapter_covered = parts.iter().map(|(chapter, _)| *chapter).max().unwrap_or(0);
+    let (synopsis, truncated) = crate::format::build_book_synopsis(&parts, BOOK_DIGEST_CHAR_CAP);
+    let token_estimate = (synopsis.len() / 4) as i64;
+
+    // Derive the still-open narrative threads (promises, conflicts,
+    // plot lines) so distant thread state survives into later-book
+    // drafting via [STORY SO FAR]. Deterministic ordering lives in
+    // `build_open_threads`.
+    let promises = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {NARRATIVE_PROMISE_COLUMNS} FROM narrative_promise \
+             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
+        ))?;
+        stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
+            NarrativePromise::try_from(r)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let conflicts = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {CONFLICT_COLUMNS} FROM conflict \
+             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
+        ))?;
+        stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
+            Conflict::try_from(r)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let plot_lines = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {PLOT_LINE_COLUMNS} FROM plot_line \
+             WHERE project_id = ?1 AND branch_id = ?2 AND archived_at IS NULL"
+        ))?;
+        stmt.query_map(rusqlite::params![project_id, branch_id], |r| {
+            PlotLine::try_from(r)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let current_index = crate::format::story_index(book_number, last_chapter_covered, 0);
+    let open_threads =
+        crate::format::build_open_threads(&promises, &conflicts, &plot_lines, current_index);
+    let open_threads_json = serde_json::to_string(&open_threads)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+
+    tx.execute(
+        "INSERT INTO book_digest (id, project_id, branch_id, book_number, synopsis, \
+         open_threads, last_chapter_covered, token_estimate, truncated, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
+         ON CONFLICT(project_id, branch_id, book_number) DO UPDATE SET \
+           synopsis = excluded.synopsis, \
+           open_threads = excluded.open_threads, \
+           last_chapter_covered = excluded.last_chapter_covered, \
+           token_estimate = excluded.token_estimate, \
+           truncated = excluded.truncated, \
+           updated_at = excluded.updated_at",
+        rusqlite::params![
+            &digest_id,
+            project_id,
+            branch_id,
+            book_number,
+            &synopsis,
+            &open_threads_json,
+            last_chapter_covered,
+            token_estimate,
+            truncated as i32,
+            now,
+        ],
+    )?;
+
+    Ok(())
+}
+
+fn visible_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<ChapterSummary>> {
+    if row
+        .get::<_, Option<bool>>("suppresses_inherited")?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    ChapterSummary::try_from(row).map(Some)
+}
+
+/// Resolve the effective row using the caller's transaction or read snapshot.
+fn chapter_summary_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    book_number: i32,
+    chapter_number: i32,
+) -> rusqlite::Result<Option<ChapterSummary>> {
+    let chain = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
+    let sql = format!(
+        "SELECT {CHAPTER_SUMMARY_COLUMNS} FROM chapter_summary \
+                     WHERE project_id = ?1 AND branch_id = ?2 \
+                       AND book_number = ?3 AND chapter_number = ?4 LIMIT 1"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    for candidate_branch_id in &chain {
+        if let Some(summary) = stmt
+            .query_row(
+                rusqlite::params![project_id, candidate_branch_id, book_number, chapter_number],
+                visible_summary,
+            )
+            .optional_inner()?
+        {
+            return Ok(summary);
+        }
+    }
+    Ok(None)
+}
+
+/// Scan just the evidence column. A nearer branch's summary supersedes
+/// the whole chapter summary even when it supplies no arc advances.
+fn chapter_arc_advances_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    lineage: &[String],
+    book_number: Option<i32>,
+    before_chapter: Option<i32>,
+) -> rusqlite::Result<ChapterArcAdvances> {
+    let filter = if book_number.is_some() {
+        " AND book_number = ?3 AND chapter_number < ?4"
+    } else {
+        ""
+    };
+    // Keep the book predicate usable by the chapter-summary key index when
+    // recomputing a write or preparing a scene.
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT book_number, chapter_number, arc_advances
+         FROM chapter_summary WHERE project_id = ?1 AND branch_id = ?2{filter}"
+    ))?;
+    let mut advances = ChapterArcAdvances::new();
+    let mut seen = BTreeSet::new();
+    for branch in lineage {
+        let mut rows = if let Some(book) = book_number {
+            let chapter_limit = before_chapter.map_or(i64::MAX, i64::from);
+            stmt.query(rusqlite::params![project_id, branch, book, chapter_limit])?
+        } else {
+            stmt.query(rusqlite::params![project_id, branch])?
+        };
+        while let Some(row) = rows.next()? {
+            let chapter = (row.get::<_, i32>(0)?, row.get::<_, i32>(1)?);
+            if chapter.0 <= 0 || chapter.1 <= 0 || !seen.insert(chapter) {
+                continue;
+            }
+            for arc_id in crate::sqlite::row::json::<Vec<String>>(row, 2)? {
+                if arc_id.starts_with("character_arc:") {
+                    advances.entry(arc_id).or_default().insert(chapter);
+                }
+            }
+        }
+    }
+    Ok(advances)
+}
+
+pub(super) fn recompute_pacing_for_book_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    branch_id: &str,
+    book_number: i32,
+) -> rusqlite::Result<()> {
+    let mut tracker_stmt = conn.prepare_cached(&format!(
+        "SELECT {PACING_TRACKER_COLUMNS} FROM pacing_tracker WHERE project_id = ?1 AND branch_id = ?2"
+    ))?;
+    let trackers = tracker_stmt
+        .query_map(rusqlite::params![project_id, branch_id], |row| {
+            PacingTracker::try_from(row)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if trackers.is_empty() {
+        return Ok(());
+    }
+    let lineage = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
+    let advances =
+        chapter_arc_advances_in_conn(conn, project_id, &lineage, Some(book_number), None)?;
+    let mut arc_stmt = conn.prepare_cached(&format!(
+        "SELECT {CHARACTER_ARC_COLUMNS} FROM character_arc
+         WHERE project_id = ?1 AND archived_at IS NULL AND id IN (
+             SELECT character_arc_id FROM pacing_tracker WHERE project_id = ?1 AND branch_id = ?2
+         )"
+    ))?;
+    let arcs = arc_stmt
+        .query_map(rusqlite::params![project_id, branch_id], |row| {
+            CharacterArc::try_from(row)
+        })?
+        .map(|arc| arc.map(|arc| (arc.id.clone(), arc)))
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    for tracker in trackers {
+        let Some(arc) = arcs
+            .get(&tracker.character_arc_id)
+            .filter(|arc| lineage.contains(&arc.branch_id))
+        else {
+            continue;
+        };
+        let chapters = evidenced_arc_chapters(
+            arc,
+            &advances,
+            |book, _| book == book_number,
+            |placement| placement.book_number == book_number,
+        );
+        write_pacing_projection(conn, arc, &tracker, book_number, chapters.len())?;
+    }
+    Ok(())
+}
+
+fn write_pacing_projection(
+    conn: &rusqlite::Connection,
+    arc: &CharacterArc,
+    tracker: &PacingTracker,
+    book_number: i32,
+    chapter_count: usize,
+) -> rusqlite::Result<()> {
+    let projected = evidenced_pacing_tracker(tracker, book_number, chapter_count);
+    let next = next_pending_arc_milestone(arc, |_| true);
+    let mut stmt = conn.prepare_cached(
+        "UPDATE pacing_tracker
+         SET current_progress = ?1, budget_remaining = ?2, status = ?3,
+             next_milestone = ?4, updated_at = ?5
+         WHERE id = ?6 AND (
+            current_progress IS NOT ?1 OR budget_remaining IS NOT ?2
+            OR status IS NOT ?3 OR next_milestone IS NOT ?4
+         )",
+    )?;
+    stmt.execute(rusqlite::params![
+        projected.current_progress,
+        projected.budget_remaining,
+        projected.status,
+        next,
+        timestamp_to_micros(chrono::Utc::now()),
+        &tracker.id,
+    ])?;
+    Ok(())
 }
 
 fn effective_chapter_plan_revision_in_conn(

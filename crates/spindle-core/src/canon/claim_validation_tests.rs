@@ -3862,3 +3862,319 @@ fn final_reporting_restarts_after_a_condition_with_its_own_complement() {
     );
     assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
 }
+
+#[test]
+fn speech_scope_keeps_unless_open_across_an_introductory_quotation() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn";
+    let report = format!("after hearing “Stay back!” Inés Vidal told Celia Barr: “{quote}”");
+    assert_recipient_dialogue_checks(
+        &format!("Unless {report} before the bell, we cannot use that signal."),
+        &cast,
+        None,
+    );
+    assert_recipient_dialogue_checks(
+        &format!("Été. {report} before the bell."),
+        &cast,
+        Some(quote),
+    );
+}
+
+#[test]
+fn speech_scope_keeps_if_open_across_a_finite_temporal_adjunct() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    assert_recipient_dialogue_checks(
+        &format!("If after Nora called “Stay back!” {report} and withdrew, we will change it."),
+        &cast,
+        None,
+    );
+    assert_recipient_dialogue_checks(
+        &format!("After Nora called “Stay back!” {report} and withdrew."),
+        &cast,
+        Some(quote),
+    );
+    assert_recipient_dialogue_checks(
+        &format!("If after Nora called “Stay back!” the guard stopped—shout “Clear!” {report}"),
+        &cast,
+        Some(quote),
+    );
+}
+
+#[test]
+fn speech_scope_restarts_after_a_finite_temporal_adjunct_and_unmarked_command() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    for command in [
+        "If after King Alfred spoke we ever need help say “Wait!”",
+        "If before Captain Aïcha returned you suddenly lose power shout \"Stand by!\"",
+    ] {
+        let prose = format!("{command} {report}");
+        assert_recipient_dialogue_checks(&prose, &cast, Some(quote));
+    }
+}
+
+#[test]
+fn speech_scope_keeps_a_quoted_command_inside_a_finite_temporal_adjunct() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    for adjunct in [
+        "after King Alfred heard you say “Wait!”",
+        "after King Alfred told you to ask for help and say “Wait!”",
+        "after King Alfred heard the guard whom you promised a reward shout “Wait!”",
+        "after King Alfred discovered that you need help and must say “Wait!”",
+        "after King Alfred heard you need help and must say “Wait!”",
+        "after King Alfred spoke we need only say “Wait!”",
+        "after King Alfred spoke we hear the guards say “Wait!”",
+        "after King Alfred spoke we would probably say “Wait!”",
+    ] {
+        let prose = format!("If {adjunct} {report} and withdrew, we will change it.");
+        assert_recipient_dialogue_checks(&prose, &cast, None);
+    }
+}
+
+#[test]
+fn speech_scope_keeps_an_imagined_command_with_its_qualification() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    let prose = format!("Suppose after King Alfred spoke we need help say “Wait!” {report}");
+    assert_recipient_dialogue_checks(&prose, &cast, None);
+}
+
+#[test]
+fn speech_scope_keeps_perhaps_open_across_an_introductory_quotation() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    assert_recipient_dialogue_checks(
+        &format!("Perhaps after hearing “Stay back!” {report}"),
+        &cast,
+        None,
+    );
+    assert_recipient_dialogue_checks(
+        &format!("Perhaps Nora shouted “Stay back!” {report}"),
+        &cast,
+        Some(quote),
+    );
+    assert_recipient_dialogue_checks(
+        &format!("After hearing “Stay back!” {report}"),
+        &cast,
+        Some(quote),
+    );
+}
+
+#[test]
+fn speech_scope_keeps_an_independent_named_report_after_subordinate_uncertainty() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    let uncertain = "because she was unsure whether the gate would open";
+    for (prose, expected) in [
+        (
+            format!("Nora whispered “Stay back” {uncertain}, but {report}"),
+            Some(quote),
+        ),
+        (
+            format!("If Nora whispered “Stay back” {uncertain}, but {report}, we need a plan."),
+            None,
+        ),
+        (
+            format!("Unless Nora whispered “Stay back” {uncertain}, but {report}, we need a plan."),
+            None,
+        ),
+        (
+            format!("Perhaps Nora whispered “Stay back” {uncertain}, but {report}"),
+            None,
+        ),
+        (
+            format!("Nora whispered “Stay back” {uncertain}, but perhaps {report}"),
+            None,
+        ),
+        (
+            format!("Inés whispered “Stay back” {uncertain}, but {report}"),
+            None,
+        ),
+        (
+            format!("She whispered “Stay back” {uncertain}, but {report}"),
+            None,
+        ),
+        (
+            format!("Nora whispered “Stay back” {uncertain}, but she told Celia Barr: “{quote}”"),
+            None,
+        ),
+        (
+            format!(
+                "Nora whispered “Stay back” {uncertain}, but Inés Vidal asked Celia Barr: “Is the signal silver acorn?”"
+            ),
+            None,
+        ),
+    ] {
+        assert_recipient_dialogue_checks(&prose, &cast, expected);
+    }
+}
+
+#[test]
+fn speech_scope_keeps_multiple_quoted_temporal_adjuncts_under_the_same_qualification() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    let adjuncts = "after hearing “Stay back!” and after Nora yelled “Stop!”";
+    assert_recipient_dialogue_checks(
+        &format!("Unless {adjuncts} {report}, we need a new plan."),
+        &cast,
+        None,
+    );
+    assert_recipient_dialogue_checks(
+        &format!("After hearing “Stay back!” and after Nora yelled “Stop!” {report}."),
+        &cast,
+        Some(quote),
+    );
+}
+
+#[test]
+fn speech_scope_does_not_read_a_subordinator_as_part_of_the_speaker_name() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    let first_report =
+        "Nora whispered “Stay back” because she was unsure whether the gate would open";
+    assert_recipient_dialogue_checks(
+        &format!("When {first_report}, but {report}, everyone waited."),
+        &cast,
+        None,
+    );
+    assert_recipient_dialogue_checks(&format!("{first_report}, but {report}"), &cast, Some(quote));
+}
+
+#[test]
+fn speech_scope_finite_adjunct_preserves_punctuated_speaker_names() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    for (qualification, speaker, tag) in [
+        ("Unless", "Anne-Marie", "called"),
+        ("Perhaps", "D’Arcy", "shouted"),
+        ("If", "Jo-Anne O'Keefe", "whispered,"),
+    ] {
+        let narration = format!("{speaker} {tag} “Stop!” {report}");
+        assert_recipient_dialogue_checks(
+            &format!("{qualification} after {narration}, we will change plans."),
+            &cast,
+            None,
+        );
+        assert_recipient_dialogue_checks(&format!("After {narration}."), &cast, Some(quote));
+    }
+    assert_recipient_dialogue_checks(
+        &format!("If after Anne-Marie called “Stop!” the guard heard it, shout “Move!” {report}."),
+        &cast,
+        Some(quote),
+    );
+}
+
+#[test]
+fn speech_scope_preserves_independent_reports_after_a_named_speaker_and_recipient() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn";
+    let reason = "because she was unsure whether the lock would open";
+    for (tag, delimiter) in [
+        ("Nora told the watchman", ":"),
+        ("Nora D’Arcy whispered to the guard,", ","),
+        ("Nora warned Inés Vidal,", ":"),
+        ("Nora whispered", ":"),
+        ("Nora told him", ","),
+    ] {
+        let exchange = format!(
+            "{tag} “Stay back” {reason}, but Inés Vidal told Celia Barr{delimiter} “{quote}”"
+        );
+        assert_recipient_dialogue_checks(&format!("{exchange}."), &cast, Some(quote));
+        for opener in ["If", "Unless", "Perhaps"] {
+            assert_recipient_dialogue_checks(
+                &format!("{opener} {exchange}, we will change plans."),
+                &cast,
+                None,
+            );
+        }
+    }
+    assert_recipient_dialogue_checks(
+        &format!("Nora told the guard “Wait” {reason}, but she told Celia Barr: “{quote}”."),
+        &cast,
+        None,
+    );
+}
+
+#[test]
+fn speech_scope_keeps_imagined_dialogue_inside_the_hypothetical() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    for opener in ["Suppose", "Imagine", "Now imagine that"] {
+        for reason in [
+            "because she was unsure whether the lock would open",
+            "because she heard the storm",
+        ] {
+            let exchange = format!("Nora whispered “Stay back” {reason}, but {report}");
+            assert_recipient_dialogue_checks(&format!("{opener} {exchange}"), &cast, None);
+            assert_recipient_dialogue_checks(&exchange, &cast, Some(quote));
+        }
+        assert_recipient_dialogue_checks(
+            &format!("{opener} the storm. {report}"),
+            &cast,
+            Some(quote),
+        );
+    }
+    assert_recipient_dialogue_checks(
+        &format!("Suppose after Anne-Marie called “Stay back!” {report}"),
+        &cast,
+        None,
+    );
+}
+
+#[test]
+fn speech_scope_preserves_the_main_report_after_a_closed_concession() {
+    let cast = recipient_dialogue_cast();
+    let quote = "The signal is silver acorn.";
+    let report = format!("Inés Vidal told Celia Barr: “{quote}”");
+    let first_report =
+        "Nora D’Arcy whispered “Stay back!” because she was unsure whether the lock would open";
+    for (frame, expected) in [
+        (format!("Though {first_report}, {report}"), Some(quote)),
+        (format!("Although {first_report},\n{report}"), Some(quote)),
+        (format!("Even though {first_report}, {report}"), Some(quote)),
+        (format!("Though {first_report}\n{report}"), None),
+        (format!("If {first_report}, {report}"), None),
+        (format!("Even if {first_report}, {report}"), None),
+        (
+            format!("Imagine that though {first_report}, {report}"),
+            None,
+        ),
+        (format!("Perhaps though {first_report}, {report}"), None),
+        (format!("Though {first_report}, perhaps {report}"), None),
+        (
+            format!("Though {first_report}, if the captain paid, {report}"),
+            None,
+        ),
+        (
+            format!("Though {first_report} if the key fitted, {report}"),
+            Some(quote),
+        ),
+        (
+            format!("Though {first_report}, she told Celia Barr: “{quote}”"),
+            None,
+        ),
+        (
+            format!(
+                "Though {first_report}, Inés Vidal asked Celia Barr: “Is the signal silver acorn?”"
+            ),
+            None,
+        ),
+        (format!("Suppose {first_report}. {report}"), Some(quote)),
+        (format!("Suppose {first_report}\n\n{report}"), Some(quote)),
+        (format!("Suppose {first_report}. Perhaps {report}"), None),
+    ] {
+        assert_recipient_dialogue_checks(&frame, &cast, expected);
+    }
+}

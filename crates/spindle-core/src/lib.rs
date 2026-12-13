@@ -1,3 +1,4 @@
+pub mod book_review;
 pub mod canon;
 pub mod canonical_facts;
 pub mod character_mentions;

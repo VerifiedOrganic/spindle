@@ -7,9 +7,9 @@
       "full_bytes": 147267
     },
     "full": {
-      "tools": 179,
-      "input_bytes": 183750,
-      "full_bytes": 395885
+      "tools": 180,
+      "input_bytes": 186902,
+      "full_bytes": 420639
     },
     "new-book": {
       "tools": 15,
@@ -22,9 +22,9 @@
       "full_bytes": 83122
     },
     "release": {
-      "tools": 64,
+      "tools": 65,
       "input_bytes": 51136,
-      "full_bytes": 111622
+      "full_bytes": 120673
     },
     "research": {
       "tools": 16,
@@ -34,7 +34,7 @@
     "revision": {
       "tools": 35,
       "input_bytes": 27332,
-      "full_bytes": 79398
+      "full_bytes": 80265
     },
     "setup": {
       "tools": 10,
@@ -49,7 +49,7 @@
     "workflow-authoring": {
       "tools": 80,
       "input_bytes": 100957,
-      "full_bytes": 222945
+      "full_bytes": 226776
     },
     "workflow-import": {
       "tools": 21,

@@ -10,6 +10,8 @@ description: >
 
 Diagnose, evaluate, and recommend with concrete evidence; do not rewrite manuscript prose unless explicitly asked. For style-profile derivation, preview, application, refresh, and rollback, load `get_reference(name="editor/style")`.
 
+For a whole book, load `get_reference(name="editor/book-review")` on the release or full profile before inspecting the story bible. Give a fresh reader only the prose through the current chapter. Keep their first impressions separate from your later analysis.
+
 ## Workflow
 
 ### 1. Load Context and Navigate the Spine
@@ -46,6 +48,17 @@ When prose makes medical, historical, scientific, geographical, or technical cla
 ### 6. Synthesize and Persist Editorial Notes
 
 Structure feedback by severity (**Must fix** for canon/rule/factual errors, **Should fix** for craft/pacing drags, **Consider** for optional polish) across: Overall Assessment, Structural Issues, Craft Issues, Factual Issues, Character Notes, and Ordered Recommendations.
+
+For book revisions, present the exact affected passage, what to preserve,
+the proposed change and a question for a reread. Wait for the author's
+selection. For revision, use the workflow-authoring or full profile.
+For a simulated reaction, use the editorial queue in `authoring-supervisor`.
+Check that the reaction still matches the passage. Prepare the affected
+scene with `intent: "revise"`. Compare the candidate against the incumbent and
+use the preparation dependencies and scene version when committing an
+authorized edit. After a change, reread the passage in context before
+resolving the item. If an earlier chapter changed, reread from there.
+See `editor/book-review` for the complete flow.
 
 Persist durable outputs as needed:
 - `record_note` for editorial reminders and handoff observations.

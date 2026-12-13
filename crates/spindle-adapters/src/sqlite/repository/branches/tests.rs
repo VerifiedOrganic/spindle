@@ -240,6 +240,8 @@ async fn merge_branch_snapshot_applies_source_slice_to_target_branch() {
         source_summary: Some("source-snapshot".into()),
         created_at: chrono::Utc::now(),
         rowid: 0,
+        drafting_source: None,
+        authored_fields: None,
     };
 
     // Source relationship: same edge, but with different trust/tension.

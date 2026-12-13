@@ -1513,23 +1513,43 @@ async fn active_run_inherited_plan_requires_an_amendment_instead_of_initial_over
 }
 
 #[tokio::test]
-async fn composed_outline_and_plan_advance_only_verified_approved_snapshots() {
+async fn planning_intent_gated_outline_survives_scene_elaboration() {
     use serde_json::json;
     for separate_proposals in [false, true] {
         let (_tmp, svc) = fresh_service_local().await;
         let (s, root) = accepted_root(&svc).await;
+        let project = &s.scope.as_ref().unwrap().project_id;
+        let ada = svc.create_character(serde_json::from_value(json!({
+            "project_id": project, "name": "Ada", "summary": "A disputed heir.", "role": "lead",
+        })).unwrap()).await.unwrap();
+        let quay = svc.create_location(serde_json::from_value(json!({
+            "project_id": project, "name": "Quay", "summary": "An empty harbor.", "kind": "building",
+        })).unwrap()).await.unwrap();
+        let cast = json!([{"kind": "existing_record_id", "value": ada.character_id}]);
+        let location = json!({"kind": "existing_record_id", "value": quay.location_id});
         let outline = planned(
             "outline:composed",
             "set_chapter_outline",
             json!({
-                "book_number":1,"chapter_number":1,"content":"Approved outline"
+                "book_number":1,"chapter_number":1,
+                "content":"Ada burns the warrant and forfeits her claim to the harbor.",
+                "beats":[
+                    {"order":8,"summary":"Forfeit her claim","status":"approved"},
+                    {"order":2,"summary":"Hide the warrant from the watch","status":"planned"}
+                ]
             }),
         );
         let plan = planned(
             "plan:composed",
             "plan_chapter",
             json!({
-                "book_number":1,"chapter_number":1,"synopsis":"Approved plan","scenes":[]
+                "book_number":1,"chapter_number":1,"synopsis":"Approved plan",
+                "scenes":[
+                    {"scene_order":1,"summary":"The watch reaches the quay.","purpose":"Force Ada to act.",
+                     "location_id":location,"character_ids":cast,"content_rating":"general"},
+                    {"scene_order":2,"summary":"The warrant burns.","purpose":"Make the refusal public.",
+                     "location_id":location,"character_ids":cast,"content_rating":"general"}
+                ]
             }),
         );
         let first = bundle(
@@ -1556,7 +1576,39 @@ async fn composed_outline_and_plan_advance_only_verified_approved_snapshots() {
         let report = svc.apply_planning(d.clone()).await.unwrap();
         assert!(report.complete, "{:?}", report.error);
         assert_eq!(report.operations.len(), 2);
+        let manifest_id = &report.operations[1].returned_ids["plan:composed"];
+        let manifest = svc.repository.get_chapter_plan(manifest_id).await.unwrap();
+        assert_eq!(manifest.scenes[1].summary, "The warrant burns.");
         assert!(svc.apply_planning(d).await.unwrap().complete);
+        let scope = s.scope.unwrap();
+        let chapter = svc
+            .repository
+            .find_chapter_by_number(&scope.project_id, 1, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = svc
+            .repository
+            .get_chapter_outline(&chapter.id, &scope.branch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.content,
+            "Ada burns the warrant and forfeits her claim to the harbor."
+        );
+        assert_eq!(saved.format, "markdown");
+        assert_eq!(
+            saved
+                .beats
+                .iter()
+                .map(|beat| (beat.order, beat.summary.as_str(), beat.status.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (8, "Forfeit her claim", "approved"),
+                (2, "Hide the warrant from the watch", "planned")
+            ]
+        );
     }
 }
 
@@ -3139,7 +3191,7 @@ async fn route_generation_retry_key_is_idempotent_and_v0050_database_upgrades_cl
     let tmp_upg = tempfile::TempDir::new().unwrap();
     let db_path = tmp_upg.path().join("upgrade_v0050.db");
     {
-        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut conn = crate::sqlite::pool::open_legacy_database(&db_path).unwrap();
         crate::sqlite::migrations::runner()
             .set_target(refinery::Target::Version(51))
             .run(&mut conn)
@@ -12493,4 +12545,1701 @@ agent = "ledger-fixture"
     ];
     expected.sort_unstable();
     assert_eq!(rows, expected);
+}
+
+fn planning_intent_direct_plan(project: &str, chapter: i32, summary: &str) -> PlanChapterInput {
+    serde_json::from_value(serde_json::json!({
+        "project_id": project,
+        "book_number": 1,
+        "chapter_number": chapter,
+        "synopsis": summary,
+        "scenes": [{"scene_order": 1, "summary": summary, "purpose": "Elaborate the scene."}],
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn planning_intent_direct_replan_refreshes_mirrors_and_preserves_explicit_json() {
+    use serde_json::{json, to_string};
+    let (_tmp, svc) = fresh_service_local().await;
+    let (s, _) = accepted_root(&svc).await;
+    let scope = s.scope.unwrap();
+    let project = &scope.project_id;
+    svc.plan_chapter(planning_intent_direct_plan(
+        project,
+        1,
+        "The lantern shakes.",
+    ))
+    .await
+    .unwrap();
+    svc.plan_chapter(planning_intent_direct_plan(
+        project,
+        1,
+        "The lantern falls.",
+    ))
+    .await
+    .unwrap();
+    let chapter = svc
+        .repository
+        .find_chapter_by_number(project, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let mirror = svc
+        .repository
+        .get_chapter_outline(&chapter.id, &scope.branch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mirror.beats[0].summary, "The lantern falls.");
+    let mirror_point = svc
+        .create_save_point(CreateSavePointInput {
+            project_id: project.clone(),
+            name: "Before approving the outline".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.clone(),
+            name: "Alternate harbor".into(),
+            branch_type: "experiment".into(),
+            description: None,
+            parent_branch_id: Some(scope.branch_id.clone()),
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    let child_saved = svc
+        .set_chapter_outline(
+            serde_json::from_value(json!({
+                "project_id": project, "chapter_number": 1, "book_number": 1,
+                "content": "The keeper chooses exile while the lantern stays lit."
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: project.clone(),
+        branch_id: scope.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+
+    // The author deliberately adopts the exact same shape and text as a mirror.
+    let authored = svc
+        .set_chapter_outline(
+            serde_json::from_value(json!({
+                "project_id": project, "chapter_number": 1, "book_number": 1,
+                "format": "json", "content": mirror.content, "beats": mirror.beats,
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let outline_id = mirror.id.clone();
+    svc.repository
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE chapter_outline SET updated_at = (SELECT updated_at FROM chapter_plan
+             WHERE book_number = 1 AND chapter_number = 1) WHERE id = ?1",
+                [outline_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let saved_point = svc
+        .create_save_point(CreateSavePointInput {
+            project_id: project.clone(),
+            name: "Before a trial edit".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.restore_save_point(spindle_core::models::RestoreSavePointInput {
+        project_id: project.clone(),
+        save_point_id: mirror_point.save_point_id,
+    })
+    .await
+    .unwrap();
+    let (_, origin) = svc
+        .repository
+        .get_effective_chapter_outline(&chapter.id, &scope.branch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        origin,
+        crate::sqlite::repository::ChapterOutlineOrigin::Derived
+    );
+    svc.restore_save_point(spindle_core::models::RestoreSavePointInput {
+        project_id: project.clone(),
+        save_point_id: saved_point.save_point_id,
+    })
+    .await
+    .unwrap();
+    let (_, origin) = svc
+        .repository
+        .get_effective_chapter_outline(&chapter.id, &scope.branch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        origin,
+        crate::sqlite::repository::ChapterOutlineOrigin::Authored
+    );
+
+    let plan = svc
+        .plan_chapter(planning_intent_direct_plan(
+            project,
+            1,
+            "A sailor relights the lantern.",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        svc.repository
+            .get_chapter_plan(&plan.chapter_plan_id)
+            .await
+            .unwrap()
+            .scenes[0]
+            .summary,
+        "A sailor relights the lantern."
+    );
+    let saved = svc
+        .repository
+        .get_chapter_outline(&chapter.id, &scope.branch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.id, mirror.id);
+    assert_eq!(saved.content, authored.outline.content);
+    assert_eq!(saved.beats[0].summary, "The lantern falls.");
+    let on_child = svc
+        .repository
+        .get_chapter_outline(&chapter.id, &child.branch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(on_child.content, child_saved.outline.content);
+    assert_eq!(
+        on_child.updated_at.to_rfc3339(),
+        child_saved.outline.updated_at
+    );
+
+    let replacement_beats = json!([{"order": 1, "summary": "The keeper resigns.", "scene_id": null, "status": "planned"}]);
+    let replacement = to_string(&replacement_beats).unwrap();
+    svc.set_chapter_outline(
+        serde_json::from_value(json!({
+            "project_id": project, "chapter_number": 1, "book_number": 1,
+            "format": "json", "content": replacement, "beats": replacement_beats,
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    svc.plan_chapter(planning_intent_direct_plan(
+        project,
+        1,
+        "A rescue boat arrives.",
+    ))
+    .await
+    .unwrap();
+    let saved = svc
+        .repository
+        .get_chapter_outline(&chapter.id, &scope.branch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.content, replacement);
+    assert_eq!(saved.beats[0].summary, "The keeper resigns.");
+}
+
+#[tokio::test]
+async fn planning_intent_reconciles_due_payoff_against_live_promise() {
+    use serde_json::json;
+    let (_tmp, svc) = fresh_service_local().await;
+    let (s, root) = accepted_root(&svc).await;
+    let series = bundle(
+        &svc,
+        &s,
+        PlanningLevel::SeriesArc,
+        &[&root],
+        vec![planned(
+            "promise:warrant",
+            "create_narrative_promise",
+            json!({
+                "promise_type": "mystery", "description": "Who forged the warrant?",
+                "planted_at": {"book_number": 1, "chapter_number": 1},
+                "planned_payoff": {"book_number": 1, "chapter_number": 2, "scene_order": 2}
+            }),
+        )],
+    )
+    .await;
+    let report = accept(&svc, &s, &series).await;
+    let id = report.operations[0].returned_ids["promise:warrant"].clone();
+    let changed_id = id.clone();
+    svc.repository
+        .pool()
+        .write(move |conn| {
+            conn.execute(
+                "UPDATE narrative_promise SET planned_payoff = ?1 WHERE id = ?2",
+                (
+                    r#"{"book_number":1,"chapter_number":3,"scene_order":2,"note":null}"#,
+                    changed_id,
+                ),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let mut chapter = artifact(&s, "unused");
+    chapter.level = PlanningLevel::Chapter;
+    chapter.parents = BTreeMap::from([(series.id.clone(), series.payload_hash.clone())]);
+    chapter.target_range = Some(PlanningTargetRange {
+        book_number: 1,
+        chapter_start: 1,
+        chapter_end: 3,
+        scenes_per_chapter: 2,
+    });
+    chapter.operations = vec![planned(
+        "plan:warrant",
+        "plan_chapter",
+        json!({
+            "book_number": 1, "chapter_number": 3, "synopsis": "Ada confronts the forger.", "scenes":[]
+        }),
+    )];
+
+    let event = |action, chapter, scene, note: Option<&str>| PlannedPromiseEvent {
+        promise_ref: PlanningRef::ExistingRecordId(id.clone()),
+        action,
+        placement: PlanningStoryPlacement {
+            note: note.map(str::to_owned),
+            ..phase_d_place(1, chapter, scene)
+        },
+        note: None,
+    };
+    let due_code = "missing_scheduled_promise_payoff";
+    let conflict_code = "scheduled_promise_payoff_date_conflict";
+    let cases = [
+        ("empty schedule", vec![], vec![due_code]),
+        (
+            "plant alone",
+            vec![event(PlannedPromiseAction::Plant, 1, 1, None)],
+            vec![due_code],
+        ),
+        (
+            "advance alone",
+            vec![event(PlannedPromiseAction::Advance, 2, 1, None)],
+            vec![due_code],
+        ),
+        (
+            "old date",
+            vec![event(PlannedPromiseAction::Payoff, 2, 2, None)],
+            vec![conflict_code, due_code],
+        ),
+        (
+            "wrong scene",
+            vec![event(PlannedPromiseAction::Payoff, 3, 1, None)],
+            vec![conflict_code, due_code],
+        ),
+        (
+            "intentional deferral",
+            vec![event(
+                PlannedPromiseAction::Defer,
+                3,
+                2,
+                Some("Save the reveal for the hearing."),
+            )],
+            vec![],
+        ),
+        (
+            "undocumented deferral",
+            vec![event(PlannedPromiseAction::Defer, 3, 2, None)],
+            vec![due_code],
+        ),
+        (
+            "current date",
+            vec![event(PlannedPromiseAction::Payoff, 3, 2, None)],
+            vec![],
+        ),
+    ];
+    let mut discrepancies = Vec::new();
+    for (label, events, expected) in cases {
+        chapter.schedule.promise_events = events;
+        let findings = svc
+            .repository
+            .validate_planning_stage_input(chapter.clone(), None)
+            .await
+            .unwrap();
+        let actual = [conflict_code, due_code]
+            .into_iter()
+            .filter(|code| {
+                findings.iter().any(|f| {
+                    f.code == *code
+                        && f.related_refs == ["promise:warrant"]
+                        && f.severity == PlanningFindingSeverity::Advisory
+                        && f.expected.contains("chapter 3")
+                })
+            })
+            .collect::<Vec<_>>();
+        if actual != expected {
+            discrepancies.push((label, expected, actual, findings));
+        }
+    }
+    assert!(discrepancies.is_empty(), "{discrepancies:#?}");
+
+    chapter.schedule = PlanningSchedule::default();
+    let staged = svc.stage_planning(chapter.clone()).await.unwrap();
+    assert!(staged.findings.iter().any(|f| f.code == due_code));
+    accept(&svc, &s, &staged).await;
+    assert_eq!(
+        svc.repository
+            .get_narrative_promise(&id)
+            .await
+            .unwrap()
+            .planned_payoff
+            .unwrap()
+            .chapter_number,
+        3
+    );
+
+    chapter.target_range.as_mut().unwrap().chapter_end = 2;
+    let findings = svc
+        .repository
+        .validate_planning_stage_input(chapter.clone(), None)
+        .await
+        .unwrap();
+    assert!(findings.iter().all(|f| f.code != due_code));
+
+    chapter.target_range.as_mut().unwrap().chapter_end = 3;
+    let status_at = |status: &str, scene| UpdatePromiseStatusInput {
+        narrative_promise_id: id.clone(),
+        status: status.into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 3,
+            scene_order: Some(scene),
+            note: None,
+        }),
+        ..Default::default()
+    };
+    svc.update_promise_status(status_at("paid_off", 1))
+        .await
+        .unwrap();
+    let findings = svc
+        .repository
+        .validate_planning_stage_input(chapter.clone(), None)
+        .await
+        .unwrap();
+    assert!(findings.iter().all(|f| f.code != due_code));
+    svc.update_promise_status(status_at("reopened", 2))
+        .await
+        .unwrap();
+    let findings = svc
+        .repository
+        .validate_planning_stage_input(chapter.clone(), None)
+        .await
+        .unwrap();
+    assert!(findings.iter().any(|f| f.code == due_code));
+
+    // A rewind can remove the canonical row while leaving planning receipts
+    // intact. An old receipt must not create a phantom obligation.
+    svc.repository
+        .pool()
+        .write(move |conn| {
+            conn.execute("DELETE FROM narrative_promise WHERE id = ?1", [id])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let findings = svc
+        .repository
+        .validate_planning_stage_input(chapter, None)
+        .await
+        .unwrap();
+    assert!(findings.iter().all(|f| f.code != due_code));
+}
+
+#[tokio::test]
+async fn planning_intent_v75_upgrade_preserves_authored_outlines_and_pending_approval() {
+    use serde_json::json;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (s, root) = accepted_root(&svc).await;
+    let scope = s.scope.clone().unwrap();
+    for number in 1..=4 {
+        svc.plan_chapter(planning_intent_direct_plan(
+            &scope.project_id,
+            number,
+            "A letter arrives.",
+        ))
+        .await
+        .unwrap();
+    }
+    // The pending proposal has a pre-existing outline, but no manifest yet.
+    svc.repository
+        .pool()
+        .write(|conn| {
+            conn.execute("DELETE FROM chapter_plan WHERE chapter_number = 4", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let pending = bundle(&svc, &s, PlanningLevel::Chapter, &[&root], vec![planned(
+        "plan:legacy-pending",
+        "plan_chapter",
+        json!({"book_number": 1, "chapter_number": 4, "synopsis": "Ada acts on the letter.", "scenes":[]}),
+    )]).await;
+
+    let legacy_path = tmp.path().join("legacy_outlines.db");
+    {
+        let mut conn = crate::sqlite::pool::open_legacy_database(&legacy_path).unwrap();
+        crate::sqlite::migrations::runner()
+            .set_target(refinery::Target::Version(75))
+            .run(&mut conn)
+            .unwrap();
+        conn.execute(
+            "ATTACH DATABASE ?1 AS fixture",
+            [svc.repository.pool().db_path().to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO project SELECT * FROM fixture.project;
+             INSERT INTO bible_branch SELECT * FROM fixture.bible_branch;
+             INSERT INTO book SELECT * FROM fixture.book;
+             INSERT INTO chapter SELECT * FROM fixture.chapter;
+             INSERT INTO chapter_plan SELECT * FROM fixture.chapter_plan;
+             INSERT INTO chapter_outline (id, chapter_id, branch_id, format, content, beats, updated_at)
+                SELECT id, chapter_id, branch_id, format, content, beats, updated_at
+                FROM fixture.chapter_outline;
+             INSERT INTO planning_session SELECT * FROM fixture.planning_session;
+             INSERT INTO planning_proposal SELECT * FROM fixture.planning_proposal;
+             INSERT INTO planning_operation_receipt SELECT * FROM fixture.planning_operation_receipt;
+             UPDATE chapter_outline SET format = 'markdown', content = 'Ada publicly refuses the inheritance.'
+                WHERE chapter_id = (SELECT id FROM chapter WHERE chapter_number = 2);
+             UPDATE chapter_outline SET updated_at = updated_at + 1
+                WHERE chapter_id = (SELECT id FROM chapter WHERE chapter_number = 3);"
+        ).unwrap();
+    }
+
+    let pool = crate::sqlite::SqlitePool::open(&legacy_path).await.unwrap();
+    let svc = SqliteSpindleService::new(Repository::with_model_router(
+        pool,
+        tmp.path().join("legacy_outlines_data"),
+        crate::ai::ModelRouter::local_only(),
+    ));
+    let reopened = svc
+        .list_planning_proposals(&s.id, s.scope.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened
+            .iter()
+            .find(|p| p.id == pending.id)
+            .unwrap()
+            .payload_hash,
+        pending.payload_hash
+    );
+    accept(&svc, &s, &pending).await;
+
+    let mut outlines = Vec::new();
+    for number in 1..=4 {
+        if number != 4 {
+            svc.plan_chapter(planning_intent_direct_plan(
+                &scope.project_id,
+                number,
+                "Ada reads the letter.",
+            ))
+            .await
+            .unwrap();
+        }
+        let chapter = svc
+            .repository
+            .find_chapter_by_number(&scope.project_id, 1, number)
+            .await
+            .unwrap()
+            .unwrap();
+        outlines.push(
+            svc.repository
+                .get_chapter_outline(&chapter.id, &scope.branch_id)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(outlines[0].beats[0].summary, "Ada reads the letter.");
+    assert_eq!(outlines[1].content, "Ada publicly refuses the inheritance.");
+    assert_eq!(outlines[2].beats[0].summary, "A letter arrives.");
+    assert_eq!(outlines[3].beats[0].summary, "A letter arrives.");
+}
+
+#[tokio::test]
+async fn planning_intent_effective_outline_prefers_nearest_authored_branch() {
+    use serde_json::json;
+    let (_tmp, svc) = fresh_service_local().await;
+    let (s, _) = accepted_root(&svc).await;
+    let scope = s.scope.unwrap();
+    let project = &scope.project_id;
+    let chapter = svc.repository.ensure_chapter(project, 1, 1).await.unwrap();
+    let set_outline = |text: &str| {
+        serde_json::from_value::<SetChapterOutlineInput>(json!({
+            "project_id": project, "chapter_number": 1, "book_number": 1, "content": text,
+        }))
+        .unwrap()
+    };
+    svc.set_chapter_outline(set_outline("Ada forfeits her claim."))
+        .await
+        .unwrap();
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.clone(),
+            name: "Child".into(),
+            branch_type: "experiment".into(),
+            description: None,
+            parent_branch_id: Some(scope.branch_id.clone()),
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    let grandchild = svc
+        .create_branch(CreateBranchInput {
+            project_id: project.clone(),
+            name: "Grandchild".into(),
+            branch_type: "experiment".into(),
+            description: None,
+            parent_branch_id: Some(child.clone()),
+        })
+        .await
+        .unwrap()
+        .branch_id;
+    let switch = |branch: &str| SwitchBranchInput {
+        project_id: project.clone(),
+        branch_id: branch.into(),
+    };
+    svc.switch_branch(switch(&child)).await.unwrap();
+    svc.plan_chapter(planning_intent_direct_plan(
+        project,
+        1,
+        "A ferry reaches the gate.",
+    ))
+    .await
+    .unwrap();
+    let exact = svc
+        .repository
+        .get_chapter_outline(&chapter.id, &child)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exact.beats[0].summary, "A ferry reaches the gate.");
+    let (effective, _) = svc
+        .repository
+        .get_effective_chapter_outline(&chapter.id, &child)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(effective.branch_id, scope.branch_id);
+    assert_eq!(effective.content, "Ada forfeits her claim.");
+
+    svc.set_chapter_outline(set_outline("Ada gives the claim to the ferryman."))
+        .await
+        .unwrap();
+    svc.plan_chapter(planning_intent_direct_plan(
+        project,
+        1,
+        "The ferryman arrives in secret.",
+    ))
+    .await
+    .unwrap();
+    let (nearest, _) = svc
+        .repository
+        .get_effective_chapter_outline(&chapter.id, &grandchild)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(nearest.branch_id, child);
+    assert_eq!(nearest.content, "Ada gives the claim to the ferryman.");
+    let root = svc
+        .repository
+        .get_chapter_outline(&chapter.id, &scope.branch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.content, "Ada forfeits her claim.");
+
+    let other = svc
+        .create_project(CreateProjectInput {
+            name: "A separate project".into(),
+            project_type: "novel".into(),
+            genre: "mystery".into(),
+            reader_contract: ReaderContract {
+                promise: "A different mystery".into(),
+                style_notes: vec![],
+                boundaries: vec![],
+            },
+        })
+        .await
+        .unwrap();
+    assert!(
+        svc.repository
+            .get_effective_chapter_outline(&chapter.id, &other.branch_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn planning_intent_pre_origin_checkpoint_retries_and_restores_legacy_origin() {
+    use serde_json::{Value, json};
+    use spindle_core::models::{RestoreSavePointInput, StandaloneCheckpoint};
+
+    let (_tmp, svc) = fresh_service_local().await;
+    let (s, _) = accepted_root(&svc).await;
+    let scope = s.scope.unwrap();
+    let project = &scope.project_id;
+    svc.plan_chapter(planning_intent_direct_plan(
+        project,
+        1,
+        "An older scene summary.",
+    ))
+    .await
+    .unwrap();
+
+    let scene = svc
+        .save_scene_draft(SaveSceneDraftInput {
+            project_id: project.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: 1,
+            full_text: "Ada read the warrant beside the light at the quay.".into(),
+            summary: "Ada reads the warrant.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Recreate the column set present before provenance was recorded.
+    svc.repository
+        .pool()
+        .write(|conn| {
+            conn.execute("UPDATE chapter_outline SET origin = NULL", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let input = CreateSavePointInput {
+        project_id: project.clone(),
+        name: "Pre-origin checkpoint".into(),
+        description: None,
+    };
+    let save = svc
+        .create_save_point(input.clone())
+        .await
+        .unwrap()
+        .save_point_id;
+    let saved = svc.repository.get_save_point(&save).await.unwrap();
+    let path = svc
+        .repository
+        .data_dir()
+        .join(saved.snapshot_file_path.unwrap());
+    let mut payload: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let old_outline = payload["tables"]["chapter_outline"][0]
+        .as_object_mut()
+        .unwrap();
+    old_outline.remove("origin");
+    old_outline.remove("guidance_source_rating");
+    std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+    let unpublished = save.clone();
+    svc.repository
+        .pool()
+        .write(move |conn| {
+            conn.execute("DELETE FROM save_point WHERE id = ?1", [unpublished])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        svc.create_save_point_with_id(input.clone(), Some(&scope.branch_id), &save)
+            .await
+            .is_err()
+    );
+    payload["dependency_manifest_version"] = json!(2);
+    std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
+    let run_id = "legacy-checkpoint-reservation";
+    let sampled_scene_ids = vec![scene.scene_id];
+    let mut legacy_bytes = serde_json::to_vec(&(
+        "checkpoint-input-v2",
+        "spindle-save-point-v2",
+        2,
+        project,
+        &scope.branch_id,
+        payload["branch_name"].as_str().unwrap(),
+        &sampled_scene_ids,
+        &payload["tables"],
+    ))
+    .unwrap();
+    // The original digest also includes these project-wide rows. This fixture
+    // has only one project and no borrowed timeline dependencies.
+    let metadata_bytes = svc
+        .repository
+        .pool()
+        .read(|conn| {
+            let mut bytes = Vec::new();
+            for table in [
+                "project",
+                "book",
+                "chapter",
+                "project_calendar",
+                "research_source",
+                "research_note",
+                "research_claim",
+                "anti_slop_suppression",
+            ] {
+                let columns = conn
+                    .prepare("SELECT name FROM pragma_table_info(?1)")?
+                    .query_map([table], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let projection = columns
+                    .iter()
+                    .filter(|name| table != "project" || *name != "updated_at")
+                    .map(|name| format!("'{name}', \"{name}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut rows = conn
+                    .prepare(&format!("SELECT json_object({projection}) FROM {table}"))?
+                    .query_map([], |row| {
+                        let raw: String = row.get(0)?;
+                        let value: Value = serde_json::from_str(&raw).unwrap();
+                        Ok(serde_json::to_vec(&value).unwrap())
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows.sort_unstable();
+                bytes.extend(serde_json::to_vec(&(table, rows.len())).unwrap());
+                bytes.extend(rows.into_iter().flatten());
+            }
+            Ok(bytes)
+        })
+        .await
+        .unwrap();
+    legacy_bytes.extend(metadata_bytes);
+    let digest = crate::sqlite::import::sha256_hex(&legacy_bytes);
+    let legacy_key = (
+        project.clone(),
+        scope.branch_id.clone(),
+        run_id,
+        digest,
+        save.clone(),
+    );
+    svc.repository.pool().write(move |conn| {
+        conn.execute(
+            "INSERT INTO checkpoint_operation
+             (project_id, branch_id, run_id, book_number, start_chapter, end_chapter, input_digest, save_point_id)
+             VALUES (?1, ?2, ?3, 1, 1, 1, ?4, ?5)",
+            legacy_key,
+        )?;
+        Ok(())
+    }).await.unwrap();
+    let key = svc
+        .repository
+        .checkpoint_key(
+            project,
+            &StandaloneCheckpoint {
+                run_id: run_id.into(),
+                branch_id: scope.branch_id.clone(),
+                book_number: 1,
+                start_chapter: 1,
+                end_chapter: 1,
+                sampled_scene_ids: Some(sampled_scene_ids),
+            },
+        )
+        .await
+        .unwrap();
+    let retried = svc.repository.begin_checkpoint(&key).await.unwrap();
+    assert_eq!(
+        retried.save_point_id, save,
+        "the pre-upgrade reservation must survive"
+    );
+    svc.create_save_point_checked(
+        input,
+        Some(&scope.branch_id),
+        &retried.save_point_id,
+        Some(&key),
+    )
+    .await
+    .unwrap();
+
+    svc.set_chapter_outline(
+        serde_json::from_value(json!({
+            "project_id": project, "book_number": 1, "chapter_number": 1,
+            "content": "An explicit edit that follows the checkpoint.",
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    svc.restore_save_point(RestoreSavePointInput {
+        project_id: project.clone(),
+        save_point_id: save,
+    })
+    .await
+    .unwrap();
+    svc.plan_chapter(planning_intent_direct_plan(
+        project,
+        1,
+        "The new scene summary.",
+    ))
+    .await
+    .unwrap();
+    let chapter = svc
+        .repository
+        .find_chapter_by_number(project, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let outline = svc
+        .repository
+        .get_chapter_outline(&chapter.id, &scope.branch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outline.beats[0].summary, "The new scene summary.");
+}
+async fn planning_intent_review_fixture() -> (
+    tempfile::TempDir,
+    SqliteSpindleService,
+    PlanningSession,
+    PlanningProposal,
+    StagePlanningInput,
+    String,
+) {
+    use serde_json::json;
+
+    let (tmp, svc) = fresh_service_local().await;
+    let (s, root) = accepted_root(&svc).await;
+    let promise = svc
+        .create_narrative_promise(
+            serde_json::from_value(json!({
+                "project_id": s.scope.as_ref().unwrap().project_id,
+                "promise_type": "mystery",
+                "description": "Which ferryman took the ledger?",
+                "planted_at": {"book_number": 1, "chapter_number": 1},
+                "planned_payoff": {"book_number": 1, "chapter_number": 3, "scene_order": 2}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut chapter = artifact(&s, "unused");
+    chapter.level = PlanningLevel::Chapter;
+    chapter.parents = BTreeMap::from([(root.id.clone(), root.payload_hash.clone())]);
+    chapter.target_range = Some(PlanningTargetRange {
+        book_number: 1,
+        chapter_start: 3,
+        chapter_end: 5,
+        scenes_per_chapter: 2,
+    });
+    chapter.operations = vec![planned(
+        "plan:ledger-reveal",
+        "plan_chapter",
+        json!({
+            "book_number": 1, "chapter_number": 3, "synopsis": "Ada questions the ferrymen.", "scenes":[]
+        }),
+    )];
+    (tmp, svc, s, root, chapter, promise.narrative_promise_id)
+}
+
+fn planning_intent_review_event(
+    id: &str,
+    action: PlannedPromiseAction,
+    chapter: i32,
+    scene: i32,
+    note: Option<&str>,
+) -> PlannedPromiseEvent {
+    PlannedPromiseEvent {
+        promise_ref: PlanningRef::ExistingRecordId(id.into()),
+        action,
+        placement: PlanningStoryPlacement {
+            note: note.map(str::to_owned),
+            ..phase_d_place(1, chapter, scene)
+        },
+        note: None,
+    }
+}
+
+#[tokio::test]
+async fn planning_intent_review_a_date_conflict_stays_advisory() {
+    for (label, payoff_chapter, advance_chapter, want_accepted) in [
+        ("on time", Some(3), 3, true),
+        ("genuine post-payoff advance", Some(3), 4, false),
+        (
+            "canonical fallback without a scheduled payoff",
+            None,
+            4,
+            false,
+        ),
+        (
+            "explicit postponement and advance before proposed payoff",
+            Some(5),
+            4,
+            true,
+        ),
+    ] {
+        let (_tmp, svc, s, _root, mut chapter, id) = planning_intent_review_fixture().await;
+        chapter.schedule.promise_events = vec![planning_intent_review_event(
+            &id,
+            PlannedPromiseAction::Advance,
+            advance_chapter,
+            1,
+            None,
+        )];
+        if let Some(payoff_chapter) = payoff_chapter {
+            chapter
+                .schedule
+                .promise_events
+                .push(planning_intent_review_event(
+                    &id,
+                    PlannedPromiseAction::Payoff,
+                    payoff_chapter,
+                    2,
+                    None,
+                ));
+        }
+        if payoff_chapter == Some(5) {
+            chapter
+                .schedule
+                .promise_events
+                .push(planning_intent_review_event(
+                    &id,
+                    PlannedPromiseAction::Defer,
+                    3,
+                    2,
+                    Some("Pay off after the hearing in chapter 5."),
+                ));
+        }
+        let findings = svc
+            .repository
+            .validate_planning_stage_input(chapter.clone(), None)
+            .await
+            .unwrap();
+        let staged = svc.stage_planning(chapter).await;
+        if let Ok(proposal) = staged.as_ref() {
+            accept(&svc, &s, proposal).await;
+        }
+        if payoff_chapter == Some(5) {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.code == "scheduled_promise_payoff_date_conflict"
+                        && f.severity == PlanningFindingSeverity::Advisory)
+            );
+        }
+        assert_eq!(staged.is_ok(), want_accepted, "{label}: {findings:?}");
+    }
+}
+
+#[tokio::test]
+async fn planning_intent_review_z_later_book_completion_does_not_erase_earlier_due_date() {
+    let (_tmp, svc, _s, _root, chapter, id) = planning_intent_review_fixture().await;
+    let missing = |findings: Vec<PlanningFinding>| {
+        findings
+            .iter()
+            .any(|f| f.code == "missing_scheduled_promise_payoff")
+    };
+    assert!(missing(
+        svc.repository
+            .validate_planning_stage_input(chapter.clone(), None)
+            .await
+            .unwrap()
+    ));
+    let status_at = |book_number, chapter_number, scene_order| UpdatePromiseStatusInput {
+        narrative_promise_id: id.clone(),
+        status: "paid_off".into(),
+        at: Some(StoryPlacement {
+            book_number,
+            chapter_number,
+            scene_order: Some(scene_order),
+            note: None,
+        }),
+        ..Default::default()
+    };
+    svc.update_promise_status(status_at(2, 1, 1)).await.unwrap();
+    let still_due = svc
+        .repository
+        .validate_planning_stage_input(chapter.clone(), None)
+        .await
+        .unwrap();
+    assert!(missing(still_due));
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: id.clone(),
+        status: "paid_off".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(missing(
+        svc.repository
+            .validate_planning_stage_input(chapter.clone(), None)
+            .await
+            .unwrap()
+    ));
+    svc.update_promise_status(status_at(1, 3, 1)).await.unwrap();
+    let in_scope = svc
+        .repository
+        .validate_planning_stage_input(chapter, None)
+        .await
+        .unwrap();
+    assert!(!missing(in_scope));
+}
+
+#[tokio::test]
+async fn planning_intent_review_y_unrelated_old_deferral_does_not_account_for_new_deadline() {
+    let (_tmp, svc, s, root, chapter, id) = planning_intent_review_fixture().await;
+    let mut old_chapter = chapter.clone();
+    old_chapter.target_range.as_mut().unwrap().chapter_start = 1;
+    old_chapter.target_range.as_mut().unwrap().chapter_end = 2;
+    old_chapter.operations = vec![planned(
+        "plan:early-evade",
+        "plan_chapter",
+        serde_json::json!({"book_number": 1, "chapter_number": 2, "synopsis": "Ada loses the lead and waits one chapter.", "scenes":[]}),
+    )];
+    old_chapter.schedule.promise_events = vec![planning_intent_review_event(
+        &id,
+        PlannedPromiseAction::Defer,
+        2,
+        1,
+        Some("Hold the reveal until chapter 3, when Ada can question both ferrymen."),
+    )];
+    let old = svc.stage_planning(old_chapter).await.unwrap();
+    assert!(
+        old.findings
+            .iter()
+            .all(|f| f.severity != PlanningFindingSeverity::Blocking),
+        "{:?}",
+        old.findings
+    );
+    accept(&svc, &s, &old).await;
+
+    let mut chapter = chapter;
+    chapter.parents = BTreeMap::from([
+        (old.id.clone(), old.payload_hash.clone()),
+        (root.id.clone(), root.payload_hash.clone()),
+    ]);
+    let findings = svc
+        .repository
+        .validate_planning_stage_input(chapter.clone(), None)
+        .await
+        .unwrap();
+    let missing = |findings: &[PlanningFinding]| {
+        findings
+            .iter()
+            .any(|finding| finding.code == "missing_scheduled_promise_payoff")
+    };
+    assert!(missing(&findings), "{findings:?}");
+
+    chapter.schedule.promise_events = vec![planning_intent_review_event(
+        &id,
+        PlannedPromiseAction::Defer,
+        3,
+        2,
+        Some("The hearing is closed. Keep the reveal for chapter 6."),
+    )];
+    let same_horizon = svc
+        .repository
+        .validate_planning_stage_input(chapter.clone(), None)
+        .await
+        .unwrap();
+    assert!(!missing(&same_horizon), "{same_horizon:?}");
+
+    let deferred = svc.stage_planning(chapter.clone()).await.unwrap();
+    accept(&svc, &s, &deferred).await;
+    chapter.parents = BTreeMap::from([(deferred.id.clone(), deferred.payload_hash.clone())]);
+    chapter.operations = vec![planned(
+        "plan:after-hearing",
+        "plan_chapter",
+        serde_json::json!({"book_number": 1, "chapter_number": 4, "synopsis": "Ada prepares another approach.", "scenes":[]}),
+    )];
+    chapter.schedule.promise_events.clear();
+    let inherited = svc
+        .repository
+        .validate_planning_stage_input(chapter.clone(), None)
+        .await
+        .unwrap();
+    assert!(!missing(&inherited), "{inherited:?}");
+
+    for (chapter_number, scene_order) in [(3, 3), (4, 2)] {
+        let id = id.clone();
+        let updated_payoff = serde_json::json!({
+            "book_number": 1, "chapter_number": chapter_number, "scene_order": scene_order,
+        })
+        .to_string();
+        svc.repository
+            .pool()
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE narrative_promise SET planned_payoff = ?1 WHERE id = ?2",
+                    (updated_payoff, id),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let newer_deadline = svc
+            .repository
+            .validate_planning_stage_input(chapter.clone(), None)
+            .await
+            .unwrap();
+        assert!(missing(&newer_deadline), "{newer_deadline:?}");
+    }
+}
+
+#[tokio::test]
+async fn planning_intent_review_b_effective_payoff_deadline_respects_child_override() {
+    use serde_json::json;
+    let (_tmp, svc, s, _root, chapter, parent_id) = planning_intent_review_fixture().await;
+    let root_scope = s.scope.unwrap();
+    let mut branch_ids = vec![];
+    for name in ["Postpone ledger reveal", "Inherit ledger reveal"] {
+        branch_ids.push(
+            svc.create_branch(CreateBranchInput {
+                project_id: root_scope.project_id.clone(),
+                name: name.into(),
+                branch_type: "experiment".into(),
+                description: None,
+                parent_branch_id: Some(root_scope.branch_id.clone()),
+            })
+            .await
+            .unwrap()
+            .branch_id,
+        );
+    }
+    svc.switch_branch(SwitchBranchInput {
+        project_id: root_scope.project_id.clone(),
+        branch_id: branch_ids[0].clone(),
+    })
+    .await
+    .unwrap();
+    let child_id = svc
+        .create_narrative_promise(
+            serde_json::from_value(json!({
+                "project_id": root_scope.project_id,
+                "promise_type": "mystery",
+                "description": "Which ferryman took the ledger?",
+                "planted_at": {"book_number": 1, "chapter_number": 1},
+                "planned_payoff": {"book_number": 1, "chapter_number": 6, "scene_order": 2}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .narrative_promise_id;
+
+    let mut obligations = vec![];
+    for branch_id in &branch_ids {
+        svc.switch_branch(SwitchBranchInput {
+            project_id: root_scope.project_id.clone(),
+            branch_id: branch_id.clone(),
+        })
+        .await
+        .unwrap();
+        let effective = svc
+            .repository
+            .list_narrative_promises_by_project_and_branch(&root_scope.project_id, branch_id)
+            .await
+            .unwrap();
+        let s = svc
+            .begin_planning(BeginPlanningInput {
+                premise: "Reconcile the ledger reveal with Ada's testimony.".into(),
+                scope: Some(PlanningScope {
+                    project_id: root_scope.project_id.clone(),
+                    branch_id: branch_id.clone(),
+                }),
+            })
+            .await
+            .unwrap();
+        let mut branch_chapter = chapter.clone();
+        branch_chapter.session_id = s.id;
+        branch_chapter.scope = s.scope;
+        branch_chapter.intent_hash = s.intent_hash;
+        branch_chapter.parents.clear();
+        let findings = svc
+            .repository
+            .validate_planning_stage_input(branch_chapter.clone(), None)
+            .await
+            .unwrap();
+        let listed = effective.into_iter().map(|p| p.id).collect::<Vec<_>>();
+        let due = findings
+            .iter()
+            .filter(|f| f.code == "missing_scheduled_promise_payoff")
+            .flat_map(|f| f.related_refs.clone())
+            .collect::<Vec<_>>();
+        obligations.push((listed, due));
+        if branch_id == &branch_ids[0] {
+            // Explicit ancestor IDs remain eligible for date and reference checks.
+            branch_chapter.schedule.promise_events = vec![planning_intent_review_event(
+                &parent_id,
+                PlannedPromiseAction::Payoff,
+                4,
+                2,
+                None,
+            )];
+            let explicit = svc.stage_planning(branch_chapter).await.unwrap();
+            assert!(explicit.findings.iter().any(|finding| {
+                finding.code == "scheduled_promise_payoff_date_conflict"
+                    && finding.related_refs == [parent_id.clone()]
+                    && finding.expected.contains("chapter 3")
+            }));
+        }
+    }
+    assert_eq!(obligations[0].0, [child_id]);
+    assert_eq!(obligations[1], (vec![parent_id.clone()], vec![parent_id]));
+    assert!(obligations[0].1.is_empty());
+}
+
+#[tokio::test]
+async fn planning_intent_review_c_current_checkpoint_restores_authored_provenance() {
+    use serde_json::json;
+    let (_tmp, svc, s, _root, _proposal, _promise_id) = planning_intent_review_fixture().await;
+    let scope = s.scope.unwrap();
+    let project = &scope.project_id;
+    svc.plan_chapter(planning_intent_direct_plan(
+        project,
+        1,
+        "Ada hides the warrant.",
+    ))
+    .await
+    .unwrap();
+    let save_intent = |content| {
+        svc.set_chapter_outline(serde_json::from_value(json!({
+            "project_id": project, "book_number": 1, "chapter_number": 1,
+            "content": content, "beats": [{"order": 2, "summary": content, "status": "approved"}],
+        })).unwrap())
+    };
+    let original = "Ada exposes both ferrymen and loses the boat.";
+    save_intent(original).await.unwrap();
+    let save_point_id = svc
+        .create_save_point(CreateSavePointInput {
+            project_id: project.clone(),
+            name: "Authored-intent checkpoint".into(),
+            description: None,
+        })
+        .await
+        .unwrap()
+        .save_point_id;
+    save_intent("Ada hides her suspicions, and slips aboard.")
+        .await
+        .unwrap();
+    svc.restore_save_point(spindle_core::models::RestoreSavePointInput {
+        project_id: project.clone(),
+        save_point_id,
+    })
+    .await
+    .unwrap();
+    svc.plan_chapter(planning_intent_direct_plan(project, 1, "The boat leaves."))
+        .await
+        .unwrap();
+    let chapter = svc
+        .repository
+        .find_chapter_by_number(project, 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let (outline, origin) = svc
+        .repository
+        .get_effective_chapter_outline(&chapter.id, &scope.branch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        origin,
+        crate::sqlite::repository::ChapterOutlineOrigin::Authored
+    );
+    assert_eq!(outline.content, original);
+    assert_eq!(outline.beats[0].summary, original);
+}
+
+#[tokio::test]
+async fn promise_scope_child_payoff_cannot_close_parent_obligation() {
+    let (_tmp, svc, session, _root, proposal, promise_id) = planning_intent_review_fixture().await;
+    let scope = session.scope.unwrap();
+    let missing = |findings: Vec<PlanningFinding>| {
+        findings.iter().any(|f| {
+            f.code == "missing_scheduled_promise_payoff" && f.related_refs == [promise_id.clone()]
+        })
+    };
+    assert!(missing(
+        svc.repository
+            .validate_planning_stage_input(proposal.clone(), None)
+            .await
+            .unwrap()
+    ));
+    let child = svc
+        .create_branch(CreateBranchInput {
+            project_id: scope.project_id.clone(),
+            parent_branch_id: Some(scope.branch_id.clone()),
+            name: "Child ending only".into(),
+            branch_type: "alternative".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    svc.switch_branch(SwitchBranchInput {
+        project_id: scope.project_id.clone(),
+        branch_id: child.branch_id.clone(),
+    })
+    .await
+    .unwrap();
+    svc.plan_chapter(planning_intent_direct_plan(
+        &scope.project_id,
+        3,
+        "Ada recovers the ledger.",
+    ))
+    .await
+    .unwrap();
+    let ending = svc
+        .save_scene_draft(spindle_core::models::SaveSceneDraftInput {
+            project_id: scope.project_id.clone(),
+            book_number: 1,
+            chapter_number: 3,
+            scene_order: 2,
+            full_text:
+                "Ada slid the ledger from the ferryman's coat and called for the harbor guard."
+                    .into(),
+            summary: "Ada finds the ledger on this branch.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    svc.update_promise_status(UpdatePromiseStatusInput {
+        narrative_promise_id: promise_id.clone(),
+        status: "paid_off".into(),
+        source_scene_id: Some(ending.scene_id),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let journal = svc
+        .repository
+        .get_narrative_promise(&promise_id)
+        .await
+        .unwrap();
+    assert_eq!(journal.branch_id, scope.branch_id);
+    assert_eq!(
+        journal.status_history[0].source_branch_id.as_deref(),
+        Some(child.branch_id.as_str())
+    );
+    let child_session = svc
+        .begin_planning(BeginPlanningInput {
+            premise: "Plan the child ending.".into(),
+            scope: Some(PlanningScope {
+                project_id: scope.project_id.clone(),
+                branch_id: child.branch_id,
+            }),
+        })
+        .await
+        .unwrap();
+    let mut child_proposal = proposal.clone();
+    child_proposal.session_id = child_session.id;
+    child_proposal.scope = child_session.scope;
+    child_proposal.intent_hash = child_session.intent_hash;
+    child_proposal.parents.clear();
+    assert!(!missing(
+        svc.repository
+            .validate_planning_stage_input(child_proposal, None)
+            .await
+            .unwrap()
+    ));
+
+    svc.switch_branch(SwitchBranchInput {
+        project_id: scope.project_id,
+        branch_id: scope.branch_id,
+    })
+    .await
+    .unwrap();
+    let parent = svc
+        .repository
+        .validate_planning_stage_input(proposal, None)
+        .await
+        .unwrap();
+    assert!(
+        missing(parent.clone()),
+        "a foreign branch must leave the parent payoff due: {parent:?}"
+    );
+}
+
+#[tokio::test]
+async fn promise_scope_planning_honors_terminal_status_spelling() {
+    let (_tmp, svc, _session, _root, proposal, promise_id) = planning_intent_review_fixture().await;
+    let missing = |findings: Vec<PlanningFinding>| {
+        findings.iter().any(|f| {
+            f.code == "missing_scheduled_promise_payoff" && f.related_refs == [promise_id.clone()]
+        })
+    };
+    let in_scope = |status: &str| UpdatePromiseStatusInput {
+        narrative_promise_id: promise_id.clone(),
+        status: status.into(),
+        at: Some(StoryPlacement {
+            book_number: 1,
+            chapter_number: 3,
+            scene_order: Some(2),
+            note: None,
+        }),
+        ..Default::default()
+    };
+    let initial = svc
+        .repository
+        .validate_planning_stage_input(proposal.clone(), None)
+        .await
+        .unwrap();
+    assert!(missing(initial));
+    svc.update_promise_status(in_scope("paid_off"))
+        .await
+        .unwrap();
+    let canonical = svc
+        .repository
+        .validate_planning_stage_input(proposal.clone(), None)
+        .await
+        .unwrap();
+    assert!(!missing(canonical));
+    svc.update_promise_status(in_scope("paid-off"))
+        .await
+        .unwrap();
+    let alias = svc
+        .repository
+        .validate_planning_stage_input(proposal, None)
+        .await
+        .unwrap();
+    assert!(
+        !missing(alias.clone()),
+        "the accepted paid-off spelling is terminal: {alias:?}"
+    );
+}
+
+#[tokio::test]
+async fn promise_scope_planning_unknown_history_cannot_impose_a_deadline() {
+    use serde_json::json;
+    let (_tmp, svc, session, _root, proposal, id) = planning_intent_review_fixture().await;
+    let other = svc
+        .create_narrative_promise(
+            serde_json::from_value(json!({
+                "project_id": session.scope.as_ref().unwrap().project_id,
+                "promise_type": "mystery",
+                "description": "Who forged the seal?",
+                "planted_at": {"book_number": 1, "chapter_number": 1}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap()
+        .narrative_promise_id;
+
+    let mut scheduled = proposal.clone();
+    scheduled
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &other,
+            PlannedPromiseAction::Advance,
+            3,
+            1,
+            None,
+        ));
+    let mut payoff = proposal.clone();
+    payoff
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &id,
+            PlannedPromiseAction::Payoff,
+            4,
+            1,
+            None,
+        ));
+    let mut defer = proposal.clone();
+    defer
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &id,
+            PlannedPromiseAction::Defer,
+            3,
+            1,
+            Some("Wait for the ledger."),
+        ));
+    let mut out_of_order = proposal.clone();
+    out_of_order
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &id,
+            PlannedPromiseAction::Payoff,
+            4,
+            1,
+            None,
+        ));
+    out_of_order
+        .schedule
+        .promise_events
+        .push(planning_intent_review_event(
+            &id,
+            PlannedPromiseAction::Advance,
+            5,
+            1,
+            None,
+        ));
+    let orphan = json!({
+        "id": "promise_event:missing",
+        "previous_status": "planted", "status": "paid_off",
+        "at": {"book_number":1,"chapter_number":3,"scene_order":2},
+        "source_scene_id": "scene:missing",
+        "recorded_at": "2025-12-31T00:00:00Z"
+    });
+    let prior = json!({
+        "id": "promise_event:reinforced",
+        "previous_status": "planted", "status": "reinforced",
+        "at": {"book_number":1,"chapter_number":2,"scene_order":1},
+        "recorded_at": "2025-12-30T00:00:00Z"
+    });
+    let mut after_horizon = orphan.clone();
+    after_horizon["at"]["chapter_number"] = json!(6);
+    let mut after_deadline = orphan.clone();
+    after_deadline["at"]["chapter_number"] = json!(4);
+    let mut undated = orphan.clone();
+    undated["at"] = json!(null);
+    let mut undated_known_source = undated.clone();
+    undated_known_source["source_scene_id"] = json!(null);
+    let mut observed = Vec::new();
+    for history in [
+        json!([prior, orphan]),
+        json!([after_horizon]),
+        json!([undated_known_source]),
+        json!([after_deadline]),
+        json!([orphan]),
+        json!([undated]),
+    ] {
+        let key = id.clone();
+        svc.repository.pool().write(move |conn| {
+            conn.execute(
+                "UPDATE narrative_promise SET status = 'paid_off', status_history = ?1 WHERE id = ?2",
+                rusqlite::params![history.to_string(), key],
+            )
+        }).await.unwrap();
+        let mut flags = Vec::new();
+        for (input, code) in [
+            (&proposal, "missing_scheduled_promise_payoff"),
+            (&scheduled, "unscheduled_in_horizon_promise"),
+            (&payoff, "scheduled_promise_payoff_date_conflict"),
+            (&defer, "promise_unresolved_deadline"),
+            (&out_of_order, "promise_advance_outside_window"),
+        ] {
+            let findings = svc
+                .repository
+                .validate_planning_stage_input(input.clone(), None)
+                .await
+                .unwrap();
+            flags.push(
+                findings
+                    .iter()
+                    .any(|f| f.code == code && f.related_refs.contains(&id)),
+            );
+        }
+        observed.push(flags);
+    }
+    // A known earlier decision, a future orphan and an undated local
+    // decision cannot cancel a dated obligation. An unresolvable branch
+    // cannot impose one. Still check the proposal's own chronology.
+    // Source loss after the deadline preserves the two payoff advisories.
+    assert_eq!(
+        observed,
+        [
+            vec![true; 5],
+            vec![true; 5],
+            vec![true; 5],
+            vec![true, false, true, false, true],
+            vec![false, false, false, false, true],
+            vec![false, false, false, false, true],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn promise_scope_planning_later_orphan_keeps_earlier_deadline_advisories() {
+    use serde_json::json;
+
+    let cases = [
+        (6, Some(2), true),
+        (2, Some(2), false),
+        (3, Some(1), false),
+        (3, Some(2), false),
+        (3, Some(3), true),
+        (3, None, true),
+        (4, Some(2), true),
+    ];
+    let mut unexpected = Vec::new();
+    for (chapter, scene, expected) in cases {
+        let (_tmp, svc, _session, _root, mut proposal, id) = planning_intent_review_fixture().await;
+        proposal
+            .schedule
+            .promise_events
+            .push(planning_intent_review_event(
+                &id,
+                PlannedPromiseAction::Payoff,
+                5,
+                2,
+                None,
+            ));
+        // Legacy journal rows predate explicit authoring-branch IDs.
+        let history = json!([{
+            "id": "promise_event:missing",
+            "previous_status": "planted",
+            "status": "paid_off",
+            "at": {"book_number": 1, "chapter_number": chapter, "scene_order": scene},
+            "source_scene_id": "scene:missing",
+            "recorded_at": "2025-12-31T00:00:00Z"
+        }]);
+        let key = id.clone();
+        svc.repository
+            .pool()
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE narrative_promise SET status = 'paid_off', status_history = ?1 WHERE id = ?2",
+                    rusqlite::params![history.to_string(), key],
+                )
+            })
+            .await
+            .unwrap();
+
+        let staged = svc.stage_planning(proposal).await.unwrap();
+        for code in [
+            "scheduled_promise_payoff_date_conflict",
+            "missing_scheduled_promise_payoff",
+        ] {
+            let finding = staged
+                .findings
+                .iter()
+                .find(|f| f.code == code && f.related_refs.contains(&id));
+            if finding.map(|f| &f.severity)
+                != expected.then_some(&PlanningFindingSeverity::Advisory)
+            {
+                unexpected.push((chapter, scene, expected, code, finding.cloned()));
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected advisories for payoff due at 3.2 and proposed at 5.2: {unexpected:?}"
+    );
 }

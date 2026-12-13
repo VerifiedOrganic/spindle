@@ -520,6 +520,13 @@ pub(super) fn build_all_tools() -> Vec<CatalogTool> {
             "preflight_book_export",
             "Validate a project, single book, or inclusive chapter range within a book for EPUB export and return blocking issues or warnings before writing a file",
         ),
+        tool::<
+            spindle_core::book_review::PrepareBookReviewInput,
+            spindle_core::book_review::PrepareBookReviewOutput,
+        >(
+            "prepare_book_review",
+            "Page through chapter and scene coverage, pacing, promises and advisory findings for one book revision. A structural scan does not imply a complete read.",
+        ),
         tool::<CompileManuscriptInput, CompileManuscriptOutput>(
             "compile_manuscript",
             "Compile committed prose for a book or chapter range on the active branch into a Markdown manuscript",

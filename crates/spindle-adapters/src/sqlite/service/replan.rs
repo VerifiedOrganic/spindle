@@ -60,11 +60,11 @@ impl SqliteSpindleService {
             .repository
             .list_chapter_plans_by_project(&input.project_id)
             .await?;
-        let scenes = self
+        let branch_scenes = self
             .repository
             .list_scenes_by_project_and_branch(&input.project_id, &active_branch.id)
             .await?;
-        let drafted_chapters: std::collections::BTreeSet<i32> = scenes
+        let drafted_chapters: std::collections::BTreeSet<i32> = branch_scenes
             .iter()
             .filter(|s| s.book_number == input.book_number)
             .map(|s| s.chapter_number)
@@ -91,25 +91,33 @@ impl SqliteSpindleService {
             });
         }
 
-        // Current promise states (id + status + urgency verdict), deterministic.
+        // A saved chapter summary reflects the end of the source chapter,
+        // including dated events whose placement names the chapter only.
+        let source_cursor = crate::format::story_index(
+            input.book_number,
+            input.source_chapter,
+            (crate::format::SCENE_RADIX - 1) as i32,
+        );
         let mut promises = self
             .repository
-            .list_narrative_promises_by_project_and_branch(&input.project_id, &active_branch.id)
+            .list_narrative_promise_history_by_branch(&input.project_id, &active_branch.id)
             .await?;
-        promises.retain(|p| p.archived_at.is_none());
-        promises.sort_by(|a, b| a.id.cmp(&b.id));
-        let source_cursor = crate::format::story_index(input.book_number, input.source_chapter, 1);
-        let promise_states: Vec<(String, String, String)> = promises
-            .iter()
-            .take(REPLAN_DIGEST_CAP)
-            .map(|p| {
-                let verdict = crate::format::promise_timing_verdict(p, source_cursor);
-                (
-                    p.id.clone(),
-                    p.status.clone(),
-                    format!("{:?}", verdict.urgency).to_ascii_lowercase(),
-                )
+        promises.retain(|scoped| scoped.promise.archived_at.is_none());
+        promises.sort_by(|a, b| a.promise.id.cmp(&b.promise.id));
+        let promise_states = promises
+            .into_iter()
+            .filter_map(|scoped| {
+                let status = scoped.status_at(source_cursor)?.to_owned();
+                let mut promise = scoped.promise;
+                promise.status = status;
+                let verdict = crate::format::promise_timing_verdict(&promise, source_cursor);
+                Some((
+                    promise.id,
+                    promise.status,
+                    verdict.urgency.as_str().to_owned(),
+                ))
             })
+            .take(REPLAN_DIGEST_CAP)
             .collect();
 
         // Arc tracker states for the project's arcs (id + status + progress).
@@ -127,36 +135,43 @@ impl SqliteSpindleService {
 
         // Source chapter's realized beat annotations: motif/theme/conflict ids +
         // intensities across its scenes, deterministic by scene order.
-        let mut source_scenes: Vec<&crate::sqlite::records::Scene> = scenes
+        let source_scenes = self
+            .repository
+            .list_scenes_resolved_for_branch(&input.project_id, &active_branch.id)
+            .await?;
+        let mut annotations: std::collections::BTreeMap<_, _> = self
+            .repository
+            .list_scene_beat_annotations_by_project_and_branch(&input.project_id, &active_branch.id)
+            .await?
+            .into_iter()
+            .map(|annotation| (annotation.scene_id.clone(), annotation))
+            .collect();
+        let source_beats = source_scenes
             .iter()
-            .filter(|s| {
-                s.book_number == input.book_number && s.chapter_number == input.source_chapter
+            .filter(|scene| {
+                scene.book_number == input.book_number
+                    && scene.chapter_number == input.source_chapter
+            })
+            .take(REPLAN_DIGEST_CAP)
+            .filter_map(|scene| {
+                let annotation = annotations.remove(&scene.id)?;
+                let intensity = annotation.current_intensity(scene);
+                if annotation.motif_ids.is_empty()
+                    && annotation.theme_ids.is_empty()
+                    && annotation.conflict_ids.is_empty()
+                    && intensity.is_none()
+                {
+                    return None;
+                }
+                Some(ReplanBeatDigest {
+                    scene_order: scene.scene_order,
+                    motif_ids: annotation.motif_ids,
+                    theme_ids: annotation.theme_ids,
+                    conflict_ids: annotation.conflict_ids,
+                    intensity,
+                })
             })
             .collect();
-        source_scenes.sort_by_key(|s| s.scene_order);
-        let mut source_beats: Vec<ReplanBeatDigest> = Vec::new();
-        for scene in source_scenes.iter().take(REPLAN_DIGEST_CAP) {
-            if let Some(ann) = self
-                .repository
-                .get_scene_beat_annotation(&active_branch.id, &scene.id)
-                .await?
-            {
-                if ann.motif_ids.is_empty()
-                    && ann.theme_ids.is_empty()
-                    && ann.conflict_ids.is_empty()
-                    && ann.intensity.is_none()
-                {
-                    continue;
-                }
-                source_beats.push(ReplanBeatDigest {
-                    scene_order: scene.scene_order,
-                    motif_ids: ann.motif_ids.clone(),
-                    theme_ids: ann.theme_ids.clone(),
-                    conflict_ids: ann.conflict_ids.clone(),
-                    intensity: ann.intensity,
-                });
-            }
-        }
 
         // Assemble the realized digest for the source chapter + the target plans.
         let realized = ReplanRealizedDigest {

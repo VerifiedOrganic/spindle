@@ -2975,6 +2975,8 @@ mod state_selection_tests {
             source_summary: None,
             created_at: Utc::now(),
             rowid,
+            drafting_source: None,
+            authored_fields: None,
         }
     }
 
