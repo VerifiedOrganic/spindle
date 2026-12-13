@@ -3139,7 +3139,7 @@ async fn route_generation_retry_key_is_idempotent_and_v0050_database_upgrades_cl
     let tmp_upg = tempfile::TempDir::new().unwrap();
     let db_path = tmp_upg.path().join("upgrade_v0050.db");
     {
-        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut conn = crate::sqlite::pool::open_legacy_database(&db_path).unwrap();
         crate::sqlite::migrations::runner()
             .set_target(refinery::Target::Version(51))
             .run(&mut conn)

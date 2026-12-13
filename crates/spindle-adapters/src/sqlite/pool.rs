@@ -275,6 +275,14 @@ fn apply_pragmas(conn: &mut Connection, reader: bool) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Older schema fixtures need vec0 before opening a raw connection. Opening
+/// the pool here would also migrate the fixture past the version under test.
+#[cfg(test)]
+pub(super) fn open_legacy_database(path: &Path) -> rusqlite::Result<Connection> {
+    register_sqlite_vec_once();
+    Connection::open(path)
+}
+
 /// Register `sqlite-vec` as a SQLite auto-extension exactly once per process.
 ///
 /// `sqlite3_auto_extension` installs an entry-point hook that runs on every

@@ -1762,7 +1762,7 @@ async fn draft_save_receipts_upgrade_a_v66_workspace_with_legacy_scene_rows() {
     let tmp = tempfile::TempDir::new().unwrap();
     let db = tmp.path().join("svc.db");
     {
-        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let mut conn = crate::sqlite::pool::open_legacy_database(&db).unwrap();
         crate::sqlite::migrations::runner()
             .set_target(refinery::Target::Version(66))
             .run(&mut conn)
