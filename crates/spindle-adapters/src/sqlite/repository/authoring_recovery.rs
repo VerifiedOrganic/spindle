@@ -207,11 +207,16 @@ impl AuthoringDraftWrite {
         let scene = existing
             .filter(|scene| scene.id == expected.scene_id && scene.full_text == full_text)
             .context("saved manuscript changed while keeping existing text. Reopen the run before retrying")?;
+        let saved_rating = serde_json::from_value(serde_json::Value::String(
+            scene.content_rating.clone(),
+        ))
+        .context(
+            "the saved manuscript rating is invalid. Review it before retrying _keep_existing_",
+        )?;
         anyhow::ensure!(
-            scene
-                .content_rating
-                .eq_ignore_ascii_case(content_rating.as_str()),
-            "_keep_existing_ requires the saved manuscript rating ({}). Reconcile the manuscript and run ratings before retrying",
+            super::planning::rating_rank(&saved_rating)
+                <= super::planning::rating_rank(content_rating),
+            "_keep_existing_ cannot lower the saved manuscript rating ({}). Reconcile the manuscript and run ratings before retrying",
             scene.content_rating,
         );
         let (_, actual_source) = super::scenes::read_draft_source_in_conn(conn, &scene.id)?;

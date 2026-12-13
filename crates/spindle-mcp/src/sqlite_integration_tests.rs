@@ -17630,6 +17630,11 @@ async fn assert_amended_run_adopts_independent_prose(fx: DraftParseFixture) {
         .await
         .unwrap();
     assert_eq!(repaired.is_error, Some(false), "{repaired:?}");
+    assert_eq!(
+        repo.get_scene(&scene_id).await.unwrap().content_rating,
+        ContentRating::Explicit.as_db_str(),
+        "adoption must preserve the run's stricter approved rating"
+    );
     let path = selected_scene_artifact(&fx._svc, &fx.run_id, 1, 1).await;
     let artifact: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();

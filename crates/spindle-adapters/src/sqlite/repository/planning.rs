@@ -985,7 +985,7 @@ pub(crate) fn output_refs(item: &PlanningOperationItem) -> Vec<(String, &'static
     out
 }
 
-fn rating_rank(rating: &spindle_core::models::ContentRating) -> u8 {
+pub(super) fn rating_rank(rating: &spindle_core::models::ContentRating) -> u8 {
     use spindle_core::models::ContentRating::*;
     match rating {
         General => 0,

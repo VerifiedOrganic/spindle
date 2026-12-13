@@ -1922,7 +1922,7 @@ async fn keep_existing_cannot_relabel_after_independent_rating_change() {
         let reason = if issue_offer {
             "host revision source changed"
         } else {
-            "_keep_existing_ requires the saved manuscript rating"
+            "_keep_existing_ cannot lower the saved manuscript rating"
         };
         assert!(format!("{result:?}").contains(reason), "{result:?}");
         let (_, _, rows, _) = repo.get_authoring_run(&fx.run_id).await.unwrap().unwrap();
