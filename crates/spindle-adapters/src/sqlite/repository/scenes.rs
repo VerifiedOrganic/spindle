@@ -88,7 +88,18 @@ pub(super) fn promise_scene_receipt_matches(
     if !recorded.starts_with(PAYOFF_PROSE_RECEIPT_PREFIX) {
         return Ok(recorded == draft_revision);
     }
+    physical_payoff_receipt_matches(scene, event)
+}
+
+pub(super) fn physical_payoff_receipt_matches(
+    scene: &Scene,
+    event: &PromiseStatusEvent,
+) -> Result<bool> {
+    let Some(recorded) = event.source_scene_revision.as_deref() else {
+        return Ok(false);
+    };
     Ok(!scene.prose_revision.is_empty()
+        && recorded.starts_with(PAYOFF_PROSE_RECEIPT_PREFIX)
         && event.source_scene_id.as_deref() == Some(scene.id.as_str())
         && event.at.as_ref().is_some_and(|at| {
             at.book_number == scene.book_number

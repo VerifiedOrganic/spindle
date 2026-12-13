@@ -244,6 +244,10 @@ pub struct ProjectedPromiseTransitionV1 {
     pub operation: PromiseOperation,
     pub position: Option<CanonPositionV1>,
     pub within_scene_order: Option<u32>,
+    /// Current readable prose verified against the authored payoff receipt.
+    /// Historical replay has no current manuscript evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_payoff_scene_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1571,6 +1575,7 @@ fn apply_event_to_view(
                 operation: *operation,
                 position: effective_pos,
                 within_scene_order: event.within_scene_order,
+                verified_payoff_scene_id: None,
             });
             push_unique_id(&mut proj.source_event_ids, &event.event_id);
         }

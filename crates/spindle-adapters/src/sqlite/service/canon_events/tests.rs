@@ -1,3 +1,6 @@
+#[path = "tests/payoff_evidence.rs"]
+mod payoff_evidence;
+
 use super::*;
 use spindle_core::canon::*;
 use spindle_core::models::RestoreSavePointInput;
