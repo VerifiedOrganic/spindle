@@ -555,3 +555,49 @@ async fn book_review_holds_a_chapter_level_payoff_until_the_chapter_is_drafted()
         );
     }
 }
+
+#[tokio::test]
+async fn book_review_links_closing_refrains_after_quoted_dialogue() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let project = publication_project(&svc, "Quoted closing lines").await;
+    let refrain = "The river kept its own counsel.";
+    let first =
+        format!("{PUBLICATION_PROSE}\n\nMara heard Cal say, “Keep the torch alight.” {refrain}");
+    let second =
+        format!("{PUBLICATION_SECOND_PROSE}\n\nEno asked, \"Can the ferry wait?\" {refrain}");
+    let interior = format!(
+        "{PUBLICATION_PROSE}\n\nRen asked, “Is this the end?” {refrain} Their argument resumed."
+    );
+    for (chapter, text) in [(1, &first), (2, &second), (3, &interior)] {
+        let id = &project.project_id;
+        publication_plan(&svc, id, 1, chapter, &[1]).await;
+        publication_draft(&svc, id, 1, chapter, 1, text).await;
+    }
+
+    let out =
+        serde_json::to_value(svc.prepare_book_review(input(&project)).await.unwrap()).unwrap();
+    let finding = out["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["advisory_kind"] == "repeated_device"
+                && entry["evidence"][0]["role"] == "closing"
+                && entry["evidence"][0]["excerpt"] == refrain
+        })
+        .expect("a closing sentence after quoted dialogue can recur");
+    assert_eq!(finding["evidence_total"], 2);
+    for (index, (anchor, text)) in finding["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([first, second])
+        .enumerate()
+    {
+        assert_eq!(anchor["chapter_number"], index + 1);
+        let start = anchor["start_byte"].as_u64().unwrap() as usize;
+        let end = anchor["end_byte"].as_u64().unwrap() as usize;
+        assert_eq!(&text[start..end], refrain);
+        assert_eq!(end, text.len());
+    }
+}

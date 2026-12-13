@@ -79,15 +79,17 @@ pub(super) fn opening_or_closing(
             }),
         BookReviewEvidenceRole::Closing => line
             .match_indices(['.', '!', '?'])
-            .filter_map(|(offset, punctuation)| {
+            .rev()
+            .find_map(|(offset, punctuation)| {
                 let end = offset + punctuation.len();
-                line[end..]
+                let remainder =
+                    line[end..].trim_start_matches(['"', '\'', '”', '’', ')', ']', '}']);
+                remainder
                     .chars()
                     .next()
                     .is_some_and(char::is_whitespace)
-                    .then_some(end)
+                    .then_some(line.len() - remainder.len())
             })
-            .last()
             .map_or((0, line), |offset| (offset, &line[offset..])),
         _ => return None,
     };
