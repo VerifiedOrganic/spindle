@@ -1,36 +1,37 @@
 use super::{parse_content_rating_str, truncate_chars};
-use crate::sqlite::records::{CharacterEmotionalProfile, CharacterVoiceProfile, Scene};
+use crate::sqlite::records::{
+    CharacterEmotionalProfile, CharacterState, CharacterVoiceProfile, Scene,
+};
 use spindle_core::models::{
     CharacterEmotionalProfileData, CharacterVoiceProfileData, ContentRating,
 };
-use spindle_core::subject_snapshot::VoiceProfileSummary;
+use spindle_core::provenance::{Provenance, RecordId};
+use spindle_core::subject_snapshot::{CharacterStateSummary, VoiceProfileSummary};
+use std::collections::BTreeMap;
 
 const MAX_CUES: usize = 4;
 const MAX_CUE_CHARS: usize = 100;
 const MAX_EXAMPLES: usize = 2;
 const MAX_EXAMPLE_CHARS: usize = 180;
 
-pub(super) struct VoiceScope<'a> {
+pub(super) struct DraftingEvidenceScope<'a> {
     pub scenes: &'a [Scene],
     pub position: (i32, i32, i32),
     pub rating: Option<&'a ContentRating>,
 }
 
-impl VoiceScope<'_> {
+impl DraftingEvidenceScope<'_> {
     pub fn allows(&self, source_id: Option<&str>) -> bool {
-        let Some(id) = source_id else {
-            return true;
-        };
-        let Some(scene) = self.scenes.iter().find(|scene| scene.id == id) else {
-            return false;
-        };
+        source_id.is_none_or(|id| self.eligible_scene(id).is_some())
+    }
+
+    fn eligible_scene(&self, id: &str) -> Option<&Scene> {
+        let scene = self.scenes.iter().find(|scene| scene.id == id)?;
         if (scene.book_number, scene.chapter_number, scene.scene_order) > self.position {
-            return false;
+            return None;
         }
-        let Some(source_rating) = parse_content_rating_str(&scene.content_rating) else {
-            return false;
-        };
-        match source_rating {
+        let source_rating = parse_content_rating_str(&scene.content_rating)?;
+        let cleared = match source_rating {
             ContentRating::General => true,
             ContentRating::Teen => self
                 .rating
@@ -42,7 +43,68 @@ impl VoiceScope<'_> {
                 )
             }
             ContentRating::Explicit => self.rating == Some(&ContentRating::Explicit),
+        };
+        cleared.then_some(scene)
+    }
+
+    fn allows_state(&self, state: &CharacterState) -> bool {
+        let position = (state.book_number, state.chapter_number, state.scene_order);
+        if position >= self.position {
+            return false;
         }
+        match state.scene_id.as_deref() {
+            Some(id) => self.eligible_scene(id).is_some_and(|scene| {
+                (scene.book_number, scene.chapter_number, scene.scene_order) == position
+            }),
+            None => position == (1, 1, 0),
+        }
+    }
+
+    pub fn entry_states<'a>(
+        &self,
+        states: &'a [CharacterState],
+    ) -> BTreeMap<&'a str, CharacterState> {
+        let mut recorded = BTreeMap::new();
+        let mut visible = BTreeMap::new();
+        for state in states {
+            let id = state.character_id.as_str();
+            let previous = recorded.insert(id, state);
+            if self.allows_state(state) {
+                let mut entry = state.clone();
+                if let Some(previous) = previous {
+                    // The row is a full snapshot. An unchanged field can have
+                    // been copied from a source the drafter cannot see.
+                    let prior: Option<&CharacterState> = visible.get(id);
+                    retain_eligible_field(
+                        &mut entry.emotional_state,
+                        &previous.emotional_state,
+                        prior.map(|s| &s.emotional_state),
+                    );
+                    retain_eligible_field(
+                        &mut entry.goals,
+                        &previous.goals,
+                        prior.map(|s| &s.goals),
+                    );
+                    retain_eligible_field(
+                        &mut entry.status,
+                        &previous.status,
+                        prior.map(|s| &s.status),
+                    );
+                    retain_eligible_field(
+                        &mut entry.notes,
+                        &previous.notes,
+                        prior.map(|s| &s.notes),
+                    );
+                    retain_eligible_field(
+                        &mut entry.source_summary,
+                        &previous.source_summary,
+                        prior.map(|s| &s.source_summary),
+                    );
+                }
+                visible.insert(id, entry);
+            }
+        }
+        visible
     }
 
     pub fn character_voice_profile(
@@ -97,6 +159,31 @@ impl VoiceScope<'_> {
             updated_at: bounded.updated_at,
             provenance: profile.provenance,
         })
+    }
+}
+
+fn retain_eligible_field<T: PartialEq + Clone + Default>(
+    field: &mut T,
+    previous: &T,
+    eligible: Option<&T>,
+) {
+    if field == previous {
+        *field = eligible.cloned().unwrap_or_default();
+    }
+}
+
+pub(super) fn snapshot_entry_state(state: &CharacterState) -> CharacterStateSummary {
+    CharacterStateSummary {
+        emotional_state: state.emotional_state.clone(),
+        goals: state.goals.clone(),
+        status: state.status.clone(),
+        notes: state.notes.clone(),
+        source_summary: state.source_summary.clone(),
+        provenance: state
+            .scene_id
+            .as_deref()
+            .map(|scene_id| Provenance::scene(RecordId::new(scene_id.to_string()), None))
+            .unwrap_or_else(|| Provenance::asserted_by_author(state.created_at)),
     }
 }
 

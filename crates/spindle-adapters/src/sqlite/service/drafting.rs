@@ -211,25 +211,17 @@ impl SqliteSpindleService {
         &self,
         project_id: &str,
         branch_id: &str,
-        book_number: i32,
-        chapter_number: i32,
-        scene_order: i32,
+        effective_scenes: &[crate::sqlite::records::Scene],
+        position: (i32, i32, i32),
     ) -> Result<Option<String>> {
-        if let Some(scene) = self
-            .repository
-            .find_scene_by_natural_key(
-                project_id,
-                branch_id,
-                book_number,
-                chapter_number,
-                scene_order,
-            )
-            .await?
+        let (book_number, chapter_number, scene_order) = position;
+        if let Some(rating) = effective_scenes
+            .iter()
+            .find(|scene| (scene.book_number, scene.chapter_number, scene.scene_order) == position)
+            .map(|scene| scene.content_rating.trim())
+            .filter(|rating| !rating.is_empty())
         {
-            let rating = scene.content_rating.trim();
-            if !rating.is_empty() {
-                return Ok(Some(rating.to_ascii_lowercase()));
-            }
+            return Ok(Some(rating.to_ascii_lowercase()));
         }
 
         let planned = self

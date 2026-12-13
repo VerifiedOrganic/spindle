@@ -417,6 +417,14 @@ impl SqliteSpindleService {
             if content_rating_rank(&anchor.content_rating) > max_allowed_rank {
                 continue;
             }
+            if anchor.kind == VoiceAnchorKind::CharacterDialogue
+                && anchor
+                    .character_id
+                    .as_deref()
+                    .is_some_and(|id| !present_set.contains(id))
+            {
+                continue;
+            }
             if anchor.kind == VoiceAnchorKind::AntiExample {
                 anti.push(anchor);
             } else {

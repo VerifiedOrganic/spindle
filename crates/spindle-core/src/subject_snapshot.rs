@@ -134,6 +134,13 @@ impl SubjectSnapshot {
         self.current_state.as_ref()
     }
 
+    /// Substitute the eligible entry state when the snapshot goes to a drafter.
+    pub fn replace_character_state(&mut self, state: Option<CharacterStateSummary>) {
+        if self.subject.table() == SubjectTable::Character {
+            self.current_state = state;
+        }
+    }
+
     pub fn at_placement(&self) -> &StoryPlacement {
         &self.at_placement
     }

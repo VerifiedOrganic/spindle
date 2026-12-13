@@ -990,7 +990,7 @@ impl SqliteSpindleService {
                     .await?;
                 if snapshots
                     .iter()
-                    .any(|snapshot| snapshot.voice_profile().is_some())
+                    .any(|snapshot| snapshot.subject().table() == SubjectTable::Character)
                 {
                     let scene_order = resolved_scene_order.unwrap_or(1);
                     let scenes = self
@@ -1001,19 +1001,28 @@ impl SqliteSpindleService {
                         .resolve_target_scene_rating(
                             &input.project_id,
                             &active_branch.id,
-                            input.book_number,
-                            input.chapter_number,
-                            scene_order,
+                            &scenes,
+                            (input.book_number, input.chapter_number, scene_order),
                         )
                         .await?
                         .as_deref()
                         .and_then(parse_content_rating_str);
-                    let scope = craft::VoiceScope {
+                    let scope = craft::DraftingEvidenceScope {
                         scenes: &scenes,
                         position: (input.book_number, input.chapter_number, scene_order),
                         rating: rating.as_ref(),
                     };
+                    let states = self
+                        .repository
+                        .list_character_states_by_project_and_branch(
+                            &input.project_id,
+                            &active_branch.id,
+                        )
+                        .await?;
+                    let entry_states = scope.entry_states(&states);
                     for snapshot in &mut snapshots {
+                        let state = snapshot.subject().id().and_then(|id| entry_states.get(id));
+                        snapshot.replace_character_state(state.map(craft::snapshot_entry_state));
                         let present = snapshot.subject().id().is_some_and(|id| {
                             resolved_character_ids
                                 .iter()
@@ -1563,23 +1572,9 @@ impl SqliteSpindleService {
             .repository
             .resolve_branch_lineage(&input.project_id, &active_branch.id)
             .await?;
-        let target_rating_str = match prepared_rating {
-            Some(rating) => Some(rating.as_str().to_string()),
-            None => {
-                self.resolve_target_scene_rating(
-                    &input.project_id,
-                    &active_branch.id,
-                    input.book_number,
-                    input.chapter_number,
-                    input.scene_order,
-                )
-                .await?
-            }
-        };
-        let target_rating_enum = target_rating_str
-            .as_deref()
-            .and_then(parse_content_rating_str);
-        let resolved_branch_scenes = if want_previous_scene_tail
+        let resolved_branch_scenes = if prepared_rating.is_none()
+            || want_pacing_directives
+            || want_previous_scene_tail
             || want_recent_chapter_prose
             || want_characters
             || want_subjects
@@ -1592,7 +1587,22 @@ impl SqliteSpindleService {
         } else {
             None
         };
-        let voice_scope = craft::VoiceScope {
+        let target_rating_str = match prepared_rating {
+            Some(rating) => Some(rating.as_str().to_string()),
+            None => {
+                self.resolve_target_scene_rating(
+                    &input.project_id,
+                    &active_branch.id,
+                    resolved_branch_scenes.as_deref().unwrap_or_default(),
+                    (input.book_number, input.chapter_number, input.scene_order),
+                )
+                .await?
+            }
+        };
+        let target_rating_enum = target_rating_str
+            .as_deref()
+            .and_then(parse_content_rating_str);
+        let evidence_scope = craft::DraftingEvidenceScope {
             scenes: resolved_branch_scenes.as_deref().unwrap_or_default(),
             position: (input.book_number, input.chapter_number, input.scene_order),
             rating: target_rating_enum.as_ref(),
@@ -1709,19 +1719,18 @@ impl SqliteSpindleService {
             })
             .collect::<Vec<_>>();
 
+        let states = if (need_resolved_characters && !ids.is_empty()) || want_subjects {
+            self.repository
+                .list_character_states_by_project_and_branch(&input.project_id, &active_branch.id)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let entry_states = evidence_scope.entry_states(&states);
         let mut resolved_characters: Vec<CharacterStateSummary> = Vec::new();
         if need_resolved_characters {
             for character in &included_characters {
-                let state = self
-                    .repository
-                    .resolve_character_state_for_branch(
-                        &active_branch.id,
-                        &character.id,
-                        input.book_number,
-                        input.chapter_number,
-                        input.scene_order,
-                    )
-                    .await?;
+                let state = entry_states.get(character.id.as_str());
                 let (emotional_profile, voice_profile) = if want_characters {
                     let emotional_profile = self
                         .repository
@@ -1732,7 +1741,7 @@ impl SqliteSpindleService {
                         .repository
                         .find_character_voice_profile(&character.id)
                         .await?
-                        .and_then(|profile| voice_scope.character_voice_profile(profile));
+                        .and_then(|profile| evidence_scope.character_voice_profile(profile));
                     (emotional_profile, voice_profile)
                 } else {
                     (None, None)
@@ -1873,10 +1882,6 @@ impl SqliteSpindleService {
         // level, independent of the per-arc pacing directives above; rides the
         // same pacing_directives render/budget/trim path.
         let realized_intensity_trend = if want_pacing_directives {
-            let scenes = self
-                .repository
-                .list_scenes_by_project_and_branch(&input.project_id, &active_branch.id)
-                .await?;
             let annotations = self
                 .repository
                 .list_scene_beat_annotations_by_project_and_branch(
@@ -1884,7 +1889,12 @@ impl SqliteSpindleService {
                     &active_branch.id,
                 )
                 .await?;
-            let chapter_means = crate::format::chapter_mean_intensities(&scenes, &annotations);
+            let annotations = annotations
+                .into_iter()
+                .filter(|annotation| evidence_scope.allows(Some(&annotation.scene_id)))
+                .collect::<Vec<_>>();
+            let chapter_means =
+                crate::format::chapter_mean_intensities(evidence_scope.scenes, &annotations);
             let (max_chapter, intensity_points) = self
                 .book_intensity_plan(&input.project_id, &branch_lineage, input.book_number)
                 .await?;
@@ -2282,6 +2292,8 @@ impl SqliteSpindleService {
         // canonical_facts (one of the carriers §2.2 requires covering).
         let mut subjects_snapshots = subjects_snapshots;
         for snapshot in &mut subjects_snapshots {
+            let state = snapshot.subject().id().and_then(|id| entry_states.get(id));
+            snapshot.replace_character_state(state.map(craft::snapshot_entry_state));
             let present = snapshot
                 .subject()
                 .id()
@@ -2290,7 +2302,7 @@ impl SqliteSpindleService {
             // request still receives bounded, cleared guidance for its requested speakers.
             snapshot.filter_voice_profile(|profile| {
                 if present && !want_characters {
-                    voice_scope.snapshot_voice_profile(profile)
+                    evidence_scope.snapshot_voice_profile(profile)
                 } else {
                     None
                 }
@@ -2882,7 +2894,7 @@ impl SqliteSpindleService {
             .select_voice_anchors_for_scene(
                 &input.project_id,
                 &active_branch.id,
-                &input.character_ids,
+                &ids,
                 target_rating_enum.as_ref(),
                 !novel_layer.system_overlays.is_empty(),
             )
@@ -3611,33 +3623,14 @@ impl SqliteSpindleService {
                     .as_ref()
                     .is_some_and(|p| p.branch_id == branch.id));
 
-        // Resolve character_ids and location_id from input -> chapter_plan -> branch defaults.
-        let mut resolved_character_ids = input.character_ids.clone();
-        if resolved_character_ids.is_empty() {
-            if let Some(plan) = chapter_plan.as_ref() {
-                if let Some(pov) = plan
-                    .pov_character_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                {
-                    resolved_character_ids.push(pov.to_string());
-                }
-                if let Some(ps) = planned_scene {
-                    for cid in &ps.character_ids {
-                        if !resolved_character_ids.contains(cid) {
-                            resolved_character_ids.push(cid.clone());
-                        }
-                    }
-                }
-            }
-            if resolved_character_ids.is_empty() {
-                for character in self
-                    .repository
-                    .list_characters_by_project_and_branch(&project.id, &branch.id)
-                    .await?
-                {
-                    resolved_character_ids.push(character.id);
+        // A scene cast comes from the caller or the matching planned scene.
+        let mut resolved_character_ids = input.character_ids;
+        if resolved_character_ids.is_empty()
+            && let Some(planned_scene) = planned_scene
+        {
+            for character_id in &planned_scene.character_ids {
+                if !resolved_character_ids.contains(character_id) {
+                    resolved_character_ids.push(character_id.clone());
                 }
             }
         }
@@ -4470,18 +4463,53 @@ impl SqliteSpindleService {
             .await?;
         characters.sort_by(|a, b| a.id.cmp(&b.id));
         let character_ids: Vec<String> = characters.iter().map(|c| c.id.clone()).collect();
+        let chapter_plan = self
+            .repository
+            .list_chapter_plans_by_project_and_branch(project_id, branch_id)
+            .await?
+            .into_iter()
+            .find(|plan| {
+                plan.book_number == placement.book_number
+                    && plan.chapter_number == placement.chapter_number
+            });
+        // Include the two possible rating scopes for this placement. Prospective
+        // drafting may explicitly prefer the plan, and a revision uses saved prose.
+        let stored_rating = target_scene
+            .as_ref()
+            .and_then(|scene| parse_content_rating_str(&scene.content_rating));
+        let planned_rating = chapter_plan
+            .as_ref()
+            .and_then(|plan| {
+                plan.scenes
+                    .iter()
+                    .find(|scene| scene.scene_order == scene_order)
+            })
+            .and_then(|scene| scene.content_rating.as_ref());
+        let states = self
+            .repository
+            .list_character_states_by_project_and_branch(project_id, branch_id)
+            .await?;
+        let evidence_scope = craft::DraftingEvidenceScope {
+            scenes: &scenes,
+            position: (placement.book_number, placement.chapter_number, scene_order),
+            rating: stored_rating.as_ref().or(planned_rating),
+        };
+        let entry_states = evidence_scope.entry_states(&states);
+        let planned_entry_states = planned_rating
+            .filter(|rating| {
+                stored_rating
+                    .as_ref()
+                    .is_some_and(|stored| stored != *rating)
+            })
+            .map(|rating| {
+                craft::DraftingEvidenceScope {
+                    rating: Some(rating),
+                    ..evidence_scope
+                }
+                .entry_states(&states)
+            });
         let mut character_states = Vec::new();
         for character in &characters {
-            let state = self
-                .repository
-                .resolve_character_state_for_branch(
-                    branch_id,
-                    &character.id,
-                    placement.book_number,
-                    placement.chapter_number,
-                    scene_order,
-                )
-                .await?;
             let emotional_profile = self
                 .repository
                 .find_character_emotional_profile(&character.id)
@@ -4520,12 +4548,10 @@ impl SqliteSpindleService {
                     "established_in_scene_id": profile.established_in_scene_id,
                 })),
                 "voice_source": voice_source,
-                "state": state.map(|s| serde_json::json!({
-                    "emotional_state": s.emotional_state,
-                    "goals": s.goals,
-                    "status": s.status,
-                    "notes": s.notes,
-                })),
+                "state": entry_states.get(character.id.as_str()).map(craft::snapshot_entry_state),
+                "planned_state": planned_entry_states.as_ref()
+                    .and_then(|states| states.get(character.id.as_str()))
+                    .map(craft::snapshot_entry_state),
             }));
         }
 
@@ -4852,15 +4878,6 @@ impl SqliteSpindleService {
         } else {
             None
         };
-        let chapter_plan = self
-            .repository
-            .list_chapter_plans_by_project_and_branch(project_id, branch_id)
-            .await?
-            .into_iter()
-            .find(|plan| {
-                plan.book_number == placement.book_number
-                    && plan.chapter_number == placement.chapter_number
-            });
         let branch_lineage = self
             .repository
             .resolve_branch_lineage(project_id, branch_id)

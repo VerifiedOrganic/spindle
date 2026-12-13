@@ -777,3 +777,435 @@ async fn scene_craft_writer_briefing_gates_voice_profiles_for_the_requested_scen
     let explicit = f.svc.get_chapter_briefing(input).await.unwrap();
     assert!(explicit.briefing_markdown.contains("PRIVATE TONE"));
 }
+
+async fn review_commit_marker(f: &CraftFixture, scene_id: String, marker: &str) {
+    use spindle_core::models::CommitCharacterStateInput;
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(scene_id),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::from([("hope".into(), serde_json::json!(marker))]),
+                goals: Some(vec![marker.into()]),
+                status: None,
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scene_craft_review_earlier_explicit_state_needs_a_compatible_target() {
+    let f = CraftFixture::new().await;
+    let marker = "EXPLICIT STATE MARKER";
+    let source = f.save_scene(6, ContentRating::Explicit).await;
+    review_commit_marker(&f, source.clone(), marker).await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source),
+            ..voice("EXPLICIT VOICE MARKER", "EXPLICIT VOICE EXAMPLE")
+        },
+    )
+    .await;
+
+    let explicit = f.save_scene(9, ContentRating::Explicit).await;
+    let mut input = f.prepare_input(9);
+    input.scene_id = Some(explicit);
+    input.character_ids = vec![f.inez.clone(), f.rowan.clone()];
+    let cleared = f.svc.prepare_scene(input).await.unwrap();
+    let cleared = serde_json::to_string(&cleared).unwrap();
+    assert!(cleared.contains(marker));
+    assert!(cleared.contains("EXPLICIT VOICE MARKER"));
+
+    let general = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    assert_eq!(general.scene_purpose.content_rating, ContentRating::General);
+    let actual = serde_json::to_string(&general).unwrap();
+    assert!(!actual.contains("EXPLICIT VOICE MARKER"));
+    let carriers = (
+        serde_json::to_string(&general.scene.characters)
+            .unwrap()
+            .contains(marker),
+        serde_json::to_string(&general.novel.subjects)
+            .unwrap()
+            .contains(marker),
+        serde_json::to_string(&general.drafting_packet_v1)
+            .unwrap()
+            .contains(marker),
+    );
+    assert_eq!(
+        carriers,
+        (false, false, false),
+        "state appears in characters, subjects, packet"
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_review_scene_entry_excludes_its_own_committed_consequence() {
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(3, ContentRating::General).await;
+    review_commit_marker(&f, source.clone(), "closed after the argument").await;
+    let mut input = f.prepare_input(3);
+    input.scene_id = Some(source);
+    input.intent = Some(PrepareSceneIntent::Revise);
+    let existing = f.svc.prepare_scene(input).await.unwrap();
+    assert_eq!(
+        existing
+            .drafting_packet_v1
+            .unwrap()
+            .scene_card
+            .emotion
+            .entry,
+        "hope: guarded"
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_review_prospective_cast_is_distinct_from_project_directory() {
+    let f = CraftFixture::new().await;
+    let mut input = f.prepare_input(1);
+    input.chapter_number = Some(2);
+    let unknown = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert!(unknown.scene_purpose.character_ids.is_empty());
+    assert!(unknown.drafting_packet_v1.is_none());
+    let all = serde_json::to_string(&unknown).unwrap();
+    assert!(
+        !all.contains("The last captain wore orange."),
+        "unknown cast includes unrelated speaker profile"
+    );
+    input.character_ids = vec![f.tess.clone()];
+    let confirmed = f.svc.prepare_scene(input).await.unwrap();
+    assert!(
+        serde_json::to_string(&confirmed)
+            .unwrap()
+            .contains("The last captain wore orange.")
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_review_inherited_voice_withholds_shadowed_exact_anchor() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(2, ContentRating::General).await;
+    review_commit_marker(&f, source.clone(), "ANCESTOR STATE").await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source.clone()),
+            ..voice("ANCHOR TONE", "ANCHOR EXAMPLE")
+        },
+    )
+    .await;
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "Revised landing".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.branch_id,
+        })
+        .await
+        .unwrap();
+    let inherited = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    assert!(
+        serde_json::to_string(&inherited)
+            .unwrap()
+            .contains("ANCHOR EXAMPLE")
+    );
+    assert!(
+        serde_json::to_string(&inherited)
+            .unwrap()
+            .contains("ANCESTOR STATE")
+    );
+    let replacement = f.save_scene(2, ContentRating::General).await;
+    assert_ne!(replacement, source);
+    let shadowed = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    let all = serde_json::to_string(&shadowed).unwrap();
+    assert!(!all.contains("ANCHOR EXAMPLE"));
+    assert!(!all.contains("ANCESTOR STATE"));
+    assert!(all.contains("find the original log"));
+    assert!(all.contains("A fine hour to borrow trouble."));
+    let check = f
+        .svc
+        .check_prepare_scene_freshness(
+            &inherited.project_id,
+            &inherited.branch_id,
+            &inherited.placement,
+            inherited.scene_id.as_deref(),
+            &inherited.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert!(!check.fresh);
+    assert!(check.stale_components.iter().any(|kind| kind == "canon"));
+}
+
+#[tokio::test]
+async fn scene_craft_review_child_context_uses_exact_visible_target_rating() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+    let f = CraftFixture::new().await;
+    let source = f.save_scene(6, ContentRating::Explicit).await;
+    let target = f.save_scene(9, ContentRating::Explicit).await;
+    f.set_voice(
+        &f.inez,
+        CharacterVoiceProfileData {
+            established_in_scene_id: Some(source),
+            ..voice("INHERITED EXPLICIT TONE", "INHERITED EXPLICIT EXAMPLE")
+        },
+    )
+    .await;
+    let parent = f.svc.get_scene_context(f.context_input(9)).await.unwrap();
+    assert!(
+        serde_json::to_string(&parent)
+            .unwrap()
+            .contains("INHERITED EXPLICIT EXAMPLE")
+    );
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "Inherited ferry".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.branch_id,
+        })
+        .await
+        .unwrap();
+    let mut input = f.prepare_input(9);
+    input.scene_id = Some(target);
+    input.character_ids = vec![f.inez.clone(), f.rowan.clone()];
+    let prepared = f.svc.prepare_scene(input).await.unwrap();
+    assert!(
+        serde_json::to_string(&prepared)
+            .unwrap()
+            .contains("INHERITED EXPLICIT EXAMPLE")
+    );
+    let context = f.svc.get_scene_context(f.context_input(9)).await.unwrap();
+    assert!(
+        serde_json::to_string(&context)
+            .unwrap()
+            .contains("INHERITED EXPLICIT EXAMPLE")
+    );
+}
+
+#[tokio::test]
+async fn scene_craft_review_positive_voice_anchor_does_not_stand_in_for_absent_speaker() {
+    use spindle_core::models::{SaveVoiceAnchorInput, VoiceAnchorKind};
+    let f = CraftFixture::new().await;
+    let eligible_prior = f.save_scene(2, ContentRating::General).await;
+    for (id, mark) in [
+        (&f.inez, "PRESENT PINNED VOICE"),
+        (&f.tess, "ABSENT PINNED VOICE"),
+    ] {
+        f.svc
+            .save_voice_anchor(SaveVoiceAnchorInput {
+                project_id: f.project.project_id.clone(),
+                kind: Some(VoiceAnchorKind::CharacterDialogue),
+                character_id: Some(id.clone()),
+                content_rating: Some(ContentRating::General),
+                scene_id: Some(eligible_prior.clone()),
+                excerpt: Some(mark.into()),
+                pinned: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    f.svc
+        .save_voice_anchor(SaveVoiceAnchorInput {
+            project_id: f.project.project_id.clone(),
+            kind: Some(VoiceAnchorKind::NarratorVoice),
+            scene_id: Some(eligible_prior),
+            excerpt: Some("PROJECT NARRATOR VOICE".into()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let prepared = f.svc.prepare_scene(f.prepare_input(3)).await.unwrap();
+    let actual = serde_json::to_string(&prepared).unwrap();
+    assert!(actual.contains("PRESENT PINNED VOICE"));
+    assert!(actual.contains("PROJECT NARRATOR VOICE"));
+    assert!(!actual.contains("ABSENT PINNED VOICE"));
+}
+
+#[tokio::test]
+async fn scene_craft_review_intensity_includes_resolved_ancestor_prose() {
+    use spindle_core::models::{CreateBranchInput, SwitchBranchInput};
+    let f = CraftFixture::new().await;
+    f.svc
+        .create_pacing_config(CreatePacingConfigInput {
+            project_id: f.project.project_id.clone(),
+            total_planned_books: 1,
+            avg_chapters_per_book: 10,
+            avg_scenes_per_chapter: 2,
+            tension_model: "rising".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .create_pacing_curve(CreatePacingCurveInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            act_breakpoints: BTreeMap::new(),
+            scene_type_density: BTreeMap::new(),
+            intensity_points: vec![
+                IntensityPoint {
+                    position: 0.0,
+                    intensity: 0.0,
+                },
+                IntensityPoint {
+                    position: 1.0,
+                    intensity: 1.0,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    seed_annotated_chapter(&f.svc, &f.project.project_id, 1, Some(0.42)).await;
+    let mut input = f.prepare_input(1);
+    input.chapter_number = Some(2);
+    input.character_ids = vec![f.inez.clone(), f.rowan.clone()];
+    let parent = f.svc.prepare_scene(input.clone()).await.unwrap();
+    let parent = parent.novel.realized_intensity_trend.unwrap();
+    assert!(parent.contains("curve expects 0.20 here"));
+    let child = f
+        .svc
+        .create_branch(CreateBranchInput {
+            project_id: f.project.project_id.clone(),
+            name: "Continue from inherited work".into(),
+            parent_branch_id: Some(f.project.branch_id.clone()),
+            description: None,
+            branch_type: "what_if".into(),
+        })
+        .await
+        .unwrap();
+    f.svc
+        .switch_branch(SwitchBranchInput {
+            project_id: f.project.project_id.clone(),
+            branch_id: child.branch_id,
+        })
+        .await
+        .unwrap();
+    let child = f.svc.prepare_scene(input.clone()).await.unwrap();
+    assert_eq!(
+        child.novel.realized_intensity_trend.as_deref(),
+        Some(parent.as_str())
+    );
+    f.save_scene(1, ContentRating::General).await;
+    let shadowed = f.svc.prepare_scene(input).await.unwrap();
+    assert!(shadowed.novel.realized_intensity_trend.is_none());
+}
+
+#[tokio::test]
+async fn scene_craft_review_withholds_unchanged_state_fields_inherited_from_a_higher_rating() {
+    use spindle_core::models::CommitCharacterStateInput;
+
+    let f = CraftFixture::new().await;
+    let explicit = f.save_scene(6, ContentRating::Explicit).await;
+    let general = f.save_scene(7, ContentRating::General).await;
+    let original = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+
+    let marker = "PRIVATE WISH RETAINED BY A PARTIAL PATCH";
+    review_commit_marker(&f, explicit, marker).await;
+    let unchanged = f
+        .svc
+        .check_prepare_scene_freshness(
+            &original.project_id,
+            &original.branch_id,
+            &original.placement,
+            original.scene_id.as_deref(),
+            &original.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert!(
+        unchanged.fresh,
+        "private-only state should not stale General preparation"
+    );
+
+    f.svc
+        .commit_character_state(CommitCharacterStateInput {
+            character_id: f.inez.clone(),
+            scene_id: Some(general),
+            anchor: None,
+            changes: CharacterStatePatch {
+                emotional_state: BTreeMap::new(),
+                goals: None,
+                status: Some(vec!["logged the arrival".into()]),
+                notes: None,
+                source_summary: None,
+            },
+        })
+        .await
+        .unwrap();
+    let changed = f
+        .svc
+        .check_prepare_scene_freshness(
+            &original.project_id,
+            &original.branch_id,
+            &original.placement,
+            original.scene_id.as_deref(),
+            &original.dependency_tokens,
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.stale_components, ["canon"]);
+    let prepared = f.svc.prepare_scene(f.prepare_input(8)).await.unwrap();
+    let speaker = prepared
+        .scene
+        .characters
+        .iter()
+        .find(|c| c.character_id == f.inez)
+        .unwrap();
+    assert_eq!(speaker.goals, ["find the original log"]);
+    assert_eq!(speaker.emotional_state["hope"], "guarded");
+    assert_eq!(speaker.status, ["logged the arrival"]);
+    assert!(!serde_json::to_string(&prepared).unwrap().contains(marker));
+}
+
+#[tokio::test]
+async fn scene_craft_review_briefing_excludes_higher_rated_state_and_keeps_prior_baseline() {
+    use spindle_core::models::GetChapterBriefingInput;
+
+    let f = CraftFixture::new().await;
+    let explicit = f.save_scene(6, ContentRating::Explicit).await;
+    let marker = "A GOAL FROM THE EXPLICIT SCENE";
+    review_commit_marker(&f, explicit, marker).await;
+    let briefing = f
+        .svc
+        .get_chapter_briefing(GetChapterBriefingInput {
+            project_id: f.project.project_id.clone(),
+            book_number: 1,
+            chapter_number: 1,
+            scene_order: Some(8),
+            character_ids: vec![f.inez.clone(), f.rowan.clone()],
+            location_id: Some(f.location.clone()),
+            format: Some(ContextFormat::Markdown),
+            budget_tokens: Some(24_000),
+            recent_chapter_limit: None,
+            token_budget: None,
+        })
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&briefing).unwrap().contains(marker));
+    assert!(briefing.briefing_markdown.contains("find the original log"));
+}
