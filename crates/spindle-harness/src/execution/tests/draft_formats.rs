@@ -1128,7 +1128,11 @@ async fn scene_handoff_decoupled_preserves_speaker_specific_cues_and_quiet_close
     assert!(prompt.contains(OFFER_TO_HELP));
     assert!(prompt.contains("Scene 8 (chapter closer)"));
     assert!(!prompt.contains("Scene 8 of 2"));
-    assert!(!prompt.contains("Chapter closer hook:"));
+    assert!(!prompt.contains("Chapter closer hook: End on"));
+    assert!(
+        prompt
+            .contains("Default chapter closer hook: If the plan gives no direction for the close")
+    );
     for cue in [
         "hope=guarded",
         "find the original log",
@@ -1156,6 +1160,8 @@ async fn scene_handoff_sparse_opening_keeps_unavailable_named_pov() {
         .unwrap();
     let prompt = scene_handoff_prompt(&server);
     assert!(!prompt.contains("(chapter closer)"));
+    assert!(!prompt.contains("scene-specific closing direction takes precedence"));
+    assert!(!prompt.contains("Default chapter closer hook:"));
     assert!(!prompt.contains(OFFER_TO_HELP));
     assert!(prompt.contains("Read the disputed entry."));
     assert!(prompt.contains("POV: character:inez"));
@@ -1291,11 +1297,115 @@ async fn scene_handoff_quiet_close_overrides_generic_project_hook() {
             assert!(prompt.contains("Favor concrete gestures."));
         }
         assert!(prompt.contains("scene-specific closing direction takes precedence"));
-        assert!(!prompt.contains("Chapter closer hook:"));
+        assert!(!prompt.contains("Chapter closer hook: End on"));
+        if decoupled {
+            assert!(prompt.contains(
+                "Default chapter closer hook: If the plan gives no direction for the close"
+            ));
+        }
         assert!(
             !prompt.contains("a quiet/reflective/grief beat instead of a hook, it has failed"),
             "the writer's style block condemns its authored quiet closing beat"
         );
+    }
+}
+
+#[tokio::test]
+async fn scene_handoff_approved_purpose_alone_can_direct_a_quiet_close() {
+    const QUIET: &str =
+        "End quietly on their grief; the ferry keeps running and no new question opens.";
+    for (pull, decoupled) in [(false, true), (false, false), (true, false)] {
+        let mut server = scene_handoff_fixture(pull, 8);
+        let prepared = server.prepared_context.as_mut().unwrap();
+        prepared["style_directive"]["style_notes"] = serde_json::json!([
+            "Always end chapters with a cliffhanger.",
+            "Favor concrete gestures."
+        ]);
+        prepared["scene_purpose"]["expected_beats"] = serde_json::json!([]);
+        prepared["scene_purpose"]["planned_purpose"] = serde_json::json!(QUIET);
+
+        scene_handoff_dispatch(&server, decoupled, 8, "character:dave")
+            .await
+            .unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        if pull {
+            assert!(prompt.contains("Require its context_revision_token to match the manifest"));
+        } else {
+            assert!(prompt.contains(QUIET));
+            assert!(prompt.contains("Favor concrete gestures."));
+        }
+        assert!(
+            !prompt.contains("Chapter closer hook: End on"),
+            "approved closing purpose was given an unconditional project hook"
+        );
+        assert!(!prompt.contains("a quiet/reflective/grief beat instead of a hook, it has failed"));
+        assert!(prompt.contains("scene-specific closing direction takes precedence"));
+        assert!(prompt.contains("planned purpose"));
+    }
+}
+
+#[tokio::test]
+async fn scene_handoff_opening_only_outline_keeps_a_hook_as_the_default() {
+    const OPENING: &str = "Open on Inez rowing into the fog. Keep the descriptions here spare.";
+    let mut server = scene_handoff_fixture(false, 8);
+    let prepared = server.prepared_context.as_mut().unwrap();
+    prepared["style_directive"]["style_notes"] =
+        serde_json::json!(["Always end chapters with a cliffhanger."]);
+    prepared["scene_purpose"]["expected_beats"] = serde_json::json!([]);
+    prepared["scene_purpose"]["planned_purpose"] = serde_json::Value::Null;
+    prepared["scene_purpose"]["chapter_guidance"] = serde_json::json!({
+        "chapter_id": "chapter:gate", "branch_id": "branch:main",
+        "format": "markdown", "updated_at": "2026-12-13T00:00:00Z", "content": OPENING
+    });
+
+    scene_handoff_dispatch(&server, true, 8, "character:dave")
+        .await
+        .unwrap();
+    let prompt = scene_handoff_prompt(&server);
+    assert!(prompt.contains(OPENING));
+    assert!(prompt.contains("(chapter closer)"));
+    assert!(
+        prompt.lines().any(|line| {
+            line.contains("chapter closer hook")
+                && line.contains("If the plan gives no direction for the close")
+                && line.contains("active tension")
+        }),
+        "opening-only guidance removed the default hook for an unspecified ending"
+    );
+}
+
+#[tokio::test]
+async fn scene_handoff_freeform_close_keeps_its_intended_end_even_with_opening_guidance() {
+    const CHAPTER: &str =
+        "Open on Inez rowing into fog. At the final image, let the light burn without an answer.";
+    for (pull, decoupled) in [(false, true), (false, false), (true, false)] {
+        let mut server = scene_handoff_fixture(pull, 8);
+        let prepared = server.prepared_context.as_mut().unwrap();
+        prepared["style_directive"]["style_notes"] =
+            serde_json::json!(["Always end chapters with a cliffhanger."]);
+        prepared["scene_purpose"]["expected_beats"] =
+            serde_json::json!(["On arrival, Inez unties her skiff."]);
+        prepared["scene_purpose"]["chapter_guidance"] = serde_json::json!({
+            "chapter_id": "chapter:gate", "branch_id": "branch:main",
+            "format": "markdown", "updated_at": "2026-12-13T00:00:00Z", "content": CHAPTER
+        });
+
+        scene_handoff_dispatch(&server, decoupled, 8, "character:dave")
+            .await
+            .unwrap();
+        let prompt = scene_handoff_prompt(&server);
+        assert!(prompt.contains(CHAPTER));
+        assert!(prompt.contains("scene-specific closing direction takes precedence"));
+        assert!(
+            prompt.contains(
+                "Directions for the opening or earlier beats leave those defaults in effect"
+            ),
+            "the writer must apply precedence to the directions that actually concern the ending"
+        );
+        if decoupled {
+            assert!(!prompt.contains("Planned closing turn: On arrival"));
+            assert!(prompt.contains("On arrival, Inez unties her skiff."));
+        }
     }
 }
 
@@ -1357,7 +1467,9 @@ async fn scene_handoff_prose_only_outline_guides_writers_separately_from_turn() 
             );
         }
         if decoupled {
-            assert!(prompt.contains(&format!("Planned closing turn: {OFFER_TO_HELP}")));
+            assert!(prompt.contains(&format!(
+                "Planned beats for the closing scene: {OFFER_TO_HELP}"
+            )));
         }
     }
 }
@@ -1387,8 +1499,11 @@ async fn scene_handoff_keeps_generic_closer_hook_without_a_prepared_turn() {
         .await
         .unwrap();
     let prompt = scene_handoff_prompt(&server);
-    assert!(prompt.contains("Chapter closer hook:"));
-    assert!(prompt.contains("a quiet/reflective/grief beat instead of a hook, it has failed"));
+    assert!(
+        prompt
+            .contains("Default chapter closer hook: If the plan gives no direction for the close")
+    );
+    assert!(!prompt.contains("a quiet/reflective/grief beat instead of a hook, it has failed"));
 }
 
 #[tokio::test]

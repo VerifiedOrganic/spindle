@@ -360,8 +360,8 @@ impl StyleDirective {
         self.render_scene_markdown(false)
     }
 
-    /// Render requirements for a writer whose brief may carry a specific closing direction.
-    pub fn render_scene_markdown(&self, has_prepared_closing: bool) -> Option<String> {
+    /// Render requirements for a writer whose brief can supply its own chapter-ending guidance.
+    pub fn render_scene_markdown(&self, ending_guided_by_scene_brief: bool) -> Option<String> {
         if self.is_empty() {
             return None;
         }
@@ -373,6 +373,13 @@ impl StyleDirective {
             "These requirements are MANDATORY and override general craft guidance wherever they \
              conflict. This project is {descriptor}."
         ));
+
+        if ending_guided_by_scene_brief {
+            lines.push(
+                "Apply chapter-ending preferences only at a chapter close and according to the scene brief."
+                    .to_string(),
+            );
+        }
 
         if !self.promise.trim().is_empty() {
             lines.push(format!(
@@ -439,7 +446,7 @@ impl StyleDirective {
                     .to_string(),
             );
         }
-        if intent.wants_hook_endings && !has_prepared_closing {
+        if intent.wants_hook_endings && !ending_guided_by_scene_brief {
             lines.push(
                 "If a chapter-ending scene closes on a quiet/reflective/grief beat instead of a \
                  hook, it has failed regardless of how \"emotionally resonant\" the ending is."
@@ -453,7 +460,7 @@ impl StyleDirective {
             );
         }
         let needs_serial_hook =
-            intent.is_webseries && !intent.declines_hooks && !has_prepared_closing;
+            intent.is_webseries && !intent.declines_hooks && !ending_guided_by_scene_brief;
         if intent.wants_progression
             || intent.wants_litrpg
             || intent.wants_scifi

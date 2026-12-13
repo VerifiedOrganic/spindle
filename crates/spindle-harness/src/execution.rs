@@ -3202,25 +3202,6 @@ impl ScenePromptPlanning<'_> {
             )
     }
 
-    fn closing_direction(&self, is_closer: bool) -> &'static str {
-        if is_closer
-            && self.prepared_purpose.is_some_and(|purpose| {
-                purpose
-                    .expected_beats
-                    .iter()
-                    .any(|beat| !beat.trim().is_empty())
-                    || purpose
-                        .chapter_guidance
-                        .as_ref()
-                        .is_some_and(|guidance| !guidance.content.trim().is_empty())
-            })
-        {
-            "For this chapter ending, the scene-specific closing direction takes precedence over general ending preferences. Apply the chapter guidance where it specifies the ending.\n\n"
-        } else {
-            ""
-        }
-    }
-
     fn render_chapter_guidance(&self) -> String {
         let content = self
             .prepared_purpose
@@ -3231,6 +3212,18 @@ impl ScenePromptPlanning<'_> {
             .unwrap_or("No chapter guidance was supplied for this scene.");
         let content = truncate_on_char_boundary(content, 640);
         format!("## Chapter guidance\n{content}\n\n")
+    }
+}
+
+fn chapter_closing_guidance(is_closer: bool) -> &'static str {
+    if is_closer {
+        "At the chapter close, follow ending directions in the approved planned purpose, scene beats, \
+         and chapter guidance. The scene-specific closing direction takes precedence over project-wide \
+         ending preferences, including style notes and narrator guidance. Use those preferences as defaults \
+         when the plan gives no direction for the close. Directions for the opening or earlier beats leave \
+         those defaults in effect, as do details unrelated to the ending.\n\n"
+    } else {
+        ""
     }
 }
 
@@ -3607,7 +3600,7 @@ fn assemble_decoupled_prose_prompt(
     let orders = planning.scene_orders(chapter);
     let total_scenes = orders.len();
     let is_closer = orders.into_iter().max() == Some(scene.scene_order);
-    let closing_direction = planning.closing_direction(is_closer);
+    let closing_direction = chapter_closing_guidance(is_closer);
 
     let pov_id = chapter
         .pov_character_id
@@ -3710,7 +3703,7 @@ fn assemble_decoupled_prose_prompt(
         .unwrap_or_default();
     if !expected_beats.is_empty() {
         let label = if is_closer {
-            "Planned closing turn"
+            "Planned beats for the closing scene"
         } else {
             "Beats to turn on"
         };
@@ -3875,8 +3868,6 @@ fn assemble_decoupled_prose_prompt(
         }
     }
     if is_closer
-        && closing_direction.is_empty()
-        && expected_beats.is_empty()
         && scene_context
             .novel
             .style_directive
@@ -3888,7 +3879,7 @@ fn assemble_decoupled_prose_prompt(
     {
         let _ = writeln!(
             out,
-            "- Chapter closer hook: End on active tension, a reveal, a reversal, or a consequential choice — never a deflating sleep or tomorrow wrap-up."
+            "- Default chapter closer hook: If the plan gives no direction for the close, end on active tension, a reveal, a reversal, or a consequential choice and avoid a deflating sleep or tomorrow wrap-up."
         );
     }
     let _ = writeln!(
@@ -3912,7 +3903,7 @@ fn assemble_decoupled_prose_prompt(
         .novel
         .style_directive
         .as_ref()
-        .and_then(|directive| directive.render_scene_markdown(!closing_direction.is_empty()))
+        .and_then(|directive| directive.render_scene_markdown(true))
     {
         out.push_str(style_md.trim());
         out.push_str("\n\n");
@@ -4261,7 +4252,7 @@ fn assemble_host_scene_prompt(
     .unwrap_or_default();
     let prepared_purpose = planning.prepared_purpose;
     let is_closer = planning.scene_orders(chapter).into_iter().max() == Some(scene.scene_order);
-    let closing_direction = planning.closing_direction(is_closer);
+    let closing_direction = chapter_closing_guidance(is_closer);
     let chapter_guidance = planning.render_chapter_guidance();
     let prepared_turn = prepared_purpose.map(|purpose| {
         serde_json::json!({
@@ -4431,7 +4422,7 @@ fn build_scene_mcp_pull_prompt(
         .unwrap_or_else(|| "not requested".to_string());
     let scene_orders = planning.scene_orders(chapter);
     let is_closer = scene_orders.iter().max() == Some(&scene.scene_order);
-    let closing_direction = planning.closing_direction(is_closer);
+    let closing_direction = chapter_closing_guidance(is_closer);
     let chapter_guidance = planning.render_chapter_guidance();
     let manifest_json = serde_json::to_string_pretty(&serde_json::json!({
         "project_id": state.project_id,
@@ -6765,7 +6756,7 @@ mod tests {
             prompt
                 .contains("Explicit chemistry anchor [Dave<->Ricky (rivalry, trust 2, tension 9)]")
         );
-        assert!(prompt.contains("Chapter closer hook:"));
+        assert!(prompt.contains("Default chapter closer hook:"));
 
         // General rating and declined hook endings omit both directives.
         scene.content_rating = ContentRating::General;
@@ -6791,7 +6782,7 @@ mod tests {
         )
         .expect("quiet prompt builds");
         assert!(!quiet_prompt.contains("Explicit chemistry anchor"));
-        assert!(!quiet_prompt.contains("Chapter closer hook:"));
+        assert!(!quiet_prompt.contains("Default chapter closer hook:"));
     }
 
     #[test]
@@ -7021,17 +7012,17 @@ mod tests {
                     comedy,
                 ),
                 (
-                    "generated ending enforcement",
+                    "unconditional ending enforcement",
                     prompt
                         .lines()
                         .any(|line| line.starts_with("If a chapter-ending scene closes")),
-                    hooks,
+                    false,
                 ),
                 (
-                    "director's card closer hook",
-                    prompt
-                        .lines()
-                        .any(|line| line.starts_with("- Chapter closer hook:")),
+                    "director's card default closer hook",
+                    prompt.lines().any(|line| {
+                        line.starts_with("- Default chapter closer hook: If the plan gives no direction for the close")
+                    }),
                     hooks,
                 ),
             ] {
