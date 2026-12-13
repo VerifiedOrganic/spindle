@@ -22,6 +22,33 @@ jobs:
           cargo test --locked -p spindle-mcp --bin spindle-mcp "$flow" -- --exact --format pretty | tee supervisor.log
           grep -Fx "test $flow ... ok" supervisor.log
 
+  windows-save-points:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Exercise save-point interruption and restore on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_module=sqlite::service::tests::branch_snapshots::restore_tests
+          test_log=$(mktemp)
+          trap 'rm -f "$test_log"' EXIT
+          for test_name in \
+            save_point_publication_recovers_after_file_only_interruption \
+            save_point_restore_rewinds_authored_dependents_and_backup_replays_them
+          do
+            test_path="$test_module::$test_name"
+            cargo test --locked -p spindle-adapters --lib "$test_path" -- --exact --format pretty --color never \
+              | tr -d '\r' | tee "$test_log"
+            # libtest can exit successfully when an exact filter matches nothing.
+            if ! grep -Fxq "test $test_path ... ok" "$test_log"; then
+              printf 'Required test did not pass: %s\n' "$test_path" >&2
+              exit 1
+            fi
+          done
+
   rust:
     runs-on: ubuntu-latest
     steps:
