@@ -22,9 +22,9 @@ require, without opening a project database. Unset, Spindle starts
 | Profile | Enabled work | Tools | Input bytes | Input tokens | Full bytes | Full tokens |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `workflow-write` | Scene-writer core + craft/packet/research refs + setup (incl. voice anchors) | 48 | 64,627 | 16,157 | 139,530 | 34,883 |
-| `workflow-authoring` | Scene-writer (all refs) + authoring-supervisor + setup | 80 | 98,792 | 24,698 | 216,410 | 54,103 |
+| `workflow-authoring` | Scene-writer (all refs) + authoring-supervisor + setup | 80 | 98,782 | 24,696 | 220,715 | 55,179 |
 | `workflow-import` | Manuscript importer and source sync | 21 | 14,817 | 3,705 | 33,748 | 8,437 |
-| `revision` | Branch/revision/history workflow | 35 | 24,832 | 6,208 | 78,120 | 19,530 |
+| `revision` | Branch/revision/history workflow | 35 | 24,832 | 6,208 | 79,284 | 19,821 |
 | `worldbuilding` | Worldbuilder + character creator | 52 | 53,862 | 13,466 | 99,884 | 24,971 |
 | `planning` | Plot architect | 40 | 34,668 | 8,667 | 76,723 | 19,181 |
 | `new-book` | New-book entry: planning sessions, human gates and handoff | 15 | 21,798 | 5,450 | 28,618 | 7,155 |
@@ -32,7 +32,7 @@ require, without opening a project database. Unset, Spindle starts
 | `style` | Editor core + style reference (incl. voice anchors) | 44 | 37,551 | 9,388 | 109,331 | 27,333 |
 | `release` | Editorial review, export, and bible lookup | 65 | 50,032 | 12,508 | 120,344 | 30,086 |
 | `setup` | New-book setup reference | 10 | 4,092 | 1,023 | 9,476 | 2,369 |
-| `full` | Every model-facing skill and reference unit | 180 | 185,552 | 46,388 | 408,463 | 102,116 |
+| `full` | Every model-facing skill and reference unit | 180 | 185,542 | 46,386 | 413,932 | 103,483 |
 
 Input bytes measure each tool's name, description, and input schema as
 compact JSON; full bytes measure the whole tool entry, output schema

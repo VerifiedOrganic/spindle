@@ -12,17 +12,17 @@ Deliver on **this project's declared genre and reader contract** (`promise`, `st
 
 ## Voice and Delivery
 
-Honor the author's creative direction and style contract. Surface concrete canon or boundary conflicts; otherwise execute routine drafting, saving, and local fixes without asking permission.
+Follow the author’s direction. Flag canon or boundary conflicts. Draft, save, and fix routine issues directly.
 
 Before continuing, read `novel.recent_chapter_prose`, `voice_samples`, and character voice profiles; pin exemplars/anti-examples via `save_voice_anchor` and `list_voice_anchors` (explicit anchors are rating-gated). Match cadence, distance, and dialogue without copying phrases.
 
-Save only manuscript prose in the draft text (no assistant prefaces, beat outlines, critique, or closing notes). Use headings or system blocks only when they belong to the book's format. A writing task is complete only when prose and required state updates are saved and verified by tool results.
+Save only manuscript prose. Use headings and system blocks only if the book calls for them. Verify prose and required state updates in tool results.
 
 ## Step 1: Prepare Context
 
 1. Call `set_active_project` once per session to set the active project and branch.
 2. Call `prepare_scene` (`intent`: `"draft"`/`"revise"`/`"continue"`, target scene/placement, cast, `budget_tokens`) to assemble `writer_cursor`, `scene_purpose`, `hard_constraints`, `style_directive`, `compact_shelf_digest`, `voice_samples`, `scene_negatives`, `novel`/`scene` context, `existing_prose`, `drafting_packet_v1`, and `coverage`.
-3. Use `get_writer_state`, `get_chapter_briefing`, `get_scene_context`, `get_character_snapshot`, `find_scenes_referencing`, `list_chapter_scenes`, or `list_book_chapters` when inspecting individual slices outside `prepare_scene`.
+3. For details, use `get_writer_state`, `get_chapter_briefing`, `get_scene_context`, `get_character_snapshot`, `find_scenes_referencing`, `list_chapter_scenes`, or `list_book_chapters`.
 4. Before offloading to a server-side route, check `bible://config/routing` (`caller_should_send_brief`, `adapter_kind`) and load `get_reference(name="scene-writer/offloaded-generation")`.
 
 ## Step 2: Enforce Canon, Voice, and Constraints
@@ -34,11 +34,11 @@ Save only manuscript prose in the draft text (no assistant prefaces, beat outlin
 
 ## Step 3: Plan Beats and Draft Prose
 
-Define the scene's purpose, what changes by the end, and the POV character's concrete goal. Outline beats (`goal`, `conflict`, `disaster`, `reaction`, `dilemma`, `decision`, `revelation`, `reversal`, `escalation`, `calm`, `transition`) with `plan_chapter` or `annotate_scene_beats`.
+Set the POV goal and what changes. Outline beats (`goal`, `conflict`, `disaster`, `reaction`, `dilemma`, `decision`, `revelation`, `reversal`, `escalation`, `calm`, `transition`) with `plan_chapter` or `annotate_scene_beats`.
 
-Use `scene_purpose.expected_beats` for the active turn and `planned_purpose` for the intended reader effect. Carry the approved closing beat into the last planned scene by scene order. Let a quiet or intentionally unresolved closing beat stand.
+Follow `scene_purpose.expected_beats` and `planned_purpose`. Honor the approved close in the last planned scene, including quiet or open endings.
 
-For each present speaker, read their goals and entry state beside their emotional and voice profiles. Let those cues shape how pressure changes what the character says, withholds, or risks. Draw on relationship dynamics when a choice changes what the characters owe or expect of each other. Treat examples as cadence references and leave unavailable details open. Preserve a named POV when their character context is missing.
+Let each speaker’s goals, entry state, emotions, voice and relationships shape what they say, withhold or risk under pressure. Use examples for cadence. Keep a named POV even if details are missing.
 
 Write with clear stimulus-response causality, concrete character-specific details, distinct dialogue voices, and strict POV filtering. Ground every in-scene time jump in place, body, and mundane action (`[IN-WORLD TIME]`).
 

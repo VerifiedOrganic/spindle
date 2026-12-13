@@ -197,6 +197,19 @@ async fn embedded_authoring_guidance_covers_host_handoff_authority() {
             .next()
             .unwrap()
             .to_ascii_lowercase();
+        for requirement in [
+            "`intent=revise`",
+            "bible://{scene_id}",
+            "`draft_source_revision`",
+            "`full_text`",
+            "`_keep_existing_`",
+        ] {
+            if !guidance.contains(requirement) {
+                missing.push(format!(
+                    "{name}: missing source-bound revision guidance for {requirement}"
+                ));
+            }
+        }
         let matched = contract.matches(&guidance);
         for (index, (rule, _)) in rules.iter().enumerate() {
             if !matched.matched(index) {

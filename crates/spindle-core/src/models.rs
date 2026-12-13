@@ -9552,7 +9552,7 @@ pub struct AuthoringExecuteNextOutput {
     pub executed_action: String,
     pub message: String,
     pub status: String,
-    /// Echo this ID when saving a host replacement or a draft after a handoff was retired.
+    /// Echo this ID with host revisions, replacements or any draft for which it is issued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_id: Option<String>,
 }
@@ -9598,7 +9598,7 @@ pub struct AuthoringSaveSceneDraftInput {
     /// Optional authoring run ID (defaults to the project's latest run).
     #[serde(default)]
     pub run_id: Option<String>,
-    /// Required for a host replacement. Echo the current ID whenever authoring_execute_next issues one.
+    /// Required for host revisions and replacements. Echo the ID from authoring_execute_next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_id: Option<String>,
     /// Book number (1-based).
