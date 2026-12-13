@@ -1519,6 +1519,17 @@ pub(super) fn promise_journal_position(entry: &PromiseStatusEvent) -> Option<Can
     .ok()
 }
 
+pub(super) const PROMISE_SNAPSHOT_ORDER: u32 = 0;
+
+pub(super) fn promise_snapshot_position(promise: &NarrativePromise) -> Option<CanonPositionV1> {
+    // A compatibility snapshot contains the whole journal through this write.
+    promise
+        .status_history
+        .iter()
+        .filter_map(promise_journal_position)
+        .max()
+}
+
 fn unpositioned_promise_mirror_journal_id(event: &CanonEventV1) -> Option<&str> {
     if event.effective_position.is_some()
         || event.scene_id.is_some()
@@ -1534,13 +1545,12 @@ fn unpositioned_promise_mirror_journal_id(event: &CanonEventV1) -> Option<&str> 
     )
 }
 
-/// Older live mirrors encoded chapter-only decisions as unplaced events. The
-/// companion compatibility snapshot still has the exact original placement.
-/// Correct the reducer's input without changing stored audit events or the IDs
-/// that policy decisions, corrections, and promotion masks refer to.
+/// Older live mirrors encoded chapter-only decisions as unplaced events and
+/// gave compatibility snapshots no ordinal. Normalize replay without changing
+/// stored audit events or the IDs that corrections and promotion masks use.
 pub(super) fn replay_mirrored_promise_positions(events: &mut [CanonEventV1]) {
     let mut positions = BTreeMap::new();
-    for event in events.iter() {
+    for event in events.iter_mut() {
         let CanonEventPayloadV1::Assertion {
             assertion:
                 ClaimAssertion::Attribute {
@@ -1555,6 +1565,11 @@ pub(super) fn replay_mirrored_promise_positions(events: &mut [CanonEventV1]) {
         };
         if key != "legacy.narrative_promise" {
             continue;
+        }
+        if event.within_scene_order.is_none()
+            && super::canon_events::promise_mirror_journal_id(event).is_some()
+        {
+            event.within_scene_order = Some(PROMISE_SNAPSHOT_ORDER);
         }
         let (Some(journal_id), Some(promise_id)) = (
             unpositioned_promise_mirror_journal_id(event),
@@ -1813,11 +1828,8 @@ fn backfill_promise_journal(
                 nature: AttributeNature::Evolving,
             },
             TemporalScope::Current,
-            np.status_history
-                .iter()
-                .filter_map(promise_journal_position)
-                .max(),
-            Some(0),
+            promise_snapshot_position(np),
+            Some(PROMISE_SNAPSHOT_ORDER),
             None,
             None,
             None,

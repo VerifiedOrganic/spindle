@@ -863,3 +863,228 @@ async fn repeating_a_mirrored_promise_decision_keeps_its_canon_identity() {
         original.open_threads[&promise]
     );
 }
+
+async fn promise_parity(
+    svc: &SqliteSpindleService,
+    project: &CreateProjectOutput,
+) -> ProjectCutoverReadinessV1 {
+    svc.evaluate_project_canon_cutover_readiness(&project.project_id)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_live_promise_snapshot_uses_the_persisted_row_timestamp() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) = promise_rewind_fixture(&svc, "Live promise snapshot").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    let ready = promise_parity(&svc, &project).await;
+    let timestamp_mismatch = ready
+        .branch_reports
+        .iter()
+        .flat_map(|report| &report.differences)
+        .find(|diff| diff.store_or_view == "narrative_promise");
+    assert!(
+        ready.cutover_allowed,
+        "promise snapshot should match the authored row including updated_at: {:?}",
+        timestamp_mismatch.map(|diff| (
+            &diff.legacy_value["updated_at"],
+            &diff.projected_value["updated_at"]
+        ))
+    );
+}
+
+async fn resume_promise_mirroring(retry: bool, legacy_edit: Option<(&str, i32)>) {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) = promise_rewind_fixture(&svc, "Resume promise mirroring").await;
+    let project_id = &project.project_id;
+    let branch_id = &project.branch_id;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    let first = ratified(&svc, &project, branch_id, None).await;
+    let first_thread = &first.open_threads[&promise];
+    if retry {
+        record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+        let repeated = ratified(&svc, &project, branch_id, None).await;
+        assert_eq!(&repeated.open_threads[&promise], first_thread);
+    }
+    svc.set_canon_cutover_mode(project_id, CanonCutoverModeV1::Legacy, "Pause mirroring")
+        .await
+        .unwrap();
+    if let Some((status, chapter)) = legacy_edit {
+        record_rewind_promise_status(&svc, &promise, status, chapter, None).await;
+        let ready = promise_parity(&svc, &project).await;
+        assert!(
+            ready
+                .branch_reports
+                .iter()
+                .flat_map(|report| &report.differences)
+                .any(|diff| diff.store_or_view == "narrative_promise"
+                    && diff.legacy_value["status_history"]
+                        != diff.projected_value["status_history"])
+        );
+        svc.set_canon_cutover_mode(
+            project_id,
+            CanonCutoverModeV1::DualWrite,
+            "Refuse a genuinely stale journal",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            svc.canon_cutover_mode(project_id).await.unwrap(),
+            CanonCutoverModeV1::Legacy
+        );
+    }
+    backfill(&svc, &project).await;
+    let before_resume = ratified(&svc, &project, branch_id, None).await;
+    let before_thread = &before_resume.open_threads[&promise];
+    let intervening_abandon = legacy_edit == Some(("abandoned", 2));
+    assert_eq!(
+        before_thread.status,
+        if intervening_abandon {
+            PromiseThreadStatus::Abandoned
+        } else {
+            PromiseThreadStatus::Reinforced
+        }
+    );
+    assert_eq!(
+        before_thread
+            .transitions
+            .iter()
+            .find(|event| event.event_id == first_thread.transitions[1].event_id),
+        Some(&first_thread.transitions[1])
+    );
+    svc.set_canon_cutover_mode(
+        project_id,
+        CanonCutoverModeV1::DualWrite,
+        "Resume promise mirroring after backfill",
+    )
+    .await
+    .unwrap_or_else(|error| panic!("re-entry should accept the backfilled journal: {error}"));
+    assert_eq!(
+        svc.canon_cutover_mode(project_id).await.unwrap(),
+        CanonCutoverModeV1::DualWrite
+    );
+
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    let resumed = ratified(&svc, &project, branch_id, None).await;
+    let resumed_thread = &resumed.open_threads[&promise];
+    assert_eq!(resumed_thread.status, PromiseThreadStatus::Reinforced);
+    if intervening_abandon {
+        assert_eq!(
+            &resumed_thread.transitions[..before_thread.transitions.len()],
+            &before_thread.transitions
+        );
+    } else {
+        assert_eq!(resumed_thread, before_thread);
+    }
+    assert_eq!(
+        rewind_promise_projection_status(&svc, &project, &promise).await,
+        "reinforced"
+    );
+    let ready = promise_parity(&svc, &project).await;
+    assert!(ready.cutover_allowed, "{:?}", ready.blocking_reasons);
+
+    for expected in [&first, &before_resume] {
+        let past = ratified(&svc, &project, branch_id, Some(expected.decision_watermark)).await;
+        assert_eq!(past.open_threads[&promise], expected.open_threads[&promise]);
+    }
+}
+
+#[tokio::test]
+async fn reentering_dual_write_with_an_unchanged_promise_preserves_its_transition() {
+    resume_promise_mirroring(false, None).await;
+}
+
+#[tokio::test]
+async fn reentering_dual_write_after_a_same_value_legacy_edit_keeps_the_full_journal() {
+    resume_promise_mirroring(false, Some(("reinforced", 2))).await;
+}
+
+#[tokio::test]
+async fn reentering_dual_write_after_an_intervening_abandon_accepts_a_new_reinforce() {
+    resume_promise_mirroring(false, Some(("abandoned", 2))).await;
+}
+
+#[tokio::test]
+async fn reentering_dual_write_keeps_a_retry_and_a_later_legacy_edit() {
+    resume_promise_mirroring(true, Some(("abandoned", 2))).await;
+}
+
+#[tokio::test]
+async fn reentering_dual_write_keeps_an_earlier_story_placement_in_the_journal() {
+    resume_promise_mirroring(false, Some(("abandoned", 1))).await;
+}
+
+#[tokio::test]
+async fn a_resumed_promise_snapshot_includes_edits_before_the_latest_story_placement() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) = promise_rewind_fixture(&svc, "Resume across story positions").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    svc.set_canon_cutover_mode(&project.project_id, CanonCutoverModeV1::Legacy, "Pause")
+        .await
+        .unwrap();
+    record_rewind_promise_status(&svc, &promise, "abandoned", 3, None).await;
+    backfill(&svc, &project).await;
+    svc.set_canon_cutover_mode(&project.project_id, CanonCutoverModeV1::DualWrite, "Resume")
+        .await
+        .unwrap();
+
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    assert_eq!(
+        rewind_promise_projection_status(&svc, &project, &promise).await,
+        "abandoned"
+    );
+    let ready = promise_parity(&svc, &project).await;
+    assert!(ready.cutover_allowed, "{:?}", ready.blocking_reasons);
+}
+
+#[tokio::test]
+async fn a_backfilled_promise_snapshot_can_follow_an_older_unnumbered_live_snapshot() {
+    let (_tmp, svc) = fresh_service_local().await;
+    let (project, promise) = promise_rewind_fixture(&svc, "Older live snapshot").await;
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    // Match the persisted compatibility snapshot format used before live
+    // snapshots and backfill shared the same slot within the story position.
+    let snapshot = svc
+        .list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| {
+            event.provenance == CanonProvenanceKind::ManualAuthor
+                && matches!(&event.payload, CanonEventPayloadV1::Assertion {
+                    assertion: ClaimAssertion::Attribute { key, .. },
+                    ..
+                } if key == "legacy.narrative_promise")
+        })
+        .unwrap();
+    let id = snapshot.event_id.clone();
+    assert_eq!(
+        svc.repository()
+            .pool()
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE canon_event SET within_scene_order = NULL,
+                     data = json_remove(data, '$.within_scene_order') WHERE id = ?1",
+                    [id],
+                )
+            })
+            .await
+            .unwrap(),
+        1
+    );
+    svc.set_canon_cutover_mode(&project.project_id, CanonCutoverModeV1::Legacy, "Pause")
+        .await
+        .unwrap();
+    record_rewind_promise_status(&svc, &promise, "reinforced", 2, None).await;
+    backfill(&svc, &project).await;
+    let ready = promise_parity(&svc, &project).await;
+    assert!(ready.cutover_allowed, "{:?}", ready.blocking_reasons);
+    let stored = svc
+        .list_canon_events_for_lineage(&project.project_id, &project.branch_id)
+        .await
+        .unwrap();
+    assert!(stored.iter().any(|event| {
+        event.event_id == snapshot.event_id && event.within_scene_order.is_none()
+    }));
+}

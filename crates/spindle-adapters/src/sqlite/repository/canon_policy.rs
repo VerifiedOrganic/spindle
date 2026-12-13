@@ -402,7 +402,8 @@ pub(super) fn mirror_legacy_claims_with_promise_predecessor(
     }
     let lineage = resolve_branch_lineage_in_conn(conn, Some(project_id), branch_id)?;
     let events = load_events_for_branches_in_conn(conn, project_id, &lineage)?;
-    let eligible_mirrors = if source_revision_id.starts_with("legacy:promise_event:")
+    let is_promise_journal = source_revision_id.starts_with("legacy:promise_event:");
+    let eligible_mirrors = if is_promise_journal
         && events.iter().any(|event| {
             matches!(
                 event.payload,
@@ -453,6 +454,21 @@ pub(super) fn mirror_legacy_claims_with_promise_predecessor(
             speaker: claim.proposed.speaker.clone(),
             experiencer: claim.proposed.experiencer.clone(),
         };
+        let position = story_placement_to_canon_position(&claim.binding.position);
+        let is_journal_transition = is_promise_journal
+            && matches!(claim.proposed.assertion, ClaimAssertion::Promise { .. });
+        let ratified_transition_ids: BTreeSet<_> =
+            match (&claim.proposed.subject, is_journal_transition) {
+                (ClaimEntity::Resolved { id }, true) => context
+                    .ratified_state
+                    .as_ref()
+                    .and_then(|state| state.open_threads.get(id))
+                    .into_iter()
+                    .flat_map(|thread| &thread.transitions)
+                    .map(|step| step.event_id.as_str())
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
         let is_scene_delta = matches!(
             claim.proposed.assertion,
             ClaimAssertion::Relationship {
@@ -464,9 +480,17 @@ pub(super) fn mirror_legacy_claims_with_promise_predecessor(
             events
                 .iter()
                 .filter(|event| {
+                    // A ratified import from the same author and placement can
+                    // be newer than the last live mirror after a Legacy interval.
+                    let is_local_import = event.provenance == CanonProvenanceKind::LegacyUnverified
+                        && event.branch_id == branch_id
+                        && event.effective_position == position
+                        && ratified_transition_ids.contains(event.event_id.as_str())
+                        && promise_mirror_journal_id(event).is_some();
                     let provenance_matches = event.provenance == CanonProvenanceKind::ManualAuthor
                         || (is_scene_delta
-                            && event.provenance == CanonProvenanceKind::LegacyUnverified);
+                            && event.provenance == CanonProvenanceKind::LegacyUnverified)
+                        || is_local_import;
                     // The backfilled opening Observation establishes the
                     // balance; only a backfilled scene Delta is replaceable.
                     let stream_shape_matches = !is_scene_delta
@@ -498,9 +522,7 @@ pub(super) fn mirror_legacy_claims_with_promise_predecessor(
             supersedes_event_id.clone_from(predecessor);
         } else if let Some(prior) = prior {
             // The journal assigns a fresh order even on an identical retry.
-            let comparison_order = if source_revision_id.starts_with("legacy:promise_event:")
-                && matches!(claim.proposed.assertion, ClaimAssertion::Promise { .. })
-            {
+            let comparison_order = if is_journal_transition {
                 prior.within_scene_order
             } else {
                 claim.proposed.within_scene_order
@@ -508,22 +530,24 @@ pub(super) fn mirror_legacy_claims_with_promise_predecessor(
             let new_fingerprint = semantic_event_fingerprint(
                 &claim.proposed.subject,
                 &new_payload,
-                story_placement_to_canon_position(&claim.binding.position),
+                position,
                 comparison_order,
                 &claim.proposed.in_world_time,
             );
-            // An exact retry is already reflected in canon; skip it. A changed
-            // (or reverted) value must not deduplicate against an older
-            // decision, so bind this mirror to the event it replaces.
+            // An exact retry is already reflected in canon.
             if prior.semantic_fingerprint == new_fingerprint {
                 continue;
             }
-            claim.binding.revision_id = format!(
-                "{}#supersedes:{}",
-                claim.binding.revision_id, prior.event_id
-            );
-            claim.binding.accepted_text_sha256 = exact_text_sha256(&claim.binding.revision_id);
-            supersedes_event_id = Some(prior.event_id.clone());
+            // An inferred scene correction may replace an earlier live
+            // mirror. An imported journal entry stays in author history.
+            if !is_journal_transition || prior.provenance != CanonProvenanceKind::LegacyUnverified {
+                claim.binding.revision_id = format!(
+                    "{}#supersedes:{}",
+                    claim.binding.revision_id, prior.event_id
+                );
+                claim.binding.accepted_text_sha256 = exact_text_sha256(&claim.binding.revision_id);
+                supersedes_event_id = Some(prior.event_id.clone());
+            }
         }
         requests.push(CanonPolicyClaimRequestV1 {
             claim,

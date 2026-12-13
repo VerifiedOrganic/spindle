@@ -1,9 +1,11 @@
+use super::canon_backfill::{PROMISE_SNAPSHOT_ORDER, promise_snapshot_position};
 use super::canon_policy::{
     PromiseMirrorCorrection, legacy_claim, legacy_snapshot_claim,
     mirror_legacy_claims_with_promise_predecessor,
 };
 use super::*;
 use crate::sqlite::records::canonical_promise_status;
+use chrono::SubsecRound;
 use spindle_core::canon::*;
 use spindle_core::models::PromiseStatusEvent;
 
@@ -269,16 +271,18 @@ pub(super) fn mirror_promise_status_in_tx(
         Some(order),
         1,
     );
+    let snapshot_placement =
+        promise_snapshot_position(scoped).map_or(placement, CanonPositionV1::to_placement);
     let snapshot = legacy_snapshot_claim(
         &scoped.project_id,
         branch_id,
         &revision_id,
         scene_id,
-        &placement,
+        &snapshot_placement,
         &scoped.id,
         "legacy.narrative_promise".to_string(),
         scoped,
-        None,
+        Some(PROMISE_SNAPSHOT_ORDER),
         0,
     )?;
     mirror_legacy_claims_with_promise_predecessor(
@@ -853,9 +857,10 @@ impl Repository {
 
                     let wrote_on_owner = source_branch_id == promise.branch_id;
                     if wrote_on_owner {
+                        scoped.updated_at = now.trunc_subsecs(6);
                         tx.execute(
                             "UPDATE narrative_promise SET status = ?1, status_history = ?2, updated_at = ?3 WHERE id = ?4",
-                            rusqlite::params![scoped.status, serde_json::to_string(&promise.status_history)?, timestamp_to_micros(now), &promise.id],
+                            rusqlite::params![scoped.status, serde_json::to_string(&promise.status_history)?, timestamp_to_micros(scoped.updated_at), &promise.id],
                         )?;
                     } else {
                         tx.execute(
